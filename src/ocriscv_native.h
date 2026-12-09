@@ -1,0 +1,277 @@
+#ifndef OCRISCV_NATIVE_H
+#define OCRISCV_NATIVE_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Privilege levels */
+#define RV_PRIV_U 0
+#define RV_PRIV_S 1
+#define RV_PRIV_M 3
+
+/* Exit codes returned in outMeta[0] and as runSlice() return value */
+#define RV_EXIT_BUDGET         0
+#define RV_EXIT_ECALL          1
+#define RV_EXIT_SBI_ECALL      2
+#define RV_EXIT_WFI            3
+#define RV_EXIT_UNHANDLED_TRAP 4
+#define RV_EXIT_MMIO_READ      5
+#define RV_EXIT_MMIO_WRITE     6
+
+/* CSR sync array length */
+#define RV_CSR_ARRAY_LEN 29
+
+/* Sparse RAM geometry (64 KiB backing pages) */
+#define RV_RAM_PAGE_SHIFT 16
+#define RV_RAM_PAGE_SIZE  (1U << RV_RAM_PAGE_SHIFT)
+#define RV_RAM_PAGE_MASK  (RV_RAM_PAGE_SIZE - 1U)
+
+/* Sv39 TLB geometry (256-entry direct-mapped) */
+#define RV_TLB_SIZE 256
+#define RV_TLB_MASK (RV_TLB_SIZE - 1)
+
+/* Trap exception causes */
+#define RV_CAUSE_INSN_MISALIGNED    0ULL
+#define RV_CAUSE_INSN_ACCESS_FAULT  1ULL
+#define RV_CAUSE_ILLEGAL_INSN       2ULL
+#define RV_CAUSE_BREAKPOINT         3ULL
+#define RV_CAUSE_LOAD_MISALIGNED    4ULL
+#define RV_CAUSE_LOAD_ACCESS_FAULT  5ULL
+#define RV_CAUSE_STORE_MISALIGNED   6ULL
+#define RV_CAUSE_STORE_ACCESS_FAULT 7ULL
+#define RV_CAUSE_ECALL_U            8ULL
+#define RV_CAUSE_ECALL_S            9ULL
+#define RV_CAUSE_ECALL_M            11ULL
+#define RV_CAUSE_INSN_PAGE_FAULT    12ULL
+#define RV_CAUSE_LOAD_PAGE_FAULT    13ULL
+#define RV_CAUSE_STORE_PAGE_FAULT   15ULL
+
+/* Interrupt causes */
+#define RV_INTERRUPT_BIT (1ULL << 63)
+#define RV_IRQ_S_SOFT    1ULL
+#define RV_IRQ_M_SOFT    3ULL
+#define RV_IRQ_S_TIMER   5ULL
+#define RV_IRQ_M_TIMER   7ULL
+#define RV_IRQ_S_EXT     9ULL
+#define RV_IRQ_M_EXT     11ULL
+
+/* CSR addresses */
+#define RV_CSR_FFLAGS        0x001
+#define RV_CSR_FRM           0x002
+#define RV_CSR_FCSR          0x003
+
+#define RV_CSR_SSTATUS       0x100
+#define RV_CSR_SIE           0x104
+#define RV_CSR_STVEC         0x105
+#define RV_CSR_SCOUNTEREN    0x106
+#define RV_CSR_SENVCFG       0x10A
+#define RV_CSR_SSCRATCH      0x140
+#define RV_CSR_SEPC          0x141
+#define RV_CSR_SCAUSE        0x142
+#define RV_CSR_STVAL         0x143
+#define RV_CSR_SIP           0x144
+#define RV_CSR_SATP          0x180
+
+#define RV_CSR_MSTATUS       0x300
+#define RV_CSR_MISA          0x301
+#define RV_CSR_MEDELEG       0x302
+#define RV_CSR_MIDELEG       0x303
+#define RV_CSR_MIE           0x304
+#define RV_CSR_MTVEC         0x305
+#define RV_CSR_MCOUNTEREN    0x306
+#define RV_CSR_MENVCFG       0x30A
+#define RV_CSR_MCOUNTINHIBIT 0x320
+#define RV_CSR_MSCRATCH      0x340
+#define RV_CSR_MEPC          0x341
+#define RV_CSR_MCAUSE        0x342
+#define RV_CSR_MTVAL         0x343
+#define RV_CSR_MIP           0x344
+
+#define RV_CSR_PMPCFG0       0x3A0
+#define RV_CSR_PMPCFG3       0x3A3
+#define RV_CSR_PMPADDR0      0x3B0
+#define RV_CSR_PMPADDR15     0x3BF
+
+#define RV_CSR_MCYCLE        0xB00
+#define RV_CSR_MINSTRET      0xB02
+
+#define RV_CSR_CYCLE         0xC00
+#define RV_CSR_TIME          0xC01
+#define RV_CSR_INSTRET       0xC02
+
+#define RV_CSR_MVENDORID     0xF11
+#define RV_CSR_MARCHID       0xF12
+#define RV_CSR_MIMPID        0xF13
+#define RV_CSR_MHARTID       0xF14
+#define RV_CSR_MCONFIGPTR    0xF15
+
+/* MISA constants */
+#define RV_MISA_RV64IMAC ((2ULL << 62) | (1ULL << 0) | (1ULL << 2) | (1ULL << 8) | (1ULL << 12))
+#define RV_MISA_RV64GC   ((2ULL << 62) | (1ULL << 0) | (1ULL << 2) | (1ULL << 3) | (1ULL << 5) | \
+                          (1ULL << 8) | (1ULL << 12) | (1ULL << 18) | (1ULL << 20))
+
+/* mstatus / sstatus bits */
+#define RV_MSTATUS_SIE         (1ULL << 1)
+#define RV_MSTATUS_MIE         (1ULL << 3)
+#define RV_MSTATUS_SPIE        (1ULL << 5)
+#define RV_MSTATUS_MPIE        (1ULL << 7)
+#define RV_MSTATUS_SPP         (1ULL << 8)
+#define RV_MSTATUS_MPP_SHIFT   11
+#define RV_MSTATUS_MPP_MASK    (3ULL << 11)
+#define RV_MSTATUS_MPP_MACHINE (3ULL << 11)
+#define RV_MSTATUS_FS_SHIFT    13
+#define RV_MSTATUS_FS_MASK     (3ULL << 13)
+#define RV_MSTATUS_FS_OFF      0ULL
+#define RV_MSTATUS_FS_INITIAL  (1ULL << 13)
+#define RV_MSTATUS_FS_CLEAN    (2ULL << 13)
+#define RV_MSTATUS_FS_DIRTY    (3ULL << 13)
+#define RV_MSTATUS_MPRV        (1ULL << 17)
+#define RV_MSTATUS_SUM         (1ULL << 18)
+#define RV_MSTATUS_MXR         (1ULL << 19)
+#define RV_MSTATUS_TVM         (1ULL << 20)
+#define RV_MSTATUS_TW          (1ULL << 21)
+#define RV_MSTATUS_TSR         (1ULL << 22)
+#define RV_MSTATUS_UXL_64      (2ULL << 32)
+#define RV_MSTATUS_SXL_64      (2ULL << 34)
+#define RV_MSTATUS_SD          (1ULL << 63)
+
+#define RV_MSTATUS_WRITE_MASK \
+    (RV_MSTATUS_SIE | RV_MSTATUS_MIE | RV_MSTATUS_SPIE | RV_MSTATUS_MPIE | \
+     RV_MSTATUS_SPP | RV_MSTATUS_MPP_MASK | RV_MSTATUS_FS_MASK | RV_MSTATUS_MPRV | \
+     RV_MSTATUS_SUM | RV_MSTATUS_MXR | RV_MSTATUS_TVM | RV_MSTATUS_TW | RV_MSTATUS_TSR)
+
+#define RV_SSTATUS_WRITE_MASK \
+    (RV_MSTATUS_SIE | RV_MSTATUS_SPIE | RV_MSTATUS_SPP | RV_MSTATUS_FS_MASK | \
+     RV_MSTATUS_SUM | RV_MSTATUS_MXR)
+
+#define RV_SSTATUS_READ_MASK \
+    (RV_SSTATUS_WRITE_MASK | RV_MSTATUS_UXL_64 | RV_MSTATUS_SD)
+
+#define RV_DEFAULT_MSTATUS \
+    (RV_MSTATUS_MPP_MACHINE | RV_MSTATUS_FS_INITIAL | RV_MSTATUS_UXL_64 | RV_MSTATUS_SXL_64)
+
+/* Interrupt pending / enable masks */
+#define RV_MIP_SSIP (1ULL << 1)
+#define RV_MIP_MSIP (1ULL << 3)
+#define RV_MIP_STIP (1ULL << 5)
+#define RV_MIP_MTIP (1ULL << 7)
+#define RV_MIP_SEIP (1ULL << 9)
+#define RV_MIP_MEIP (1ULL << 11)
+
+#define RV_MIP_S_MASK   (RV_MIP_SSIP | RV_MIP_STIP | RV_MIP_SEIP)
+#define RV_MIP_ALL_MASK (RV_MIP_SSIP | RV_MIP_MSIP | RV_MIP_STIP | RV_MIP_MTIP | RV_MIP_SEIP | RV_MIP_MEIP)
+
+/* Sv39 PTE flags */
+#define RV_SATP_MODE_BARE 0
+#define RV_SATP_MODE_SV39 8
+#define RV_PTE_V (1ULL << 0)
+#define RV_PTE_R (1ULL << 1)
+#define RV_PTE_W (1ULL << 2)
+#define RV_PTE_X (1ULL << 3)
+#define RV_PTE_U (1ULL << 4)
+#define RV_PTE_G (1ULL << 5)
+#define RV_PTE_A (1ULL << 6)
+#define RV_PTE_D (1ULL << 7)
+#define RV_PTE_RESERVED_MASK 0xFFC0000000000000ULL
+#define RV_PPN_MASK          0x00000FFFFFFFFFFFULL
+
+/* FP flags and NaN constants */
+#define RV_FP_FLAG_NX (1U << 0)
+#define RV_FP_FLAG_UF (1U << 1)
+#define RV_FP_FLAG_OF (1U << 2)
+#define RV_FP_FLAG_DZ (1U << 3)
+#define RV_FP_FLAG_NV (1U << 4)
+
+#define RV_CANONICAL_NAN_F 0x7FC00000U
+#define RV_CANONICAL_NAN_D 0x7FF8000000000000ULL
+#define RV_NAN_BOX_MASK    0xFFFFFFFF00000000ULL
+#define RV_SIGN_MASK_F     0x80000000U
+#define RV_SIGN_MASK_D     0x8000000000000000ULL
+
+typedef struct rv64_tlb_entry {
+    uint64_t satp;
+    uint64_t vpn;
+    uint64_t ppn;
+    uint8_t *host_page; /* Direct pointer to 4 KiB slice in RAM page, or NULL if unallocated/non-RAM/partial */
+    uint8_t flags;
+    uint8_t valid;
+} rv64_tlb_entry_t;
+
+typedef struct rv64_cpu {
+    /* Integer and floating-point register files */
+    uint64_t regs[32];
+    uint64_t fregs[32];
+
+    /* Architectural execution state */
+    uint64_t pc;
+    int32_t privilege;
+    int32_t host_sbi_enabled;
+    int32_t res_valid;
+    uint64_t res_addr;
+    int32_t pending_ecall_len;
+
+    /* CSRs */
+    uint64_t mstatus;
+    uint64_t misa;
+    uint64_t medeleg;
+    uint64_t mideleg;
+    uint64_t mie;
+    uint64_t mtvec;
+    uint64_t mcounteren;
+    uint64_t mscratch;
+    uint64_t mepc;
+    uint64_t mcause;
+    uint64_t mtval;
+    uint64_t mip;
+    uint64_t mcycle;
+    uint64_t minstret;
+
+    uint64_t stvec;
+    uint64_t scounteren;
+    uint64_t sscratch;
+    uint64_t sepc;
+    uint64_t scause;
+    uint64_t stval;
+    uint64_t satp;
+
+    uint32_t fcsr;
+    uint64_t time_value;
+    uint32_t clint_insn_accum;
+
+    /* Pending MMIO handoff state */
+    int32_t mmio_pending;
+    int32_t mmio_is_write;
+    int32_t mmio_rd;
+    int32_t mmio_is_fp;
+    int32_t mmio_is_signed;
+    int32_t mmio_width;
+    uint64_t mmio_next_pc;
+    uint64_t mmio_va;
+    uint64_t mmio_phys_addr;
+    uint64_t mmio_write_val;
+
+    /* Unhandled trap state (from completeMmio fault when mtvec/stvec == 0, or synchronous trap) */
+    int32_t unhandled_trap_pending;
+    uint64_t last_trap_cause;
+    uint64_t last_trap_tval;
+
+    /* Sparse 64 KiB paged physical RAM */
+    uint64_t ram_base;
+    int32_t ram_size;
+    uint32_t page_count;
+    uint8_t **pages;
+
+    /* 256-entry direct-mapped Sv39 TLB */
+    rv64_tlb_entry_t tlb[RV_TLB_SIZE];
+} rv64_cpu_t;
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* OCRISCV_NATIVE_H */

@@ -1,0 +1,3954 @@
+/*
+ * OC-RISC-V Native RV64GC (RV64IMAFDC + Zicsr + Zifencei) + Privileged M/S/U
+ * + Sv39 MMU/TLB + Sparse 64 KiB Paged RAM JNI Execution Engine.
+ *
+ * Pure portable C11: compiles cleanly for Linux x86_64 (.so) and Windows x86_64 (.dll).
+ */
+
+#include "ocriscv_native.h"
+
+#include <jni.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#define RV_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define RV_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define RV_INLINE      static inline __attribute__((always_inline))
+#else
+#define RV_LIKELY(x)   (x)
+#define RV_UNLIKELY(x) (x)
+#define RV_INLINE      static inline
+#endif
+
+/* ============================================================================
+ * Endianness & Bit Helpers (Strict-Aliasing Safe, UB-Free)
+ * ========================================================================== */
+
+RV_INLINE uint16_t read_le16(const uint8_t *p) {
+    uint16_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+RV_INLINE uint32_t read_le32(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+RV_INLINE uint64_t read_le64(const uint8_t *p) {
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+RV_INLINE void write_le16(uint8_t *p, uint16_t v) {
+    memcpy(p, &v, sizeof(v));
+}
+
+RV_INLINE void write_le32(uint8_t *p, uint32_t v) {
+    memcpy(p, &v, sizeof(v));
+}
+
+RV_INLINE void write_le64(uint8_t *p, uint64_t v) {
+    memcpy(p, &v, sizeof(v));
+}
+
+RV_INLINE uint32_t read_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+RV_INLINE void write_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)(v & 0xFFU);
+}
+
+RV_INLINE int32_t sign_extend32(uint32_t val, int bits) {
+    uint32_t mask = 1U << (bits - 1);
+    return (int32_t)((val ^ mask) - mask);
+}
+
+RV_INLINE uint64_t sext32_to_64(uint32_t val) {
+    return (uint64_t)(int64_t)(int32_t)val;
+}
+
+RV_INLINE uint32_t f32_to_bits(float v) {
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+RV_INLINE float bits_to_f32(uint32_t bits) {
+    float v;
+    memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+RV_INLINE uint64_t f64_to_bits(double v) {
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+RV_INLINE double bits_to_f64(uint64_t bits) {
+    double v;
+    memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+/* ============================================================================
+ * TLB & Sparse 64 KiB Paged RAM Management
+ * ========================================================================== */
+
+static void tlb_flush(rv64_cpu_t *ctx) {
+    for (int i = 0; i < RV_TLB_SIZE; i++) {
+        ctx->tlb[i].valid = 0;
+    }
+}
+
+RV_INLINE uint32_t ram_page_count_for_size(int32_t size_bytes) {
+    if (size_bytes <= 0) {
+        return 0U;
+    }
+    return (uint32_t)(((uint64_t)(uint32_t)size_bytes + RV_RAM_PAGE_SIZE - 1ULL) >> RV_RAM_PAGE_SHIFT);
+}
+
+RV_INLINE uint32_t ram_page_length(const rv64_cpu_t *ctx, uint32_t page_idx) {
+    uint32_t remaining = (uint32_t)ctx->ram_size - (page_idx << RV_RAM_PAGE_SHIFT);
+    return remaining < RV_RAM_PAGE_SIZE ? remaining : RV_RAM_PAGE_SIZE;
+}
+
+RV_INLINE bool ram_in_bounds(const rv64_cpu_t *ctx, uint64_t phys_addr, uint64_t width) {
+    if (RV_UNLIKELY(ctx->ram_size <= 0 || width > (uint64_t)(uint32_t)ctx->ram_size)) {
+        return false;
+    }
+    uint64_t offset = phys_addr - ctx->ram_base;
+    return offset <= (uint64_t)(uint32_t)ctx->ram_size - width;
+}
+
+RV_INLINE uint8_t *ram_get_or_alloc_page(rv64_cpu_t *ctx, uint32_t page_idx) {
+    uint8_t *page = ctx->pages[page_idx];
+    if (RV_UNLIKELY(page == NULL)) {
+        page = (uint8_t *)calloc(1U, RV_RAM_PAGE_SIZE);
+        ctx->pages[page_idx] = page;
+    }
+    return page;
+}
+
+RV_INLINE uint8_t ram_read_u8_off(const rv64_cpu_t *ctx, uint32_t off) {
+    const uint8_t *page = ctx->pages[off >> RV_RAM_PAGE_SHIFT];
+    return page ? page[off & RV_RAM_PAGE_MASK] : 0U;
+}
+
+RV_INLINE void ram_write_u8_off(rv64_cpu_t *ctx, uint32_t off, uint8_t val) {
+    uint8_t *page = ram_get_or_alloc_page(ctx, off >> RV_RAM_PAGE_SHIFT);
+    if (RV_LIKELY(page != NULL)) {
+        page[off & RV_RAM_PAGE_MASK] = val;
+    }
+}
+
+RV_INLINE uint16_t ram_read_u16_off(const rv64_cpu_t *ctx, uint32_t off) {
+    uint32_t page_off = off & RV_RAM_PAGE_MASK;
+    if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 2U)) {
+        const uint8_t *page = ctx->pages[off >> RV_RAM_PAGE_SHIFT];
+        return page ? read_le16(page + page_off) : 0U;
+    }
+    return (uint16_t)((uint16_t)ram_read_u8_off(ctx, off) |
+                      ((uint16_t)ram_read_u8_off(ctx, off + 1U) << 8));
+}
+
+RV_INLINE uint32_t ram_read_u32_off(const rv64_cpu_t *ctx, uint32_t off) {
+    uint32_t page_off = off & RV_RAM_PAGE_MASK;
+    if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 4U)) {
+        const uint8_t *page = ctx->pages[off >> RV_RAM_PAGE_SHIFT];
+        return page ? read_le32(page + page_off) : 0U;
+    }
+    return (uint32_t)ram_read_u8_off(ctx, off) |
+           ((uint32_t)ram_read_u8_off(ctx, off + 1U) << 8) |
+           ((uint32_t)ram_read_u8_off(ctx, off + 2U) << 16) |
+           ((uint32_t)ram_read_u8_off(ctx, off + 3U) << 24);
+}
+
+RV_INLINE uint64_t ram_read_u64_off(const rv64_cpu_t *ctx, uint32_t off) {
+    uint32_t page_off = off & RV_RAM_PAGE_MASK;
+    if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 8U)) {
+        const uint8_t *page = ctx->pages[off >> RV_RAM_PAGE_SHIFT];
+        return page ? read_le64(page + page_off) : 0ULL;
+    }
+    uint64_t r = 0ULL;
+    for (uint32_t i = 0; i < 8U; i++) {
+        r |= ((uint64_t)ram_read_u8_off(ctx, off + i)) << (i * 8U);
+    }
+    return r;
+}
+
+RV_INLINE void ram_write_u16_off(rv64_cpu_t *ctx, uint32_t off, uint16_t val) {
+    uint32_t page_off = off & RV_RAM_PAGE_MASK;
+    if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 2U)) {
+        uint8_t *page = ram_get_or_alloc_page(ctx, off >> RV_RAM_PAGE_SHIFT);
+        if (RV_LIKELY(page != NULL)) {
+            write_le16(page + page_off, val);
+        }
+        return;
+    }
+    ram_write_u8_off(ctx, off, (uint8_t)(val & 0xFFU));
+    ram_write_u8_off(ctx, off + 1U, (uint8_t)(val >> 8));
+}
+
+RV_INLINE void ram_write_u32_off(rv64_cpu_t *ctx, uint32_t off, uint32_t val) {
+    uint32_t page_off = off & RV_RAM_PAGE_MASK;
+    if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 4U)) {
+        uint8_t *page = ram_get_or_alloc_page(ctx, off >> RV_RAM_PAGE_SHIFT);
+        if (RV_LIKELY(page != NULL)) {
+            write_le32(page + page_off, val);
+        }
+        return;
+    }
+    ram_write_u8_off(ctx, off, (uint8_t)(val & 0xFFU));
+    ram_write_u8_off(ctx, off + 1U, (uint8_t)((val >> 8) & 0xFFU));
+    ram_write_u8_off(ctx, off + 2U, (uint8_t)((val >> 16) & 0xFFU));
+    ram_write_u8_off(ctx, off + 3U, (uint8_t)((val >> 24) & 0xFFU));
+}
+
+RV_INLINE void ram_write_u64_off(rv64_cpu_t *ctx, uint32_t off, uint64_t val) {
+    uint32_t page_off = off & RV_RAM_PAGE_MASK;
+    if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 8U)) {
+        uint8_t *page = ram_get_or_alloc_page(ctx, off >> RV_RAM_PAGE_SHIFT);
+        if (RV_LIKELY(page != NULL)) {
+            write_le64(page + page_off, val);
+        }
+        return;
+    }
+    for (uint32_t i = 0; i < 8U; i++) {
+        ram_write_u8_off(ctx, off + i, (uint8_t)((val >> (i * 8U)) & 0xFFU));
+    }
+}
+
+static void ram_clear(rv64_cpu_t *ctx) {
+    if (ctx->pages != NULL) {
+        for (uint32_t i = 0; i < ctx->page_count; i++) {
+            if (ctx->pages[i] != NULL) {
+                free(ctx->pages[i]);
+                ctx->pages[i] = NULL;
+            }
+        }
+    }
+    tlb_flush(ctx);
+}
+
+static void ram_resize(rv64_cpu_t *ctx, int32_t new_size) {
+    if (new_size < 0 || new_size == ctx->ram_size) {
+        return;
+    }
+    int32_t old_size = ctx->ram_size;
+    uint32_t old_count = ctx->page_count;
+    uint32_t new_count = ram_page_count_for_size(new_size);
+
+    /* Free pages beyond new_count if shrinking */
+    if (new_count < old_count && ctx->pages != NULL) {
+        for (uint32_t i = new_count; i < old_count; i++) {
+            if (ctx->pages[i] != NULL) {
+                free(ctx->pages[i]);
+                ctx->pages[i] = NULL;
+            }
+        }
+    }
+
+    uint8_t **new_pages = NULL;
+    if (new_count > 0U) {
+        new_pages = (uint8_t **)calloc(new_count, sizeof(uint8_t *));
+        if (new_pages == NULL) {
+            return;
+        }
+        uint32_t copy_count = old_count < new_count ? old_count : new_count;
+        if (copy_count > 0U && ctx->pages != NULL) {
+            memcpy(new_pages, ctx->pages, copy_count * sizeof(uint8_t *));
+        }
+    }
+
+    free(ctx->pages);
+    ctx->pages = new_pages;
+    ctx->page_count = new_count;
+    ctx->ram_size = new_size;
+
+    /* Zero trailing bytes in the last page if shrunk */
+    if (new_size < old_size && new_size > 0) {
+        uint32_t last_idx = ((uint32_t)(new_size - 1)) >> RV_RAM_PAGE_SHIFT;
+        uint8_t *last_page = ctx->pages[last_idx];
+        if (last_page != NULL) {
+            uint32_t valid_len = ram_page_length(ctx, last_idx);
+            if (valid_len < RV_RAM_PAGE_SIZE) {
+                memset(last_page + valid_len, 0, RV_RAM_PAGE_SIZE - valid_len);
+            }
+        }
+    }
+
+    tlb_flush(ctx);
+}
+
+/* ============================================================================
+ * CSR Subsystem (Exact CsrFile.java Parity)
+ * ========================================================================== */
+
+static void csr_reset(rv64_cpu_t *ctx) {
+    ctx->misa = RV_MISA_RV64IMAC;
+    ctx->mstatus = RV_DEFAULT_MSTATUS;
+    ctx->medeleg = 0ULL;
+    ctx->mideleg = 0ULL;
+    ctx->mie = 0ULL;
+    ctx->mtvec = 0ULL;
+    ctx->mcounteren = 0ULL;
+    ctx->mscratch = 0ULL;
+    ctx->mepc = 0ULL;
+    ctx->mcause = 0ULL;
+    ctx->mtval = 0ULL;
+    ctx->mip = 0ULL;
+    ctx->mcycle = 0ULL;
+    ctx->minstret = 0ULL;
+    ctx->stvec = 0ULL;
+    ctx->scounteren = 0ULL;
+    ctx->sscratch = 0ULL;
+    ctx->sepc = 0ULL;
+    ctx->scause = 0ULL;
+    ctx->stval = 0ULL;
+    ctx->satp = 0ULL;
+    ctx->fcsr = 0U;
+}
+
+static void cpu_reset(rv64_cpu_t *ctx, uint64_t entry_pc) {
+    memset(ctx->regs, 0, sizeof(ctx->regs));
+    memset(ctx->fregs, 0, sizeof(ctx->fregs));
+    csr_reset(ctx);
+    ctx->pc = entry_pc;
+    ctx->privilege = RV_PRIV_M;
+    ctx->host_sbi_enabled = 0;
+    ctx->res_valid = 0;
+    ctx->res_addr = 0ULL;
+    ctx->pending_ecall_len = 4;
+    ctx->mmio_pending = 0;
+    ctx->unhandled_trap_pending = 0;
+    ctx->last_trap_cause = 0ULL;
+    ctx->last_trap_tval = 0ULL;
+    ctx->clint_insn_accum = 0U;
+    tlb_flush(ctx);
+}
+
+RV_INLINE bool csr_is_fp_enabled(const rv64_cpu_t *ctx) {
+    return (ctx->mstatus & RV_MSTATUS_FS_MASK) != RV_MSTATUS_FS_OFF;
+}
+
+RV_INLINE void csr_mark_fp_dirty(rv64_cpu_t *ctx) {
+    ctx->mstatus = (ctx->mstatus & ~RV_MSTATUS_FS_MASK) | RV_MSTATUS_FS_DIRTY | RV_MSTATUS_SD;
+}
+
+RV_INLINE void csr_accrue_fflags(rv64_cpu_t *ctx, uint32_t flags) {
+    uint32_t masked = flags & 0x1FU;
+    if (masked != 0U) {
+        ctx->fcsr |= masked;
+        csr_mark_fp_dirty(ctx);
+    }
+}
+
+static void csr_set_mstatus(rv64_cpu_t *ctx, uint64_t value) {
+    uint64_t prev_mpp = ctx->mstatus & RV_MSTATUS_MPP_MASK;
+    uint64_t next = (value & RV_MSTATUS_WRITE_MASK) | RV_MSTATUS_UXL_64 | RV_MSTATUS_SXL_64;
+    if (((next & RV_MSTATUS_MPP_MASK) >> RV_MSTATUS_MPP_SHIFT) == 2ULL) {
+        next = (next & ~RV_MSTATUS_MPP_MASK) | prev_mpp;
+    }
+    if ((next & RV_MSTATUS_FS_MASK) == RV_MSTATUS_FS_DIRTY) {
+        next |= RV_MSTATUS_SD;
+    }
+    ctx->mstatus = next;
+}
+
+static void csr_set_satp(rv64_cpu_t *ctx, uint64_t value) {
+    uint32_t mode = (uint32_t)((value >> 60) & 0xFULL);
+    if (mode == RV_SATP_MODE_BARE) {
+        ctx->satp = value & RV_PPN_MASK;
+    } else if (mode == RV_SATP_MODE_SV39) {
+        ctx->satp = ((uint64_t)mode << 60) | (value & RV_PPN_MASK);
+    }
+}
+
+static bool csr_check_counter_access(const rv64_cpu_t *ctx, int bit, int csr, int priv,
+                                     uint64_t *trap_cause, uint64_t *trap_tval) {
+    uint64_t mask = 1ULL << bit;
+    if (priv == RV_PRIV_S && (ctx->mcounteren & mask) == 0ULL) {
+        *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+        *trap_tval = (uint64_t)(uint32_t)csr;
+        return false;
+    }
+    if (priv == RV_PRIV_U && ((ctx->mcounteren & mask) == 0ULL || (ctx->scounteren & mask) == 0ULL)) {
+        *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+        *trap_tval = (uint64_t)(uint32_t)csr;
+        return false;
+    }
+    return true;
+}
+
+static bool csr_read(const rv64_cpu_t *ctx, int csr, int priv,
+                     uint64_t *out_val, uint64_t *trap_cause, uint64_t *trap_tval) {
+    int req_priv = (csr >> 8) & 0x3;
+    if (priv < req_priv) {
+        *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+        *trap_tval = (uint64_t)(uint32_t)csr;
+        return false;
+    }
+
+    if ((csr >= RV_CSR_PMPCFG0 && csr <= RV_CSR_PMPCFG3) ||
+        (csr >= RV_CSR_PMPADDR0 && csr <= RV_CSR_PMPADDR15)) {
+        *out_val = 0ULL;
+        return true;
+    }
+
+    switch (csr) {
+        case RV_CSR_FFLAGS:
+            if (!csr_is_fp_enabled(ctx)) {
+                *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                *trap_tval = (uint64_t)(uint32_t)csr;
+                return false;
+            }
+            *out_val = ctx->fcsr & 0x1FULL;
+            return true;
+        case RV_CSR_FRM:
+            if (!csr_is_fp_enabled(ctx)) {
+                *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                *trap_tval = (uint64_t)(uint32_t)csr;
+                return false;
+            }
+            *out_val = (ctx->fcsr >> 5) & 0x7ULL;
+            return true;
+        case RV_CSR_FCSR:
+            if (!csr_is_fp_enabled(ctx)) {
+                *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                *trap_tval = (uint64_t)(uint32_t)csr;
+                return false;
+            }
+            *out_val = ctx->fcsr & 0xFFULL;
+            return true;
+
+        case RV_CSR_SSTATUS:
+            *out_val = ctx->mstatus & RV_SSTATUS_READ_MASK;
+            return true;
+        case RV_CSR_SIE:
+            *out_val = ctx->mie & ctx->mideleg;
+            return true;
+        case RV_CSR_STVEC:
+            *out_val = ctx->stvec;
+            return true;
+        case RV_CSR_SCOUNTEREN:
+            *out_val = ctx->scounteren;
+            return true;
+        case RV_CSR_SENVCFG:
+            *out_val = 0ULL;
+            return true;
+        case RV_CSR_SSCRATCH:
+            *out_val = ctx->sscratch;
+            return true;
+        case RV_CSR_SEPC:
+            *out_val = ctx->sepc;
+            return true;
+        case RV_CSR_SCAUSE:
+            *out_val = ctx->scause;
+            return true;
+        case RV_CSR_STVAL:
+            *out_val = ctx->stval;
+            return true;
+        case RV_CSR_SIP:
+            *out_val = ctx->mip & ctx->mideleg;
+            return true;
+        case RV_CSR_SATP:
+            if (priv == RV_PRIV_S && (ctx->mstatus & RV_MSTATUS_TVM) != 0ULL) {
+                *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                *trap_tval = (uint64_t)(uint32_t)csr;
+                return false;
+            }
+            *out_val = ctx->satp;
+            return true;
+
+        case RV_CSR_MVENDORID:
+            *out_val = 0ULL;
+            return true;
+        case RV_CSR_MARCHID:
+            *out_val = 0x4F435256ULL;
+            return true;
+        case RV_CSR_MIMPID:
+            *out_val = 0x00010000ULL;
+            return true;
+        case RV_CSR_MHARTID:
+        case RV_CSR_MCONFIGPTR:
+            *out_val = 0ULL;
+            return true;
+        case RV_CSR_MSTATUS:
+            *out_val = ctx->mstatus;
+            return true;
+        case RV_CSR_MISA:
+            *out_val = ctx->misa;
+            return true;
+        case RV_CSR_MEDELEG:
+            *out_val = ctx->medeleg;
+            return true;
+        case RV_CSR_MIDELEG:
+            *out_val = ctx->mideleg;
+            return true;
+        case RV_CSR_MIE:
+            *out_val = ctx->mie;
+            return true;
+        case RV_CSR_MTVEC:
+            *out_val = ctx->mtvec;
+            return true;
+        case RV_CSR_MCOUNTEREN:
+            *out_val = ctx->mcounteren;
+            return true;
+        case RV_CSR_MENVCFG:
+        case RV_CSR_MCOUNTINHIBIT:
+            *out_val = 0ULL;
+            return true;
+        case RV_CSR_MSCRATCH:
+            *out_val = ctx->mscratch;
+            return true;
+        case RV_CSR_MEPC:
+            *out_val = ctx->mepc;
+            return true;
+        case RV_CSR_MCAUSE:
+            *out_val = ctx->mcause;
+            return true;
+        case RV_CSR_MTVAL:
+            *out_val = ctx->mtval;
+            return true;
+        case RV_CSR_MIP:
+            *out_val = ctx->mip;
+            return true;
+        case RV_CSR_MCYCLE:
+            *out_val = ctx->mcycle;
+            return true;
+        case RV_CSR_MINSTRET:
+            *out_val = ctx->minstret;
+            return true;
+        case RV_CSR_CYCLE:
+            if (!csr_check_counter_access(ctx, 0, csr, priv, trap_cause, trap_tval)) {
+                return false;
+            }
+            *out_val = ctx->mcycle;
+            return true;
+        case RV_CSR_TIME:
+            if (!csr_check_counter_access(ctx, 1, csr, priv, trap_cause, trap_tval)) {
+                return false;
+            }
+            *out_val = ctx->time_value;
+            return true;
+        case RV_CSR_INSTRET:
+            if (!csr_check_counter_access(ctx, 2, csr, priv, trap_cause, trap_tval)) {
+                return false;
+            }
+            *out_val = ctx->minstret;
+            return true;
+        default:
+            *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+            *trap_tval = (uint64_t)(uint32_t)csr;
+            return false;
+    }
+}
+
+static bool csr_write(rv64_cpu_t *ctx, int csr, uint64_t value, int priv,
+                      uint64_t *trap_cause, uint64_t *trap_tval) {
+    int req_priv = (csr >> 8) & 0x3;
+    if (priv < req_priv || (((csr >> 10) & 0x3) == 0x3)) {
+        *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+        *trap_tval = (uint64_t)(uint32_t)csr;
+        return false;
+    }
+
+    if ((csr >= RV_CSR_PMPCFG0 && csr <= RV_CSR_PMPCFG3) ||
+        (csr >= RV_CSR_PMPADDR0 && csr <= RV_CSR_PMPADDR15)) {
+        return true;
+    }
+
+    switch (csr) {
+        case RV_CSR_FFLAGS:
+            if (!csr_is_fp_enabled(ctx)) {
+                *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                *trap_tval = (uint64_t)(uint32_t)csr;
+                return false;
+            }
+            ctx->fcsr = (ctx->fcsr & ~0x1FU) | ((uint32_t)value & 0x1FU);
+            csr_mark_fp_dirty(ctx);
+            return true;
+        case RV_CSR_FRM:
+            if (!csr_is_fp_enabled(ctx)) {
+                *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                *trap_tval = (uint64_t)(uint32_t)csr;
+                return false;
+            }
+            ctx->fcsr = (ctx->fcsr & 0x1FU) | (((uint32_t)value & 0x7U) << 5);
+            csr_mark_fp_dirty(ctx);
+            return true;
+        case RV_CSR_FCSR:
+            if (!csr_is_fp_enabled(ctx)) {
+                *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                *trap_tval = (uint64_t)(uint32_t)csr;
+                return false;
+            }
+            ctx->fcsr = (uint32_t)value & 0xFFU;
+            csr_mark_fp_dirty(ctx);
+            return true;
+
+        case RV_CSR_SSTATUS:
+            csr_set_mstatus(ctx, (ctx->mstatus & ~RV_SSTATUS_WRITE_MASK) | (value & RV_SSTATUS_WRITE_MASK));
+            return true;
+        case RV_CSR_SIE:
+            ctx->mie = (ctx->mie & ~ctx->mideleg) | (value & ctx->mideleg);
+            return true;
+        case RV_CSR_STVEC:
+            ctx->stvec = value & ~2ULL;
+            return true;
+        case RV_CSR_SCOUNTEREN:
+            ctx->scounteren = value & 0x7ULL;
+            return true;
+        case RV_CSR_SENVCFG:
+            return true;
+        case RV_CSR_SSCRATCH:
+            ctx->sscratch = value;
+            return true;
+        case RV_CSR_SEPC:
+            ctx->sepc = value & ~1ULL;
+            return true;
+        case RV_CSR_SCAUSE:
+            ctx->scause = value;
+            return true;
+        case RV_CSR_STVAL:
+            ctx->stval = value;
+            return true;
+        case RV_CSR_SIP: {
+            uint64_t writable = ctx->mideleg & RV_MIP_SSIP;
+            ctx->mip = (ctx->mip & ~writable) | (value & writable);
+            return true;
+        }
+        case RV_CSR_SATP:
+            if (priv == RV_PRIV_S && (ctx->mstatus & RV_MSTATUS_TVM) != 0ULL) {
+                *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                *trap_tval = (uint64_t)(uint32_t)csr;
+                return false;
+            }
+            csr_set_satp(ctx, value);
+            return true;
+
+        case RV_CSR_MSTATUS:
+            csr_set_mstatus(ctx, value);
+            return true;
+        case RV_CSR_MISA:
+            return true;
+        case RV_CSR_MEDELEG:
+            ctx->medeleg = value & ~(1ULL << RV_CAUSE_ECALL_M);
+            return true;
+        case RV_CSR_MIDELEG:
+            ctx->mideleg = value & RV_MIP_S_MASK;
+            return true;
+        case RV_CSR_MIE:
+            ctx->mie = value & RV_MIP_ALL_MASK;
+            return true;
+        case RV_CSR_MTVEC:
+            ctx->mtvec = value & ~2ULL;
+            return true;
+        case RV_CSR_MCOUNTEREN:
+            ctx->mcounteren = value & 0x7ULL;
+            return true;
+        case RV_CSR_MENVCFG:
+        case RV_CSR_MCOUNTINHIBIT:
+            return true;
+        case RV_CSR_MSCRATCH:
+            ctx->mscratch = value;
+            return true;
+        case RV_CSR_MEPC:
+            ctx->mepc = value & ~1ULL;
+            return true;
+        case RV_CSR_MCAUSE:
+            ctx->mcause = value;
+            return true;
+        case RV_CSR_MTVAL:
+            ctx->mtval = value;
+            return true;
+        case RV_CSR_MIP:
+            ctx->mip = value & RV_MIP_ALL_MASK;
+            return true;
+        case RV_CSR_MCYCLE:
+            ctx->mcycle = value;
+            return true;
+        case RV_CSR_MINSTRET:
+            ctx->minstret = value;
+            return true;
+        default:
+            *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+            *trap_tval = (uint64_t)(uint32_t)csr;
+            return false;
+    }
+}
+
+/* ============================================================================
+ * Sv39 MMU & 256-Entry Direct-Mapped TLB (Exact Mmu.java Parity)
+ * ========================================================================== */
+
+enum {
+    RV_ACC_FETCH = 0,
+    RV_ACC_LOAD  = 1,
+    RV_ACC_STORE = 2
+};
+
+RV_INLINE uint64_t mmu_page_fault_cause(int acc) {
+    if (acc == RV_ACC_FETCH) return RV_CAUSE_INSN_PAGE_FAULT;
+    if (acc == RV_ACC_LOAD)  return RV_CAUSE_LOAD_PAGE_FAULT;
+    return RV_CAUSE_STORE_PAGE_FAULT;
+}
+
+RV_INLINE uint64_t mmu_access_fault_cause(int acc) {
+    if (acc == RV_ACC_FETCH) return RV_CAUSE_INSN_ACCESS_FAULT;
+    if (acc == RV_ACC_LOAD)  return RV_CAUSE_LOAD_ACCESS_FAULT;
+    return RV_CAUSE_STORE_ACCESS_FAULT;
+}
+
+RV_INLINE bool mmu_check_perms(uint8_t flags, int acc, int eff_priv, uint64_t mstatus) {
+    bool is_user = (flags & RV_PTE_U) != 0;
+    if (eff_priv == RV_PRIV_U) {
+        if (!is_user) {
+            return false;
+        }
+    } else {
+        if (is_user) {
+            if (acc == RV_ACC_FETCH) {
+                return false;
+            }
+            if ((mstatus & RV_MSTATUS_SUM) == 0ULL) {
+                return false;
+            }
+        }
+    }
+
+    if ((flags & RV_PTE_A) == 0) {
+        return false;
+    }
+
+    if (acc == RV_ACC_FETCH) {
+        return (flags & RV_PTE_X) != 0;
+    }
+    if (acc == RV_ACC_LOAD) {
+        return (flags & RV_PTE_R) != 0 ||
+               ((mstatus & RV_MSTATUS_MXR) != 0ULL && (flags & RV_PTE_X) != 0);
+    }
+    return (flags & RV_PTE_W) != 0 && (flags & RV_PTE_D) != 0;
+}
+
+RV_INLINE uint8_t *mmu_resolve_host_page(rv64_cpu_t *ctx, uint64_t pa_page_base, bool alloc_on_write) {
+    if (ctx->ram_size >= 4096) {
+        uint64_t ram_off = pa_page_base - ctx->ram_base;
+        if (ram_off <= (uint64_t)(uint32_t)ctx->ram_size - 4096ULL) {
+            uint32_t page_idx = (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT);
+            uint8_t *backing = alloc_on_write ? ram_get_or_alloc_page(ctx, page_idx) : ctx->pages[page_idx];
+            if (backing != NULL) {
+                return backing + (ram_off & 0xF000ULL);
+            }
+        }
+    }
+    return NULL;
+}
+
+static bool mmu_walk_sv39(rv64_cpu_t *ctx, uint64_t va, uint64_t vpn, uint32_t tlb_idx,
+                          uint64_t satp, int acc, int eff_priv, uint64_t mstatus,
+                          uint64_t *out_pa, uint8_t **out_host_page,
+                          uint64_t *trap_cause, uint64_t *trap_tval) {
+    uint64_t table_base = (satp & RV_PPN_MASK) << 12;
+
+    for (int level = 2; level >= 0; level--) {
+        uint64_t vpn_part = (va >> (12 + level * 9)) & 0x1FFULL;
+        uint64_t pte_addr = table_base + (vpn_part << 3);
+
+        if (RV_UNLIKELY(!ram_in_bounds(ctx, pte_addr, 8ULL))) {
+            *trap_cause = mmu_access_fault_cause(acc);
+            *trap_tval = va;
+            return false;
+        }
+        uint64_t pte = ram_read_u64_off(ctx, (uint32_t)(pte_addr - ctx->ram_base));
+
+        if ((pte & RV_PTE_RESERVED_MASK) != 0ULL) {
+            *trap_cause = mmu_page_fault_cause(acc);
+            *trap_tval = va;
+            return false;
+        }
+        if ((pte & RV_PTE_V) == 0ULL || ((pte & RV_PTE_R) == 0ULL && (pte & RV_PTE_W) != 0ULL)) {
+            *trap_cause = mmu_page_fault_cause(acc);
+            *trap_tval = va;
+            return false;
+        }
+
+        bool is_leaf = (pte & (RV_PTE_R | RV_PTE_X)) != 0ULL;
+        if (!is_leaf) {
+            if (level == 0 || (pte & (RV_PTE_D | RV_PTE_A | RV_PTE_U)) != 0ULL) {
+                *trap_cause = mmu_page_fault_cause(acc);
+                *trap_tval = va;
+                return false;
+            }
+            table_base = ((pte >> 10) & RV_PPN_MASK) << 12;
+            continue;
+        }
+
+        /* Leaf PTE */
+        uint64_t ppn = (pte >> 10) & RV_PPN_MASK;
+        if (level > 0) {
+            uint64_t align_mask = (1ULL << (level * 9)) - 1ULL;
+            if ((ppn & align_mask) != 0ULL) {
+                *trap_cause = mmu_page_fault_cause(acc);
+                *trap_tval = va;
+                return false;
+            }
+        }
+
+        uint8_t flags = (uint8_t)(pte & 0xFFULL);
+        if (!mmu_check_perms(flags, acc, eff_priv, mstatus)) {
+            *trap_cause = mmu_page_fault_cause(acc);
+            *trap_tval = va;
+            return false;
+        }
+
+        uint64_t resolved_ppn;
+        if (level == 0) {
+            resolved_ppn = ppn;
+        } else if (level == 1) {
+            resolved_ppn = (ppn & ~0x1FFULL) | (vpn & 0x1FFULL);
+        } else {
+            resolved_ppn = (ppn & ~0x3FFFFULL) | (vpn & 0x3FFFFULL);
+        }
+
+        uint64_t pa_base = resolved_ppn << 12;
+        uint8_t *host_page = mmu_resolve_host_page(ctx, pa_base, acc == RV_ACC_STORE);
+
+        rv64_tlb_entry_t *ent = &ctx->tlb[tlb_idx];
+        ent->satp = satp;
+        ent->vpn = vpn;
+        ent->ppn = resolved_ppn;
+        ent->host_page = host_page;
+        ent->flags = flags;
+        ent->valid = 1;
+
+        *out_pa = pa_base | (va & 0xFFFULL);
+        if (out_host_page != NULL) {
+            *out_host_page = host_page;
+        }
+        return true;
+    }
+
+    *trap_cause = mmu_page_fault_cause(acc);
+    *trap_tval = va;
+    return false;
+}
+
+RV_INLINE bool mmu_translate(rv64_cpu_t *ctx, uint64_t va, int acc,
+                             uint64_t *out_pa, uint8_t **out_host_page,
+                             uint64_t *trap_cause, uint64_t *trap_tval) {
+    int eff_priv = ctx->privilege;
+    uint64_t mstatus = ctx->mstatus;
+    if (eff_priv == RV_PRIV_M && acc != RV_ACC_FETCH && (mstatus & RV_MSTATUS_MPRV) != 0ULL) {
+        eff_priv = (int)((mstatus & RV_MSTATUS_MPP_MASK) >> RV_MSTATUS_MPP_SHIFT);
+    }
+    if (eff_priv == RV_PRIV_M) {
+        *out_pa = va;
+        if (out_host_page != NULL) {
+            *out_host_page = NULL;
+        }
+        return true;
+    }
+
+    uint64_t satp = ctx->satp;
+    uint32_t mode = (uint32_t)((satp >> 60) & 0xFULL);
+    if (mode == RV_SATP_MODE_BARE) {
+        *out_pa = va;
+        if (out_host_page != NULL) {
+            *out_host_page = NULL;
+        }
+        return true;
+    }
+    if (RV_UNLIKELY(mode != RV_SATP_MODE_SV39)) {
+        *trap_cause = mmu_page_fault_cause(acc);
+        *trap_tval = va;
+        return false;
+    }
+
+    /* Canonical Sv39 check: bits [63:39] must equal bit 38 */
+    uint64_t top = va >> 38;
+    if (RV_UNLIKELY(top != 0ULL && top != 0x3FFFFFFULL)) {
+        *trap_cause = mmu_page_fault_cause(acc);
+        *trap_tval = va;
+        return false;
+    }
+
+    uint64_t vpn = va >> 12;
+    uint32_t idx = (uint32_t)(vpn & RV_TLB_MASK);
+    rv64_tlb_entry_t *ent = &ctx->tlb[idx];
+    if (RV_LIKELY(ent->valid && ent->vpn == vpn && ent->satp == satp)) {
+        if (RV_LIKELY(mmu_check_perms(ent->flags, acc, eff_priv, mstatus))) {
+            uint64_t pa_base = ent->ppn << 12;
+            uint8_t *hp = ent->host_page;
+            if (hp == NULL && acc == RV_ACC_STORE) {
+                hp = mmu_resolve_host_page(ctx, pa_base, true);
+                ent->host_page = hp;
+            }
+            *out_pa = pa_base | (va & 0xFFFULL);
+            if (out_host_page != NULL) {
+                *out_host_page = hp;
+            }
+            return true;
+        }
+        /* Fall through to walk on permission/D-bit mismatch so PTE upgrades in RAM are seen */
+    }
+
+    return mmu_walk_sv39(ctx, va, vpn, idx, satp, acc, eff_priv, mstatus,
+                         out_pa, out_host_page, trap_cause, trap_tval);
+}
+
+RV_INLINE bool needs_data_translation(const rv64_cpu_t *ctx) {
+    if (ctx->satp == 0ULL) {
+        return false;
+    }
+    if (ctx->privilege != RV_PRIV_M) {
+        return true;
+    }
+    uint64_t mstatus = ctx->mstatus;
+    if ((mstatus & RV_MSTATUS_MPRV) == 0ULL) {
+        return false;
+    }
+    int mpp = (int)((mstatus & RV_MSTATUS_MPP_MASK) >> RV_MSTATUS_MPP_SHIFT);
+    return mpp != RV_PRIV_M;
+}
+
+RV_INLINE void invalidate_reservation(rv64_cpu_t *ctx, uint64_t phys_addr) {
+    if (RV_UNLIKELY(ctx->res_valid && ((phys_addr & ~7ULL) == (ctx->res_addr & ~7ULL)))) {
+        ctx->res_valid = 0;
+    }
+}
+
+/* ============================================================================
+ * Trap & Interrupt Delivery (Exact RiscVCpu.java Parity)
+ * ========================================================================== */
+
+static int handle_trap(rv64_cpu_t *ctx, uint64_t cause, uint64_t tval) {
+    ctx->res_valid = 0;
+    bool is_interrupt = (cause & RV_INTERRUPT_BIT) != 0ULL;
+    uint64_t cause_code = cause & ~RV_INTERRUPT_BIT;
+
+    bool delegate_to_s = false;
+    if (ctx->privilege <= RV_PRIV_S && cause_code < 64ULL) {
+        uint64_t deleg = is_interrupt ? ctx->mideleg : ctx->medeleg;
+        delegate_to_s = ((deleg >> cause_code) & 1ULL) != 0ULL;
+    }
+
+    if (delegate_to_s) {
+        uint64_t stvec = ctx->stvec;
+        if (stvec == 0ULL) {
+            ctx->last_trap_cause = cause;
+            ctx->last_trap_tval = tval;
+            return RV_EXIT_UNHANDLED_TRAP;
+        }
+
+        ctx->sepc = ctx->pc & ~1ULL;
+        ctx->scause = cause;
+        ctx->stval = tval;
+
+        uint64_t mstatus = ctx->mstatus;
+        bool sie = (mstatus & RV_MSTATUS_SIE) != 0ULL;
+        uint64_t next_mstatus = mstatus & ~(RV_MSTATUS_SIE | RV_MSTATUS_SPIE | RV_MSTATUS_SPP);
+        if (sie) {
+            next_mstatus |= RV_MSTATUS_SPIE;
+        }
+        if (ctx->privilege == RV_PRIV_S) {
+            next_mstatus |= RV_MSTATUS_SPP;
+        }
+        csr_set_mstatus(ctx, next_mstatus);
+        ctx->privilege = RV_PRIV_S;
+
+        uint64_t base = stvec & ~3ULL;
+        uint64_t mode = stvec & 3ULL;
+        ctx->pc = (is_interrupt && mode == 1ULL) ? (base + (cause_code << 2)) : base;
+        return RV_EXIT_BUDGET;
+    }
+
+    uint64_t mtvec = ctx->mtvec;
+    if (mtvec == 0ULL) {
+        ctx->last_trap_cause = cause;
+        ctx->last_trap_tval = tval;
+        return RV_EXIT_UNHANDLED_TRAP;
+    }
+
+    ctx->mepc = ctx->pc & ~1ULL;
+    ctx->mcause = cause;
+    ctx->mtval = tval;
+
+    uint64_t mstatus = ctx->mstatus;
+    bool mie = (mstatus & RV_MSTATUS_MIE) != 0ULL;
+    uint64_t next_mstatus = mstatus & ~(RV_MSTATUS_MIE | RV_MSTATUS_MPIE | RV_MSTATUS_MPP_MASK);
+    if (mie) {
+        next_mstatus |= RV_MSTATUS_MPIE;
+    }
+    next_mstatus |= ((uint64_t)(uint32_t)ctx->privilege) << RV_MSTATUS_MPP_SHIFT;
+    csr_set_mstatus(ctx, next_mstatus);
+    ctx->privilege = RV_PRIV_M;
+
+    uint64_t base = mtvec & ~3ULL;
+    uint64_t mode = mtvec & 3ULL;
+    ctx->pc = (is_interrupt && mode == 1ULL) ? (base + (cause_code << 2)) : base;
+    return RV_EXIT_BUDGET;
+}
+
+RV_INLINE int64_t select_highest_priority_irq(uint64_t pending_mask) {
+    if (pending_mask & RV_MIP_MEIP) return (int64_t)RV_IRQ_M_EXT;
+    if (pending_mask & RV_MIP_MSIP) return (int64_t)RV_IRQ_M_SOFT;
+    if (pending_mask & RV_MIP_MTIP) return (int64_t)RV_IRQ_M_TIMER;
+    if (pending_mask & RV_MIP_SEIP) return (int64_t)RV_IRQ_S_EXT;
+    if (pending_mask & RV_MIP_SSIP) return (int64_t)RV_IRQ_S_SOFT;
+    if (pending_mask & RV_MIP_STIP) return (int64_t)RV_IRQ_S_TIMER;
+    return -1;
+}
+
+/* Returns: 0 = no irq, 1 = irq handled (continue), 2 = unhandled trap */
+static int check_pending_interrupt(rv64_cpu_t *ctx) {
+    uint64_t pending = ctx->mip & ctx->mie;
+    if (RV_LIKELY(pending == 0ULL)) {
+        return 0;
+    }
+
+    uint64_t mideleg = ctx->mideleg;
+    uint64_t mstatus = ctx->mstatus;
+
+    /* Machine-mode interrupts */
+    uint64_t m_pending = pending & ~mideleg;
+    bool m_enabled = (ctx->privilege < RV_PRIV_M) || ((mstatus & RV_MSTATUS_MIE) != 0ULL);
+    if (m_enabled && m_pending != 0ULL) {
+        int64_t irq = select_highest_priority_irq(m_pending);
+        if (irq >= 0) {
+            int res = handle_trap(ctx, RV_INTERRUPT_BIT | (uint64_t)irq, 0ULL);
+            return (res == RV_EXIT_UNHANDLED_TRAP) ? 2 : 1;
+        }
+    }
+
+    /* Supervisor-mode interrupts */
+    uint64_t s_pending = pending & mideleg;
+    bool s_enabled = (ctx->privilege < RV_PRIV_S) ||
+                     (ctx->privilege == RV_PRIV_S && (mstatus & RV_MSTATUS_SIE) != 0ULL);
+    if (s_enabled && s_pending != 0ULL) {
+        int64_t irq = select_highest_priority_irq(s_pending);
+        if (irq >= 0) {
+            int res = handle_trap(ctx, RV_INTERRUPT_BIT | (uint64_t)irq, 0ULL);
+            return (res == RV_EXIT_UNHANDLED_TRAP) ? 2 : 1;
+        }
+    }
+
+    return 0;
+}
+
+/* ============================================================================
+ * RV64C Compressed Instruction Expander (Exact CompressedDecoder.java Parity)
+ * ========================================================================== */
+
+RV_INLINE uint32_t enc_r(uint32_t op, uint32_t rd, uint32_t f3, uint32_t rs1, uint32_t rs2, uint32_t f7) {
+    return ((f7 & 0x7FU) << 25) | ((rs2 & 0x1FU) << 20) | ((rs1 & 0x1FU) << 15) |
+           ((f3 & 0x7U) << 12) | ((rd & 0x1FU) << 7) | (op & 0x7FU);
+}
+
+RV_INLINE uint32_t enc_i(uint32_t op, uint32_t rd, uint32_t f3, uint32_t rs1, uint32_t imm12) {
+    return ((imm12 & 0xFFFU) << 20) | ((rs1 & 0x1FU) << 15) |
+           ((f3 & 0x7U) << 12) | ((rd & 0x1FU) << 7) | (op & 0x7FU);
+}
+
+RV_INLINE uint32_t enc_s(uint32_t op, uint32_t f3, uint32_t rs1, uint32_t rs2, uint32_t imm12) {
+    return (((imm12 >> 5) & 0x7FU) << 25) | ((rs2 & 0x1FU) << 20) |
+           ((rs1 & 0x1FU) << 15) | ((f3 & 0x7U) << 12) | ((imm12 & 0x1FU) << 7) | (op & 0x7FU);
+}
+
+RV_INLINE uint32_t enc_b(uint32_t op, uint32_t f3, uint32_t rs1, uint32_t rs2, uint32_t imm13) {
+    return (((imm13 >> 12) & 0x1U) << 31) | (((imm13 >> 5) & 0x3FU) << 25) |
+           ((rs2 & 0x1FU) << 20) | ((rs1 & 0x1FU) << 15) | ((f3 & 0x7U) << 12) |
+           (((imm13 >> 1) & 0xFU) << 8) | (((imm13 >> 11) & 0x1U) << 7) | (op & 0x7FU);
+}
+
+RV_INLINE uint32_t enc_u(uint32_t op, uint32_t rd, uint32_t imm32) {
+    return (imm32 & 0xFFFFF000U) | ((rd & 0x1FU) << 7) | (op & 0x7FU);
+}
+
+RV_INLINE uint32_t enc_j(uint32_t op, uint32_t rd, uint32_t imm21) {
+    return (((imm21 >> 20) & 0x1U) << 31) | (((imm21 >> 1) & 0x3FFU) << 21) |
+           (((imm21 >> 11) & 0x1U) << 20) | (((imm21 >> 12) & 0xFFU) << 12) |
+           ((rd & 0x1FU) << 7) | (op & 0x7FU);
+}
+
+static bool expand_compressed(uint32_t insn16, uint32_t *out_insn) {
+    uint32_t insn = insn16 & 0xFFFFU;
+    uint32_t quad = insn & 0x3U;
+    uint32_t f3 = (insn >> 13) & 0x7U;
+
+    if (quad == 0U) {
+        uint32_t rdp = 8U + ((insn >> 2) & 0x7U);
+        uint32_t rs1p = 8U + ((insn >> 7) & 0x7U);
+        switch (f3) {
+            case 0: {
+                uint32_t nzuimm = (((insn >> 11) & 0x3U) << 4) | (((insn >> 7) & 0xFU) << 6) |
+                                  (((insn >> 6) & 0x1U) << 2) | (((insn >> 5) & 0x1U) << 3);
+                if (nzuimm == 0U) return false;
+                *out_insn = enc_i(0x13U, rdp, 0U, 2U, nzuimm);
+                return true;
+            }
+            case 1: {
+                uint32_t uimm = (((insn >> 10) & 0x7U) << 3) | (((insn >> 5) & 0x3U) << 6);
+                *out_insn = enc_i(0x07U, rdp, 3U, rs1p, uimm);
+                return true;
+            }
+            case 2: {
+                uint32_t uimm = (((insn >> 10) & 0x7U) << 3) | (((insn >> 6) & 0x1U) << 2) |
+                                (((insn >> 5) & 0x1U) << 6);
+                *out_insn = enc_i(0x03U, rdp, 2U, rs1p, uimm);
+                return true;
+            }
+            case 3: {
+                uint32_t uimm = (((insn >> 10) & 0x7U) << 3) | (((insn >> 5) & 0x3U) << 6);
+                *out_insn = enc_i(0x03U, rdp, 3U, rs1p, uimm);
+                return true;
+            }
+            case 5: {
+                uint32_t uimm = (((insn >> 10) & 0x7U) << 3) | (((insn >> 5) & 0x3U) << 6);
+                *out_insn = enc_s(0x27U, 3U, rs1p, rdp, uimm);
+                return true;
+            }
+            case 6: {
+                uint32_t uimm = (((insn >> 10) & 0x7U) << 3) | (((insn >> 6) & 0x1U) << 2) |
+                                (((insn >> 5) & 0x1U) << 6);
+                *out_insn = enc_s(0x23U, 2U, rs1p, rdp, uimm);
+                return true;
+            }
+            case 7: {
+                uint32_t uimm = (((insn >> 10) & 0x7U) << 3) | (((insn >> 5) & 0x3U) << 6);
+                *out_insn = enc_s(0x23U, 3U, rs1p, rdp, uimm);
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+
+    if (quad == 1U) {
+        uint32_t rd = (insn >> 7) & 0x1FU;
+        uint32_t bit12 = (insn >> 12) & 0x1U;
+        switch (f3) {
+            case 0: {
+                uint32_t imm = (uint32_t)sign_extend32((bit12 << 5) | ((insn >> 2) & 0x1FU), 6);
+                *out_insn = enc_i(0x13U, rd, 0U, rd, imm);
+                return true;
+            }
+            case 1: {
+                if (rd == 0U) return false;
+                uint32_t imm = (uint32_t)sign_extend32((bit12 << 5) | ((insn >> 2) & 0x1FU), 6);
+                *out_insn = enc_i(0x1BU, rd, 0U, rd, imm);
+                return true;
+            }
+            case 2: {
+                uint32_t imm = (uint32_t)sign_extend32((bit12 << 5) | ((insn >> 2) & 0x1FU), 6);
+                *out_insn = enc_i(0x13U, rd, 0U, 0U, imm);
+                return true;
+            }
+            case 3: {
+                if (rd == 2U) {
+                    uint32_t raw = (bit12 << 9) | (((insn >> 6) & 0x1U) << 4) |
+                                   (((insn >> 5) & 0x1U) << 6) | (((insn >> 3) & 0x3U) << 7) |
+                                   (((insn >> 2) & 0x1U) << 5);
+                    int32_t nzimm = sign_extend32(raw, 10);
+                    if (nzimm == 0) return false;
+                    *out_insn = enc_i(0x13U, 2U, 0U, 2U, (uint32_t)nzimm);
+                    return true;
+                } else {
+                    uint32_t raw = (bit12 << 5) | ((insn >> 2) & 0x1FU);
+                    if (raw == 0U) return false;
+                    uint32_t imm = ((uint32_t)sign_extend32(raw, 6)) << 12;
+                    *out_insn = enc_u(0x37U, rd, imm);
+                    return true;
+                }
+            }
+            case 4: {
+                uint32_t f2 = (insn >> 10) & 0x3U;
+                uint32_t rdp = 8U + ((insn >> 7) & 0x7U);
+                uint32_t shamt = (bit12 << 5) | ((insn >> 2) & 0x1FU);
+                switch (f2) {
+                    case 0:
+                        *out_insn = enc_i(0x13U, rdp, 5U, rdp, shamt);
+                        return true;
+                    case 1:
+                        *out_insn = enc_i(0x13U, rdp, 5U, rdp, 0x400U | shamt);
+                        return true;
+                    case 2: {
+                        uint32_t imm = (uint32_t)sign_extend32(shamt, 6);
+                        *out_insn = enc_i(0x13U, rdp, 7U, rdp, imm);
+                        return true;
+                    }
+                    case 3: {
+                        uint32_t op2 = (insn >> 5) & 0x3U;
+                        uint32_t rs2p = 8U + ((insn >> 2) & 0x7U);
+                        if (bit12 == 0U) {
+                            switch (op2) {
+                                case 0: *out_insn = enc_r(0x33U, rdp, 0U, rdp, rs2p, 0x20U); return true;
+                                case 1: *out_insn = enc_r(0x33U, rdp, 4U, rdp, rs2p, 0x00U); return true;
+                                case 2: *out_insn = enc_r(0x33U, rdp, 6U, rdp, rs2p, 0x00U); return true;
+                                case 3: *out_insn = enc_r(0x33U, rdp, 7U, rdp, rs2p, 0x00U); return true;
+                                default: return false;
+                            }
+                        } else {
+                            switch (op2) {
+                                case 0: *out_insn = enc_r(0x3BU, rdp, 0U, rdp, rs2p, 0x20U); return true;
+                                case 1: *out_insn = enc_r(0x3BU, rdp, 0U, rdp, rs2p, 0x00U); return true;
+                                default: return false;
+                            }
+                        }
+                    }
+                    default:
+                        return false;
+                }
+            }
+            case 5: {
+                uint32_t raw = (bit12 << 11) | (((insn >> 11) & 0x1U) << 4) |
+                               (((insn >> 9) & 0x3U) << 8) | (((insn >> 8) & 0x1U) << 10) |
+                               (((insn >> 7) & 0x1U) << 6) | (((insn >> 6) & 0x1U) << 7) |
+                               (((insn >> 3) & 0x7U) << 1) | (((insn >> 2) & 0x1U) << 5);
+                uint32_t off = (uint32_t)sign_extend32(raw, 12);
+                *out_insn = enc_j(0x6FU, 0U, off);
+                return true;
+            }
+            case 6:
+            case 7: {
+                uint32_t rs1p = 8U + ((insn >> 7) & 0x7U);
+                uint32_t raw = (bit12 << 8) | (((insn >> 10) & 0x3U) << 3) |
+                               (((insn >> 5) & 0x3U) << 6) | (((insn >> 3) & 0x3U) << 1) |
+                               (((insn >> 2) & 0x1U) << 5);
+                uint32_t off = (uint32_t)sign_extend32(raw, 9);
+                *out_insn = enc_b(0x63U, (f3 == 6U) ? 0U : 1U, rs1p, 0U, off);
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+
+    if (quad == 2U) {
+        uint32_t rd = (insn >> 7) & 0x1FU;
+        uint32_t rs2 = (insn >> 2) & 0x1FU;
+        uint32_t bit12 = (insn >> 12) & 0x1U;
+        switch (f3) {
+            case 0: {
+                uint32_t shamt = (bit12 << 5) | rs2;
+                *out_insn = enc_i(0x13U, rd, 1U, rd, shamt);
+                return true;
+            }
+            case 1: {
+                uint32_t uimm = (bit12 << 5) | (((insn >> 5) & 0x3U) << 3) |
+                                (((insn >> 2) & 0x7U) << 6);
+                *out_insn = enc_i(0x07U, rd, 3U, 2U, uimm);
+                return true;
+            }
+            case 2: {
+                if (rd == 0U) return false;
+                uint32_t uimm = (bit12 << 5) | (((insn >> 4) & 0x7U) << 2) |
+                                (((insn >> 2) & 0x3U) << 6);
+                *out_insn = enc_i(0x03U, rd, 2U, 2U, uimm);
+                return true;
+            }
+            case 3: {
+                if (rd == 0U) return false;
+                uint32_t uimm = (bit12 << 5) | (((insn >> 5) & 0x3U) << 3) |
+                                (((insn >> 2) & 0x7U) << 6);
+                *out_insn = enc_i(0x03U, rd, 3U, 2U, uimm);
+                return true;
+            }
+            case 4: {
+                if (bit12 == 0U) {
+                    if (rs2 == 0U) {
+                        if (rd == 0U) return false;
+                        *out_insn = enc_i(0x67U, 0U, 0U, rd, 0U);
+                        return true;
+                    }
+                    *out_insn = enc_r(0x33U, rd, 0U, 0U, rs2, 0x00U);
+                    return true;
+                } else {
+                    if (rs2 == 0U) {
+                        if (rd == 0U) {
+                            *out_insn = 0x00100073U; /* EBREAK */
+                            return true;
+                        }
+                        *out_insn = enc_i(0x67U, 1U, 0U, rd, 0U);
+                        return true;
+                    }
+                    *out_insn = enc_r(0x33U, rd, 0U, rd, rs2, 0x00U);
+                    return true;
+                }
+            }
+            case 5: {
+                uint32_t uimm = (((insn >> 10) & 0x7U) << 3) | (((insn >> 7) & 0x7U) << 6);
+                *out_insn = enc_s(0x27U, 3U, 2U, rs2, uimm);
+                return true;
+            }
+            case 6: {
+                uint32_t uimm = (((insn >> 9) & 0xFU) << 2) | (((insn >> 7) & 0x3U) << 6);
+                *out_insn = enc_s(0x23U, 2U, 2U, rs2, uimm);
+                return true;
+            }
+            case 7: {
+                uint32_t uimm = (((insn >> 10) & 0x7U) << 3) | (((insn >> 7) & 0x7U) << 6);
+                *out_insn = enc_s(0x23U, 3U, 2U, rs2, uimm);
+                return true;
+            }
+            default:
+                return false;
+        }
+    }
+
+    return false;
+}
+
+/* ============================================================================
+ * RV64F / RV64D Floating-Point Unit (Exact FpUnit.java Parity)
+ * ========================================================================== */
+
+RV_INLINE uint64_t fp_box_f32_bits(uint32_t bits) {
+    return RV_NAN_BOX_MASK | (uint64_t)bits;
+}
+
+RV_INLINE uint64_t fp_box_f32(float val) {
+    if (isnan(val)) {
+        return fp_box_f32_bits(RV_CANONICAL_NAN_F);
+    }
+    return fp_box_f32_bits(f32_to_bits(val));
+}
+
+RV_INLINE uint32_t fp_unbox_f32_bits(uint64_t reg) {
+    if ((reg & RV_NAN_BOX_MASK) != RV_NAN_BOX_MASK) {
+        return RV_CANONICAL_NAN_F;
+    }
+    return (uint32_t)reg;
+}
+
+RV_INLINE uint64_t fp_canon_f64(double val) {
+    if (isnan(val)) {
+        return RV_CANONICAL_NAN_D;
+    }
+    return f64_to_bits(val);
+}
+
+RV_INLINE bool fp_is_snan_f(uint32_t bits) {
+    return (bits & 0x7F800000U) == 0x7F800000U &&
+           (bits & 0x00400000U) == 0U &&
+           (bits & 0x003FFFFFU) != 0U;
+}
+
+RV_INLINE bool fp_is_snan_d(uint64_t bits) {
+    return (bits & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL &&
+           (bits & 0x0008000000000000ULL) == 0ULL &&
+           (bits & 0x0007FFFFFFFFFFFFULL) != 0ULL;
+}
+
+static bool fp_resolve_rm(const rv64_cpu_t *ctx, uint32_t rm, uint32_t insn,
+                          uint32_t *out_rm, uint64_t *trap_cause, uint64_t *trap_tval) {
+    uint32_t eff = (rm == 7U) ? ((ctx->fcsr >> 5) & 0x7U) : rm;
+    if (eff > 4U) {
+        *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+        *trap_tval = (uint64_t)insn;
+        return false;
+    }
+    *out_rm = eff;
+    return true;
+}
+
+static float fp_add_f32(float a, float b, uint32_t rm) {
+    if (a == 0.0f && b == 0.0f) {
+        bool a_neg = (f32_to_bits(a) & RV_SIGN_MASK_F) != 0U;
+        bool b_neg = (f32_to_bits(b) & RV_SIGN_MASK_F) != 0U;
+        if (a_neg != b_neg) {
+            return (rm == 2U) ? -0.0f : +0.0f;
+        }
+        return a;
+    }
+    float res = a + b;
+    if (res == 0.0f && !isnan(a) && !isnan(b) && rm == 2U) {
+        return -0.0f;
+    }
+    return res;
+}
+
+static double fp_add_f64(double a, double b, uint32_t rm) {
+    if (a == 0.0 && b == 0.0) {
+        bool a_neg = (f64_to_bits(a) & RV_SIGN_MASK_D) != 0ULL;
+        bool b_neg = (f64_to_bits(b) & RV_SIGN_MASK_D) != 0ULL;
+        if (a_neg != b_neg) {
+            return (rm == 2U) ? -0.0 : +0.0;
+        }
+        return a;
+    }
+    double res = a + b;
+    if (res == 0.0 && !isnan(a) && !isnan(b) && rm == 2U) {
+        return -0.0;
+    }
+    return res;
+}
+
+static void fp_check_addsub_flags_f(rv64_cpu_t *ctx, uint32_t a_bits, uint32_t b_bits,
+                                    float a, float b, bool is_sub) {
+    if (fp_is_snan_f(a_bits) || fp_is_snan_f(b_bits)) {
+        csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+        return;
+    }
+    if (isinf(a) && isinf(b)) {
+        bool same_sign = ((a_bits ^ b_bits) & RV_SIGN_MASK_F) == 0U;
+        if (is_sub ? same_sign : !same_sign) {
+            csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+        }
+    }
+}
+
+static void fp_check_addsub_flags_d(rv64_cpu_t *ctx, uint64_t a_bits, uint64_t b_bits,
+                                    double a, double b, bool is_sub) {
+    if (fp_is_snan_d(a_bits) || fp_is_snan_d(b_bits)) {
+        csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+        return;
+    }
+    if (isinf(a) && isinf(b)) {
+        bool same_sign = ((a_bits ^ b_bits) & RV_SIGN_MASK_D) == 0ULL;
+        if (is_sub ? same_sign : !same_sign) {
+            csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+        }
+    }
+}
+
+static float fp_fma_f32(rv64_cpu_t *ctx, float a, float b, float c, uint32_t rm) {
+    if (isnan(a) || isnan(b) || isnan(c)) {
+        return bits_to_f32(RV_CANONICAL_NAN_F);
+    }
+    if ((isinf(a) && b == 0.0f) || (a == 0.0f && isinf(b))) {
+        csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+        return bits_to_f32(RV_CANONICAL_NAN_F);
+    }
+    if (isinf(a) || isinf(b)) {
+        float prod = a * b;
+        if (isinf(c) && ((f32_to_bits(prod) ^ f32_to_bits(c)) & RV_SIGN_MASK_F) != 0U) {
+            csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+            return bits_to_f32(RV_CANONICAL_NAN_F);
+        }
+        return prod;
+    }
+    if (isinf(c)) {
+        return c;
+    }
+    if (a == 0.0f || b == 0.0f) {
+        return fp_add_f32(a * b, c, rm);
+    }
+    float res = fmaf(a, b, c);
+    if (res == 0.0f && ((double)a * (double)b + (double)c == 0.0)) {
+        return (rm == 2U) ? -0.0f : +0.0f;
+    }
+    return res;
+}
+
+static double fp_fma_f64(rv64_cpu_t *ctx, double a, double b, double c, uint32_t rm) {
+    if (isnan(a) || isnan(b) || isnan(c)) {
+        return bits_to_f64(RV_CANONICAL_NAN_D);
+    }
+    if ((isinf(a) && b == 0.0) || (a == 0.0 && isinf(b))) {
+        csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+        return bits_to_f64(RV_CANONICAL_NAN_D);
+    }
+    if (isinf(a) || isinf(b)) {
+        double prod = a * b;
+        if (isinf(c) && ((f64_to_bits(prod) ^ f64_to_bits(c)) & RV_SIGN_MASK_D) != 0ULL) {
+            csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+            return bits_to_f64(RV_CANONICAL_NAN_D);
+        }
+        return prod;
+    }
+    if (isinf(c)) {
+        return c;
+    }
+    if (a == 0.0 || b == 0.0) {
+        return fp_add_f64(a * b, c, rm);
+    }
+    double res = fma(a, b, c);
+    if (res == 0.0) {
+        /* Distinguish exact cancellation from underflow to signed zero */
+        if (a * b == -c) {
+            return (rm == 2U) ? -0.0 : +0.0;
+        }
+    }
+    return res;
+}
+
+static uint32_t fp_minmax_f32(rv64_cpu_t *ctx, uint32_t a_bits, uint32_t b_bits, bool is_max) {
+    if (fp_is_snan_f(a_bits) || fp_is_snan_f(b_bits)) {
+        csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+    }
+    float a = bits_to_f32(a_bits);
+    float b = bits_to_f32(b_bits);
+    bool a_nan = isnan(a);
+    bool b_nan = isnan(b);
+    if (a_nan && b_nan) return RV_CANONICAL_NAN_F;
+    if (a_nan) return b_bits;
+    if (b_nan) return a_bits;
+    if (a == 0.0f && b == 0.0f) {
+        if (is_max) {
+            return ((a_bits & RV_SIGN_MASK_F) == 0U) ? a_bits : b_bits;
+        }
+        return ((a_bits & RV_SIGN_MASK_F) != 0U) ? a_bits : b_bits;
+    }
+    if (is_max) {
+        return (a > b) ? a_bits : b_bits;
+    }
+    return (a < b) ? a_bits : b_bits;
+}
+
+static uint64_t fp_minmax_f64(rv64_cpu_t *ctx, uint64_t a_bits, uint64_t b_bits, bool is_max) {
+    if (fp_is_snan_d(a_bits) || fp_is_snan_d(b_bits)) {
+        csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+    }
+    double a = bits_to_f64(a_bits);
+    double b = bits_to_f64(b_bits);
+    bool a_nan = isnan(a);
+    bool b_nan = isnan(b);
+    if (a_nan && b_nan) return RV_CANONICAL_NAN_D;
+    if (a_nan) return b_bits;
+    if (b_nan) return a_bits;
+    if (a == 0.0 && b == 0.0) {
+        if (is_max) {
+            return ((a_bits & RV_SIGN_MASK_D) == 0ULL) ? a_bits : b_bits;
+        }
+        return ((a_bits & RV_SIGN_MASK_D) != 0ULL) ? a_bits : b_bits;
+    }
+    if (is_max) {
+        return (a > b) ? a_bits : b_bits;
+    }
+    return (a < b) ? a_bits : b_bits;
+}
+
+static double fp_round_to_integral(double v, uint32_t rm) {
+    if (isinf(v) || isnan(v)) {
+        return v;
+    }
+    /* All doubles with |v| >= 2^52 are already exact integers */
+    if (fabs(v) >= 4503599627370496.0) {
+        return v;
+    }
+    switch (rm) {
+        case 0: { /* RNE (round to nearest, ties to even — independent of FPU rounding mode) */
+            double fl = floor(v);
+            double diff = v - fl;
+            if (diff > 0.5) return fl + 1.0;
+            if (diff < 0.5) return fl;
+            return (((int64_t)fl & 1LL) == 0LL) ? fl : (fl + 1.0);
+        }
+        case 1: /* RTZ */
+            return (v >= 0.0) ? floor(v) : ceil(v);
+        case 2: /* RDN */
+            return floor(v);
+        case 3: /* RUP */
+            return ceil(v);
+        case 4: { /* RMM (round to nearest, ties away from zero) */
+            if (v >= 0.0) {
+                double fl = floor(v);
+                return (v - fl >= 0.5) ? (fl + 1.0) : fl;
+            }
+            double ce = ceil(v);
+            return (ce - v >= 0.5) ? (ce - 1.0) : ce;
+        }
+        default: {
+            double fl = floor(v);
+            double diff = v - fl;
+            if (diff > 0.5) return fl + 1.0;
+            if (diff < 0.5) return fl;
+            return (((int64_t)fl & 1LL) == 0LL) ? fl : (fl + 1.0);
+        }
+    }
+}
+
+static bool fp_convert_to_int(rv64_cpu_t *ctx, double v, uint32_t rs2, uint32_t rm, uint32_t insn,
+                              uint64_t *out_val, uint64_t *trap_cause, uint64_t *trap_tval) {
+    switch (rs2) {
+        case 0: { /* W: signed 32-bit, sign-extended to 64 */
+            if (isnan(v)) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+                *out_val = (uint64_t)(int64_t)INT32_MAX;
+                return true;
+            }
+            double r = fp_round_to_integral(v, rm);
+            if (r >= 2147483648.0) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+                *out_val = (uint64_t)(int64_t)INT32_MAX;
+                return true;
+            }
+            if (r < -2147483648.0) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+                *out_val = (uint64_t)(int64_t)INT32_MIN;
+                return true;
+            }
+            if (r != v) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NX);
+            }
+            *out_val = (uint64_t)(int64_t)(int32_t)r;
+            return true;
+        }
+        case 1: { /* WU: unsigned 32-bit, sign-extended from bit 31 to 64 */
+            if (isnan(v)) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+                *out_val = UINT64_MAX;
+                return true;
+            }
+            double r = fp_round_to_integral(v, rm);
+            if (r >= 4294967296.0) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+                *out_val = UINT64_MAX;
+                return true;
+            }
+            if (r < 0.0) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+                *out_val = 0ULL;
+                return true;
+            }
+            if (r != v) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NX);
+            }
+            *out_val = sext32_to_64((uint32_t)(uint64_t)r);
+            return true;
+        }
+        case 2: { /* L: signed 64-bit */
+            if (isnan(v)) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+                *out_val = (uint64_t)INT64_MAX;
+                return true;
+            }
+            double r = fp_round_to_integral(v, rm);
+            if (r >= 9223372036854775808.0) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+                *out_val = (uint64_t)INT64_MAX;
+                return true;
+            }
+            if (r < -9223372036854775808.0) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+                *out_val = (uint64_t)INT64_MIN;
+                return true;
+            }
+            if (r != v) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NX);
+            }
+            *out_val = (uint64_t)(int64_t)r;
+            return true;
+        }
+        case 3: { /* LU: unsigned 64-bit */
+            if (isnan(v)) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+                *out_val = UINT64_MAX;
+                return true;
+            }
+            double r = fp_round_to_integral(v, rm);
+            if (r >= 18446744073709551616.0) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+                *out_val = UINT64_MAX;
+                return true;
+            }
+            if (r < 0.0) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+                *out_val = 0ULL;
+                return true;
+            }
+            if (r != v) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NX);
+            }
+            *out_val = (uint64_t)r;
+            return true;
+        }
+        default:
+            *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+            *trap_tval = (uint64_t)insn;
+            return false;
+    }
+}
+
+static uint64_t fp_classify_f32(uint32_t bits) {
+    bool neg = (bits & RV_SIGN_MASK_F) != 0U;
+    uint32_t exp = (bits >> 23) & 0xFFU;
+    uint32_t frac = bits & 0x7FFFFFU;
+
+    if (exp == 0xFFU) {
+        if (frac == 0U) return neg ? (1ULL << 0) : (1ULL << 7);
+        return ((frac & 0x400000U) != 0U) ? (1ULL << 9) : (1ULL << 8);
+    }
+    if (exp == 0U) {
+        if (frac == 0U) return neg ? (1ULL << 3) : (1ULL << 4);
+        return neg ? (1ULL << 2) : (1ULL << 5);
+    }
+    return neg ? (1ULL << 1) : (1ULL << 6);
+}
+
+static uint64_t fp_classify_f64(uint64_t bits) {
+    bool neg = (bits & RV_SIGN_MASK_D) != 0ULL;
+    uint32_t exp = (uint32_t)((bits >> 52) & 0x7FFULL);
+    uint64_t frac = bits & 0x000FFFFFFFFFFFFFULL;
+
+    if (exp == 0x7FFU) {
+        if (frac == 0ULL) return neg ? (1ULL << 0) : (1ULL << 7);
+        return ((frac & 0x0008000000000000ULL) != 0ULL) ? (1ULL << 9) : (1ULL << 8);
+    }
+    if (exp == 0U) {
+        if (frac == 0ULL) return neg ? (1ULL << 3) : (1ULL << 4);
+        return neg ? (1ULL << 2) : (1ULL << 5);
+    }
+    return neg ? (1ULL << 1) : (1ULL << 6);
+}
+
+static bool execute_fma(rv64_cpu_t *ctx, uint32_t opcode, uint32_t insn,
+                        uint64_t *trap_cause, uint64_t *trap_tval) {
+    if (!csr_is_fp_enabled(ctx)) {
+        *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+        *trap_tval = (uint64_t)insn;
+        return false;
+    }
+
+    uint32_t rd = (insn >> 7) & 0x1FU;
+    uint32_t rm;
+    if (!fp_resolve_rm(ctx, (insn >> 12) & 0x7U, insn, &rm, trap_cause, trap_tval)) {
+        return false;
+    }
+    uint32_t rs1 = (insn >> 15) & 0x1FU;
+    uint32_t rs2 = (insn >> 20) & 0x1FU;
+    uint32_t fmt = (insn >> 25) & 0x3U;
+    uint32_t rs3 = (insn >> 27) & 0x1FU;
+
+    bool neg_prod = (opcode == 0x4BU || opcode == 0x4FU);
+    bool neg_add = (opcode == 0x47U || opcode == 0x4FU);
+
+    if (fmt == 0U) {
+        uint32_t a_bits = fp_unbox_f32_bits(ctx->fregs[rs1]);
+        uint32_t b_bits = fp_unbox_f32_bits(ctx->fregs[rs2]);
+        uint32_t c_bits = fp_unbox_f32_bits(ctx->fregs[rs3]);
+        if (fp_is_snan_f(a_bits) || fp_is_snan_f(b_bits) || fp_is_snan_f(c_bits)) {
+            csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+        }
+        float a = bits_to_f32(neg_prod ? (a_bits ^ RV_SIGN_MASK_F) : a_bits);
+        float b = bits_to_f32(b_bits);
+        float c = bits_to_f32(neg_add ? (c_bits ^ RV_SIGN_MASK_F) : c_bits);
+        float res = fp_fma_f32(ctx, a, b, c, rm);
+        ctx->fregs[rd] = fp_box_f32(res);
+        csr_mark_fp_dirty(ctx);
+        return true;
+    } else if (fmt == 1U) {
+        uint64_t a_bits = ctx->fregs[rs1];
+        uint64_t b_bits = ctx->fregs[rs2];
+        uint64_t c_bits = ctx->fregs[rs3];
+        if (fp_is_snan_d(a_bits) || fp_is_snan_d(b_bits) || fp_is_snan_d(c_bits)) {
+            csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+        }
+        double a = bits_to_f64(neg_prod ? (a_bits ^ RV_SIGN_MASK_D) : a_bits);
+        double b = bits_to_f64(b_bits);
+        double c = bits_to_f64(neg_add ? (c_bits ^ RV_SIGN_MASK_D) : c_bits);
+        double res = fp_fma_f64(ctx, a, b, c, rm);
+        ctx->fregs[rd] = fp_canon_f64(res);
+        csr_mark_fp_dirty(ctx);
+        return true;
+    }
+
+    *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+    *trap_tval = (uint64_t)insn;
+    return false;
+}
+
+static bool execute_op_fp(rv64_cpu_t *ctx, uint32_t insn,
+                          uint64_t *trap_cause, uint64_t *trap_tval) {
+    if (!csr_is_fp_enabled(ctx)) {
+        *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+        *trap_tval = (uint64_t)insn;
+        return false;
+    }
+
+    uint32_t rd = (insn >> 7) & 0x1FU;
+    uint32_t f3 = (insn >> 12) & 0x7U;
+    uint32_t rs1 = (insn >> 15) & 0x1FU;
+    uint32_t rs2 = (insn >> 20) & 0x1FU;
+    uint32_t f7 = (insn >> 25) & 0x7FU;
+    uint32_t rm;
+
+    switch (f7) {
+        case 0x00: { /* FADD.S */
+            if (!fp_resolve_rm(ctx, f3, insn, &rm, trap_cause, trap_tval)) return false;
+            uint32_t a_bits = fp_unbox_f32_bits(ctx->fregs[rs1]);
+            uint32_t b_bits = fp_unbox_f32_bits(ctx->fregs[rs2]);
+            float a = bits_to_f32(a_bits);
+            float b = bits_to_f32(b_bits);
+            fp_check_addsub_flags_f(ctx, a_bits, b_bits, a, b, false);
+            ctx->fregs[rd] = fp_box_f32(fp_add_f32(a, b, rm));
+            csr_mark_fp_dirty(ctx);
+            return true;
+        }
+        case 0x01: { /* FADD.D */
+            if (!fp_resolve_rm(ctx, f3, insn, &rm, trap_cause, trap_tval)) return false;
+            uint64_t a_bits = ctx->fregs[rs1];
+            uint64_t b_bits = ctx->fregs[rs2];
+            double a = bits_to_f64(a_bits);
+            double b = bits_to_f64(b_bits);
+            fp_check_addsub_flags_d(ctx, a_bits, b_bits, a, b, false);
+            ctx->fregs[rd] = fp_canon_f64(fp_add_f64(a, b, rm));
+            csr_mark_fp_dirty(ctx);
+            return true;
+        }
+        case 0x04: { /* FSUB.S */
+            if (!fp_resolve_rm(ctx, f3, insn, &rm, trap_cause, trap_tval)) return false;
+            uint32_t a_bits = fp_unbox_f32_bits(ctx->fregs[rs1]);
+            uint32_t b_bits = fp_unbox_f32_bits(ctx->fregs[rs2]);
+            float a = bits_to_f32(a_bits);
+            float b = bits_to_f32(b_bits);
+            fp_check_addsub_flags_f(ctx, a_bits, b_bits, a, b, true);
+            ctx->fregs[rd] = fp_box_f32(fp_add_f32(a, bits_to_f32(b_bits ^ RV_SIGN_MASK_F), rm));
+            csr_mark_fp_dirty(ctx);
+            return true;
+        }
+        case 0x05: { /* FSUB.D */
+            if (!fp_resolve_rm(ctx, f3, insn, &rm, trap_cause, trap_tval)) return false;
+            uint64_t a_bits = ctx->fregs[rs1];
+            uint64_t b_bits = ctx->fregs[rs2];
+            double a = bits_to_f64(a_bits);
+            double b = bits_to_f64(b_bits);
+            fp_check_addsub_flags_d(ctx, a_bits, b_bits, a, b, true);
+            ctx->fregs[rd] = fp_canon_f64(fp_add_f64(a, bits_to_f64(b_bits ^ RV_SIGN_MASK_D), rm));
+            csr_mark_fp_dirty(ctx);
+            return true;
+        }
+        case 0x08: { /* FMUL.S */
+            if (!fp_resolve_rm(ctx, f3, insn, &rm, trap_cause, trap_tval)) return false;
+            uint32_t a_bits = fp_unbox_f32_bits(ctx->fregs[rs1]);
+            uint32_t b_bits = fp_unbox_f32_bits(ctx->fregs[rs2]);
+            float a = bits_to_f32(a_bits);
+            float b = bits_to_f32(b_bits);
+            if (fp_is_snan_f(a_bits) || fp_is_snan_f(b_bits) ||
+                (isinf(a) && b == 0.0f) || (a == 0.0f && isinf(b))) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+            }
+            ctx->fregs[rd] = fp_box_f32(a * b);
+            csr_mark_fp_dirty(ctx);
+            return true;
+        }
+        case 0x09: { /* FMUL.D */
+            if (!fp_resolve_rm(ctx, f3, insn, &rm, trap_cause, trap_tval)) return false;
+            uint64_t a_bits = ctx->fregs[rs1];
+            uint64_t b_bits = ctx->fregs[rs2];
+            double a = bits_to_f64(a_bits);
+            double b = bits_to_f64(b_bits);
+            if (fp_is_snan_d(a_bits) || fp_is_snan_d(b_bits) ||
+                (isinf(a) && b == 0.0) || (a == 0.0 && isinf(b))) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+            }
+            ctx->fregs[rd] = fp_canon_f64(a * b);
+            csr_mark_fp_dirty(ctx);
+            return true;
+        }
+        case 0x0C: { /* FDIV.S */
+            if (!fp_resolve_rm(ctx, f3, insn, &rm, trap_cause, trap_tval)) return false;
+            uint32_t a_bits = fp_unbox_f32_bits(ctx->fregs[rs1]);
+            uint32_t b_bits = fp_unbox_f32_bits(ctx->fregs[rs2]);
+            float a = bits_to_f32(a_bits);
+            float b = bits_to_f32(b_bits);
+            if (fp_is_snan_f(a_bits) || fp_is_snan_f(b_bits) ||
+                (a == 0.0f && b == 0.0f) || (isinf(a) && isinf(b))) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+            } else if (b == 0.0f && !isnan(a) && !isinf(a)) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_DZ);
+            }
+            ctx->fregs[rd] = fp_box_f32(a / b);
+            csr_mark_fp_dirty(ctx);
+            return true;
+        }
+        case 0x0D: { /* FDIV.D */
+            if (!fp_resolve_rm(ctx, f3, insn, &rm, trap_cause, trap_tval)) return false;
+            uint64_t a_bits = ctx->fregs[rs1];
+            uint64_t b_bits = ctx->fregs[rs2];
+            double a = bits_to_f64(a_bits);
+            double b = bits_to_f64(b_bits);
+            if (fp_is_snan_d(a_bits) || fp_is_snan_d(b_bits) ||
+                (a == 0.0 && b == 0.0) || (isinf(a) && isinf(b))) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+            } else if (b == 0.0 && !isnan(a) && !isinf(a)) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_DZ);
+            }
+            ctx->fregs[rd] = fp_canon_f64(a / b);
+            csr_mark_fp_dirty(ctx);
+            return true;
+        }
+        case 0x2C: { /* FSQRT.S */
+            if (rs2 != 0U) goto illegal;
+            if (!fp_resolve_rm(ctx, f3, insn, &rm, trap_cause, trap_tval)) return false;
+            uint32_t a_bits = fp_unbox_f32_bits(ctx->fregs[rs1]);
+            float a = bits_to_f32(a_bits);
+            if (fp_is_snan_f(a_bits) || a < 0.0f) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+            }
+            float res = (a_bits == RV_SIGN_MASK_F) ? -0.0f : (float)sqrt((double)a);
+            ctx->fregs[rd] = fp_box_f32(res);
+            csr_mark_fp_dirty(ctx);
+            return true;
+        }
+        case 0x2D: { /* FSQRT.D */
+            if (rs2 != 0U) goto illegal;
+            if (!fp_resolve_rm(ctx, f3, insn, &rm, trap_cause, trap_tval)) return false;
+            uint64_t a_bits = ctx->fregs[rs1];
+            double a = bits_to_f64(a_bits);
+            if (fp_is_snan_d(a_bits) || a < 0.0) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+            }
+            double res = (a_bits == RV_SIGN_MASK_D) ? -0.0 : sqrt(a);
+            ctx->fregs[rd] = fp_canon_f64(res);
+            csr_mark_fp_dirty(ctx);
+            return true;
+        }
+        case 0x10: { /* FSGNJ.S / FSGNJN.S / FSGNJX.S */
+            uint32_t a_bits = fp_unbox_f32_bits(ctx->fregs[rs1]);
+            uint32_t b_bits = fp_unbox_f32_bits(ctx->fregs[rs2]);
+            uint32_t res;
+            if (f3 == 0U) res = (a_bits & ~RV_SIGN_MASK_F) | (b_bits & RV_SIGN_MASK_F);
+            else if (f3 == 1U) res = (a_bits & ~RV_SIGN_MASK_F) | ((~b_bits) & RV_SIGN_MASK_F);
+            else if (f3 == 2U) res = a_bits ^ (b_bits & RV_SIGN_MASK_F);
+            else goto illegal;
+            ctx->fregs[rd] = fp_box_f32_bits(res);
+            csr_mark_fp_dirty(ctx);
+            return true;
+        }
+        case 0x11: { /* FSGNJ.D / FSGNJN.D / FSGNJX.D */
+            uint64_t a_bits = ctx->fregs[rs1];
+            uint64_t b_bits = ctx->fregs[rs2];
+            uint64_t res;
+            if (f3 == 0U) res = (a_bits & ~RV_SIGN_MASK_D) | (b_bits & RV_SIGN_MASK_D);
+            else if (f3 == 1U) res = (a_bits & ~RV_SIGN_MASK_D) | ((~b_bits) & RV_SIGN_MASK_D);
+            else if (f3 == 2U) res = a_bits ^ (b_bits & RV_SIGN_MASK_D);
+            else goto illegal;
+            ctx->fregs[rd] = res;
+            csr_mark_fp_dirty(ctx);
+            return true;
+        }
+        case 0x14: { /* FMIN.S / FMAX.S */
+            if (f3 != 0U && f3 != 1U) goto illegal;
+            uint32_t a_bits = fp_unbox_f32_bits(ctx->fregs[rs1]);
+            uint32_t b_bits = fp_unbox_f32_bits(ctx->fregs[rs2]);
+            ctx->fregs[rd] = fp_box_f32_bits(fp_minmax_f32(ctx, a_bits, b_bits, f3 == 1U));
+            csr_mark_fp_dirty(ctx);
+            return true;
+        }
+        case 0x15: { /* FMIN.D / FMAX.D */
+            if (f3 != 0U && f3 != 1U) goto illegal;
+            ctx->fregs[rd] = fp_minmax_f64(ctx, ctx->fregs[rs1], ctx->fregs[rs2], f3 == 1U);
+            csr_mark_fp_dirty(ctx);
+            return true;
+        }
+        case 0x20: { /* FCVT.S.D */
+            if (rs2 != 1U) goto illegal;
+            if (!fp_resolve_rm(ctx, f3, insn, &rm, trap_cause, trap_tval)) return false;
+            uint64_t a_bits = ctx->fregs[rs1];
+            if (fp_is_snan_d(a_bits)) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+            }
+            ctx->fregs[rd] = fp_box_f32((float)bits_to_f64(a_bits));
+            csr_mark_fp_dirty(ctx);
+            return true;
+        }
+        case 0x21: { /* FCVT.D.S */
+            if (rs2 != 0U) goto illegal;
+            if (!fp_resolve_rm(ctx, f3, insn, &rm, trap_cause, trap_tval)) return false;
+            uint32_t a_bits = fp_unbox_f32_bits(ctx->fregs[rs1]);
+            if (fp_is_snan_f(a_bits)) {
+                csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+            }
+            ctx->fregs[rd] = fp_canon_f64((double)bits_to_f32(a_bits));
+            csr_mark_fp_dirty(ctx);
+            return true;
+        }
+        case 0x50: { /* FLE.S / FLT.S / FEQ.S */
+            uint32_t a_bits = fp_unbox_f32_bits(ctx->fregs[rs1]);
+            uint32_t b_bits = fp_unbox_f32_bits(ctx->fregs[rs2]);
+            float a = bits_to_f32(a_bits);
+            float b = bits_to_f32(b_bits);
+            bool a_nan = isnan(a);
+            bool b_nan = isnan(b);
+            uint64_t res;
+            if (f3 == 0U) {
+                if (a_nan || b_nan) { csr_accrue_fflags(ctx, RV_FP_FLAG_NV); res = 0ULL; }
+                else res = (a <= b) ? 1ULL : 0ULL;
+            } else if (f3 == 1U) {
+                if (a_nan || b_nan) { csr_accrue_fflags(ctx, RV_FP_FLAG_NV); res = 0ULL; }
+                else res = (a < b) ? 1ULL : 0ULL;
+            } else if (f3 == 2U) {
+                if (fp_is_snan_f(a_bits) || fp_is_snan_f(b_bits)) csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+                res = (!a_nan && !b_nan && a == b) ? 1ULL : 0ULL;
+            } else {
+                goto illegal;
+            }
+            if (rd != 0U) ctx->regs[rd] = res;
+            return true;
+        }
+        case 0x51: { /* FLE.D / FLT.D / FEQ.D */
+            uint64_t a_bits = ctx->fregs[rs1];
+            uint64_t b_bits = ctx->fregs[rs2];
+            double a = bits_to_f64(a_bits);
+            double b = bits_to_f64(b_bits);
+            bool a_nan = isnan(a);
+            bool b_nan = isnan(b);
+            uint64_t res;
+            if (f3 == 0U) {
+                if (a_nan || b_nan) { csr_accrue_fflags(ctx, RV_FP_FLAG_NV); res = 0ULL; }
+                else res = (a <= b) ? 1ULL : 0ULL;
+            } else if (f3 == 1U) {
+                if (a_nan || b_nan) { csr_accrue_fflags(ctx, RV_FP_FLAG_NV); res = 0ULL; }
+                else res = (a < b) ? 1ULL : 0ULL;
+            } else if (f3 == 2U) {
+                if (fp_is_snan_d(a_bits) || fp_is_snan_d(b_bits)) csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
+                res = (!a_nan && !b_nan && a == b) ? 1ULL : 0ULL;
+            } else {
+                goto illegal;
+            }
+            if (rd != 0U) ctx->regs[rd] = res;
+            return true;
+        }
+        case 0x60: { /* FCVT.{W,WU,L,LU}.S */
+            if (!fp_resolve_rm(ctx, f3, insn, &rm, trap_cause, trap_tval)) return false;
+            double v = (double)bits_to_f32(fp_unbox_f32_bits(ctx->fregs[rs1]));
+            uint64_t res;
+            if (!fp_convert_to_int(ctx, v, rs2, rm, insn, &res, trap_cause, trap_tval)) return false;
+            if (rd != 0U) ctx->regs[rd] = res;
+            return true;
+        }
+        case 0x61: { /* FCVT.{W,WU,L,LU}.D */
+            if (!fp_resolve_rm(ctx, f3, insn, &rm, trap_cause, trap_tval)) return false;
+            double v = bits_to_f64(ctx->fregs[rs1]);
+            uint64_t res;
+            if (!fp_convert_to_int(ctx, v, rs2, rm, insn, &res, trap_cause, trap_tval)) return false;
+            if (rd != 0U) ctx->regs[rd] = res;
+            return true;
+        }
+        case 0x68: { /* FCVT.S.{W,WU,L,LU} */
+            if (!fp_resolve_rm(ctx, f3, insn, &rm, trap_cause, trap_tval)) return false;
+            uint64_t src = ctx->regs[rs1];
+            float res;
+            switch (rs2) {
+                case 0: res = (float)(int32_t)src; break;
+                case 1: res = (float)(uint32_t)src; break;
+                case 2: res = (float)(int64_t)src; break;
+                case 3: res = (float)(uint64_t)src; break;
+                default: goto illegal;
+            }
+            ctx->fregs[rd] = fp_box_f32(res);
+            csr_mark_fp_dirty(ctx);
+            return true;
+        }
+        case 0x69: { /* FCVT.D.{W,WU,L,LU} */
+            if (!fp_resolve_rm(ctx, f3, insn, &rm, trap_cause, trap_tval)) return false;
+            uint64_t src = ctx->regs[rs1];
+            double res;
+            switch (rs2) {
+                case 0: res = (double)(int32_t)src; break;
+                case 1: res = (double)(uint32_t)src; break;
+                case 2: res = (double)(int64_t)src; break;
+                case 3: res = (double)(uint64_t)src; break;
+                default: goto illegal;
+            }
+            ctx->fregs[rd] = fp_canon_f64(res);
+            csr_mark_fp_dirty(ctx);
+            return true;
+        }
+        case 0x70: { /* FMV.X.W / FCLASS.S */
+            if (rs2 != 0U) goto illegal;
+            if (f3 == 0U) {
+                if (rd != 0U) ctx->regs[rd] = sext32_to_64((uint32_t)ctx->fregs[rs1]);
+                return true;
+            } else if (f3 == 1U) {
+                if (rd != 0U) ctx->regs[rd] = fp_classify_f32(fp_unbox_f32_bits(ctx->fregs[rs1]));
+                return true;
+            }
+            goto illegal;
+        }
+        case 0x71: { /* FMV.X.D / FCLASS.D */
+            if (rs2 != 0U) goto illegal;
+            if (f3 == 0U) {
+                if (rd != 0U) ctx->regs[rd] = ctx->fregs[rs1];
+                return true;
+            } else if (f3 == 1U) {
+                if (rd != 0U) ctx->regs[rd] = fp_classify_f64(ctx->fregs[rs1]);
+                return true;
+            }
+            goto illegal;
+        }
+        case 0x78: { /* FMV.W.X */
+            if (rs2 != 0U || f3 != 0U) goto illegal;
+            ctx->fregs[rd] = fp_box_f32_bits((uint32_t)ctx->regs[rs1]);
+            csr_mark_fp_dirty(ctx);
+            return true;
+        }
+        case 0x79: { /* FMV.D.X */
+            if (rs2 != 0U || f3 != 0U) goto illegal;
+            ctx->fregs[rd] = ctx->regs[rs1];
+            csr_mark_fp_dirty(ctx);
+            return true;
+        }
+        default:
+            goto illegal;
+    }
+
+illegal:
+    *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+    *trap_tval = (uint64_t)insn;
+    return false;
+}
+
+/* ============================================================================
+ * Instruction Immediates & Core RV64IMACFD Execution
+ * ========================================================================== */
+
+RV_INLINE uint64_t imm_i(uint32_t insn) {
+    return (uint64_t)(int64_t)sign_extend32(insn >> 20, 12);
+}
+
+RV_INLINE uint64_t imm_s(uint32_t insn) {
+    uint32_t raw = ((insn >> 7) & 0x1FU) | (((insn >> 25) & 0x7FU) << 5);
+    return (uint64_t)(int64_t)sign_extend32(raw, 12);
+}
+
+RV_INLINE uint64_t imm_b(uint32_t insn) {
+    uint32_t raw = (((insn >> 31) & 1U) << 12) | (((insn >> 7) & 1U) << 11) |
+                   (((insn >> 25) & 0x3FU) << 5) | (((insn >> 8) & 0xFU) << 1);
+    return (uint64_t)(int64_t)sign_extend32(raw, 13);
+}
+
+RV_INLINE uint64_t imm_j(uint32_t insn) {
+    uint32_t raw = (((insn >> 31) & 1U) << 20) | (((insn >> 12) & 0xFFU) << 12) |
+                   (((insn >> 20) & 1U) << 11) | (((insn >> 21) & 0x3FFU) << 1);
+    return (uint64_t)(int64_t)sign_extend32(raw, 21);
+}
+
+enum {
+    STEP_OK         = 0,
+    STEP_TRAP       = 1,
+    STEP_ECALL      = 2,
+    STEP_SBI_ECALL  = 3,
+    STEP_WFI        = 4,
+    STEP_MMIO_READ  = 5,
+    STEP_MMIO_WRITE = 6
+};
+
+/*
+ * Performs a guest load of width 1/2/4/8 bytes at virtual address `va`.
+ * Returns STEP_OK (storing value into *out_val), STEP_TRAP, or STEP_MMIO_READ.
+ */
+RV_INLINE int guest_load(rv64_cpu_t *ctx, uint64_t va, int width, bool is_signed, bool is_fp,
+                         uint32_t rd, uint64_t next_pc, uint64_t *out_val,
+                         uint64_t *trap_cause, uint64_t *trap_tval) {
+    bool xlate = needs_data_translation(ctx);
+    uint64_t pa = va;
+    uint8_t *hp = NULL;
+
+    if (xlate) {
+        uint32_t page_off = (uint32_t)(va & 0xFFFULL);
+        if (RV_LIKELY(page_off <= (uint32_t)(4096 - width))) {
+            if (RV_UNLIKELY(!mmu_translate(ctx, va, RV_ACC_LOAD, &pa, &hp, trap_cause, trap_tval))) {
+                return STEP_TRAP;
+            }
+            if (RV_LIKELY(hp != NULL)) {
+                uint64_t raw;
+                switch (width) {
+                    case 1: raw = hp[page_off]; break;
+                    case 2: raw = read_le16(hp + page_off); break;
+                    case 4: raw = read_le32(hp + page_off); break;
+                    default: raw = read_le64(hp + page_off); break;
+                }
+                *out_val = raw;
+                return STEP_OK;
+            }
+        } else {
+            /* Cross-4KiB-page virtual load */
+            uint64_t pas[8];
+            bool all_ram = true;
+            for (int i = 0; i < width; i++) {
+                if (RV_UNLIKELY(!mmu_translate(ctx, va + (uint64_t)i, RV_ACC_LOAD, &pas[i], NULL, trap_cause, trap_tval))) {
+                    return STEP_TRAP;
+                }
+                if (!ram_in_bounds(ctx, pas[i], 1ULL)) {
+                    all_ram = false;
+                }
+            }
+            if (all_ram) {
+                uint64_t raw = 0ULL;
+                for (int i = 0; i < width; i++) {
+                    raw |= ((uint64_t)ram_read_u8_off(ctx, (uint32_t)(pas[i] - ctx->ram_base))) << (i * 8);
+                }
+                *out_val = raw;
+                return STEP_OK;
+            }
+            /* Check if contiguous MMIO */
+            bool contiguous = true;
+            for (int i = 1; i < width; i++) {
+                if (pas[i] != pas[0] + (uint64_t)i) {
+                    contiguous = false;
+                    break;
+                }
+            }
+            if (!contiguous) {
+                *trap_cause = RV_CAUSE_LOAD_ACCESS_FAULT;
+                *trap_tval = pas[0];
+                return STEP_TRAP;
+            }
+            pa = pas[0];
+            goto mmio_handoff;
+        }
+    }
+
+    if (RV_LIKELY(ram_in_bounds(ctx, pa, (uint64_t)width))) {
+        uint32_t off = (uint32_t)(pa - ctx->ram_base);
+        switch (width) {
+            case 1: *out_val = ram_read_u8_off(ctx, off); break;
+            case 2: *out_val = ram_read_u16_off(ctx, off); break;
+            case 4: *out_val = ram_read_u32_off(ctx, off); break;
+            default: *out_val = ram_read_u64_off(ctx, off); break;
+        }
+        return STEP_OK;
+    }
+
+mmio_handoff:
+    ctx->mmio_pending = 1;
+    ctx->mmio_is_write = 0;
+    ctx->mmio_rd = (int32_t)rd;
+    ctx->mmio_is_fp = is_fp ? 1 : 0;
+    ctx->mmio_is_signed = is_signed ? 1 : 0;
+    ctx->mmio_width = width;
+    ctx->mmio_next_pc = next_pc;
+    ctx->mmio_va = va;
+    ctx->mmio_phys_addr = pa;
+    ctx->mmio_write_val = 0ULL;
+    return STEP_MMIO_READ;
+}
+
+/*
+ * Performs a guest store of width 1/2/4/8 bytes at virtual address `va`.
+ * Returns STEP_OK, STEP_TRAP, or STEP_MMIO_WRITE.
+ */
+RV_INLINE int guest_store(rv64_cpu_t *ctx, uint64_t va, int width, uint64_t val, uint64_t next_pc,
+                          uint64_t *trap_cause, uint64_t *trap_tval) {
+    bool xlate = needs_data_translation(ctx);
+    uint64_t pa = va;
+    uint8_t *hp = NULL;
+
+    if (xlate) {
+        uint32_t page_off = (uint32_t)(va & 0xFFFULL);
+        if (RV_LIKELY(page_off <= (uint32_t)(4096 - width))) {
+            if (RV_UNLIKELY(!mmu_translate(ctx, va, RV_ACC_STORE, &pa, &hp, trap_cause, trap_tval))) {
+                return STEP_TRAP;
+            }
+            if (RV_LIKELY(hp != NULL)) {
+                invalidate_reservation(ctx, pa);
+                switch (width) {
+                    case 1: hp[page_off] = (uint8_t)val; break;
+                    case 2: write_le16(hp + page_off, (uint16_t)val); break;
+                    case 4: write_le32(hp + page_off, (uint32_t)val); break;
+                    default: write_le64(hp + page_off, val); break;
+                }
+                return STEP_OK;
+            }
+        } else {
+            /* Translate all byte addresses first so second-page fault leaves memory unmodified */
+            uint64_t pas[8];
+            bool all_ram = true;
+            for (int i = 0; i < width; i++) {
+                if (RV_UNLIKELY(!mmu_translate(ctx, va + (uint64_t)i, RV_ACC_STORE, &pas[i], NULL, trap_cause, trap_tval))) {
+                    return STEP_TRAP;
+                }
+                if (!ram_in_bounds(ctx, pas[i], 1ULL)) {
+                    all_ram = false;
+                }
+            }
+            if (all_ram) {
+                for (int i = 0; i < width; i++) {
+                    invalidate_reservation(ctx, pas[i]);
+                    ram_write_u8_off(ctx, (uint32_t)(pas[i] - ctx->ram_base),
+                                     (uint8_t)((val >> (i * 8)) & 0xFFULL));
+                }
+                return STEP_OK;
+            }
+            bool contiguous = true;
+            for (int i = 1; i < width; i++) {
+                if (pas[i] != pas[0] + (uint64_t)i) {
+                    contiguous = false;
+                    break;
+                }
+            }
+            if (!contiguous) {
+                *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
+                *trap_tval = pas[0];
+                return STEP_TRAP;
+            }
+            pa = pas[0];
+            goto mmio_handoff;
+        }
+    }
+
+    if (RV_LIKELY(ram_in_bounds(ctx, pa, (uint64_t)width))) {
+        invalidate_reservation(ctx, pa);
+        uint32_t off = (uint32_t)(pa - ctx->ram_base);
+        switch (width) {
+            case 1: ram_write_u8_off(ctx, off, (uint8_t)val); break;
+            case 2: ram_write_u16_off(ctx, off, (uint16_t)val); break;
+            case 4: ram_write_u32_off(ctx, off, (uint32_t)val); break;
+            default: ram_write_u64_off(ctx, off, val); break;
+        }
+        return STEP_OK;
+    }
+
+mmio_handoff:
+    invalidate_reservation(ctx, pa);
+    ctx->mmio_pending = 1;
+    ctx->mmio_is_write = 1;
+    ctx->mmio_rd = 0;
+    ctx->mmio_is_fp = 0;
+    ctx->mmio_is_signed = 0;
+    ctx->mmio_width = width;
+    ctx->mmio_next_pc = next_pc;
+    ctx->mmio_va = va;
+    ctx->mmio_phys_addr = pa;
+    ctx->mmio_write_val = val;
+    return STEP_MMIO_WRITE;
+}
+
+static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t f3,
+                           uint32_t rs1, uint32_t rs2,
+                           uint64_t *trap_cause, uint64_t *trap_tval) {
+    uint32_t f5 = (insn >> 27) & 0x1FU;
+    uint64_t addr = ctx->regs[rs1];
+    bool xlate = needs_data_translation(ctx);
+
+    if (f3 == 2U) { /* 32-bit .W */
+        if ((addr & 3ULL) != 0ULL) {
+            *trap_cause = RV_CAUSE_STORE_MISALIGNED;
+            *trap_tval = addr;
+            return false;
+        }
+        if (f5 == 0x02U) { /* LR.W */
+            if (rs2 != 0U) goto illegal;
+            uint64_t pa = addr;
+            if (xlate && !mmu_translate(ctx, addr, RV_ACC_LOAD, &pa, NULL, trap_cause, trap_tval)) {
+                return false;
+            }
+            if (!ram_in_bounds(ctx, pa, 4ULL)) {
+                *trap_cause = RV_CAUSE_LOAD_ACCESS_FAULT;
+                *trap_tval = pa;
+                return false;
+            }
+            uint32_t val = ram_read_u32_off(ctx, (uint32_t)(pa - ctx->ram_base));
+            ctx->res_valid = 1;
+            ctx->res_addr = pa;
+            if (rd != 0U) ctx->regs[rd] = sext32_to_64(val);
+            return true;
+        }
+        if (f5 == 0x03U) { /* SC.W */
+            uint64_t pa = addr;
+            if (xlate && !mmu_translate(ctx, addr, RV_ACC_STORE, &pa, NULL, trap_cause, trap_tval)) {
+                return false;
+            }
+            bool ok = (ctx->res_valid != 0) && (ctx->res_addr == pa);
+            ctx->res_valid = 0;
+            if (ok) {
+                if (!ram_in_bounds(ctx, pa, 4ULL)) {
+                    *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
+                    *trap_tval = pa;
+                    return false;
+                }
+                ram_write_u32_off(ctx, (uint32_t)(pa - ctx->ram_base), (uint32_t)ctx->regs[rs2]);
+                if (rd != 0U) ctx->regs[rd] = 0ULL;
+            } else {
+                if (rd != 0U) ctx->regs[rd] = 1ULL;
+            }
+            return true;
+        }
+        uint64_t pa = addr;
+        if (xlate && !mmu_translate(ctx, addr, RV_ACC_STORE, &pa, NULL, trap_cause, trap_tval)) {
+            return false;
+        }
+        if (!ram_in_bounds(ctx, pa, 4ULL)) {
+            *trap_cause = RV_CAUSE_LOAD_ACCESS_FAULT;
+            *trap_tval = pa;
+            return false;
+        }
+        uint32_t off = (uint32_t)(pa - ctx->ram_base);
+        uint32_t old_u = ram_read_u32_off(ctx, off);
+        uint32_t src_u = (uint32_t)ctx->regs[rs2];
+        int32_t old_s = (int32_t)old_u;
+        int32_t src_s = (int32_t)src_u;
+        uint32_t new_u;
+        switch (f5) {
+            case 0x01: new_u = src_u; break;
+            case 0x00: new_u = old_u + src_u; break;
+            case 0x04: new_u = old_u ^ src_u; break;
+            case 0x0C: new_u = old_u & src_u; break;
+            case 0x08: new_u = old_u | src_u; break;
+            case 0x10: new_u = (old_s < src_s) ? old_u : src_u; break;
+            case 0x14: new_u = (old_s > src_s) ? old_u : src_u; break;
+            case 0x18: new_u = (old_u < src_u) ? old_u : src_u; break;
+            case 0x1C: new_u = (old_u > src_u) ? old_u : src_u; break;
+            default: goto illegal;
+        }
+        invalidate_reservation(ctx, pa);
+        ram_write_u32_off(ctx, off, new_u);
+        if (rd != 0U) ctx->regs[rd] = sext32_to_64(old_u);
+        return true;
+    } else if (f3 == 3U) { /* 64-bit .D */
+        if ((addr & 7ULL) != 0ULL) {
+            *trap_cause = RV_CAUSE_STORE_MISALIGNED;
+            *trap_tval = addr;
+            return false;
+        }
+        if (f5 == 0x02U) { /* LR.D */
+            if (rs2 != 0U) goto illegal;
+            uint64_t pa = addr;
+            if (xlate && !mmu_translate(ctx, addr, RV_ACC_LOAD, &pa, NULL, trap_cause, trap_tval)) {
+                return false;
+            }
+            if (!ram_in_bounds(ctx, pa, 8ULL)) {
+                *trap_cause = RV_CAUSE_LOAD_ACCESS_FAULT;
+                *trap_tval = pa;
+                return false;
+            }
+            uint64_t val = ram_read_u64_off(ctx, (uint32_t)(pa - ctx->ram_base));
+            ctx->res_valid = 1;
+            ctx->res_addr = pa;
+            if (rd != 0U) ctx->regs[rd] = val;
+            return true;
+        }
+        if (f5 == 0x03U) { /* SC.D */
+            uint64_t pa = addr;
+            if (xlate && !mmu_translate(ctx, addr, RV_ACC_STORE, &pa, NULL, trap_cause, trap_tval)) {
+                return false;
+            }
+            bool ok = (ctx->res_valid != 0) && (ctx->res_addr == pa);
+            ctx->res_valid = 0;
+            if (ok) {
+                if (!ram_in_bounds(ctx, pa, 8ULL)) {
+                    *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
+                    *trap_tval = pa;
+                    return false;
+                }
+                ram_write_u64_off(ctx, (uint32_t)(pa - ctx->ram_base), ctx->regs[rs2]);
+                if (rd != 0U) ctx->regs[rd] = 0ULL;
+            } else {
+                if (rd != 0U) ctx->regs[rd] = 1ULL;
+            }
+            return true;
+        }
+        uint64_t pa = addr;
+        if (xlate && !mmu_translate(ctx, addr, RV_ACC_STORE, &pa, NULL, trap_cause, trap_tval)) {
+            return false;
+        }
+        if (!ram_in_bounds(ctx, pa, 8ULL)) {
+            *trap_cause = RV_CAUSE_LOAD_ACCESS_FAULT;
+            *trap_tval = pa;
+            return false;
+        }
+        uint32_t off = (uint32_t)(pa - ctx->ram_base);
+        uint64_t old_u = ram_read_u64_off(ctx, off);
+        uint64_t src_u = ctx->regs[rs2];
+        int64_t old_s = (int64_t)old_u;
+        int64_t src_s = (int64_t)src_u;
+        uint64_t new_u;
+        switch (f5) {
+            case 0x01: new_u = src_u; break;
+            case 0x00: new_u = old_u + src_u; break;
+            case 0x04: new_u = old_u ^ src_u; break;
+            case 0x0C: new_u = old_u & src_u; break;
+            case 0x08: new_u = old_u | src_u; break;
+            case 0x10: new_u = (old_s < src_s) ? old_u : src_u; break;
+            case 0x14: new_u = (old_s > src_s) ? old_u : src_u; break;
+            case 0x18: new_u = (old_u < src_u) ? old_u : src_u; break;
+            case 0x1C: new_u = (old_u > src_u) ? old_u : src_u; break;
+            default: goto illegal;
+        }
+        invalidate_reservation(ctx, pa);
+        ram_write_u64_off(ctx, off, new_u);
+        if (rd != 0U) ctx->regs[rd] = old_u;
+        return true;
+    }
+
+illegal:
+    *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+    *trap_tval = (uint64_t)insn;
+    return false;
+}
+
+static bool execute_csr(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t f3, uint32_t rs1,
+                        uint64_t *trap_cause, uint64_t *trap_tval) {
+    int csr = (int)((insn >> 20) & 0xFFFU);
+    bool wrote = false;
+    uint64_t old_val = 0ULL;
+
+    switch (f3) {
+        case 1: { /* CSRRW */
+            uint64_t src = ctx->regs[rs1];
+            if (rd != 0U) {
+                if (!csr_read(ctx, csr, ctx->privilege, &old_val, trap_cause, trap_tval)) return false;
+            }
+            if (!csr_write(ctx, csr, src, ctx->privilege, trap_cause, trap_tval)) return false;
+            wrote = true;
+            if (rd != 0U) ctx->regs[rd] = old_val;
+            break;
+        }
+        case 2: { /* CSRRS */
+            uint64_t src = ctx->regs[rs1];
+            if (!csr_read(ctx, csr, ctx->privilege, &old_val, trap_cause, trap_tval)) return false;
+            if (rs1 != 0U) {
+                if (!csr_write(ctx, csr, old_val | src, ctx->privilege, trap_cause, trap_tval)) return false;
+                wrote = true;
+            }
+            if (rd != 0U) ctx->regs[rd] = old_val;
+            break;
+        }
+        case 3: { /* CSRRC */
+            uint64_t src = ctx->regs[rs1];
+            if (!csr_read(ctx, csr, ctx->privilege, &old_val, trap_cause, trap_tval)) return false;
+            if (rs1 != 0U) {
+                if (!csr_write(ctx, csr, old_val & ~src, ctx->privilege, trap_cause, trap_tval)) return false;
+                wrote = true;
+            }
+            if (rd != 0U) ctx->regs[rd] = old_val;
+            break;
+        }
+        case 5: { /* CSRRWI */
+            uint64_t zimm = (uint64_t)(rs1 & 0x1FU);
+            if (rd != 0U) {
+                if (!csr_read(ctx, csr, ctx->privilege, &old_val, trap_cause, trap_tval)) return false;
+            }
+            if (!csr_write(ctx, csr, zimm, ctx->privilege, trap_cause, trap_tval)) return false;
+            wrote = true;
+            if (rd != 0U) ctx->regs[rd] = old_val;
+            break;
+        }
+        case 6: { /* CSRRSI */
+            uint64_t zimm = (uint64_t)(rs1 & 0x1FU);
+            if (!csr_read(ctx, csr, ctx->privilege, &old_val, trap_cause, trap_tval)) return false;
+            if (zimm != 0ULL) {
+                if (!csr_write(ctx, csr, old_val | zimm, ctx->privilege, trap_cause, trap_tval)) return false;
+                wrote = true;
+            }
+            if (rd != 0U) ctx->regs[rd] = old_val;
+            break;
+        }
+        case 7: { /* CSRRCI */
+            uint64_t zimm = (uint64_t)(rs1 & 0x1FU);
+            if (!csr_read(ctx, csr, ctx->privilege, &old_val, trap_cause, trap_tval)) return false;
+            if (zimm != 0ULL) {
+                if (!csr_write(ctx, csr, old_val & ~zimm, ctx->privilege, trap_cause, trap_tval)) return false;
+                wrote = true;
+            }
+            if (rd != 0U) ctx->regs[rd] = old_val;
+            break;
+        }
+        default:
+            *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+            *trap_tval = (uint64_t)insn;
+            return false;
+    }
+
+    if (wrote && csr == RV_CSR_SATP) {
+        tlb_flush(ctx);
+    }
+    return true;
+}
+
+RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
+                             uint64_t *out_next_pc, uint64_t *trap_cause, uint64_t *trap_tval) {
+    uint32_t opcode = insn & 0x7FU;
+    uint32_t rd = (insn >> 7) & 0x1FU;
+    uint32_t f3 = (insn >> 12) & 0x7U;
+    uint32_t rs1 = (insn >> 15) & 0x1FU;
+    uint32_t rs2 = (insn >> 20) & 0x1FU;
+    uint32_t f7 = (insn >> 25) & 0x7FU;
+
+    uint64_t next_pc = ctx->pc + (uint64_t)(uint32_t)insn_len;
+
+    switch (opcode) {
+        case 0x37: { /* LUI */
+            if (rd != 0U) ctx->regs[rd] = sext32_to_64(insn & 0xFFFFF000U);
+            break;
+        }
+        case 0x17: { /* AUIPC */
+            if (rd != 0U) ctx->regs[rd] = ctx->pc + sext32_to_64(insn & 0xFFFFF000U);
+            break;
+        }
+        case 0x6F: { /* JAL */
+            uint64_t target = ctx->pc + imm_j(insn);
+            if (RV_UNLIKELY((target & 1ULL) != 0ULL)) {
+                *trap_cause = RV_CAUSE_INSN_MISALIGNED;
+                *trap_tval = target;
+                return STEP_TRAP;
+            }
+            if (rd != 0U) ctx->regs[rd] = next_pc;
+            next_pc = target;
+            break;
+        }
+        case 0x67: { /* JALR */
+            if (RV_UNLIKELY(f3 != 0U)) goto illegal;
+            uint64_t target = (ctx->regs[rs1] + imm_i(insn)) & ~1ULL;
+            if (rd != 0U) ctx->regs[rd] = next_pc;
+            next_pc = target;
+            break;
+        }
+        case 0x63: { /* BRANCH */
+            uint64_t a = ctx->regs[rs1];
+            uint64_t b = ctx->regs[rs2];
+            bool taken;
+            switch (f3) {
+                case 0: taken = (a == b); break;
+                case 1: taken = (a != b); break;
+                case 4: taken = ((int64_t)a < (int64_t)b); break;
+                case 5: taken = ((int64_t)a >= (int64_t)b); break;
+                case 6: taken = (a < b); break;
+                case 7: taken = (a >= b); break;
+                default: goto illegal;
+            }
+            if (taken) {
+                next_pc = ctx->pc + imm_b(insn);
+            }
+            break;
+        }
+        case 0x03: { /* LOAD */
+            uint64_t addr = ctx->regs[rs1] + imm_i(insn);
+            uint64_t raw = 0ULL;
+            int width;
+            bool is_signed;
+            switch (f3) {
+                case 0: width = 1; is_signed = true;  break; /* LB */
+                case 1: width = 2; is_signed = true;  break; /* LH */
+                case 2: width = 4; is_signed = true;  break; /* LW */
+                case 3: width = 8; is_signed = false; break; /* LD */
+                case 4: width = 1; is_signed = false; break; /* LBU */
+                case 5: width = 2; is_signed = false; break; /* LHU */
+                case 6: width = 4; is_signed = false; break; /* LWU */
+                default: goto illegal;
+            }
+            int st = guest_load(ctx, addr, width, is_signed, false, rd, next_pc, &raw, trap_cause, trap_tval);
+            if (RV_UNLIKELY(st != STEP_OK)) return st;
+            if (rd != 0U) {
+                uint64_t val;
+                if (width == 1)      val = is_signed ? (uint64_t)(int64_t)(int8_t)raw : (raw & 0xFFULL);
+                else if (width == 2) val = is_signed ? (uint64_t)(int64_t)(int16_t)raw : (raw & 0xFFFFULL);
+                else if (width == 4) val = is_signed ? sext32_to_64((uint32_t)raw) : (raw & 0xFFFFFFFFULL);
+                else                 val = raw;
+                ctx->regs[rd] = val;
+            }
+            break;
+        }
+        case 0x07: { /* LOAD-FP (FLW, FLD) */
+            if (!csr_is_fp_enabled(ctx)) goto illegal;
+            if (f3 != 2U && f3 != 3U) goto illegal;
+            uint64_t addr = ctx->regs[rs1] + imm_i(insn);
+            int width = (f3 == 2U) ? 4 : 8;
+            uint64_t raw = 0ULL;
+            int st = guest_load(ctx, addr, width, false, true, rd, next_pc, &raw, trap_cause, trap_tval);
+            if (RV_UNLIKELY(st != STEP_OK)) return st;
+            ctx->fregs[rd] = (width == 4) ? fp_box_f32_bits((uint32_t)raw) : raw;
+            csr_mark_fp_dirty(ctx);
+            break;
+        }
+        case 0x23: { /* STORE */
+            uint64_t addr = ctx->regs[rs1] + imm_s(insn);
+            uint64_t val = ctx->regs[rs2];
+            int width;
+            switch (f3) {
+                case 0: width = 1; break;
+                case 1: width = 2; break;
+                case 2: width = 4; break;
+                case 3: width = 8; break;
+                default: goto illegal;
+            }
+            int st = guest_store(ctx, addr, width, val, next_pc, trap_cause, trap_tval);
+            if (RV_UNLIKELY(st != STEP_OK)) return st;
+            break;
+        }
+        case 0x27: { /* STORE-FP (FSW, FSD) */
+            if (!csr_is_fp_enabled(ctx)) goto illegal;
+            if (f3 != 2U && f3 != 3U) goto illegal;
+            uint64_t addr = ctx->regs[rs1] + imm_s(insn);
+            int width = (f3 == 2U) ? 4 : 8;
+            uint64_t val = ctx->fregs[rs2];
+            int st = guest_store(ctx, addr, width, val, next_pc, trap_cause, trap_tval);
+            if (RV_UNLIKELY(st != STEP_OK)) return st;
+            break;
+        }
+        case 0x43:
+        case 0x47:
+        case 0x4B:
+        case 0x4F: { /* FMADD / FMSUB / FNMSUB / FNMADD */
+            if (!execute_fma(ctx, opcode, insn, trap_cause, trap_tval)) return STEP_TRAP;
+            break;
+        }
+        case 0x53: { /* OP-FP */
+            if (!execute_op_fp(ctx, insn, trap_cause, trap_tval)) return STEP_TRAP;
+            break;
+        }
+        case 0x13: { /* OP-IMM (64-bit) */
+            uint64_t a = ctx->regs[rs1];
+            uint64_t imm = imm_i(insn);
+            uint64_t res;
+            switch (f3) {
+                case 0: res = a + imm; break;
+                case 2: res = ((int64_t)a < (int64_t)imm) ? 1ULL : 0ULL; break;
+                case 3: res = (a < imm) ? 1ULL : 0ULL; break;
+                case 4: res = a ^ imm; break;
+                case 6: res = a | imm; break;
+                case 7: res = a & imm; break;
+                case 1: {
+                    uint32_t top6 = insn >> 26;
+                    if (RV_UNLIKELY(top6 != 0x00U)) goto illegal;
+                    res = a << ((insn >> 20) & 0x3FU);
+                    break;
+                }
+                case 5: {
+                    uint32_t top6 = insn >> 26;
+                    uint32_t shamt = (insn >> 20) & 0x3FU;
+                    if (top6 == 0x00U) {
+                        res = a >> shamt;
+                    } else if (top6 == 0x10U) {
+                        res = (uint64_t)((int64_t)a >> shamt);
+                    } else {
+                        goto illegal;
+                    }
+                    break;
+                }
+                default: goto illegal;
+            }
+            if (rd != 0U) ctx->regs[rd] = res;
+            break;
+        }
+        case 0x1B: { /* OP-IMM-32 (RV64I word ops) */
+            uint32_t a = (uint32_t)ctx->regs[rs1];
+            uint32_t res;
+            switch (f3) {
+                case 0: /* ADDIW */
+                    res = a + (uint32_t)imm_i(insn);
+                    break;
+                case 1: /* SLLIW */
+                    if (RV_UNLIKELY(f7 != 0x00U)) goto illegal;
+                    res = a << (rs2 & 0x1FU);
+                    break;
+                case 5: /* SRLIW / SRAIW */
+                    if (f7 == 0x00U) {
+                        res = a >> (rs2 & 0x1FU);
+                    } else if (f7 == 0x20U) {
+                        res = (uint32_t)((int32_t)a >> (rs2 & 0x1FU));
+                    } else {
+                        goto illegal;
+                    }
+                    break;
+                default: goto illegal;
+            }
+            if (rd != 0U) ctx->regs[rd] = sext32_to_64(res);
+            break;
+        }
+        case 0x33: { /* OP (64-bit R-type + RV64M) */
+            uint64_t a = ctx->regs[rs1];
+            uint64_t b = ctx->regs[rs2];
+            uint64_t res;
+            if (f7 == 0x01U) {
+                switch (f3) {
+                    case 0: res = a * b; break;
+                    case 1: /* MULH */
+                        res = (uint64_t)((unsigned __int128)((__int128)(int64_t)a * (__int128)(int64_t)b) >> 64);
+                        break;
+                    case 2: /* MULHSU */
+                        res = (uint64_t)((unsigned __int128)((__int128)(int64_t)a * (__int128)(uint64_t)b) >> 64);
+                        break;
+                    case 3: /* MULHU */
+                        res = (uint64_t)(((unsigned __int128)a * (unsigned __int128)b) >> 64);
+                        break;
+                    case 4: /* DIV */
+                        if (b == 0ULL) res = UINT64_MAX;
+                        else if ((int64_t)a == INT64_MIN && (int64_t)b == -1LL) res = (uint64_t)INT64_MIN;
+                        else res = (uint64_t)((int64_t)a / (int64_t)b);
+                        break;
+                    case 5: /* DIVU */
+                        res = (b == 0ULL) ? UINT64_MAX : (a / b);
+                        break;
+                    case 6: /* REM */
+                        if (b == 0ULL) res = a;
+                        else if ((int64_t)a == INT64_MIN && (int64_t)b == -1LL) res = 0ULL;
+                        else res = (uint64_t)((int64_t)a % (int64_t)b);
+                        break;
+                    case 7: /* REMU */
+                        res = (b == 0ULL) ? a : (a % b);
+                        break;
+                    default: goto illegal;
+                }
+            } else {
+                switch (f3) {
+                    case 0:
+                        if (f7 == 0x00U) res = a + b;
+                        else if (f7 == 0x20U) res = a - b;
+                        else goto illegal;
+                        break;
+                    case 1:
+                        if (f7 != 0x00U) goto illegal;
+                        res = a << (b & 0x3FU);
+                        break;
+                    case 2:
+                        if (f7 != 0x00U) goto illegal;
+                        res = ((int64_t)a < (int64_t)b) ? 1ULL : 0ULL;
+                        break;
+                    case 3:
+                        if (f7 != 0x00U) goto illegal;
+                        res = (a < b) ? 1ULL : 0ULL;
+                        break;
+                    case 4:
+                        if (f7 != 0x00U) goto illegal;
+                        res = a ^ b;
+                        break;
+                    case 5:
+                        if (f7 == 0x00U) res = a >> (b & 0x3FU);
+                        else if (f7 == 0x20U) res = (uint64_t)((int64_t)a >> (b & 0x3FU));
+                        else goto illegal;
+                        break;
+                    case 6:
+                        if (f7 != 0x00U) goto illegal;
+                        res = a | b;
+                        break;
+                    case 7:
+                        if (f7 != 0x00U) goto illegal;
+                        res = a & b;
+                        break;
+                    default: goto illegal;
+                }
+            }
+            if (rd != 0U) ctx->regs[rd] = res;
+            break;
+        }
+        case 0x3B: { /* OP-32 (RV64I/M word R-type) */
+            uint32_t a = (uint32_t)ctx->regs[rs1];
+            uint32_t b = (uint32_t)ctx->regs[rs2];
+            uint32_t res;
+            if (f7 == 0x01U) {
+                switch (f3) {
+                    case 0: res = a * b; break;
+                    case 4: /* DIVW */
+                        if (b == 0U) res = UINT32_MAX;
+                        else if ((int32_t)a == INT32_MIN && (int32_t)b == -1) res = (uint32_t)INT32_MIN;
+                        else res = (uint32_t)((int32_t)a / (int32_t)b);
+                        break;
+                    case 5: /* DIVUW */
+                        res = (b == 0U) ? UINT32_MAX : (a / b);
+                        break;
+                    case 6: /* REMW */
+                        if (b == 0U) res = a;
+                        else if ((int32_t)a == INT32_MIN && (int32_t)b == -1) res = 0U;
+                        else res = (uint32_t)((int32_t)a % (int32_t)b);
+                        break;
+                    case 7: /* REMUW */
+                        res = (b == 0U) ? a : (a % b);
+                        break;
+                    default: goto illegal;
+                }
+            } else {
+                switch (f3) {
+                    case 0:
+                        if (f7 == 0x00U) res = a + b;
+                        else if (f7 == 0x20U) res = a - b;
+                        else goto illegal;
+                        break;
+                    case 1:
+                        if (f7 != 0x00U) goto illegal;
+                        res = a << (b & 0x1FU);
+                        break;
+                    case 5:
+                        if (f7 == 0x00U) res = a >> (b & 0x1FU);
+                        else if (f7 == 0x20U) res = (uint32_t)((int32_t)a >> (b & 0x1FU));
+                        else goto illegal;
+                        break;
+                    default: goto illegal;
+                }
+            }
+            if (rd != 0U) ctx->regs[rd] = sext32_to_64(res);
+            break;
+        }
+        case 0x0F: { /* MISC-MEM (FENCE, FENCE.I) */
+            if (f3 != 0U && f3 != 1U) goto illegal;
+            break;
+        }
+        case 0x2F: { /* AMO (RV64A) */
+            if (!execute_atomic(ctx, insn, rd, f3, rs1, rs2, trap_cause, trap_tval)) {
+                return STEP_TRAP;
+            }
+            break;
+        }
+        case 0x73: { /* SYSTEM */
+            if (f3 == 0U) {
+                if (insn == 0x00000073U) { /* ECALL */
+                    if (ctx->privilege == RV_PRIV_U) {
+                        *trap_cause = RV_CAUSE_ECALL_U;
+                        *trap_tval = 0ULL;
+                        return STEP_TRAP;
+                    } else if (ctx->privilege == RV_PRIV_S) {
+                        if (ctx->host_sbi_enabled != 0) {
+                            ctx->pending_ecall_len = insn_len;
+                            return STEP_SBI_ECALL;
+                        }
+                        *trap_cause = RV_CAUSE_ECALL_S;
+                        *trap_tval = 0ULL;
+                        return STEP_TRAP;
+                    } else {
+                        ctx->pending_ecall_len = insn_len;
+                        return STEP_ECALL;
+                    }
+                } else if (insn == 0x00100073U) { /* EBREAK */
+                    *trap_cause = RV_CAUSE_BREAKPOINT;
+                    *trap_tval = ctx->pc;
+                    return STEP_TRAP;
+                } else if (insn == 0x10200073U) { /* SRET */
+                    if (ctx->privilege < RV_PRIV_S) goto illegal;
+                    uint64_t mstatus = ctx->mstatus;
+                    if (ctx->privilege == RV_PRIV_S && (mstatus & RV_MSTATUS_TSR) != 0ULL) goto illegal;
+                    ctx->res_valid = 0;
+                    int spp = ((mstatus & RV_MSTATUS_SPP) != 0ULL) ? RV_PRIV_S : RV_PRIV_U;
+                    bool spie = (mstatus & RV_MSTATUS_SPIE) != 0ULL;
+                    uint64_t next_mstatus = (mstatus & ~(RV_MSTATUS_SIE | RV_MSTATUS_SPP | RV_MSTATUS_MPRV)) |
+                                            RV_MSTATUS_SPIE;
+                    if (spie) next_mstatus |= RV_MSTATUS_SIE;
+                    csr_set_mstatus(ctx, next_mstatus);
+                    ctx->privilege = spp;
+                    next_pc = ctx->sepc;
+                } else if (insn == 0x30200073U) { /* MRET */
+                    if (ctx->privilege != RV_PRIV_M) goto illegal;
+                    ctx->res_valid = 0;
+                    uint64_t mstatus = ctx->mstatus;
+                    int mpp = (int)((mstatus & RV_MSTATUS_MPP_MASK) >> RV_MSTATUS_MPP_SHIFT);
+                    bool mpie = (mstatus & RV_MSTATUS_MPIE) != 0ULL;
+                    uint64_t next_mstatus = (mstatus & ~(RV_MSTATUS_MIE | RV_MSTATUS_MPP_MASK)) |
+                                            RV_MSTATUS_MPIE;
+                    if (mpie) next_mstatus |= RV_MSTATUS_MIE;
+                    if (mpp != RV_PRIV_M) next_mstatus &= ~RV_MSTATUS_MPRV;
+                    csr_set_mstatus(ctx, next_mstatus);
+                    ctx->privilege = mpp;
+                    next_pc = ctx->mepc;
+                } else if (insn == 0x10500073U) { /* WFI */
+                    if (ctx->privilege == RV_PRIV_U ||
+                        (ctx->privilege == RV_PRIV_S && (ctx->mstatus & RV_MSTATUS_TW) != 0ULL)) {
+                        goto illegal;
+                    }
+                    *out_next_pc = next_pc;
+                    return STEP_WFI;
+                } else if (f7 == 0x09U && rd == 0U) { /* SFENCE.VMA */
+                    if (ctx->privilege < RV_PRIV_S) goto illegal;
+                    if (ctx->privilege == RV_PRIV_S && (ctx->mstatus & RV_MSTATUS_TVM) != 0ULL) goto illegal;
+                    tlb_flush(ctx);
+                } else {
+                    goto illegal;
+                }
+            } else {
+                if (!execute_csr(ctx, insn, rd, f3, rs1, trap_cause, trap_tval)) {
+                    return STEP_TRAP;
+                }
+            }
+            break;
+        }
+        default:
+            goto illegal;
+    }
+
+    *out_next_pc = next_pc;
+    return STEP_OK;
+
+illegal:
+    *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+    *trap_tval = (uint64_t)insn;
+    return STEP_TRAP;
+}
+
+/* ============================================================================
+ * Instruction Fetch (Fast Bare & Fast Sv39 TLB Paths + Exact Slow Path)
+ * ========================================================================== */
+
+RV_INLINE bool fetch16_phys(const rv64_cpu_t *ctx, uint64_t pa, uint16_t *out_half,
+                            uint64_t *trap_cause, uint64_t *trap_tval) {
+    if (RV_UNLIKELY(!ram_in_bounds(ctx, pa, 2ULL))) {
+        *trap_cause = RV_CAUSE_INSN_ACCESS_FAULT;
+        *trap_tval = pa;
+        return false;
+    }
+    *out_half = ram_read_u16_off(ctx, (uint32_t)(pa - ctx->ram_base));
+    return true;
+}
+
+RV_INLINE bool fetch_insn(rv64_cpu_t *ctx, uint32_t *out_insn, int *out_len,
+                          uint64_t *trap_cause, uint64_t *trap_tval) {
+    uint64_t pc = ctx->pc;
+    if (RV_UNLIKELY((pc & 1ULL) != 0ULL)) {
+        *trap_cause = RV_CAUSE_INSN_MISALIGNED;
+        *trap_tval = pc;
+        return false;
+    }
+
+    uint16_t low16;
+    if (ctx->privilege == RV_PRIV_M || ctx->satp == 0ULL) {
+        /* Ultra-fast M-mode / Bare RAM fetch path */
+        uint64_t off = pc - ctx->ram_base;
+        if (RV_LIKELY(ctx->ram_size >= 4 && off <= (uint64_t)(uint32_t)ctx->ram_size - 4ULL &&
+                      (off & RV_RAM_PAGE_MASK) <= RV_RAM_PAGE_SIZE - 4U)) {
+            const uint8_t *page = ctx->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)];
+            uint32_t poff = (uint32_t)(off & RV_RAM_PAGE_MASK);
+            low16 = page ? read_le16(page + poff) : 0U;
+            if ((low16 & 0x3U) != 0x3U) {
+                *out_len = 2;
+                if (RV_UNLIKELY(!expand_compressed(low16, out_insn))) {
+                    *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                    *trap_tval = (uint64_t)low16;
+                    return false;
+                }
+                return true;
+            }
+            uint16_t high16 = page ? read_le16(page + poff + 2U) : 0U;
+            *out_len = 4;
+            *out_insn = (uint32_t)low16 | ((uint32_t)high16 << 16);
+            return true;
+        }
+
+        if (!fetch16_phys(ctx, pc, &low16, trap_cause, trap_tval)) {
+            return false;
+        }
+        if ((low16 & 0x3U) != 0x3U) {
+            *out_len = 2;
+            if (!expand_compressed(low16, out_insn)) {
+                *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                *trap_tval = (uint64_t)low16;
+                return false;
+            }
+            return true;
+        }
+        uint16_t high16;
+        if (!fetch16_phys(ctx, pc + 2ULL, &high16, trap_cause, trap_tval)) {
+            return false;
+        }
+        *out_len = 4;
+        *out_insn = (uint32_t)low16 | ((uint32_t)high16 << 16);
+        return true;
+    }
+
+    /* Sv39 translated fetch */
+    uint64_t pa_low;
+    uint8_t *hp_low = NULL;
+    if (RV_UNLIKELY(!mmu_translate(ctx, pc, RV_ACC_FETCH, &pa_low, &hp_low, trap_cause, trap_tval))) {
+        return false;
+    }
+
+    uint32_t page_off = (uint32_t)(pc & 0xFFFULL);
+    if (RV_LIKELY(hp_low != NULL)) {
+        low16 = read_le16(hp_low + page_off);
+        if ((low16 & 0x3U) != 0x3U) {
+            *out_len = 2;
+            if (RV_UNLIKELY(!expand_compressed(low16, out_insn))) {
+                *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                *trap_tval = (uint64_t)low16;
+                return false;
+            }
+            return true;
+        }
+        if (RV_LIKELY(page_off != 0xFFEU)) {
+            uint16_t high16 = read_le16(hp_low + page_off + 2U);
+            *out_len = 4;
+            *out_insn = (uint32_t)low16 | ((uint32_t)high16 << 16);
+            return true;
+        }
+    } else {
+        if (!fetch16_phys(ctx, pa_low, &low16, trap_cause, trap_tval)) {
+            return false;
+        }
+        if ((low16 & 0x3U) != 0x3U) {
+            *out_len = 2;
+            if (!expand_compressed(low16, out_insn)) {
+                *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                *trap_tval = (uint64_t)low16;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    uint64_t pa_high;
+    if (page_off != 0xFFEU) {
+        pa_high = pa_low + 2ULL;
+    } else {
+        if (!mmu_translate(ctx, pc + 2ULL, RV_ACC_FETCH, &pa_high, NULL, trap_cause, trap_tval)) {
+            return false;
+        }
+    }
+    uint16_t high16;
+    if (!fetch16_phys(ctx, pa_high, &high16, trap_cause, trap_tval)) {
+        return false;
+    }
+    *out_len = 4;
+    *out_insn = (uint32_t)low16 | ((uint32_t)high16 << 16);
+    return true;
+}
+
+/* ============================================================================
+ * CLINT Sync Helper
+ * ========================================================================== */
+
+RV_INLINE void clint_sync_to_cpu(rv64_cpu_t *ctx, uint64_t mtime, uint64_t mtimecmp,
+                                 uint64_t stimecmp, bool sbi_timer_armed, int msip) {
+    ctx->time_value = mtime;
+    if (msip != 0) {
+        ctx->mip |= RV_MIP_MSIP;
+    } else {
+        ctx->mip &= ~RV_MIP_MSIP;
+    }
+    if (mtime >= mtimecmp) {
+        ctx->mip |= RV_MIP_MTIP;
+    } else {
+        ctx->mip &= ~RV_MIP_MTIP;
+    }
+    if (sbi_timer_armed) {
+        if (mtime >= stimecmp) {
+            ctx->mip |= RV_MIP_STIP;
+        } else {
+            ctx->mip &= ~RV_MIP_STIP;
+        }
+    }
+}
+
+/* ============================================================================
+ * JNI Bridge Functions (com.ocriscv.cpu.NativeCpuBridge)
+ * ========================================================================== */
+
+RV_INLINE rv64_cpu_t *handle_to_ctx(jlong handle) {
+    return (rv64_cpu_t *)(uintptr_t)handle;
+}
+
+JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_create(
+    JNIEnv *env, jclass cls, jlong ramBase, jint ramSize) {
+    (void)env;
+    (void)cls;
+    if (ramSize < 0) {
+        return 0;
+    }
+    rv64_cpu_t *ctx = (rv64_cpu_t *)calloc(1U, sizeof(rv64_cpu_t));
+    if (ctx == NULL) {
+        return 0;
+    }
+    ctx->ram_base = (uint64_t)ramBase;
+    ctx->ram_size = (int32_t)ramSize;
+    ctx->page_count = ram_page_count_for_size(ctx->ram_size);
+    if (ctx->page_count > 0U) {
+        ctx->pages = (uint8_t **)calloc(ctx->page_count, sizeof(uint8_t *));
+        if (ctx->pages == NULL) {
+            free(ctx);
+            return 0;
+        }
+    }
+    ctx->time_value = 0ULL;
+    cpu_reset(ctx, ctx->ram_base);
+    return (jlong)(uintptr_t)ctx;
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_destroy(
+    JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL) {
+        return;
+    }
+    ram_clear(ctx);
+    free(ctx->pages);
+    ctx->pages = NULL;
+    free(ctx);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_reset(
+    JNIEnv *env, jclass cls, jlong handle, jlong entryPc) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL) {
+        return;
+    }
+    cpu_reset(ctx, (uint64_t)entryPc);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_clearRam(
+    JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL) {
+        return;
+    }
+    ram_clear(ctx);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_resizeRam(
+    JNIEnv *env, jclass cls, jlong handle, jint newSize) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL) {
+        return;
+    }
+    ram_resize(ctx, (int32_t)newSize);
+}
+
+JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getAllocatedPageCount(
+    JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || ctx->pages == NULL) {
+        return 0;
+    }
+    jint count = 0;
+    for (uint32_t i = 0; i < ctx->page_count; i++) {
+        if (ctx->pages[i] != NULL) {
+            count++;
+        }
+    }
+    return count;
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_flushTlb(
+    JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL) {
+        return;
+    }
+    tlb_flush(ctx);
+}
+
+JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRamByte(
+    JNIEnv *env, jclass cls, jlong handle, jlong physAddr) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 1ULL)) {
+        return 0;
+    }
+    uint8_t v = ram_read_u8_off(ctx, (uint32_t)((uint64_t)physAddr - ctx->ram_base));
+    return (jint)(int8_t)v;
+}
+
+JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRam16(
+    JNIEnv *env, jclass cls, jlong handle, jlong physAddr) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 2ULL)) {
+        return 0;
+    }
+    uint16_t v = ram_read_u16_off(ctx, (uint32_t)((uint64_t)physAddr - ctx->ram_base));
+    return (jint)(int16_t)v;
+}
+
+JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRam32(
+    JNIEnv *env, jclass cls, jlong handle, jlong physAddr) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 4ULL)) {
+        return 0;
+    }
+    uint32_t v = ram_read_u32_off(ctx, (uint32_t)((uint64_t)physAddr - ctx->ram_base));
+    return (jint)(int32_t)v;
+}
+
+JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRam64(
+    JNIEnv *env, jclass cls, jlong handle, jlong physAddr) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 8ULL)) {
+        return 0;
+    }
+    uint64_t v = ram_read_u64_off(ctx, (uint32_t)((uint64_t)physAddr - ctx->ram_base));
+    return (jlong)v;
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRam8(
+    JNIEnv *env, jclass cls, jlong handle, jlong physAddr, jint val) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 1ULL)) {
+        return;
+    }
+    ram_write_u8_off(ctx, (uint32_t)((uint64_t)physAddr - ctx->ram_base), (uint8_t)val);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRam16(
+    JNIEnv *env, jclass cls, jlong handle, jlong physAddr, jint val) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 2ULL)) {
+        return;
+    }
+    ram_write_u16_off(ctx, (uint32_t)((uint64_t)physAddr - ctx->ram_base), (uint16_t)val);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRam32(
+    JNIEnv *env, jclass cls, jlong handle, jlong physAddr, jint val) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 4ULL)) {
+        return;
+    }
+    ram_write_u32_off(ctx, (uint32_t)((uint64_t)physAddr - ctx->ram_base), (uint32_t)val);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRam64(
+    JNIEnv *env, jclass cls, jlong handle, jlong physAddr, jlong val) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 8ULL)) {
+        return;
+    }
+    ram_write_u64_off(ctx, (uint32_t)((uint64_t)physAddr - ctx->ram_base), (uint64_t)val);
+}
+
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRamBytes(
+    JNIEnv *env, jclass cls, jlong handle, jlong physAddr, jbyteArray dst, jint dstOff, jint len) {
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || dst == NULL || dstOff < 0 || len < 0) {
+        return JNI_FALSE;
+    }
+    jsize dst_len = (*env)->GetArrayLength(env, dst);
+    if (dstOff > dst_len || len > dst_len - dstOff) {
+        return JNI_FALSE;
+    }
+    if (len == 0) {
+        return JNI_TRUE;
+    }
+    if (!ram_in_bounds(ctx, (uint64_t)physAddr, (uint64_t)(uint32_t)len)) {
+        return JNI_FALSE;
+    }
+
+    static const jbyte zero_chunk[4096] = { 0 };
+    uint32_t cur = (uint32_t)((uint64_t)physAddr - ctx->ram_base);
+    uint32_t remaining = (uint32_t)len;
+    jint cur_dst = dstOff;
+
+    while (remaining > 0U) {
+        uint32_t page_idx = cur >> RV_RAM_PAGE_SHIFT;
+        uint32_t page_off = cur & RV_RAM_PAGE_MASK;
+        uint32_t chunk = RV_RAM_PAGE_SIZE - page_off;
+        if (chunk > remaining) chunk = remaining;
+
+        const uint8_t *page = ctx->pages[page_idx];
+        if (page != NULL) {
+            (*env)->SetByteArrayRegion(env, dst, cur_dst, (jsize)chunk, (const jbyte *)(page + page_off));
+        } else {
+            uint32_t zrem = chunk;
+            jint zpos = cur_dst;
+            while (zrem > 0U) {
+                uint32_t zc = zrem < 4096U ? zrem : 4096U;
+                (*env)->SetByteArrayRegion(env, dst, zpos, (jsize)zc, zero_chunk);
+                zpos += (jint)zc;
+                zrem -= zc;
+            }
+        }
+        cur += chunk;
+        cur_dst += (jint)chunk;
+        remaining -= chunk;
+    }
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRamBytes(
+    JNIEnv *env, jclass cls, jlong handle, jlong physAddr, jbyteArray src, jint srcOff, jint len) {
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || src == NULL || srcOff < 0 || len < 0) {
+        return JNI_FALSE;
+    }
+    jsize src_len = (*env)->GetArrayLength(env, src);
+    if (srcOff > src_len || len > src_len - srcOff) {
+        return JNI_FALSE;
+    }
+    if (len == 0) {
+        return JNI_TRUE;
+    }
+    if (!ram_in_bounds(ctx, (uint64_t)physAddr, (uint64_t)(uint32_t)len)) {
+        return JNI_FALSE;
+    }
+
+    uint32_t cur = (uint32_t)((uint64_t)physAddr - ctx->ram_base);
+    uint32_t remaining = (uint32_t)len;
+    jint cur_src = srcOff;
+
+    while (remaining > 0U) {
+        uint32_t page_idx = cur >> RV_RAM_PAGE_SHIFT;
+        uint32_t page_off = cur & RV_RAM_PAGE_MASK;
+        uint32_t chunk = RV_RAM_PAGE_SIZE - page_off;
+        if (chunk > remaining) chunk = remaining;
+
+        uint8_t *page = ram_get_or_alloc_page(ctx, page_idx);
+        if (page == NULL) {
+            return JNI_FALSE;
+        }
+        (*env)->GetByteArrayRegion(env, src, cur_src, (jsize)chunk, (jbyte *)(page + page_off));
+        cur += chunk;
+        cur_src += (jint)chunk;
+        remaining -= chunk;
+    }
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_zeroRamBytes(
+    JNIEnv *env, jclass cls, jlong handle, jlong physAddr, jint len) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || len < 0) {
+        return JNI_FALSE;
+    }
+    if (len == 0) {
+        return JNI_TRUE;
+    }
+    if (!ram_in_bounds(ctx, (uint64_t)physAddr, (uint64_t)(uint32_t)len)) {
+        return JNI_FALSE;
+    }
+
+    uint32_t cur = (uint32_t)((uint64_t)physAddr - ctx->ram_base);
+    uint32_t remaining = (uint32_t)len;
+    bool freed_any = false;
+
+    while (remaining > 0U) {
+        uint32_t page_idx = cur >> RV_RAM_PAGE_SHIFT;
+        uint32_t page_off = cur & RV_RAM_PAGE_MASK;
+        uint32_t p_len = ram_page_length(ctx, page_idx);
+        uint32_t chunk = p_len - page_off;
+        if (chunk > remaining) chunk = remaining;
+
+        uint8_t *page = ctx->pages[page_idx];
+        if (page != NULL) {
+            if (page_off == 0U && chunk == p_len) {
+                free(page);
+                ctx->pages[page_idx] = NULL;
+                freed_any = true;
+            } else {
+                memset(page + page_off, 0, chunk);
+            }
+        }
+        cur += chunk;
+        remaining -= chunk;
+    }
+    if (freed_any) {
+        tlb_flush(ctx);
+    }
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncStateToNative(
+    JNIEnv *env, jclass cls, jlong handle, jlongArray regs, jlongArray fregs, jlongArray csrs) {
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || regs == NULL || fregs == NULL || csrs == NULL) {
+        return;
+    }
+
+    jlong rbuf[32];
+    jlong fbuf[32];
+    jlong cbuf[RV_CSR_ARRAY_LEN];
+
+    (*env)->GetLongArrayRegion(env, regs, 0, 32, rbuf);
+    (*env)->GetLongArrayRegion(env, fregs, 0, 32, fbuf);
+    (*env)->GetLongArrayRegion(env, csrs, 0, RV_CSR_ARRAY_LEN, cbuf);
+
+    ctx->regs[0] = 0ULL;
+    for (int i = 1; i < 32; i++) {
+        ctx->regs[i] = (uint64_t)rbuf[i];
+    }
+    for (int i = 0; i < 32; i++) {
+        ctx->fregs[i] = (uint64_t)fbuf[i];
+    }
+
+    ctx->pc               = (uint64_t)cbuf[0];
+    ctx->privilege        = (int32_t)cbuf[1];
+    ctx->host_sbi_enabled = (cbuf[2] != 0) ? 1 : 0;
+    ctx->res_valid        = (cbuf[3] != 0) ? 1 : 0;
+    ctx->res_addr         = (uint64_t)cbuf[4];
+    ctx->pending_ecall_len = (cbuf[5] == 2) ? 2 : 4;
+    ctx->mstatus          = (uint64_t)cbuf[6];
+    ctx->misa             = (uint64_t)cbuf[7];
+    ctx->medeleg          = (uint64_t)cbuf[8];
+    ctx->mideleg          = (uint64_t)cbuf[9];
+    ctx->mie              = (uint64_t)cbuf[10];
+    ctx->mtvec            = (uint64_t)cbuf[11];
+    ctx->mcounteren       = (uint64_t)cbuf[12];
+    ctx->mscratch         = (uint64_t)cbuf[13];
+    ctx->mepc             = (uint64_t)cbuf[14];
+    ctx->mcause           = (uint64_t)cbuf[15];
+    ctx->mtval            = (uint64_t)cbuf[16];
+    ctx->mip              = (uint64_t)cbuf[17];
+    ctx->mcycle           = (uint64_t)cbuf[18];
+    ctx->minstret         = (uint64_t)cbuf[19];
+    ctx->stvec            = (uint64_t)cbuf[20];
+    ctx->scounteren       = (uint64_t)cbuf[21];
+    ctx->sscratch         = (uint64_t)cbuf[22];
+    ctx->sepc             = (uint64_t)cbuf[23];
+    ctx->scause           = (uint64_t)cbuf[24];
+    ctx->stval            = (uint64_t)cbuf[25];
+    ctx->satp             = (uint64_t)cbuf[26];
+    ctx->fcsr             = (uint32_t)(cbuf[27] & 0xFFLL);
+    ctx->time_value       = (uint64_t)cbuf[28];
+
+    ctx->mmio_pending = 0;
+    ctx->unhandled_trap_pending = 0;
+    ctx->clint_insn_accum = 0U;
+    tlb_flush(ctx);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncStateFromNative(
+    JNIEnv *env, jclass cls, jlong handle, jlongArray regs, jlongArray fregs, jlongArray csrs) {
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || regs == NULL || fregs == NULL || csrs == NULL) {
+        return;
+    }
+
+    jlong rbuf[32];
+    jlong fbuf[32];
+    jlong cbuf[RV_CSR_ARRAY_LEN];
+
+    rbuf[0] = 0;
+    for (int i = 1; i < 32; i++) {
+        rbuf[i] = (jlong)ctx->regs[i];
+    }
+    for (int i = 0; i < 32; i++) {
+        fbuf[i] = (jlong)ctx->fregs[i];
+    }
+
+    cbuf[0]  = (jlong)ctx->pc;
+    cbuf[1]  = (jlong)ctx->privilege;
+    cbuf[2]  = (jlong)(ctx->host_sbi_enabled ? 1 : 0);
+    cbuf[3]  = (jlong)(ctx->res_valid ? 1 : 0);
+    cbuf[4]  = (jlong)ctx->res_addr;
+    cbuf[5]  = (jlong)ctx->pending_ecall_len;
+    cbuf[6]  = (jlong)ctx->mstatus;
+    cbuf[7]  = (jlong)ctx->misa;
+    cbuf[8]  = (jlong)ctx->medeleg;
+    cbuf[9]  = (jlong)ctx->mideleg;
+    cbuf[10] = (jlong)ctx->mie;
+    cbuf[11] = (jlong)ctx->mtvec;
+    cbuf[12] = (jlong)ctx->mcounteren;
+    cbuf[13] = (jlong)ctx->mscratch;
+    cbuf[14] = (jlong)ctx->mepc;
+    cbuf[15] = (jlong)ctx->mcause;
+    cbuf[16] = (jlong)ctx->mtval;
+    cbuf[17] = (jlong)ctx->mip;
+    cbuf[18] = (jlong)ctx->mcycle;
+    cbuf[19] = (jlong)ctx->minstret;
+    cbuf[20] = (jlong)ctx->stvec;
+    cbuf[21] = (jlong)ctx->scounteren;
+    cbuf[22] = (jlong)ctx->sscratch;
+    cbuf[23] = (jlong)ctx->sepc;
+    cbuf[24] = (jlong)ctx->scause;
+    cbuf[25] = (jlong)ctx->stval;
+    cbuf[26] = (jlong)ctx->satp;
+    cbuf[27] = (jlong)(ctx->fcsr & 0xFFU);
+    cbuf[28] = (jlong)ctx->time_value;
+
+    (*env)->SetLongArrayRegion(env, regs, 0, 32, rbuf);
+    (*env)->SetLongArrayRegion(env, fregs, 0, 32, fbuf);
+    (*env)->SetLongArrayRegion(env, csrs, 0, RV_CSR_ARRAY_LEN, cbuf);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_exportRamSparse(
+    JNIEnv *env, jclass cls, jlong handle) {
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL) {
+        return NULL;
+    }
+
+    uint32_t non_null = 0U;
+    uint64_t total_bytes = 4ULL;
+    if (ctx->pages != NULL) {
+        for (uint32_t i = 0; i < ctx->page_count; i++) {
+            if (ctx->pages[i] != NULL) {
+                non_null++;
+                total_bytes += 8ULL + (uint64_t)ram_page_length(ctx, i);
+            }
+        }
+    }
+
+    if (total_bytes > (uint64_t)INT32_MAX) {
+        return NULL;
+    }
+
+    jbyteArray out = (*env)->NewByteArray(env, (jsize)total_bytes);
+    if (out == NULL) {
+        return NULL;
+    }
+
+    uint8_t hdr[8];
+    write_be32(hdr, non_null);
+    (*env)->SetByteArrayRegion(env, out, 0, 4, (const jbyte *)hdr);
+
+    jsize pos = 4;
+    if (ctx->pages != NULL) {
+        for (uint32_t i = 0; i < ctx->page_count; i++) {
+            if (ctx->pages[i] != NULL) {
+                uint32_t plen = ram_page_length(ctx, i);
+                write_be32(hdr, i);
+                write_be32(hdr + 4, plen);
+                (*env)->SetByteArrayRegion(env, out, pos, 8, (const jbyte *)hdr);
+                pos += 8;
+                (*env)->SetByteArrayRegion(env, out, pos, (jsize)plen, (const jbyte *)ctx->pages[i]);
+                pos += (jsize)plen;
+            }
+        }
+    }
+
+    return out;
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_importRamSparse(
+    JNIEnv *env, jclass cls, jlong handle, jbyteArray blob) {
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || blob == NULL) {
+        return;
+    }
+
+    jsize blob_len = (*env)->GetArrayLength(env, blob);
+    if (blob_len < 4) {
+        ram_clear(ctx);
+        return;
+    }
+
+    ram_clear(ctx);
+
+    uint8_t hdr[8];
+    (*env)->GetByteArrayRegion(env, blob, 0, 4, (jbyte *)hdr);
+    int32_t page_count = (int32_t)read_be32(hdr);
+    if (page_count < 0 || (uint32_t)page_count > ctx->page_count) {
+        return;
+    }
+
+    jsize pos = 4;
+    for (int32_t k = 0; k < page_count; k++) {
+        if (pos > blob_len - 8) {
+            ram_clear(ctx);
+            return;
+        }
+        (*env)->GetByteArrayRegion(env, blob, pos, 8, (jbyte *)hdr);
+        pos += 8;
+        int32_t page_idx = (int32_t)read_be32(hdr);
+        int32_t page_len = (int32_t)read_be32(hdr + 4);
+        if (page_idx < 0 || (uint32_t)page_idx >= ctx->page_count ||
+            page_len < 0 || (uint32_t)page_len > RV_RAM_PAGE_SIZE ||
+            pos > blob_len - page_len) {
+            ram_clear(ctx);
+            return;
+        }
+        uint8_t *page = ram_get_or_alloc_page(ctx, (uint32_t)page_idx);
+        if (page == NULL) {
+            ram_clear(ctx);
+            return;
+        }
+        uint32_t expected_len = ram_page_length(ctx, (uint32_t)page_idx);
+        uint32_t copy_len = ((uint32_t)page_len < expected_len) ? (uint32_t)page_len : expected_len;
+        if (copy_len > 0U) {
+            (*env)->GetByteArrayRegion(env, blob, pos, (jsize)copy_len, (jbyte *)page);
+        }
+        pos += page_len;
+    }
+    tlb_flush(ctx);
+}
+
+JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_runSlice(
+    JNIEnv *env, jclass cls, jlong handle, jint maxSteps, jlongArray clintParams, jlongArray outMeta) {
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    jlong out[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+
+    if (ctx == NULL) {
+        if (outMeta != NULL) {
+            (*env)->SetLongArrayRegion(env, outMeta, 0, 8, out);
+        }
+        return RV_EXIT_BUDGET;
+    }
+
+    bool has_clint = (clintParams != NULL);
+    uint64_t mtime = ctx->time_value;
+    uint64_t mtimecmp = UINT64_MAX;
+    uint64_t stimecmp = UINT64_MAX;
+    bool sbi_timer_armed = false;
+    int msip = 0;
+    uint64_t ticks_per_256 = 0ULL;
+
+    if (has_clint) {
+        jlong cparams[6];
+        (*env)->GetLongArrayRegion(env, clintParams, 0, 6, cparams);
+        mtime           = (uint64_t)cparams[0];
+        mtimecmp        = (uint64_t)cparams[1];
+        stimecmp        = (uint64_t)cparams[2];
+        sbi_timer_armed = (cparams[3] != 0);
+        msip            = (int)(cparams[4] & 1LL);
+        ticks_per_256   = (cparams[5] > 0) ? (uint64_t)cparams[5] : 0ULL;
+        while (RV_UNLIKELY(ctx->clint_insn_accum >= 256U)) {
+            ctx->clint_insn_accum -= 256U;
+            mtime += ticks_per_256;
+        }
+        clint_sync_to_cpu(ctx, mtime, mtimecmp, stimecmp, sbi_timer_armed, msip);
+    }
+
+    if (RV_UNLIKELY(ctx->unhandled_trap_pending != 0)) {
+        ctx->unhandled_trap_pending = 0;
+        out[0] = RV_EXIT_UNHANDLED_TRAP;
+        out[1] = 0;
+        out[2] = (jlong)ctx->last_trap_cause;
+        out[3] = (jlong)ctx->last_trap_tval;
+        out[7] = (jlong)mtime;
+        if (outMeta != NULL) {
+            (*env)->SetLongArrayRegion(env, outMeta, 0, 8, out);
+        }
+        return RV_EXIT_UNHANDLED_TRAP;
+    }
+
+    int32_t steps = 0;
+    uint32_t clint_accum = ctx->clint_insn_accum;
+    int32_t exit_code = RV_EXIT_BUDGET;
+
+    while (steps < maxSteps) {
+        /* 1. Pending interrupt check */
+        if (RV_UNLIKELY((ctx->mip & ctx->mie) != 0ULL)) {
+            int irq_res = check_pending_interrupt(ctx);
+            if (irq_res != 0) {
+                if (irq_res == 2) {
+                    exit_code = RV_EXIT_UNHANDLED_TRAP;
+                    out[2] = (jlong)ctx->last_trap_cause;
+                    out[3] = (jlong)ctx->last_trap_tval;
+                    break;
+                }
+                steps++;
+                clint_accum++;
+                if (RV_UNLIKELY(clint_accum >= 256U)) {
+                    clint_accum -= 256U;
+                    if (has_clint) {
+                        mtime += ticks_per_256;
+                        clint_sync_to_cpu(ctx, mtime, mtimecmp, stimecmp, sbi_timer_armed, msip);
+                    }
+                }
+                continue;
+            }
+        }
+
+        /* 2. Fetch instruction */
+        uint32_t insn = 0U;
+        int insn_len = 4;
+        uint64_t trap_cause = 0ULL;
+        uint64_t trap_tval = 0ULL;
+
+        if (RV_UNLIKELY(!fetch_insn(ctx, &insn, &insn_len, &trap_cause, &trap_tval))) {
+            int tres = handle_trap(ctx, trap_cause, trap_tval);
+            if (tres == RV_EXIT_UNHANDLED_TRAP) {
+                exit_code = RV_EXIT_UNHANDLED_TRAP;
+                out[2] = (jlong)ctx->last_trap_cause;
+                out[3] = (jlong)ctx->last_trap_tval;
+                break;
+            }
+            steps++;
+            clint_accum++;
+            if (RV_UNLIKELY(clint_accum >= 256U)) {
+                clint_accum -= 256U;
+                if (has_clint) {
+                    mtime += ticks_per_256;
+                    clint_sync_to_cpu(ctx, mtime, mtimecmp, stimecmp, sbi_timer_armed, msip);
+                }
+            }
+            continue;
+        }
+
+        /* 3. Execute instruction */
+        uint64_t next_pc = ctx->pc + (uint64_t)(uint32_t)insn_len;
+        int st = execute_insn32(ctx, insn, insn_len, &next_pc, &trap_cause, &trap_tval);
+
+        if (RV_LIKELY(st == STEP_OK)) {
+            ctx->pc = next_pc;
+            ctx->mcycle++;
+            ctx->minstret++;
+            steps++;
+            clint_accum++;
+            if (RV_UNLIKELY(clint_accum >= 256U)) {
+                clint_accum -= 256U;
+                if (has_clint) {
+                    mtime += ticks_per_256;
+                    clint_sync_to_cpu(ctx, mtime, mtimecmp, stimecmp, sbi_timer_armed, msip);
+                }
+            }
+            continue;
+        }
+
+        if (st == STEP_TRAP) {
+            int tres = handle_trap(ctx, trap_cause, trap_tval);
+            if (tres == RV_EXIT_UNHANDLED_TRAP) {
+                exit_code = RV_EXIT_UNHANDLED_TRAP;
+                out[2] = (jlong)ctx->last_trap_cause;
+                out[3] = (jlong)ctx->last_trap_tval;
+                break;
+            }
+            steps++;
+            clint_accum++;
+            if (RV_UNLIKELY(clint_accum >= 256U)) {
+                clint_accum -= 256U;
+                if (has_clint) {
+                    mtime += ticks_per_256;
+                    clint_sync_to_cpu(ctx, mtime, mtimecmp, stimecmp, sbi_timer_armed, msip);
+                }
+            }
+            continue;
+        }
+
+        if (st == STEP_WFI) {
+            ctx->pc = next_pc;
+            ctx->mcycle++;
+            ctx->minstret++;
+            steps++;
+            clint_accum++;
+            if (RV_UNLIKELY(clint_accum >= 256U)) {
+                clint_accum -= 256U;
+                if (has_clint) {
+                    mtime += ticks_per_256;
+                    clint_sync_to_cpu(ctx, mtime, mtimecmp, stimecmp, sbi_timer_armed, msip);
+                }
+            }
+            if ((ctx->mip & ctx->mie) != 0ULL) {
+                continue;
+            }
+            exit_code = RV_EXIT_WFI;
+            break;
+        }
+
+        if (st == STEP_ECALL) {
+            exit_code = RV_EXIT_ECALL;
+            break;
+        }
+        if (st == STEP_SBI_ECALL) {
+            exit_code = RV_EXIT_SBI_ECALL;
+            break;
+        }
+        if (st == STEP_MMIO_READ) {
+            exit_code = RV_EXIT_MMIO_READ;
+            out[4] = (jlong)ctx->mmio_phys_addr;
+            out[5] = (jlong)ctx->mmio_width;
+            out[6] = 0;
+            break;
+        }
+        if (st == STEP_MMIO_WRITE) {
+            exit_code = RV_EXIT_MMIO_WRITE;
+            out[4] = (jlong)ctx->mmio_phys_addr;
+            out[5] = (jlong)ctx->mmio_width;
+            out[6] = (jlong)ctx->mmio_write_val;
+            break;
+        }
+    }
+
+    ctx->clint_insn_accum = clint_accum;
+
+    out[0] = (jlong)exit_code;
+    out[1] = (jlong)steps;
+    out[7] = (jlong)(has_clint ? mtime : ctx->time_value);
+
+    if (outMeta != NULL) {
+        (*env)->SetLongArrayRegion(env, outMeta, 0, 8, out);
+    }
+    return (jint)exit_code;
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_completeMmio(
+    JNIEnv *env, jclass cls, jlong handle, jlong readValue, jboolean fault,
+    jlong faultCause, jlong faultTval) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || ctx->mmio_pending == 0) {
+        return;
+    }
+    ctx->mmio_pending = 0;
+
+    if (fault != JNI_FALSE) {
+        int tres = handle_trap(ctx, (uint64_t)faultCause, (uint64_t)faultTval);
+        if (tres == RV_EXIT_UNHANDLED_TRAP) {
+            ctx->unhandled_trap_pending = 1;
+        } else {
+            ctx->clint_insn_accum++;
+        }
+        return;
+    }
+
+    if (ctx->mmio_is_write == 0) {
+        uint64_t raw = (uint64_t)readValue;
+        if (ctx->mmio_is_fp != 0) {
+            if (ctx->mmio_width == 4) {
+                ctx->fregs[ctx->mmio_rd] = fp_box_f32_bits((uint32_t)raw);
+            } else {
+                ctx->fregs[ctx->mmio_rd] = raw;
+            }
+            csr_mark_fp_dirty(ctx);
+        } else if (ctx->mmio_rd != 0) {
+            uint64_t val;
+            switch (ctx->mmio_width) {
+                case 1:
+                    val = ctx->mmio_is_signed ? (uint64_t)(int64_t)(int8_t)raw : (raw & 0xFFULL);
+                    break;
+                case 2:
+                    val = ctx->mmio_is_signed ? (uint64_t)(int64_t)(int16_t)raw : (raw & 0xFFFFULL);
+                    break;
+                case 4:
+                    val = ctx->mmio_is_signed ? sext32_to_64((uint32_t)raw) : (raw & 0xFFFFFFFFULL);
+                    break;
+                default:
+                    val = raw;
+                    break;
+            }
+            ctx->regs[ctx->mmio_rd] = val;
+        }
+    }
+
+    ctx->pc = ctx->mmio_next_pc;
+    ctx->mcycle++;
+    ctx->minstret++;
+    ctx->clint_insn_accum++;
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_advancePcAfterEcall(
+    JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL) {
+        return;
+    }
+    ctx->pc += (uint64_t)(uint32_t)ctx->pending_ecall_len;
+    ctx->mcycle++;
+    ctx->minstret++;
+    ctx->clint_insn_accum++;
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_setMip(
+    JNIEnv *env, jclass cls, jlong handle, jlong mip) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL) {
+        return;
+    }
+    ctx->mip = (uint64_t)mip;
+}

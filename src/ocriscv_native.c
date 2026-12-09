@@ -3483,14 +3483,8 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_zeroRamBytes(
     return JNI_TRUE;
 }
 
-JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncStateToNative(
-    JNIEnv *env, jclass cls, jlong handle, jlongArray regs, jlongArray fregs, jlongArray csrs) {
-    (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL || regs == NULL || fregs == NULL || csrs == NULL) {
-        return;
-    }
-
+static void copy_cpu_regs_from_jni(
+    JNIEnv *env, rv64_cpu_t *ctx, jlongArray regs, jlongArray fregs, jlongArray csrs) {
     jlong rbuf[32];
     jlong fbuf[32];
     jlong cbuf[RV_CSR_ARRAY_LEN];
@@ -3507,41 +3501,70 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncStateToNative(
         ctx->fregs[i] = (uint64_t)fbuf[i];
     }
 
-    ctx->pc               = (uint64_t)cbuf[0];
-    ctx->privilege        = (int32_t)cbuf[1];
-    ctx->host_sbi_enabled = (cbuf[2] != 0) ? 1 : 0;
-    ctx->res_valid        = (cbuf[3] != 0) ? 1 : 0;
-    ctx->res_addr         = (uint64_t)cbuf[4];
+    ctx->pc                = (uint64_t)cbuf[0];
+    ctx->privilege         = (int32_t)cbuf[1];
+    ctx->host_sbi_enabled  = (cbuf[2] != 0) ? 1 : 0;
+    ctx->res_valid         = (cbuf[3] != 0) ? 1 : 0;
+    ctx->res_addr          = (uint64_t)cbuf[4];
     ctx->pending_ecall_len = (cbuf[5] == 2) ? 2 : 4;
-    ctx->mstatus          = (uint64_t)cbuf[6];
-    ctx->misa             = (uint64_t)cbuf[7];
-    ctx->medeleg          = (uint64_t)cbuf[8];
-    ctx->mideleg          = (uint64_t)cbuf[9];
-    ctx->mie              = (uint64_t)cbuf[10];
-    ctx->mtvec            = (uint64_t)cbuf[11];
-    ctx->mcounteren       = (uint64_t)cbuf[12];
-    ctx->mscratch         = (uint64_t)cbuf[13];
-    ctx->mepc             = (uint64_t)cbuf[14];
-    ctx->mcause           = (uint64_t)cbuf[15];
-    ctx->mtval            = (uint64_t)cbuf[16];
-    ctx->mip              = (uint64_t)cbuf[17];
-    ctx->mcycle           = (uint64_t)cbuf[18];
-    ctx->minstret         = (uint64_t)cbuf[19];
-    ctx->stvec            = (uint64_t)cbuf[20];
-    ctx->scounteren       = (uint64_t)cbuf[21];
-    ctx->sscratch         = (uint64_t)cbuf[22];
-    ctx->sepc             = (uint64_t)cbuf[23];
-    ctx->scause           = (uint64_t)cbuf[24];
-    ctx->stval            = (uint64_t)cbuf[25];
-    ctx->satp             = (uint64_t)cbuf[26];
-    ctx->fcsr             = (uint32_t)(cbuf[27] & 0xFFLL);
-    ctx->time_value       = (uint64_t)cbuf[28];
+    ctx->mstatus           = (uint64_t)cbuf[6];
+    ctx->misa              = (uint64_t)cbuf[7];
+    ctx->medeleg           = (uint64_t)cbuf[8];
+    ctx->mideleg           = (uint64_t)cbuf[9];
+    ctx->mie               = (uint64_t)cbuf[10];
+    ctx->mtvec             = (uint64_t)cbuf[11];
+    ctx->mcounteren        = (uint64_t)cbuf[12];
+    ctx->mscratch          = (uint64_t)cbuf[13];
+    ctx->mepc              = (uint64_t)cbuf[14];
+    ctx->mcause            = (uint64_t)cbuf[15];
+    ctx->mtval             = (uint64_t)cbuf[16];
+    ctx->mip               = (uint64_t)cbuf[17];
+    ctx->mcycle            = (uint64_t)cbuf[18];
+    ctx->minstret          = (uint64_t)cbuf[19];
+    ctx->stvec             = (uint64_t)cbuf[20];
+    ctx->scounteren        = (uint64_t)cbuf[21];
+    ctx->sscratch          = (uint64_t)cbuf[22];
+    ctx->sepc              = (uint64_t)cbuf[23];
+    ctx->scause            = (uint64_t)cbuf[24];
+    ctx->stval             = (uint64_t)cbuf[25];
+    ctx->satp              = (uint64_t)cbuf[26];
+    ctx->fcsr              = (uint32_t)(cbuf[27] & 0xFFLL);
+    ctx->time_value        = (uint64_t)cbuf[28];
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncStateToNative(
+    JNIEnv *env, jclass cls, jlong handle, jlongArray regs, jlongArray fregs, jlongArray csrs) {
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || regs == NULL || fregs == NULL || csrs == NULL) {
+        return;
+    }
+
+    copy_cpu_regs_from_jni(env, ctx, regs, fregs, csrs);
 
     ctx->mmio_pending = 0;
     ctx->unhandled_trap_pending = 0;
     ctx->clint_insn_accum = 0U;
     tlb_flush(ctx);
     rv64_jit_flush(ctx);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncCpuRegsToNative(
+    JNIEnv *env, jclass cls, jlong handle, jlongArray regs, jlongArray fregs, jlongArray csrs) {
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || regs == NULL || fregs == NULL || csrs == NULL) {
+        return;
+    }
+
+    uint64_t old_satp = ctx->satp;
+    copy_cpu_regs_from_jni(env, ctx, regs, fregs, csrs);
+
+    ctx->mmio_pending = 0;
+    ctx->unhandled_trap_pending = 0;
+    if (ctx->satp != old_satp) {
+        tlb_flush(ctx);
+    }
 }
 
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncStateFromNative(
@@ -4100,4 +4123,15 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getJitCompiledBlocks
         return 0;
     }
     return (jint)rv64_jit_compiled_blocks(ctx);
+}
+
+JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getJitFlushCount(
+    JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || ctx->jit == NULL || ctx->jit->flush_gen == 0ULL) {
+        return 0;
+    }
+    return (jlong)(ctx->jit->flush_gen - 1ULL);
 }

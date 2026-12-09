@@ -13,16 +13,16 @@ extern "C" {
 #define RV_JIT_SUPPORTED 0
 #endif
 
-/* Executable code buffer size (4 MiB) */
-#define RV_JIT_CODE_CAP      (4U * 1024U * 1024U)
-#define RV_JIT_MAX_TB_BYTES  16384U
+/* Executable code buffer size (8 MiB) */
+#define RV_JIT_CODE_CAP      (8U * 1024U * 1024U)
+#define RV_JIT_MAX_TB_BYTES  24576U
 
-/* Direct-mapped Translation Block cache (power of 2: 8192 * 32B = 256 KiB) */
-#define RV_JIT_TB_CACHE_SIZE 8192U
+/* Direct-mapped Translation Block cache (power of 2: 16384 * 32B = 512 KiB) */
+#define RV_JIT_TB_CACHE_SIZE 16384U
 #define RV_JIT_TB_CACHE_MASK (RV_JIT_TB_CACHE_SIZE - 1U)
 
-/* Maximum RV64 instructions translated per Translation Block */
-#define RV_JIT_MAX_TB_INSNS  64U
+/* Maximum RV64 instructions translated per Translation Block (<= 127 for imm8 budget cmp) */
+#define RV_JIT_MAX_TB_INSNS  96U
 
 /*
  * 32-byte Translation Block descriptor (power-of-2 size for fast inline JALR lookup).
@@ -53,6 +53,11 @@ typedef struct rv64_jit_state {
 
     int32_t compiled_blocks;
     uint64_t flush_gen;
+
+    /* Host CPUID feature flags (detected once at JIT init) */
+    bool has_bmi2;
+    bool has_avx;
+    bool has_fma3;
 } rv64_jit_state_t;
 
 /* Lifecycle & management */

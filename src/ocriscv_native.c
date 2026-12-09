@@ -698,7 +698,7 @@ static bool csr_write(rv64_cpu_t *ctx, int csr, uint64_t value, int priv,
 }
 
 /* ============================================================================
- * Sv39 MMU & 256-Entry Direct-Mapped TLB (Exact Mmu.java Parity)
+ * Sv39 MMU & 1024-Entry Direct-Mapped TLB (Exact Mmu.java Parity)
  * ========================================================================== */
 
 enum {

@@ -31,8 +31,8 @@ extern "C" {
 #define RV_RAM_PAGE_SIZE  (1U << RV_RAM_PAGE_SHIFT)
 #define RV_RAM_PAGE_MASK  (RV_RAM_PAGE_SIZE - 1U)
 
-/* Sv39 TLB geometry (256-entry direct-mapped) */
-#define RV_TLB_SIZE 256
+/* Sv39 TLB geometry (1024-entry direct-mapped, ~40 KiB) */
+#define RV_TLB_SIZE 1024
 #define RV_TLB_MASK (RV_TLB_SIZE - 1)
 
 /* Trap exception causes */
@@ -271,7 +271,7 @@ typedef struct rv64_cpu {
     uint32_t page_count;
     uint8_t **pages;
 
-    /* 256-entry direct-mapped Sv39 TLB */
+    /* 1024-entry direct-mapped Sv39 TLB */
     rv64_tlb_entry_t tlb[RV_TLB_SIZE];
 
     /* QEMU TCG-style x86_64 JIT state */

@@ -1,8 +1,8 @@
 # OC-RISC-V Native RV64GC JNI Engine Makefile
 # Builds portable x86_64 shared libraries for Linux (.so) and Windows (.dll).
 
-SRC := src/ocriscv_native.c
-HDR := src/ocriscv_native.h
+SRC := src/ocriscv_native.c src/ocriscv_jit.c
+HDR := src/ocriscv_native.h src/ocriscv_jit.h
 
 LINUX_OUT := ../src/main/resources/assets/ocriscv/natives/linux-x86_64/libocriscv_native.so
 WIN_OUT   := ../src/main/resources/assets/ocriscv/natives/windows-x86_64/ocriscv_native.dll
@@ -34,7 +34,7 @@ $(WIN_OUT): $(SRC) $(HDR)
 	"$(WIN_GCC)" $(CFLAGS_COMMON) -shared -static -static-libgcc -Wl,--kill-at \
 		-I"$(JAVA_HOME_WIN)/include" \
 		-I"$(JAVA_HOME_WIN)/include/win32" \
-		$(SRC) -lm -o $(WIN_OUT)
+		$(SRC) -lm -o $(WIN_OUT) </dev/null
 
 verify: $(LINUX_OUT) $(WIN_OUT)
 	file $(LINUX_OUT) $(WIN_OUT)

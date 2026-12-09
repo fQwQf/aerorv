@@ -198,9 +198,14 @@ typedef struct rv64_tlb_entry {
     uint64_t vpn;
     uint64_t ppn;
     uint8_t *host_page; /* Direct pointer to 4 KiB slice in RAM page, or NULL if unallocated/non-RAM/partial */
+    uint32_t ram_page_4k; /* Physical 4 KiB RAM page index when host_page != NULL (for JIT SMC check) */
     uint8_t flags;
     uint8_t valid;
+    uint8_t _pad[2];
 } rv64_tlb_entry_t;
+
+struct rv64_tb;
+struct rv64_jit_state;
 
 typedef struct rv64_cpu {
     /* Integer and floating-point register files */
@@ -268,7 +273,22 @@ typedef struct rv64_cpu {
 
     /* 256-entry direct-mapped Sv39 TLB */
     rv64_tlb_entry_t tlb[RV_TLB_SIZE];
+
+    /* QEMU TCG-style x86_64 JIT state */
+    int32_t jit_enabled;
+    int32_t jit_failed;
+    uint32_t jit_last_patch_off;
+    uint8_t jit_need_interp;
+    uint8_t _jit_pad[3];
+    uint8_t *jit_code_page_4k;
+    uint32_t jit_code_page_4k_len;
+    struct rv64_tb *jit_tb_cache;
+    struct rv64_jit_state *jit;
 } rv64_cpu_t;
+
+/* Shared internal helpers exported from ocriscv_native.c for ocriscv_jit.c */
+bool rv64_expand_compressed(uint32_t insn16, uint32_t *out_insn);
+bool rv64_mmu_translate_fetch(rv64_cpu_t *ctx, uint64_t va, uint64_t *out_pa, uint8_t **out_host_page);
 
 #ifdef __cplusplus
 }

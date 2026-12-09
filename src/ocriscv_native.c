@@ -6,6 +6,7 @@
  */
 
 #include "ocriscv_native.h"
+#include "ocriscv_jit.h"
 
 #include <jni.h>
 #include <math.h>
@@ -149,6 +150,7 @@ RV_INLINE void ram_write_u8_off(rv64_cpu_t *ctx, uint32_t off, uint8_t val) {
     uint8_t *page = ram_get_or_alloc_page(ctx, off >> RV_RAM_PAGE_SHIFT);
     if (RV_LIKELY(page != NULL)) {
         page[off & RV_RAM_PAGE_MASK] = val;
+        rv64_jit_smc_write_range(ctx, off, 1U);
     }
 }
 
@@ -193,6 +195,7 @@ RV_INLINE void ram_write_u16_off(rv64_cpu_t *ctx, uint32_t off, uint16_t val) {
         uint8_t *page = ram_get_or_alloc_page(ctx, off >> RV_RAM_PAGE_SHIFT);
         if (RV_LIKELY(page != NULL)) {
             write_le16(page + page_off, val);
+            rv64_jit_smc_write_range(ctx, off, 2U);
         }
         return;
     }
@@ -206,6 +209,7 @@ RV_INLINE void ram_write_u32_off(rv64_cpu_t *ctx, uint32_t off, uint32_t val) {
         uint8_t *page = ram_get_or_alloc_page(ctx, off >> RV_RAM_PAGE_SHIFT);
         if (RV_LIKELY(page != NULL)) {
             write_le32(page + page_off, val);
+            rv64_jit_smc_write_range(ctx, off, 4U);
         }
         return;
     }
@@ -221,6 +225,7 @@ RV_INLINE void ram_write_u64_off(rv64_cpu_t *ctx, uint32_t off, uint64_t val) {
         uint8_t *page = ram_get_or_alloc_page(ctx, off >> RV_RAM_PAGE_SHIFT);
         if (RV_LIKELY(page != NULL)) {
             write_le64(page + page_off, val);
+            rv64_jit_smc_write_range(ctx, off, 8U);
         }
         return;
     }
@@ -239,6 +244,7 @@ static void ram_clear(rv64_cpu_t *ctx) {
         }
     }
     tlb_flush(ctx);
+    rv64_jit_flush(ctx);
 }
 
 static void ram_resize(rv64_cpu_t *ctx, int32_t new_size) {
@@ -289,6 +295,7 @@ static void ram_resize(rv64_cpu_t *ctx, int32_t new_size) {
     }
 
     tlb_flush(ctx);
+    rv64_jit_on_ram_resize(ctx);
 }
 
 /* ============================================================================
@@ -336,6 +343,7 @@ static void cpu_reset(rv64_cpu_t *ctx, uint64_t entry_pc) {
     ctx->last_trap_tval = 0ULL;
     ctx->clint_insn_accum = 0U;
     tlb_flush(ctx);
+    rv64_jit_flush(ctx);
 }
 
 RV_INLINE bool csr_is_fp_enabled(const rv64_cpu_t *ctx) {
@@ -830,6 +838,7 @@ static bool mmu_walk_sv39(rv64_cpu_t *ctx, uint64_t va, uint64_t vpn, uint32_t t
         ent->vpn = vpn;
         ent->ppn = resolved_ppn;
         ent->host_page = host_page;
+        ent->ram_page_4k = (host_page != NULL) ? (uint32_t)((pa_base - ctx->ram_base) >> 12) : 0U;
         ent->flags = flags;
         ent->valid = 1;
 
@@ -894,6 +903,9 @@ RV_INLINE bool mmu_translate(rv64_cpu_t *ctx, uint64_t va, int acc,
             if (hp == NULL && acc == RV_ACC_STORE) {
                 hp = mmu_resolve_host_page(ctx, pa_base, true);
                 ent->host_page = hp;
+                if (hp != NULL) {
+                    ent->ram_page_4k = (uint32_t)((pa_base - ctx->ram_base) >> 12);
+                }
             }
             *out_pa = pa_base | (va & 0xFFFULL);
             if (out_host_page != NULL) {
@@ -906,6 +918,12 @@ RV_INLINE bool mmu_translate(rv64_cpu_t *ctx, uint64_t va, int acc,
 
     return mmu_walk_sv39(ctx, va, vpn, idx, satp, acc, eff_priv, mstatus,
                          out_pa, out_host_page, trap_cause, trap_tval);
+}
+
+bool rv64_mmu_translate_fetch(rv64_cpu_t *ctx, uint64_t va, uint64_t *out_pa, uint8_t **out_host_page) {
+    uint64_t tc = 0ULL;
+    uint64_t tv = 0ULL;
+    return mmu_translate(ctx, va, RV_ACC_FETCH, out_pa, out_host_page, &tc, &tv);
 }
 
 RV_INLINE bool needs_data_translation(const rv64_cpu_t *ctx) {
@@ -1082,7 +1100,7 @@ RV_INLINE uint32_t enc_j(uint32_t op, uint32_t rd, uint32_t imm21) {
            ((rd & 0x1FU) << 7) | (op & 0x7FU);
 }
 
-static bool expand_compressed(uint32_t insn16, uint32_t *out_insn) {
+bool rv64_expand_compressed(uint32_t insn16, uint32_t *out_insn) {
     uint32_t insn = insn16 & 0xFFFFU;
     uint32_t quad = insn & 0x3U;
     uint32_t f3 = (insn >> 13) & 0x7U;
@@ -2252,6 +2270,7 @@ RV_INLINE int guest_store(rv64_cpu_t *ctx, uint64_t va, int width, uint64_t val,
                     case 4: write_le32(hp + page_off, (uint32_t)val); break;
                     default: write_le64(hp + page_off, val); break;
                 }
+                rv64_jit_smc_write_range(ctx, (uint32_t)(pa - ctx->ram_base), (uint32_t)width);
                 return STEP_OK;
             }
         } else {
@@ -2556,6 +2575,7 @@ static bool execute_csr(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t f3
 
     if (wrote && csr == RV_CSR_SATP) {
         tlb_flush(ctx);
+        rv64_jit_flush(ctx);
     }
     return true;
 }
@@ -2874,7 +2894,11 @@ RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
             break;
         }
         case 0x0F: { /* MISC-MEM (FENCE, FENCE.I) */
-            if (f3 != 0U && f3 != 1U) goto illegal;
+            if (f3 == 1U) {
+                rv64_jit_flush(ctx);
+            } else if (f3 != 0U) {
+                goto illegal;
+            }
             break;
         }
         case 0x2F: { /* AMO (RV64A) */
@@ -2943,6 +2967,7 @@ RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
                     if (ctx->privilege < RV_PRIV_S) goto illegal;
                     if (ctx->privilege == RV_PRIV_S && (ctx->mstatus & RV_MSTATUS_TVM) != 0ULL) goto illegal;
                     tlb_flush(ctx);
+                    rv64_jit_flush(ctx);
                 } else {
                     goto illegal;
                 }
@@ -3001,7 +3026,7 @@ RV_INLINE bool fetch_insn(rv64_cpu_t *ctx, uint32_t *out_insn, int *out_len,
             low16 = page ? read_le16(page + poff) : 0U;
             if ((low16 & 0x3U) != 0x3U) {
                 *out_len = 2;
-                if (RV_UNLIKELY(!expand_compressed(low16, out_insn))) {
+                if (RV_UNLIKELY(!rv64_expand_compressed(low16, out_insn))) {
                     *trap_cause = RV_CAUSE_ILLEGAL_INSN;
                     *trap_tval = (uint64_t)low16;
                     return false;
@@ -3019,7 +3044,7 @@ RV_INLINE bool fetch_insn(rv64_cpu_t *ctx, uint32_t *out_insn, int *out_len,
         }
         if ((low16 & 0x3U) != 0x3U) {
             *out_len = 2;
-            if (!expand_compressed(low16, out_insn)) {
+            if (!rv64_expand_compressed(low16, out_insn)) {
                 *trap_cause = RV_CAUSE_ILLEGAL_INSN;
                 *trap_tval = (uint64_t)low16;
                 return false;
@@ -3047,7 +3072,7 @@ RV_INLINE bool fetch_insn(rv64_cpu_t *ctx, uint32_t *out_insn, int *out_len,
         low16 = read_le16(hp_low + page_off);
         if ((low16 & 0x3U) != 0x3U) {
             *out_len = 2;
-            if (RV_UNLIKELY(!expand_compressed(low16, out_insn))) {
+            if (RV_UNLIKELY(!rv64_expand_compressed(low16, out_insn))) {
                 *trap_cause = RV_CAUSE_ILLEGAL_INSN;
                 *trap_tval = (uint64_t)low16;
                 return false;
@@ -3066,7 +3091,7 @@ RV_INLINE bool fetch_insn(rv64_cpu_t *ctx, uint32_t *out_insn, int *out_len,
         }
         if ((low16 & 0x3U) != 0x3U) {
             *out_len = 2;
-            if (!expand_compressed(low16, out_insn)) {
+            if (!rv64_expand_compressed(low16, out_insn)) {
                 *trap_cause = RV_CAUSE_ILLEGAL_INSN;
                 *trap_tval = (uint64_t)low16;
                 return false;
@@ -3148,6 +3173,7 @@ JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_create(
         }
     }
     ctx->time_value = 0ULL;
+    ctx->jit_enabled = 1;
     cpu_reset(ctx, ctx->ram_base);
     return (jlong)(uintptr_t)ctx;
 }
@@ -3160,6 +3186,7 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_destroy(
     if (ctx == NULL) {
         return;
     }
+    rv64_jit_destroy(ctx);
     ram_clear(ctx);
     free(ctx->pages);
     ctx->pages = NULL;
@@ -3225,6 +3252,7 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_flushTlb(
         return;
     }
     tlb_flush(ctx);
+    rv64_jit_flush(ctx);
 }
 
 JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRamByte(
@@ -3405,6 +3433,7 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRamBytes(
         cur_src += (jint)chunk;
         remaining -= chunk;
     }
+    rv64_jit_smc_write_range(ctx, (uint32_t)((uint64_t)physAddr - ctx->ram_base), (uint32_t)len);
     return JNI_TRUE;
 }
 
@@ -3450,6 +3479,7 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_zeroRamBytes(
     if (freed_any) {
         tlb_flush(ctx);
     }
+    rv64_jit_smc_write_range(ctx, (uint32_t)((uint64_t)physAddr - ctx->ram_base), (uint32_t)len);
     return JNI_TRUE;
 }
 
@@ -3511,6 +3541,7 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncStateToNative(
     ctx->unhandled_trap_pending = 0;
     ctx->clint_insn_accum = 0U;
     tlb_flush(ctx);
+    rv64_jit_flush(ctx);
 }
 
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncStateFromNative(
@@ -3750,6 +3781,85 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_runSlice(
             }
         }
 
+        /* 1.5 QEMU TCG-style x86_64 JIT fast path */
+        if (RV_LIKELY(ctx->jit_enabled != 0 && ctx->jit_failed == 0)) {
+            int64_t jit_budget = (int64_t)(maxSteps - steps);
+            if (has_clint && ticks_per_256 > 0ULL) {
+                uint64_t min_insns = (uint64_t)jit_budget;
+                if ((ctx->mie & RV_MIP_MTIP) != 0ULL && mtime < mtimecmp) {
+                    uint64_t delta = mtimecmp - mtime;
+                    uint64_t batches = (delta - 1ULL) / ticks_per_256 + 1ULL;
+                    if (batches < (UINT64_MAX >> 8)) {
+                        uint64_t insns = (batches << 8) - (uint64_t)clint_accum;
+                        if (insns < min_insns) {
+                            min_insns = insns;
+                        }
+                    }
+                }
+                if (sbi_timer_armed && (ctx->mie & RV_MIP_STIP) != 0ULL && mtime < stimecmp) {
+                    uint64_t delta = stimecmp - mtime;
+                    uint64_t batches = (delta - 1ULL) / ticks_per_256 + 1ULL;
+                    if (batches < (UINT64_MAX >> 8)) {
+                        uint64_t insns = (batches << 8) - (uint64_t)clint_accum;
+                        if (insns < min_insns) {
+                            min_insns = insns;
+                        }
+                    }
+                }
+                jit_budget = (int64_t)min_insns;
+            }
+
+            if (jit_budget > 0) {
+                int64_t rem = rv64_jit_run(ctx, jit_budget);
+                int64_t executed = jit_budget - rem;
+                if (executed > 0) {
+                    ctx->mcycle += (uint64_t)executed;
+                    ctx->minstret += (uint64_t)executed;
+                    steps += (int32_t)executed;
+                    clint_accum += (uint32_t)executed;
+                    if (clint_accum >= 256U) {
+                        uint32_t batches = clint_accum >> 8;
+                        clint_accum &= 255U;
+                        if (has_clint) {
+                            mtime += (uint64_t)batches * ticks_per_256;
+                            clint_sync_to_cpu(ctx, mtime, mtimecmp, stimecmp, sbi_timer_armed, msip);
+                        }
+                    }
+                    if (steps >= maxSteps) {
+                        break;
+                    }
+                    if (ctx->jit_need_interp == 0U) {
+                        continue;
+                    }
+                    ctx->jit_need_interp = 0U;
+                    /* Re-check pending interrupts in case CLINT timer fired right before slow/complex insn */
+                    if (RV_UNLIKELY((ctx->mip & ctx->mie) != 0ULL)) {
+                        int irq_res = check_pending_interrupt(ctx);
+                        if (irq_res != 0) {
+                            if (irq_res == 2) {
+                                exit_code = RV_EXIT_UNHANDLED_TRAP;
+                                out[2] = (jlong)ctx->last_trap_cause;
+                                out[3] = (jlong)ctx->last_trap_tval;
+                                break;
+                            }
+                            steps++;
+                            clint_accum++;
+                            if (RV_UNLIKELY(clint_accum >= 256U)) {
+                                clint_accum -= 256U;
+                                if (has_clint) {
+                                    mtime += ticks_per_256;
+                                    clint_sync_to_cpu(ctx, mtime, mtimecmp, stimecmp, sbi_timer_armed, msip);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    ctx->jit_need_interp = 0U;
+                }
+            }
+        }
+
         /* 2. Fetch instruction */
         uint32_t insn = 0U;
         int insn_len = 4;
@@ -3951,4 +4061,43 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_setMip(
         return;
     }
     ctx->mip = (uint64_t)mip;
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_setJitEnabled(
+    JNIEnv *env, jclass cls, jlong handle, jboolean enabled) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL) {
+        return;
+    }
+    int32_t next = (enabled != JNI_FALSE) ? 1 : 0;
+    if (ctx->jit_enabled != next) {
+        ctx->jit_enabled = next;
+        if (next == 0) {
+            rv64_jit_flush(ctx);
+        }
+    }
+}
+
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_isJitActive(
+    JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL) {
+        return JNI_FALSE;
+    }
+    return rv64_jit_is_active(ctx) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getJitCompiledBlocks(
+    JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL) {
+        return 0;
+    }
+    return (jint)rv64_jit_compiled_blocks(ctx);
 }

@@ -284,6 +284,8 @@ typedef struct rv64_cpu {
     uint32_t jit_code_page_4k_len;
     struct rv64_tb *jit_tb_cache;
     struct rv64_jit_state *jit;
+    uint64_t jit_exec_steps;
+    uint64_t jit_fallback_steps;
 } rv64_cpu_t;
 
 /* Shared internal helpers exported from ocriscv_native.c for ocriscv_jit.c */

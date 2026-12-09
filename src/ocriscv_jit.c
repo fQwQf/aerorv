@@ -4318,6 +4318,7 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget) {
     uint32_t flags = jit_compute_flags(ctx);
     uint32_t pending_patch_off = 0U;
     uint64_t pending_flush_gen = jit->flush_gen;
+    int64_t start_budget = budget;
 
     while (budget > 0) {
         uint64_t pc = ctx->pc;
@@ -4359,6 +4360,10 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget) {
         }
 
         pending_patch_off = ctx->jit_last_patch_off;
+    }
+
+    if (start_budget > budget) {
+        ctx->jit_exec_steps += (uint64_t)(start_budget - budget);
     }
 
     return budget;

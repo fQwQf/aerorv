@@ -342,6 +342,8 @@ static void cpu_reset(rv64_cpu_t *ctx, uint64_t entry_pc) {
     ctx->last_trap_cause = 0ULL;
     ctx->last_trap_tval = 0ULL;
     ctx->clint_insn_accum = 0U;
+    ctx->jit_exec_steps = 0ULL;
+    ctx->jit_fallback_steps = 0ULL;
     tlb_flush(ctx);
     rv64_jit_flush(ctx);
 }
@@ -3545,6 +3547,8 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncStateToNative(
     ctx->mmio_pending = 0;
     ctx->unhandled_trap_pending = 0;
     ctx->clint_insn_accum = 0U;
+    ctx->jit_exec_steps = 0ULL;
+    ctx->jit_fallback_steps = 0ULL;
     tlb_flush(ctx);
     rv64_jit_flush(ctx);
 }
@@ -3883,7 +3887,10 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_runSlice(
             }
         }
 
-        /* 2. Fetch instruction */
+        /* 2. Fetch instruction (C interpreter / TCG-JIT fallback path) */
+        if (ctx->jit_enabled != 0) {
+            ctx->jit_fallback_steps++;
+        }
         uint32_t insn = 0U;
         int insn_len = 4;
         uint64_t trap_cause = 0ULL;
@@ -4134,4 +4141,26 @@ JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getJitFlushCount(
         return 0;
     }
     return (jlong)(ctx->jit->flush_gen - 1ULL);
+}
+
+JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getJitExecSteps(
+    JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL) {
+        return 0;
+    }
+    return (jlong)ctx->jit_exec_steps;
+}
+
+JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getJitFallbackSteps(
+    JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL) {
+        return 0;
+    }
+    return (jlong)ctx->jit_fallback_steps;
 }

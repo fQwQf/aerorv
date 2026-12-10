@@ -221,6 +221,18 @@ typedef struct rv64_tlb_entry {
 struct rv64_l1_entry;
 struct rv64_jit_state;
 
+typedef struct rv64_clint_live {
+    bool     has_clint;
+    bool     sbi_timer_armed;
+    int      msip;
+    uint32_t clint_accum;
+    uint64_t mtime;
+    uint64_t mtimecmp;
+    uint64_t stimecmp;
+    uint64_t ticks_per_256;
+    int64_t  jit_budget_base;
+} rv64_clint_live_t;
+
 typedef struct rv64_cpu {
     /* Integer and floating-point register files */
     uint64_t regs[32];
@@ -281,8 +293,13 @@ typedef struct rv64_cpu {
     uint8_t jit_sfence_pending; /* 0=none, 1=full(rs1==0), 2=va(rs1!=0) */
     uint8_t jit_satp_changed;   /* 1 when CSRW satp executed inline */
     uint8_t jit_clint_ticking;  /* 1 when ticks_per_256 > 0 during runSlice */
-    uint8_t _jit_pad;
+    uint8_t jit_exit_code;      /* 0=normal, else RV_EXIT_ECALL/SBI_ECALL/WFI/UNHANDLED_TRAP/MMIO_READ/MMIO_WRITE */
     uint64_t jit_sfence_va;
+    uint8_t softmmu_fault_pending; /* 1 when rv64_softmmu_fill_r/w already walked Sv39 and trapped */
+    uint8_t _softmmu_fault_pad[7];
+    uint64_t softmmu_fault_cause;
+    uint64_t softmmu_fault_tval;
+    rv64_clint_live_t *jit_clint_live;
 
     /* Pending MMIO handoff state */
     int32_t mmio_pending;
@@ -328,6 +345,7 @@ typedef struct rv64_cpu {
     struct rv64_jit_state *jit;
     uint64_t jit_exec_steps;
     uint64_t jit_fallback_steps;
+    uint64_t jit_vm_exit_steps;
 
     /* 4096-entry epoch-tagged direct-mapped Sv39 TLB + cached superpage range tracker */
     uint32_t tlb_epoch;
@@ -340,6 +358,8 @@ typedef struct rv64_cpu {
 /* Shared internal helpers exported from ocriscv_native.c for ocriscv_jit.c */
 bool rv64_expand_compressed(uint32_t insn16, uint32_t *out_insn);
 bool rv64_mmu_translate_fetch(rv64_cpu_t *ctx, uint64_t va, uint64_t *out_pa, uint8_t **out_host_page);
+bool rv64_mmu_translate_fetch_ex(rv64_cpu_t *ctx, uint64_t va, uint64_t *out_pa,
+                                 uint8_t **out_host_page, uint64_t *trap_cause, uint64_t *trap_tval);
 uint8_t *rv64_softmmu_fill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag);
 uint8_t *rv64_softmmu_fill_w(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag_and_flags);
 void rv64_softmmu_sync_active(rv64_cpu_t *ctx);
@@ -348,6 +368,18 @@ void rv64_softmmu_on_satp_change(rv64_cpu_t *ctx);
 void rv64_softmmu_mark_code_page(rv64_cpu_t *ctx, uint32_t ram_page_4k);
 void rv64_tlb_flush_all(rv64_cpu_t *ctx);
 bool rv64_tlb_flush_va(rv64_cpu_t *ctx, uint64_t va);
+void rv64_clint_flush_steps(rv64_cpu_t *ctx, int64_t current_r12);
+int  rv64_jit_handle_trap_raw(rv64_cpu_t *ctx, uint64_t cause, uint64_t tval);
+
+/* TCG Zero-Fallback typed C runtime helpers (<= 4 scalar integer args for SysV + Win64 ABI!) */
+int64_t rv64_jit_helper_ld_slow(rv64_cpu_t *ctx, uint64_t insn, uint64_t insn_len, uint64_t retired_before);
+int64_t rv64_jit_helper_st_slow(rv64_cpu_t *ctx, uint64_t insn, uint64_t insn_len, uint64_t retired_before);
+int64_t rv64_jit_helper_amo_slow(rv64_cpu_t *ctx, uint64_t insn, uint64_t insn_len, uint64_t retired_before);
+int64_t rv64_jit_helper_trap(rv64_cpu_t *ctx, uint64_t cause, uint64_t tval, uint64_t retired_before);
+int64_t rv64_jit_helper_ecall(rv64_cpu_t *ctx, uint64_t insn_len, uint64_t retired_before);
+int64_t rv64_jit_helper_wfi(rv64_cpu_t *ctx, uint64_t insn_len, uint64_t retired_before, uint64_t r12_tb_start);
+int64_t rv64_jit_helper_csr(rv64_cpu_t *ctx, uint64_t insn, uint64_t packed_len_ret, uint64_t r12_tb_start);
+int64_t rv64_jit_helper_fp_mid(rv64_cpu_t *ctx, uint64_t insn);
 
 #ifdef __cplusplus
 }

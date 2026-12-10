@@ -17,6 +17,12 @@ extern "C" {
 #define RV_JIT_CODE_CAP      (64U * 1024U * 1024U)
 #define RV_JIT_MAX_TB_BYTES  24576U
 
+/* Dedicated 1-insn TB sub-cache for BUDGET_LT_TB (inside code_buf tail; zero main-cache pollution!) */
+#define RV_JIT_SS_CODE_CAP     (256U * 1024U)
+#define RV_JIT_SS_MAX_TB_BYTES 2048U
+#define RV_JIT_SS_SIZE         1024U
+#define RV_JIT_SS_MASK         (RV_JIT_SS_SIZE - 1U)
+
 /* Physical-PC Translation Block pool & chained hash table (131,072 TBs) */
 #define RV_JIT_MAX_TBS       131072U
 #define RV_JIT_PHYS_HT_SIZE  131072U
@@ -82,6 +88,17 @@ typedef struct rv64_satp_id_entry {
     uint32_t used;
 } rv64_satp_id_entry_t;
 
+typedef struct rv64_ss_tb {
+    uint64_t pa_pc;
+    uint8_t *code;
+    uint32_t flags;
+    uint32_t pa_page1;
+    uint32_t pa_page2;
+    uint64_t smc_gen;
+    uint8_t  valid;
+    uint8_t  _pad[7];
+} rv64_ss_tb_t;
+
 typedef int64_t (*rv64_jit_enter_fn)(rv64_cpu_t *ctx, int64_t budget, void *tb_entry);
 
 typedef struct rv64_jit_state {
@@ -98,7 +115,14 @@ typedef struct rv64_jit_state {
     uint32_t chain_exit_same_off;
     uint32_t chain_exit_cross_off;
     uint32_t l1_lookup_off;
+    uint32_t helper_call_off;
+    uint32_t slow_mem_exit_off;
     rv64_jit_enter_fn enter_fn;
+
+    /* Dedicated single-step 1-insn TB sub-cache (for 0 < budget < tb->insn_count) */
+    uint32_t ss_code_base;
+    uint32_t ss_code_used;
+    rv64_ss_tb_t *ss_table;
 
     /* Physical-PC TB pool & hash table */
     rv64_tb_t *tb_pool;
@@ -142,7 +166,7 @@ void rv64_jit_on_satp_change(rv64_cpu_t *ctx);
 void rv64_jit_on_ram_resize(rv64_cpu_t *ctx);
 
 /* Execution & introspection */
-int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget);
+int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_live);
 bool rv64_jit_is_active(rv64_cpu_t *ctx);
 int32_t rv64_jit_compiled_blocks(const rv64_cpu_t *ctx);
 

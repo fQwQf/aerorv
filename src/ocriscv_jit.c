@@ -56,11 +56,13 @@
 _Static_assert(sizeof(rv64_l1_entry_t) == 32, "rv64_l1_entry_t must be 32 bytes for shift-5 indexing");
 _Static_assert(offsetof(rv64_l1_entry_t, va_pc) == 0, "rv64_l1_entry_t.va_pc offset");
 _Static_assert(offsetof(rv64_l1_entry_t, code) == 8, "rv64_l1_entry_t.code offset");
-_Static_assert(offsetof(rv64_l1_entry_t, gen) == 16, "rv64_l1_entry_t.gen offset");
+_Static_assert(offsetof(rv64_l1_entry_t, tag) == 16, "rv64_l1_entry_t.tag offset");
 _Static_assert(offsetof(rv64_l1_entry_t, flags) == 24, "rv64_l1_entry_t.flags offset");
 _Static_assert(offsetof(rv64_l1_entry_t, insn_count) == 28, "rv64_l1_entry_t.insn_count offset");
 _Static_assert(offsetof(rv64_cpu_t, regs) == 0, "rv64_cpu_t.regs must be at offset 0");
-_Static_assert(sizeof(rv64_tlb_entry_t) == 40, "rv64_tlb_entry_t must be 40 bytes");
+_Static_assert(sizeof(rv64_softmmu_entry_t) == 16, "rv64_softmmu_entry_t must be 16 bytes");
+_Static_assert(offsetof(rv64_softmmu_entry_t, tag) == 0, "rv64_softmmu_entry_t.tag offset");
+_Static_assert(offsetof(rv64_softmmu_entry_t, addend) == 8, "rv64_softmmu_entry_t.addend offset");
 _Static_assert(RV_JIT_MAX_TB_INSNS <= 127U, "RV_JIT_MAX_TB_INSNS must fit in signed int8");
 
 #if RV_JIT_SUPPORTED
@@ -88,19 +90,18 @@ enum {
     X64_R15 = 15
 };
 
-/* Pinned host GPRs across all TBs:
+/* Pinned host GPRs across all TBs (TCG-JIT v4 SoftMMU layout):
  *   RBX = rv64_cpu_t *ctx
- *   RBP = uint8_t *code_page_4k (SMC bitmap)
  *   R12 = int64_t budget (remaining instructions)
- *   R13 = uint8_t **pages (ctx->pages)
- *   R14 = uint64_t ram_base (ctx->ram_base)
- *   R15 = uint64_t ram_size ((uint64_t)(uint32_t)ctx->ram_size)
+ *   R13 = rv64_softmmu_entry_t *softmmu_r_active (active read SoftMMU bank)
+ *   R14 = rv64_softmmu_entry_t *softmmu_w_active (or softmmu_empty when res_valid != 0)
  *
  * Transient scratch GPRs (NEVER allocated to guest regs):
  *   RAX, RCX, RDX, R8
  *
- * Dynamic Guest GPR Cache Slots (5 slots, safe on both SysV AMD64 & Win64):
- *   R9, R10, R11, RSI, RDI
+ * Dynamic Guest GPR Cache Slots (7 slots, safe on both SysV AMD64 & Win64):
+ *   R9, R10, R11, RSI, RDI, RBP, R15
+ *   (RBP & R15 are callee-saved on BOTH SysV AMD64 & Win64!)
  *
  * Caller-saved XMM registers (ALL volatile on BOTH SysV AMD64 & Win64):
  *   Scratch XMMs: XMM0, XMM1, XMM2
@@ -112,11 +113,11 @@ enum {
  *   [rsp + 8] : temporary stmxcsr output (dword)
  */
 
-#define JIT_NUM_GPR_SLOTS 5
+#define JIT_NUM_GPR_SLOTS 7
 #define JIT_NUM_FPR_SLOTS 3
 
 static const int k_gpr_slot_regs[JIT_NUM_GPR_SLOTS] = {
-    X64_R9, X64_R10, X64_R11, X64_RSI, X64_RDI
+    X64_R9, X64_R10, X64_R11, X64_RSI, X64_RDI, X64_RBP, X64_R15
 };
 
 static const int k_fpr_slot_xmms[JIT_NUM_FPR_SLOTS] = {
@@ -426,6 +427,52 @@ static void emit_movzx_r32_m8(jit_buf_t *b, int dst, int base, int32_t disp) {
     emit_modrm_disp(b, dst, base, disp);
 }
 
+static void emit_movzx_r32_m16(jit_buf_t *b, int dst, int base, int32_t disp) {
+    emit_rex_opt(b, dst, 0, base);
+    emit_u8(b, 0x0FU);
+    emit_u8(b, 0xB7U);
+    emit_modrm_disp(b, dst, base, disp);
+}
+
+static void emit_movsx_r64_m8(jit_buf_t *b, int dst, int base, int32_t disp) {
+    emit_rex_w(b, dst, 0, base);
+    emit_u8(b, 0x0FU);
+    emit_u8(b, 0xBEU);
+    emit_modrm_disp(b, dst, base, disp);
+}
+
+static void emit_movsx_r64_m16(jit_buf_t *b, int dst, int base, int32_t disp) {
+    emit_rex_w(b, dst, 0, base);
+    emit_u8(b, 0x0FU);
+    emit_u8(b, 0xBFU);
+    emit_modrm_disp(b, dst, base, disp);
+}
+
+static void emit_mov_m8_r8(jit_buf_t *b, int base, int32_t disp, int src) {
+    emit_rex_byte(b, src, 0, base, true, false);
+    emit_u8(b, 0x88U);
+    emit_modrm_disp(b, src, base, disp);
+}
+
+static void emit_mov_m16_r16(jit_buf_t *b, int base, int32_t disp, int src) {
+    emit_u8(b, 0x66U);
+    emit_rex_opt(b, src, 0, base);
+    emit_u8(b, 0x89U);
+    emit_modrm_disp(b, src, base, disp);
+}
+
+static void emit_alu_r64_sib(jit_buf_t *b, uint8_t opcode, int reg, int base, int idx, int scale, int32_t disp) {
+    emit_rex_w(b, reg, idx, base);
+    emit_u8(b, opcode);
+    emit_modrm_sib_disp(b, reg, base, idx, scale, disp);
+}
+
+static void emit_dec_m64(jit_buf_t *b, int base, int32_t disp) {
+    emit_rex_w(b, 0, 0, base);
+    emit_u8(b, 0xFFU);
+    emit_modrm_disp(b, 1, base, disp);
+}
+
 static void emit_movzx_r32_r8(jit_buf_t *b, int dst, int src) {
     emit_rex_byte(b, dst, 0, src, false, true);
     emit_u8(b, 0x0FU);
@@ -439,76 +486,11 @@ static void emit_movsxd_r64_r32(jit_buf_t *b, int dst, int src) {
     emit_modrm_reg(b, dst, src);
 }
 
-/* Indexed memory loads/stores: [base + idx*scale + disp] */
+/* Indexed memory load: [base + idx*scale + disp] */
 static void emit_mov_r64_sib(jit_buf_t *b, int dst, int base, int idx, int scale, int32_t disp) {
     emit_rex_w(b, dst, idx, base);
     emit_u8(b, 0x8BU);
     emit_modrm_sib_disp(b, dst, base, idx, scale, disp);
-}
-
-static void emit_mov_r32_sib(jit_buf_t *b, int dst, int base, int idx, int scale, int32_t disp) {
-    emit_rex_opt(b, dst, idx, base);
-    emit_u8(b, 0x8BU);
-    emit_modrm_sib_disp(b, dst, base, idx, scale, disp);
-}
-
-static void emit_movsxd_r64_sib(jit_buf_t *b, int dst, int base, int idx, int scale, int32_t disp) {
-    emit_rex_w(b, dst, idx, base);
-    emit_u8(b, 0x63U);
-    emit_modrm_sib_disp(b, dst, base, idx, scale, disp);
-}
-
-static void emit_movsx_r64_m8_sib(jit_buf_t *b, int dst, int base, int idx) {
-    emit_rex_w(b, dst, idx, base);
-    emit_u8(b, 0x0FU);
-    emit_u8(b, 0xBEU);
-    emit_modrm_sib_disp(b, dst, base, idx, 0, 0);
-}
-
-static void emit_movsx_r64_m16_sib(jit_buf_t *b, int dst, int base, int idx) {
-    emit_rex_w(b, dst, idx, base);
-    emit_u8(b, 0x0FU);
-    emit_u8(b, 0xBFU);
-    emit_modrm_sib_disp(b, dst, base, idx, 0, 0);
-}
-
-static void emit_movzx_r32_m8_sib(jit_buf_t *b, int dst, int base, int idx) {
-    emit_rex_opt(b, dst, idx, base);
-    emit_u8(b, 0x0FU);
-    emit_u8(b, 0xB6U);
-    emit_modrm_sib_disp(b, dst, base, idx, 0, 0);
-}
-
-static void emit_movzx_r32_m16_sib(jit_buf_t *b, int dst, int base, int idx) {
-    emit_rex_opt(b, dst, idx, base);
-    emit_u8(b, 0x0FU);
-    emit_u8(b, 0xB7U);
-    emit_modrm_sib_disp(b, dst, base, idx, 0, 0);
-}
-
-static void emit_mov_sib_r8(jit_buf_t *b, int base, int idx, int src) {
-    emit_rex_byte(b, src, idx, base, true, false);
-    emit_u8(b, 0x88U);
-    emit_modrm_sib_disp(b, src, base, idx, 0, 0);
-}
-
-static void emit_mov_sib_r16(jit_buf_t *b, int base, int idx, int src) {
-    emit_u8(b, 0x66U);
-    emit_rex_opt(b, src, idx, base);
-    emit_u8(b, 0x89U);
-    emit_modrm_sib_disp(b, src, base, idx, 0, 0);
-}
-
-static void emit_mov_sib_r32(jit_buf_t *b, int base, int idx, int src) {
-    emit_rex_opt(b, src, idx, base);
-    emit_u8(b, 0x89U);
-    emit_modrm_sib_disp(b, src, base, idx, 0, 0);
-}
-
-static void emit_mov_sib_r64(jit_buf_t *b, int base, int idx, int src) {
-    emit_rex_w(b, src, idx, base);
-    emit_u8(b, 0x89U);
-    emit_modrm_sib_disp(b, src, base, idx, 0, 0);
 }
 
 static void emit_lea_disp(jit_buf_t *b, int dst, int base, int32_t disp) {
@@ -611,20 +593,6 @@ static void emit_not_r64(jit_buf_t *b, int dst) {
     emit_modrm_reg(b, 2, dst);
 }
 
-static void emit_cmp_m8_imm8(jit_buf_t *b, int base, int32_t disp, uint8_t imm) {
-    emit_rex_opt(b, 0, 0, base);
-    emit_u8(b, 0x80U);
-    emit_modrm_disp(b, 7, base, disp);
-    emit_u8(b, imm);
-}
-
-static void emit_cmp_m8_sib_imm8(jit_buf_t *b, int base, int idx, uint8_t imm) {
-    emit_rex_opt(b, 0, idx, base);
-    emit_u8(b, 0x80U);
-    emit_modrm_sib_disp(b, 7, base, idx, 0, 0);
-    emit_u8(b, imm);
-}
-
 static void emit_cmp_m32_imm(jit_buf_t *b, int base, int32_t disp, int32_t imm) {
     emit_rex_opt(b, 0, 0, base);
     if (imm >= -128 && imm <= 127) {
@@ -662,13 +630,6 @@ static void emit_test_r32_imm32(jit_buf_t *b, int r, uint32_t imm) {
     emit_u8(b, 0xF7U);
     emit_modrm_reg(b, 0, r);
     emit_u32(b, imm);
-}
-
-static void emit_test_r64_imm32(jit_buf_t *b, int r, int32_t imm) {
-    emit_rex_w(b, 0, 0, r);
-    emit_u8(b, 0xF7U);
-    emit_modrm_reg(b, 0, r);
-    emit_i32(b, imm);
 }
 
 static void emit_cmovcc_r64_r64(jit_buf_t *b, uint8_t cc, int dst, int src) {
@@ -823,6 +784,12 @@ static uint32_t emit_jmp_rel32_placeholder(jit_buf_t *b) {
 }
 
 static void emit_jmp_to(jit_buf_t *b, uint32_t target_off) {
+    int64_t rel8 = (int64_t)target_off - (int64_t)(b->pos + 2U);
+    if (rel8 >= -128LL && rel8 <= 127LL) {
+        emit_u8(b, 0xEBU);
+        emit_u8(b, (uint8_t)(int8_t)rel8);
+        return;
+    }
     emit_u8(b, 0xE9U);
     uint32_t patch_off = b->pos;
     emit_i32(b, 0);
@@ -840,6 +807,12 @@ static uint32_t emit_jcc_rel32_placeholder(jit_buf_t *b, uint8_t cc) {
 }
 
 static void emit_jcc_to(jit_buf_t *b, uint8_t cc, uint32_t target_off) {
+    int64_t rel8 = (int64_t)target_off - (int64_t)(b->pos + 2U);
+    if (rel8 >= -128LL && rel8 <= 127LL) {
+        emit_u8(b, (uint8_t)(0x70U | (cc & 0x0FU)));
+        emit_u8(b, (uint8_t)(int8_t)rel8);
+        return;
+    }
     emit_u8(b, 0x0FU);
     emit_u8(b, cc);
     uint32_t patch_off = b->pos;
@@ -1045,6 +1018,56 @@ static inline int32_t rv_freg_off(uint32_t freg) {
  * Trampoline Generation (Both Linux SysV AMD64 & Windows Win64 ABI)
  * ========================================================================== */
 
+static void jit_emit_softmmu_refill_body(jit_buf_t *b, uint64_t fn_addr) {
+    /* Entry after call: RSP%16==8; 6 pushes (48B) -> RSP%16==8; sub 104 -> RSP%16==0!
+     * Preserves R9, R10, R11, RSI, RDI, XMM3..XMM5, MXCSR (RBP & R15 are callee-saved on BOTH ABIs!).
+     * Input:  RAX = va, RDX = expected_tag(|flags), RBX = ctx
+     * Output: RAX = host_ptr (or NULL), R8 = va, RCX = ((va >> 8) & 0xFFF0)
+     */
+    emit_push(b, X64_RAX);
+    emit_push(b, X64_R9);
+    emit_push(b, X64_R10);
+    emit_push(b, X64_R11);
+    emit_push(b, X64_RSI);
+    emit_push(b, X64_RDI);
+    emit_alu_r64_imm(b, ALU_EXT_SUB, X64_RSP, 104);
+    emit_stmxcsr(b, X64_RSP, 80);
+    emit_movq_m64_xmm(b, X64_RSP, 32, 3);
+    emit_movq_m64_xmm(b, X64_RSP, 48, 4);
+    emit_movq_m64_xmm(b, X64_RSP, 64, 5);
+
+#if defined(_WIN32)
+    /* Win64 ABI: rcx=ctx, rdx=va, r8=expected_tag (shadow space at [rsp+0..31]) */
+    emit_mov_r64_r64(b, X64_R8, X64_RDX);
+    emit_mov_r64_r64(b, X64_RDX, X64_RAX);
+    emit_mov_r64_r64(b, X64_RCX, X64_RBX);
+#else
+    /* SysV AMD64 ABI: rdi=ctx, rsi=va, rdx=expected_tag (rdx already holds expected_tag!) */
+    emit_mov_r64_r64(b, X64_RSI, X64_RAX);
+    emit_mov_r64_r64(b, X64_RDI, X64_RBX);
+#endif
+    emit_mov_r64_imm64(b, X64_R10, fn_addr);
+    emit_call_r64(b, X64_R10);
+
+    emit_movq_xmm_m64(b, 5, X64_RSP, 64);
+    emit_movq_xmm_m64(b, 4, X64_RSP, 48);
+    emit_movq_xmm_m64(b, 3, X64_RSP, 32);
+    emit_ldmxcsr(b, X64_RSP, 80);
+    emit_alu_r64_imm(b, ALU_EXT_ADD, X64_RSP, 104);
+    emit_pop(b, X64_RDI);
+    emit_pop(b, X64_RSI);
+    emit_pop(b, X64_R11);
+    emit_pop(b, X64_R10);
+    emit_pop(b, X64_R9);
+    emit_pop(b, X64_R8); /* pops saved va into R8! */
+
+    /* Compute RCX = ((va >> 8) & 0xFFF0) for LR/SC pa resolution */
+    emit_mov_r64_r64(b, X64_RCX, X64_R8);
+    emit_shift_r64_imm(b, SH_EXT_SHR, X64_RCX, 8U);
+    emit_alu_r32_imm(b, ALU_EXT_AND, X64_RCX, 0xFFF0);
+    emit_ret(b);
+}
+
 static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     jit_buf_t b;
     b.buf = jit->code_buf;
@@ -1073,10 +1096,16 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
 
     emit_mov_r64_r64(&b, X64_RBX, X64_RCX); /* ctx */
     emit_mov_r64_r64(&b, X64_R12, X64_RDX); /* budget */
-    emit_mov_r64_m64(&b, X64_R13, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pages));
-    emit_mov_r64_m64(&b, X64_R14, X64_RBX, (int32_t)offsetof(rv64_cpu_t, ram_base));
-    emit_mov_r32_m32(&b, X64_R15, X64_RBX, (int32_t)offsetof(rv64_cpu_t, ram_size));
-    emit_mov_r64_m64(&b, X64_RBP, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_code_page_4k));
+    emit_mov_r64_m64(&b, X64_R13, X64_RBX, (int32_t)offsetof(rv64_cpu_t, softmmu_r_active));
+    emit_mov_r64_m64(&b, X64_R14, X64_RBX, (int32_t)offsetof(rv64_cpu_t, softmmu_w_active));
+    emit_cmp_m32_imm(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, res_valid), 0);
+    {
+        uint32_t je_no_res = emit_jcc_rel32_placeholder(&b, X64_CC_E);
+        emit_mov_r64_m64(&b, X64_R14, X64_RBX, (int32_t)offsetof(rv64_cpu_t, softmmu_empty));
+        if (JIT_LIKELY(!b.overflow)) {
+            patch_rel32(b.buf, je_no_res, b.pos);
+        }
+    }
     /* jmp r8 */
     emit_rex_opt(&b, 0, 0, X64_R8);
     emit_u8(&b, 0xFFU);
@@ -1100,7 +1129,6 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     /* SysV AMD64 ABI: rdi=ctx, rsi=budget, rdx=tb_entry
      * Callee-saved GPRs: rbx, rbp, r12..r15 (6 pushes = 48B)
      * + ret addr (8B) + sub rsp, 24 = 80B (16-byte aligned).
-     * Note: rsi/rdi are caller-saved in SysV so free to use as cache slots!
      */
     emit_push(&b, X64_RBX);
     emit_push(&b, X64_RBP);
@@ -1115,10 +1143,16 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
 
     emit_mov_r64_r64(&b, X64_RBX, X64_RDI); /* ctx */
     emit_mov_r64_r64(&b, X64_R12, X64_RSI); /* budget */
-    emit_mov_r64_m64(&b, X64_R13, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pages));
-    emit_mov_r64_m64(&b, X64_R14, X64_RBX, (int32_t)offsetof(rv64_cpu_t, ram_base));
-    emit_mov_r32_m32(&b, X64_R15, X64_RBX, (int32_t)offsetof(rv64_cpu_t, ram_size));
-    emit_mov_r64_m64(&b, X64_RBP, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_code_page_4k));
+    emit_mov_r64_m64(&b, X64_R13, X64_RBX, (int32_t)offsetof(rv64_cpu_t, softmmu_r_active));
+    emit_mov_r64_m64(&b, X64_R14, X64_RBX, (int32_t)offsetof(rv64_cpu_t, softmmu_w_active));
+    emit_cmp_m32_imm(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, res_valid), 0);
+    {
+        uint32_t je_no_res = emit_jcc_rel32_placeholder(&b, X64_CC_E);
+        emit_mov_r64_m64(&b, X64_R14, X64_RBX, (int32_t)offsetof(rv64_cpu_t, softmmu_empty));
+        if (JIT_LIKELY(!b.overflow)) {
+            patch_rel32(b.buf, je_no_res, b.pos);
+        }
+    }
     /* jmp rdx */
     emit_u8(&b, 0xFFU);
     emit_modrm_reg(&b, 4, X64_RDX);
@@ -1137,83 +1171,140 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     emit_ret(&b);
 #endif
 
-    /* Shared Sv39 TLB refill trampoline (preserves all dynamic GPR/FPR slots + MXCSR + RAX=va).
-     * Input:  RAX = va, EDX = acc (1=LOAD, 2=STORE), RBX = ctx
-     * Output: RDX = host_page (or NULL on page fault / MMIO), RAX = va preserved
+    /* Shared SoftMMU Read Refill Trampoline */
+    while ((b.pos & 15U) != 0U) {
+        emit_u8(&b, 0x90U);
+    }
+    jit->softmmu_refill_r_off = b.pos;
+    {
+        uint64_t fn_addr = 0ULL;
+        uint8_t *(*fn_ptr)(rv64_cpu_t *, uint64_t, uint64_t) = rv64_softmmu_fill_r;
+        memcpy(&fn_addr, &fn_ptr, sizeof(fn_addr));
+        jit_emit_softmmu_refill_body(&b, fn_addr);
+    }
+
+    /* Shared SoftMMU Write Refill Trampoline (+ SC entry prefix setting bit 0 on RDX) */
+    while ((b.pos & 15U) != 0U) {
+        emit_u8(&b, 0x90U);
+    }
+    jit->softmmu_refill_w_sc_off = b.pos;
+    emit_alu_r64_imm(&b, ALU_EXT_OR, X64_RDX, 1);
+    jit->softmmu_refill_w_off = b.pos;
+    {
+        uint64_t fn_addr = 0ULL;
+        uint8_t *(*fn_ptr)(rv64_cpu_t *, uint64_t, uint64_t) = rv64_softmmu_fill_w;
+        memcpy(&fn_addr, &fn_ptr, sizeof(fn_addr));
+        jit_emit_softmmu_refill_body(&b, fn_addr);
+    }
+
+    /* Shared Cold Slow-Exit Common Trampoline (eliminates duplicate slow-exit epilogues per TB!).
+     * Input: R8D = (check_irq << 22) | (need_interp << 21) | (retired_before << 13) | insn_off
+     *        RBX = ctx, R12 = budget (already adjusted by +tb_count if self-loop!)
      */
     while ((b.pos & 15U) != 0U) {
         emit_u8(&b, 0x90U);
     }
-    jit->tlb_refill_off = b.pos;
-    emit_push(&b, X64_RAX);
-    emit_push(&b, X64_R9);
-    emit_push(&b, X64_R10);
-    emit_push(&b, X64_R11);
-    emit_push(&b, X64_RSI);
-    emit_push(&b, X64_RDI);
-    /* Entry after call: RSP%16==8; 6 pushes (48B) -> RSP%16==8; sub 104 -> RSP%16==0! */
-    emit_alu_r64_imm(&b, ALU_EXT_SUB, X64_RSP, 104);
-    emit_stmxcsr(&b, X64_RSP, 80);
-    emit_movq_m64_xmm(&b, X64_RSP, 32, 3);
-    emit_movq_m64_xmm(&b, X64_RSP, 48, 4);
-    emit_movq_m64_xmm(&b, X64_RSP, 64, 5);
-
-#if defined(_WIN32)
-    /* Win64 ABI: rcx=ctx, rdx=va, r8d=acc (shadow space at [rsp+0..31]) */
-    emit_mov_r32_r32(&b, X64_R8, X64_RDX);
-    emit_mov_r64_r64(&b, X64_RDX, X64_RAX);
-    emit_mov_r64_r64(&b, X64_RCX, X64_RBX);
-#else
-    /* SysV AMD64 ABI: rdi=ctx, rsi=va, edx=acc (edx already holds acc!) */
-    emit_mov_r64_r64(&b, X64_RSI, X64_RAX);
-    emit_mov_r64_r64(&b, X64_RDI, X64_RBX);
-#endif
+    jit->slow_exit_common_off = b.pos;
+    emit_mov_r32_r32(&b, X64_RAX, X64_R8);
+    emit_mov_r32_r32(&b, X64_RCX, X64_RAX);
+    emit_shift_r32_imm(&b, SH_EXT_SHR, X64_RCX, 13U);
+    emit_alu_r32_imm(&b, ALU_EXT_AND, X64_RCX, 0xFF);
+    emit_alu_r64_r64(&b, 0x2BU, X64_R12, X64_RCX); /* sub r12, rcx */
+    emit_test_r32_imm32(&b, X64_RAX, (1U << 21));
     {
-        uint64_t fn_addr = 0ULL;
-        uint8_t *(*fn_ptr)(rv64_cpu_t *, uint64_t, int) = rv64_jit_tlb_fill;
-        memcpy(&fn_addr, &fn_ptr, sizeof(fn_addr));
-        emit_mov_r64_imm64(&b, X64_R10, fn_addr);
-        emit_call_r64(&b, X64_R10);
+        uint32_t jz_ni = emit_jcc_rel32_placeholder(&b, X64_CC_E);
+        emit_mov_m8_imm8(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_need_interp), 1U);
+        if (JIT_LIKELY(!b.overflow)) {
+            patch_rel32(b.buf, jz_ni, b.pos);
+        }
     }
-    emit_mov_r64_r64(&b, X64_RDX, X64_RAX);
-    emit_movq_xmm_m64(&b, 5, X64_RSP, 64);
-    emit_movq_xmm_m64(&b, 4, X64_RSP, 48);
-    emit_movq_xmm_m64(&b, 3, X64_RSP, 32);
-    emit_ldmxcsr(&b, X64_RSP, 80);
-    emit_alu_r64_imm(&b, ALU_EXT_ADD, X64_RSP, 104);
-    emit_pop(&b, X64_RDI);
-    emit_pop(&b, X64_RSI);
-    emit_pop(&b, X64_R11);
-    emit_pop(&b, X64_R10);
-    emit_pop(&b, X64_R9);
-    emit_pop(&b, X64_RAX);
-    /* Pre-compute RCX = &ctx->tlb[(va >> 12) & RV_TLB_MASK] for store/atomic refill resumes */
-    emit_mov_r64_r64(&b, X64_RCX, X64_RAX);
-    emit_shift_r64_imm(&b, SH_EXT_SHR, X64_RCX, 12U);
-    emit_alu_r32_imm(&b, ALU_EXT_AND, X64_RCX, (int32_t)RV_TLB_MASK);
-    emit_lea_sib(&b, X64_RCX, X64_RCX, X64_RCX, 2, 0);
-    emit_lea_sib(&b, X64_RCX, X64_RBX, X64_RCX, 3, (int32_t)offsetof(rv64_cpu_t, tlb));
-    emit_ret(&b);
+    emit_test_r32_imm32(&b, X64_RAX, (1U << 22));
+    {
+        uint32_t jz_irq = emit_jcc_rel32_placeholder(&b, X64_CC_E);
+        emit_mov_m8_imm8(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_check_irq), 1U);
+        if (JIT_LIKELY(!b.overflow)) {
+            patch_rel32(b.buf, jz_irq, b.pos);
+        }
+    }
+    emit_alu_r32_imm(&b, ALU_EXT_AND, X64_RAX, 0x1FFF);
+    emit_alu_r64_m64(&b, 0x03U, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
+    emit_jmp_to(&b, jit->exit_epilogue_off);
 
-    /* Shared O(1) L1 Virtual-PC Jump Cache dispatcher (saves ~45 bytes per cross-page exit!).
+    /* Shared Entry Budget Exit Trampoline.
+     * Input: EAX = tb_start_page_off (0..0xFFE)
+     */
+    while ((b.pos & 15U) != 0U) {
+        emit_u8(&b, 0x90U);
+    }
+    jit->entry_budget_exit_off = b.pos;
+    emit_alu_r64_m64(&b, 0x03U, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
+    emit_jmp_to(&b, jit->exit_epilogue_off);
+
+    /* Shared Same-Page Unpatched Chain Exit Trampoline (invoked via CALL!).
+     * Input: [rsp] = code_buf + patch_off + 19, EAX = (flags << 12) | target_page_off, ECX = pa_page1
+     */
+    while ((b.pos & 15U) != 0U) {
+        emit_u8(&b, 0x90U);
+    }
+    jit->chain_exit_same_off = b.pos;
+    emit_pop(&b, X64_RDX);
+    emit_mov_r64_imm64(&b, X64_R8, (uint64_t)(uintptr_t)(jit->code_buf + 19U));
+    emit_alu_r64_r64(&b, 0x2BU, X64_RDX, X64_R8); /* edx = exact patch_off */
+    emit_mov_r32_r32(&b, X64_R8, X64_RAX);
+    emit_shift_r32_imm(&b, SH_EXT_SHR, X64_R8, 12U);
+    emit_alu_r32_imm(&b, ALU_EXT_AND, X64_RAX, 0xFFF);
+    emit_alu_r64_m64(&b, 0x03U, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
+    emit_mov_m32_r32(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_off), X64_RDX);
+    emit_mov_m32_r32(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_flags), X64_R8);
+    emit_mov_m32_r32(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_pa_page), X64_RCX);
+    emit_mov_m8_imm8(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_is_cross), 0U);
+    emit_jmp_to(&b, jit->exit_epilogue_off);
+
+    /* Shared Cross-Page Unpatched Chain Exit Trampoline (invoked via CALL; cur_va_page ALREADY updated!).
+     * Input: [rsp] = code_buf + patch_off + 14, EAX = (flags << 12) | target_page_off
+     */
+    while ((b.pos & 15U) != 0U) {
+        emit_u8(&b, 0x90U);
+    }
+    jit->chain_exit_cross_off = b.pos;
+    emit_pop(&b, X64_RDX);
+    emit_mov_r64_imm64(&b, X64_R8, (uint64_t)(uintptr_t)(jit->code_buf + 14U));
+    emit_alu_r64_r64(&b, 0x2BU, X64_RDX, X64_R8); /* edx = exact patch_off */
+    emit_mov_r32_r32(&b, X64_R8, X64_RAX);
+    emit_shift_r32_imm(&b, SH_EXT_SHR, X64_R8, 12U);
+    emit_alu_r32_imm(&b, ALU_EXT_AND, X64_RAX, 0xFFF);
+    emit_alu_r64_m64(&b, 0x03U, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
+    emit_mov_m32_r32(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_off), X64_RDX);
+    emit_mov_m32_r32(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_flags), X64_R8);
+    emit_mov_m8_imm8(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_is_cross), 1U);
+    emit_jmp_to(&b, jit->exit_epilogue_off);
+
+    /* Shared O(1) SATP-Tagged L1 Virtual-PC Jump Cache dispatcher (updates cur_va_page on hit!).
      * Input: RAX = target_va (already aligned & ~1), R8D = expected tb_flags, RBX = ctx, R12 = budget
      */
     while ((b.pos & 15U) != 0U) {
         emit_u8(&b, 0x90U);
     }
     jit->l1_lookup_off = b.pos;
+    emit_mov_r64_m64(&b, X64_RCX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_l1_tag));
     emit_mov_r64_r64(&b, X64_RDX, X64_RAX);
     emit_shift_r64_imm(&b, SH_EXT_SHR, X64_RDX, 1U);
+    emit_alu_r32_r32(&b, 0x33U, X64_RDX, X64_RCX); /* xor edx, ecx (mix satp_id) */
     emit_alu_r32_imm(&b, ALU_EXT_AND, X64_RDX, (int32_t)RV_JIT_L1_MASK);
     emit_shift_r64_imm(&b, SH_EXT_SHL, X64_RDX, 5U);
     emit_alu_r64_m64(&b, 0x03U, X64_RDX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_l1_cache));
-    emit_mov_r64_m64(&b, X64_RCX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_l1_gen));
-    emit_alu_r64_m64(&b, 0x3BU, X64_RCX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, gen));
+    emit_alu_r64_m64(&b, 0x3BU, X64_RCX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, tag));
     uint32_t lm1 = emit_jcc_rel32_placeholder(&b, X64_CC_NE);
     emit_alu_r64_m64(&b, 0x3BU, X64_RAX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, va_pc));
     uint32_t lm2 = emit_jcc_rel32_placeholder(&b, X64_CC_NE);
     emit_alu_r32_m32(&b, 0x3BU, X64_R8, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, flags));
     uint32_t lm3 = emit_jcc_rel32_placeholder(&b, X64_CC_NE);
+    emit_alu_r64_imm(&b, ALU_EXT_AND, X64_RAX, -4096);
+    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page), X64_RAX);
     emit_jmp_m64(&b, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, code));
     if (JIT_LIKELY(!b.overflow)) {
         patch_rel32(b.buf, lm1, b.pos);
@@ -1232,7 +1323,7 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
 }
 
 /* ============================================================================
- * Lifecycle, Allocation & Flush
+ * Lifecycle, Allocation, SATP-Tagging, Cross-Chain Unlinking & Flush
  * ========================================================================== */
 
 static uint32_t calc_code_page_4k_len(int32_t ram_size) {
@@ -1240,6 +1331,83 @@ static uint32_t calc_code_page_4k_len(int32_t ram_size) {
         return 1U;
     }
     return (uint32_t)(((uint64_t)(uint32_t)ram_size + 4095ULL) >> 12);
+}
+
+static void jit_unlink_cross_chains(rv64_jit_state_t *jit) {
+    if (jit == NULL || jit->cross_chain_cnt == 0U) {
+        return;
+    }
+    const int32_t zero_rel = 0;
+    for (uint32_t i = 0U; i < jit->cross_chain_cnt; i++) {
+        memcpy(jit->code_buf + jit->cross_chains[i].patch_off, &zero_rel, 4U);
+    }
+    jit->cross_chain_cnt = 0U;
+}
+
+static void jit_unlink_cross_chains_va_page(rv64_jit_state_t *jit, uint64_t va_page) {
+    if (jit == NULL || jit->cross_chain_cnt == 0U) {
+        return;
+    }
+    const int32_t zero_rel = 0;
+    uint32_t out = 0U;
+    for (uint32_t i = 0U; i < jit->cross_chain_cnt; i++) {
+        if (jit->cross_chains[i].target_va_page == va_page) {
+            memcpy(jit->code_buf + jit->cross_chains[i].patch_off, &zero_rel, 4U);
+        } else {
+            if (out != i) {
+                jit->cross_chains[out] = jit->cross_chains[i];
+            }
+            out++;
+        }
+    }
+    jit->cross_chain_cnt = out;
+}
+
+static uint32_t jit_get_satp_id(rv64_jit_state_t *jit, uint64_t satp) {
+    if (((satp >> 60) & 0xFULL) != RV_SATP_MODE_SV39) {
+        return 0U;
+    }
+    /* 16 sets x 4 ways set-associative SATP-to-ID cache (zero collision!) */
+    uint32_t set_base = (uint32_t)(((satp ^ (satp >> 12) ^ (satp >> 24)) & 15ULL) << 2);
+    for (uint32_t w = 0U; w < 4U; w++) {
+        rv64_satp_id_entry_t *e = &jit->satp_cache[set_base + w];
+        if (e->used && e->satp == satp) {
+            return e->id;
+        }
+    }
+    /* Assign fresh monotonic ID */
+    uint32_t new_id = ++jit->next_satp_id;
+    if (JIT_UNLIKELY(new_id == 0U)) {
+        /* 32-bit wrap: bump va_gen and clear cache */
+        jit->va_gen++;
+        if (jit->va_gen == 0ULL) {
+            memset(jit->l1_cache, 0, RV_JIT_L1_SIZE * sizeof(rv64_l1_entry_t));
+            jit->va_gen = 1ULL;
+        }
+        memset(jit->satp_cache, 0, sizeof(jit->satp_cache));
+        new_id = ++jit->next_satp_id;
+    }
+    /* Pick empty way or rotate victim */
+    uint32_t victim = set_base + (new_id & 3U);
+    for (uint32_t w = 0U; w < 4U; w++) {
+        if (!jit->satp_cache[set_base + w].used) {
+            victim = set_base + w;
+            break;
+        }
+    }
+    jit->satp_cache[victim].satp = satp;
+    jit->satp_cache[victim].id = new_id;
+    jit->satp_cache[victim].used = 1U;
+    return new_id;
+}
+
+static inline void jit_update_l1_tag(rv64_cpu_t *ctx) {
+    rv64_jit_state_t *jit = ctx->jit;
+    if (jit == NULL) {
+        return;
+    }
+    uint32_t satp_id = (ctx->privilege == RV_PRIV_M) ? 0U : jit_get_satp_id(jit, ctx->satp);
+    ctx->jit_l1_tag = (jit->va_gen << 32) | (uint64_t)satp_id;
 }
 
 bool rv64_jit_ensure_init(rv64_cpu_t *ctx) {
@@ -1280,14 +1448,16 @@ bool rv64_jit_ensure_init(rv64_cpu_t *ctx) {
     jit->tb_pool = (rv64_tb_t *)calloc(RV_JIT_MAX_TBS, sizeof(rv64_tb_t));
     jit->phys_ht_head = (int32_t *)malloc(RV_JIT_PHYS_HT_SIZE * sizeof(int32_t));
     jit->l1_cache = (rv64_l1_entry_t *)calloc(RV_JIT_L1_SIZE, sizeof(rv64_l1_entry_t));
+    jit->cross_chains = (rv64_cross_chain_t *)malloc(RV_JIT_MAX_CROSS_CHAINS * sizeof(rv64_cross_chain_t));
     uint32_t pages_4k = calc_code_page_4k_len(ctx->ram_size);
     jit->code_page_4k = (uint8_t *)calloc(pages_4k, 1U);
     jit->page_tb_head = (int32_t *)malloc(pages_4k * sizeof(int32_t));
     if (jit->tb_pool == NULL || jit->phys_ht_head == NULL || jit->l1_cache == NULL ||
-        jit->code_page_4k == NULL || jit->page_tb_head == NULL) {
+        jit->cross_chains == NULL || jit->code_page_4k == NULL || jit->page_tb_head == NULL) {
         free(jit->tb_pool);
         free(jit->phys_ht_head);
         free(jit->l1_cache);
+        free(jit->cross_chains);
         free(jit->code_page_4k);
         free(jit->page_tb_head);
 #if defined(_WIN32)
@@ -1307,12 +1477,16 @@ bool rv64_jit_ensure_init(rv64_cpu_t *ctx) {
         jit->page_tb_head[i] = -1;
     }
     memset(jit->l1_va_page_filter, 0, sizeof(jit->l1_va_page_filter));
+    memset(jit->satp_cache, 0, sizeof(jit->satp_cache));
 
     jit->code_buf = (uint8_t *)mem;
     jit->code_cap = RV_JIT_CODE_CAP;
     jit->code_page_4k_len = pages_4k;
     jit->tb_alloc_used = 0U;
+    jit->cross_chain_cnt = 0U;
     jit->compiled_blocks = 0;
+    jit->va_gen = 1ULL;
+    jit->next_satp_id = 0U;
     jit->flush_gen = 1ULL;
     jit->smc_gen = 1ULL;
 
@@ -1323,7 +1497,7 @@ bool rv64_jit_ensure_init(rv64_cpu_t *ctx) {
     ctx->jit_code_page_4k = jit->code_page_4k;
     ctx->jit_code_page_4k_len = jit->code_page_4k_len;
     ctx->jit_l1_cache = jit->l1_cache;
-    ctx->jit_l1_gen = 1ULL;
+    jit_update_l1_tag(ctx);
     return true;
 }
 
@@ -1342,6 +1516,7 @@ void rv64_jit_destroy(rv64_cpu_t *ctx) {
     free(jit->tb_pool);
     free(jit->phys_ht_head);
     free(jit->l1_cache);
+    free(jit->cross_chains);
     free(jit->code_page_4k);
     free(jit->page_tb_head);
     free(jit);
@@ -1349,7 +1524,7 @@ void rv64_jit_destroy(rv64_cpu_t *ctx) {
     ctx->jit_code_page_4k = NULL;
     ctx->jit_code_page_4k_len = 0U;
     ctx->jit_l1_cache = NULL;
-    ctx->jit_l1_gen = 0ULL;
+    ctx->jit_l1_tag = 0ULL;
 }
 
 void rv64_jit_invalidate_va_cache(rv64_cpu_t *ctx) {
@@ -1357,12 +1532,24 @@ void rv64_jit_invalidate_va_cache(rv64_cpu_t *ctx) {
         return;
     }
     rv64_jit_state_t *jit = ctx->jit;
-    ctx->jit_l1_gen++;
-    if (JIT_UNLIKELY(ctx->jit_l1_gen == 0ULL)) {
+    jit_unlink_cross_chains(jit);
+    jit->va_gen++;
+    if (JIT_UNLIKELY(jit->va_gen == 0ULL)) {
         memset(jit->l1_cache, 0, RV_JIT_L1_SIZE * sizeof(rv64_l1_entry_t));
-        ctx->jit_l1_gen = 1ULL;
+        jit->va_gen = 1ULL;
     }
     memset(jit->l1_va_page_filter, 0, sizeof(jit->l1_va_page_filter));
+    jit_update_l1_tag(ctx);
+    ctx->jit_last_patch_off = 0U;
+}
+
+void rv64_jit_on_satp_change(rv64_cpu_t *ctx) {
+    if (ctx == NULL || ctx->jit == NULL) {
+        return;
+    }
+    rv64_jit_state_t *jit = ctx->jit;
+    jit_unlink_cross_chains(jit);
+    jit_update_l1_tag(ctx);
     ctx->jit_last_patch_off = 0U;
 }
 
@@ -1371,6 +1558,7 @@ void rv64_jit_invalidate_va_page(rv64_cpu_t *ctx, uint64_t va) {
         return;
     }
     rv64_jit_state_t *jit = ctx->jit;
+    jit_unlink_cross_chains_va_page(jit, va & ~0xFFFULL);
     uint32_t bucket = (uint32_t)((va >> 12) & RV_JIT_L1_FILTER_MASK);
     if (jit->l1_va_page_filter[bucket] != 0U) {
         rv64_jit_invalidate_va_cache(ctx);
@@ -1422,6 +1610,7 @@ void rv64_jit_flush(rv64_cpu_t *ctx) {
         }
     }
     jit->tb_alloc_used = 0U;
+    jit->cross_chain_cnt = 0U;
     jit->code_used = jit->trampoline_end;
     jit->compiled_blocks = 0;
     jit->flush_gen++;
@@ -1478,7 +1667,7 @@ int32_t rv64_jit_compiled_blocks(const rv64_cpu_t *ctx) {
  * Translation Block Flags & Compiler Context
  * ========================================================================== */
 
-/* TB flag bit layout (ALL bits are invariant across JIT-translated ops!):
+/* TB flag bit layout (ALL bits are invariant across JIT-translated ops! Must fit in 20 bits!):
  *   bits 0..1 : ctx->privilege (0=U, 1=S, 3=M)
  *   bit  2    : mstatus.MPRV
  *   bit  3    : mstatus.SUM
@@ -1490,16 +1679,18 @@ int32_t rv64_jit_compiled_blocks(const rv64_cpu_t *ctx) {
  *   bit 10    : CSR_TIME readable inline (jit_clint_ticking == 0 && counteren permits)
  *   bit 11    : mstatus.TSR (trap SRET in S-mode)
  *   bit 12    : mstatus.TVM (trap SFENCE.VMA / SATP in S-mode)
+ *   bit 13    : Delegated U-mode ECALL inline eligible (priv==U && (medeleg&(1<<8)) && stvec!=0)
  */
-#define TB_FLAG_MPRV    (1U << 2)
-#define TB_FLAG_SUM     (1U << 3)
-#define TB_FLAG_MXR     (1U << 4)
-#define TB_FLAG_SV39    (1U << 7)
-#define TB_FLAG_FP_ON   (1U << 8)
-#define TB_FLAG_FRM_RNE (1U << 9)
-#define TB_FLAG_TIME_OK (1U << 10)
-#define TB_FLAG_TSR     (1U << 11)
-#define TB_FLAG_TVM     (1U << 12)
+#define TB_FLAG_MPRV          (1U << 2)
+#define TB_FLAG_SUM           (1U << 3)
+#define TB_FLAG_MXR           (1U << 4)
+#define TB_FLAG_SV39          (1U << 7)
+#define TB_FLAG_FP_ON         (1U << 8)
+#define TB_FLAG_FRM_RNE       (1U << 9)
+#define TB_FLAG_TIME_OK       (1U << 10)
+#define TB_FLAG_TSR           (1U << 11)
+#define TB_FLAG_TVM           (1U << 12)
+#define TB_FLAG_ECALL_U_DELEG (1U << 13)
 
 static inline uint32_t jit_compute_flags(const rv64_cpu_t *ctx) {
     int priv = ctx->privilege & 3;
@@ -1528,19 +1719,10 @@ static inline uint32_t jit_compute_flags(const rv64_cpu_t *ctx) {
             f |= TB_FLAG_TIME_OK;
         }
     }
-    return f;
-}
-
-static inline int jit_eff_data_priv(uint32_t flags) {
-    int priv = (int)(flags & 3U);
-    if (priv == RV_PRIV_M && (flags & TB_FLAG_MPRV) != 0U) {
-        return (int)((flags >> 5) & 3U);
+    if (priv == RV_PRIV_U && (ctx->medeleg & (1ULL << RV_CAUSE_ECALL_U)) != 0ULL && ctx->stvec != 0ULL) {
+        f |= TB_FLAG_ECALL_U_DELEG;
     }
-    return priv;
-}
-
-static inline bool jit_data_is_sv39(uint32_t flags) {
-    return ((flags & TB_FLAG_SV39) != 0U) && (jit_eff_data_priv(flags) != RV_PRIV_M);
+    return f;
 }
 
 static inline bool jit_rm_is_rne(uint32_t rm_field, uint32_t flags) {
@@ -1548,23 +1730,37 @@ static inline bool jit_rm_is_rne(uint32_t rm_field, uint32_t flags) {
 }
 
 #define JIT_MAX_SLOW_STUBS     96
-#define JIT_MAX_SLOW_PATCHES   768
+#define JIT_MAX_SLOW_PATCHES   256
 #define JIT_MAX_REFILL_STUBS   96
-#define JIT_MAX_REFILL_PATCHES 768
+#define JIT_MAX_REFILL_PATCHES 256
+#define JIT_MAX_FLUSH_EXITS    32
+
+enum {
+    CONST_NONE  = 0,
+    CONST_ABS   = 1,
+    CONST_PCREL = 2 /* value = ctx->cur_va_page + (int64_t)(int32_t)const_val[g] */
+};
+
+enum {
+    REFILL_READ     = 0,
+    REFILL_WRITE    = 1,
+    REFILL_WRITE_SC = 2
+};
 
 typedef struct {
     uint64_t pc;
     uint32_t insn;
+    uint16_t page_off;     /* offset within cur_va_page (0..0xFFE) */
+    uint16_t jal_link_off; /* offset within cur_va_page for inlined JAL link */
     uint8_t  len;
     uint8_t  opcode;
     uint8_t  rd, rs1, rs2, rs3;
     uint8_t  f3, f7;
     bool     is_inlined_jal;
-    uint64_t jal_link_pc;
 } jit_insn_t;
 
 typedef struct {
-    uint64_t insn_pc;
+    uint16_t insn_off; /* offset from cur_va_page (0..0x1002) */
     uint16_t retired_before;
     uint8_t  dirty_gpr_mask;
     uint8_t  dirty_fpr_mask;
@@ -1572,6 +1768,7 @@ typedef struct {
     bool     fp_flags_before;
     bool     need_interp; /* true = normal slow stub; false = IRQ check exit at next_pc */
     bool     check_irq;
+    bool     has_direct_patch; /* true if jumped to directly (not only via refill stub) */
 } jit_slow_stub_t;
 
 typedef struct {
@@ -1582,8 +1779,7 @@ typedef struct {
 typedef struct {
     uint32_t resume_off;
     uint16_t slow_stub_idx;
-    bool     is_store;
-    bool     needs_tlb_ent;
+    uint8_t  kind; /* REFILL_READ / REFILL_WRITE / REFILL_WRITE_SC */
 } jit_refill_stub_t;
 
 typedef struct {
@@ -1592,24 +1788,32 @@ typedef struct {
 } jit_refill_patch_t;
 
 typedef struct {
+    uint32_t code_off;
+    uint8_t  dirty_gpr_mask;
+    uint8_t  dirty_fpr_mask;
+    bool     fp_dirty_before;
+    bool     fp_flags_before;
+} jit_flush_exit_t;
+
+typedef struct {
     jit_buf_t b;
     rv64_jit_state_t *jit;
     uint64_t tb_start_pc;
+    uint64_t tb_page_base;
+    uint16_t tb_start_page_off;
     uint32_t tb_flags;
     uint32_t tb_body_off;
     uint32_t pa_page1;
     uint16_t tb_count;
-    bool data_sv39;
     bool is_cross_page_tb;
-    int eff_data_priv;
+    bool mprv_active;
     int priv;
     bool sum;
     bool mxr;
     bool fp_on;
-    int32_t ram_size;
     bool is_self_loop;
 
-    /* Dynamic GPR allocator state */
+    /* Dynamic GPR allocator state (7 slots) */
     int8_t  gpr_to_slot[32];
     uint8_t slot_to_gpr[JIT_NUM_GPR_SLOTS];
     bool    slot_loaded[JIT_NUM_GPR_SLOTS];
@@ -1617,7 +1821,7 @@ typedef struct {
     bool    slot_ever_written[JIT_NUM_GPR_SLOTS];
     int     num_gpr_slots;
 
-    /* Dynamic Double-FP allocator state */
+    /* Dynamic Double-FP allocator state (3 slots) */
     int8_t  fpr_to_slot[32];
     uint8_t slot_to_fpr[JIT_NUM_FPR_SLOTS];
     bool    fpr_loaded[JIT_NUM_FPR_SLOTS];
@@ -1625,8 +1829,8 @@ typedef struct {
     bool    fpr_ever_written[JIT_NUM_FPR_SLOTS];
     int     num_fpr_slots;
 
-    /* Constant propagation state */
-    bool     is_const[32];
+    /* Constant & PC-relative propagation state */
+    uint8_t  const_kind[32];
     bool     const_pending[32];
     uint64_t const_val[32];
 
@@ -1640,7 +1844,7 @@ typedef struct {
     bool fp_dirty_so_far;
     bool fp_flags_so_far;
 
-    /* Slow stubs, Sv39 TLB refill stubs & entry budget exit */
+    /* Slow stubs, SoftMMU refill stubs & entry budget exit */
     jit_slow_stub_t slow_stubs[JIT_MAX_SLOW_STUBS];
     uint16_t num_slow_stubs;
     jit_slow_patch_t slow_patches[JIT_MAX_SLOW_PATCHES];
@@ -1653,11 +1857,19 @@ typedef struct {
 } jit_ctx_t;
 
 /* ============================================================================
- * Dynamic Register Cache & Constant Propagation Helpers
+ * Dynamic Register Cache & Constant / PC-Relative Propagation Helpers
  * ========================================================================== */
 
 static inline bool fit_i32(uint64_t v) {
     return (int64_t)v >= INT32_MIN && (int64_t)v <= INT32_MAX;
+}
+
+static inline bool jit_is_abs_const(const jit_ctx_t *jc, uint32_t g) {
+    return jc->const_kind[g] == CONST_ABS;
+}
+
+static inline bool jit_is_pcrel(const jit_ctx_t *jc, uint32_t g) {
+    return jc->const_kind[g] == CONST_PCREL;
 }
 
 static inline void jit_inval_zf(jit_ctx_t *jc) {
@@ -1665,14 +1877,35 @@ static inline void jit_inval_zf(jit_ctx_t *jc) {
 }
 
 /* Materialize a single const_pending guest reg into its slot or ctx->regs[].
- * Does NOT touch EFLAGS and does NOT clear is_const[g]!
+ * Does NOT touch EFLAGS and does NOT clear const_kind[]!
  */
 static void jit_materialize_const_one(jit_ctx_t *jc, uint32_t g) {
     if (g == 0U || !jc->const_pending[g]) {
         return;
     }
-    uint64_t val = jc->const_val[g];
     int slot = jc->gpr_to_slot[g];
+    if (jc->const_kind[g] == CONST_PCREL) {
+        int32_t off = (int32_t)(int64_t)jc->const_val[g];
+        if (slot >= 0) {
+            int hr = k_gpr_slot_regs[slot];
+            emit_mov_r64_m64(&jc->b, hr, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+            if (off != 0) {
+                emit_lea_disp(&jc->b, hr, hr, off);
+            }
+            jc->slot_loaded[slot] = true;
+            jc->slot_dirty[slot] = true;
+        } else {
+            emit_mov_r64_m64(&jc->b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+            if (off != 0) {
+                emit_lea_disp(&jc->b, X64_RAX, X64_RAX, off);
+            }
+            emit_mov_m64_r64(&jc->b, X64_RBX, rv_reg_off(g), X64_RAX);
+        }
+        jc->const_pending[g] = false;
+        return;
+    }
+
+    uint64_t val = jc->const_val[g];
     if (slot >= 0) {
         emit_mov_r64_imm64(&jc->b, k_gpr_slot_regs[slot], val);
         jc->slot_loaded[slot] = true;
@@ -1686,9 +1919,7 @@ static void jit_materialize_const_one(jit_ctx_t *jc, uint32_t g) {
     jc->const_pending[g] = false;
 }
 
-/* Flush all pending constants (does NOT touch EFLAGS, keeps is_const valid!).
- * Note: may clobber RAX if an unpinned reg holds a non-imm32 64-bit constant.
- */
+/* Flush all pending constants (does NOT touch EFLAGS, keeps const_kind valid!). */
 static void jit_flush_const_pending(jit_ctx_t *jc) {
     for (uint32_t g = 1U; g < 32U; g++) {
         if (jc->const_pending[g]) {
@@ -1697,12 +1928,31 @@ static void jit_flush_const_pending(jit_ctx_t *jc) {
     }
 }
 
-/* Set guest register `rd` to a compile-time constant (lazy materialization). */
+/* Materialize and drop PC-relative symbolic tag before non-folded arithmetic/branch uses. */
+static void jit_ensure_not_pcrel(jit_ctx_t *jc, uint32_t g) {
+    if (g != 0U && jc->const_kind[g] == CONST_PCREL) {
+        if (jc->const_pending[g]) {
+            jit_materialize_const_one(jc, g);
+        }
+        jc->const_kind[g] = CONST_NONE;
+    }
+}
+
+/* Set guest register `rd` to a compile-time absolute constant (lazy materialization). */
 static void jit_set_gpr_const(jit_ctx_t *jc, uint32_t rd, uint64_t val) {
     if (rd == 0U) return;
     if (jc->zf_reg == (int)rd) jc->zf_reg = -1;
-    jc->is_const[rd] = true;
+    jc->const_kind[rd] = CONST_ABS;
     jc->const_val[rd] = val;
+    jc->const_pending[rd] = true;
+}
+
+/* Set guest register `rd` to a VA-independent PC-relative value `cur_va_page + off`. */
+static void jit_set_gpr_pcrel(jit_ctx_t *jc, uint32_t rd, int32_t off) {
+    if (rd == 0U) return;
+    if (jc->zf_reg == (int)rd) jc->zf_reg = -1;
+    jc->const_kind[rd] = CONST_PCREL;
+    jc->const_val[rd] = (uint64_t)(int64_t)off;
     jc->const_pending[rd] = true;
 }
 
@@ -1723,13 +1973,11 @@ static int jit_get_gpr_hreg_read(jit_ctx_t *jc, uint32_t g) {
     return k_gpr_slot_regs[slot];
 }
 
-/* Prepare guest GPR `rd` for overwrite if allocated to a host slot.
- * Returns the host reg (>= 0) if allocated, or -1 if unpinned.
- */
+/* Prepare guest GPR `rd` for overwrite if allocated to a host slot. */
 static int jit_get_gpr_hreg_write(jit_ctx_t *jc, uint32_t rd) {
     if (rd == 0U) return -1;
     if (jc->zf_reg == (int)rd) jc->zf_reg = -1;
-    jc->is_const[rd] = false;
+    jc->const_kind[rd] = CONST_NONE;
     jc->const_pending[rd] = false;
     int slot = jc->gpr_to_slot[rd];
     if (slot < 0) return -1;
@@ -1745,8 +1993,16 @@ static void jit_load_gpr64(jit_ctx_t *jc, int dst, uint32_t rs) {
         jit_inval_zf(jc);
         return;
     }
-    if (jc->is_const[rs]) {
+    if (jc->const_kind[rs] == CONST_ABS) {
         emit_mov_r64_imm64(&jc->b, dst, jc->const_val[rs]);
+        return;
+    }
+    if (jc->const_kind[rs] == CONST_PCREL) {
+        emit_mov_r64_m64(&jc->b, dst, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+        int32_t off = (int32_t)(int64_t)jc->const_val[rs];
+        if (off != 0) {
+            emit_lea_disp(&jc->b, dst, dst, off);
+        }
         return;
     }
     int hr = jit_get_gpr_hreg_read(jc, rs);
@@ -1764,8 +2020,17 @@ static void jit_load_gpr32(jit_ctx_t *jc, int dst, uint32_t rs) {
         jit_inval_zf(jc);
         return;
     }
-    if (jc->is_const[rs]) {
+    if (jc->const_kind[rs] == CONST_ABS) {
         emit_mov_r32_imm32(&jc->b, dst, (uint32_t)jc->const_val[rs]);
+        return;
+    }
+    if (jc->const_kind[rs] == CONST_PCREL) {
+        emit_mov_r64_m64(&jc->b, dst, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+        int32_t off = (int32_t)(int64_t)jc->const_val[rs];
+        if (off != 0) {
+            emit_lea_disp(&jc->b, dst, dst, off);
+        }
+        emit_mov_r32_r32(&jc->b, dst, dst);
         return;
     }
     int hr = jit_get_gpr_hreg_read(jc, rs);
@@ -1817,7 +2082,7 @@ static void jit_emit_mark_fp_dirty(jit_buf_t *b) {
 }
 
 /* Harvest MXCSR sticky bits IE (bit 0 -> NV 0x10) and ZE (bit 2 -> DZ 0x08) into ctx->fcsr.
- * Clobbers RAX, RCX, RDX and EFLAGS.
+ * Clobbers RAX, RCX, RDX and EFLAGS (preserves R8!).
  */
 static void jit_emit_harvest_mxcsr(jit_buf_t *b, bool also_mark_fs_dirty_if_flags) {
     emit_stmxcsr(b, X64_RSP, 8);
@@ -1893,14 +2158,21 @@ static void jit_emit_full_exit_commit(jit_ctx_t *jc) {
 }
 
 /* ============================================================================
- * Slow-Path Patching & Chainable Exits
+ * Slow-Path Patching & VA-Independent Chainable Exits (Same-Page & Cross-Page!)
  * ========================================================================== */
 
-static uint16_t jit_alloc_slow_stub_ex(jit_ctx_t *jc, uint64_t insn_pc, uint16_t retired_before,
+static inline uint32_t jit_pack_slow_meta(const jit_slow_stub_t *st) {
+    return ((uint32_t)(st->insn_off & 0x1FFFU)) |
+           (((uint32_t)(st->retired_before & 0xFFU)) << 13) |
+           (st->need_interp ? (1U << 21) : 0U) |
+           (st->check_irq ? (1U << 22) : 0U);
+}
+
+static uint16_t jit_alloc_slow_stub_ex(jit_ctx_t *jc, uint16_t insn_off, uint16_t retired_before,
                                        bool need_interp, bool check_irq) {
     uint16_t idx = jc->num_slow_stubs++;
     jit_slow_stub_t *st = &jc->slow_stubs[idx];
-    st->insn_pc = insn_pc;
+    st->insn_off = insn_off;
     st->retired_before = retired_before;
     st->dirty_gpr_mask = jit_current_dirty_gpr_mask(jc);
     st->dirty_fpr_mask = jit_current_dirty_fpr_mask(jc);
@@ -1908,11 +2180,12 @@ static uint16_t jit_alloc_slow_stub_ex(jit_ctx_t *jc, uint64_t insn_pc, uint16_t
     st->fp_flags_before = jc->fp_flags_so_far;
     st->need_interp = need_interp;
     st->check_irq = check_irq;
+    st->has_direct_patch = false;
     return idx;
 }
 
-static uint16_t jit_alloc_slow_stub(jit_ctx_t *jc, uint64_t insn_pc, uint16_t retired_before) {
-    return jit_alloc_slow_stub_ex(jc, insn_pc, retired_before, true, false);
+static uint16_t jit_alloc_slow_stub(jit_ctx_t *jc, uint16_t insn_off, uint16_t retired_before) {
+    return jit_alloc_slow_stub_ex(jc, insn_off, retired_before, true, false);
 }
 
 static void jit_add_slow_patch(jit_ctx_t *jc, uint32_t patch_off, uint16_t stub_idx) {
@@ -1920,6 +2193,7 @@ static void jit_add_slow_patch(jit_ctx_t *jc, uint32_t patch_off, uint16_t stub_
         jc->slow_patches[jc->num_slow_patches].patch_off = patch_off;
         jc->slow_patches[jc->num_slow_patches].stub_idx = stub_idx;
         jc->num_slow_patches++;
+        jc->slow_stubs[stub_idx].has_direct_patch = true;
     } else {
         jc->b.overflow = true;
     }
@@ -1930,13 +2204,12 @@ static void jit_emit_jcc_slow(jit_ctx_t *jc, uint8_t cc, uint16_t stub_idx) {
     jit_add_slow_patch(jc, poff, stub_idx);
 }
 
-static uint16_t jit_alloc_refill_stub(jit_ctx_t *jc, uint16_t slow_stub_idx, bool is_store, bool needs_tlb_ent) {
+static uint16_t jit_alloc_refill_stub(jit_ctx_t *jc, uint16_t slow_stub_idx, uint8_t kind) {
     uint16_t idx = jc->num_refill_stubs++;
     jit_refill_stub_t *rf = &jc->refill_stubs[idx];
     rf->resume_off = 0U;
     rf->slow_stub_idx = slow_stub_idx;
-    rf->is_store = is_store;
-    rf->needs_tlb_ent = needs_tlb_ent;
+    rf->kind = kind;
     return idx;
 }
 
@@ -1951,16 +2224,15 @@ static void jit_emit_jcc_refill(jit_ctx_t *jc, uint8_t cc, uint16_t refill_idx) 
     }
 }
 
-/* Emit a self-loop back-edge (assumes r12 was pre-decremented by tb_count in pre-header). */
+/* Emit a VA-independent self-loop back-edge (assumes r12 was pre-decremented by tb_count in pre-header). */
 static void jit_emit_self_loop_backedge(jit_ctx_t *jc) {
     jit_buf_t *b = &jc->b;
-    /* Any constant written inside loop body must be materialized into pinned slot or memory */
     jit_flush_const_pending(jc);
     /* Single-instruction budget decrement & check: sub r12, count; jge tb_body_off */
     emit_alu_r64_imm(b, ALU_EXT_SUB, X64_R12, (int32_t)jc->tb_count);
     emit_jcc_to(b, X64_CC_GE, jc->tb_body_off);
 
-    /* Budget exhausted on back-edge: restore exact remaining r12 (0 <= r12 < count) & commit */
+    /* Budget exhausted on back-edge: restore exact remaining r12 & commit */
     emit_alu_r64_imm(b, ALU_EXT_ADD, X64_R12, (int32_t)jc->tb_count);
     jit_emit_flush_slots(jc, jit_current_dirty_gpr_mask(jc), jit_current_dirty_fpr_mask(jc));
     bool need_fs_dirty = jc->fp_dirty_so_far && !jc->fp_dirty_inline;
@@ -1970,43 +2242,79 @@ static void jit_emit_self_loop_backedge(jit_ctx_t *jc) {
     if (need_fs_dirty) {
         jit_emit_mark_fp_dirty(b);
     }
-    emit_mov_r64_imm64(b, X64_RAX, jc->tb_start_pc);
+    emit_mov_r64_m64(b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+    if (jc->tb_start_page_off != 0U) {
+        emit_lea_disp(b, X64_RAX, X64_RAX, (int32_t)jc->tb_start_page_off);
+    }
     emit_mov_m64_r64(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
     emit_jmp_to(b, jc->jit->exit_epilogue_off);
 }
 
-/* Emit a normal chainable exit (after committing state).
- * - Same-4KiB-page targets (on non-cross-page TBs): direct jmp rel32 patching (safe across SATP/SFENCE.VMA & SMC!)
- * - Cross-page targets: fast inline x86_64 L1 Virtual-PC Jump Cache probe (stays 100% inside x86_64!)
- * If `sub_budget` is true, subtracts `jc->tb_count` from r12.
+/* Emit a VA-independent chainable exit for `target = cur_va_page + target_delta`:
+ * - Same-page targets (on non-cross-page TBs): permanent direct `jmp rel32` patching!
+ * - Bare / M-mode cross-page targets (VA == PA strictly; delta fits int32):
+ *   updates `cur_va_page` + unlinkable direct `jmp rel32` patching!
+ * - Sv39 cross-page targets (and >2GiB relative jumps): inline SATP-tagged L1 lookup
+ *   (100% sound under aliased VAs in the same or different SATPs, and stays inside x86_64
+ *   across SATP context switches without re-patching C exits!).
  */
-static void jit_emit_chainable_exit(jit_ctx_t *jc, uint64_t target_pc, bool sub_budget) {
+static void jit_emit_chainable_exit_delta(jit_ctx_t *jc, int64_t target_delta, bool sub_budget) {
     jit_buf_t *b = &jc->b;
     if (sub_budget && jc->tb_count > 0U) {
         emit_alu_r64_imm(b, ALU_EXT_SUB, X64_R12, (int32_t)jc->tb_count);
     }
 
-    bool same_page = !jc->is_cross_page_tb &&
-                     ((target_pc & ~0xFFFULL) == (jc->tb_start_pc & ~0xFFFULL));
+    bool same_page = !jc->is_cross_page_tb && (target_delta >= 0LL && target_delta < 4096LL);
     if (same_page) {
-        uint32_t jmp_patch_off = emit_jmp_rel32_placeholder(b);
-        emit_mov_r64_imm64(b, X64_RAX, target_pc);
-        emit_mov_m64_r64(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
-        emit_mov_m32_imm32(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_off), jmp_patch_off);
-        emit_mov_m32_imm32(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_flags), jc->tb_flags);
-        emit_mov_m32_imm32(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_pa_page), jc->pa_page1);
-        emit_jmp_to(b, jc->jit->exit_epilogue_off);
+        (void)emit_jmp_rel32_placeholder(b); /* patch_off is at (ret_addr - code_buf - 19)! */
+        uint32_t packed = (jc->tb_flags << 12) | (uint32_t)(target_delta & 0xFFFLL);
+        emit_mov_r32_imm32(b, X64_RAX, packed);       /* 5B */
+        emit_mov_r32_imm32(b, X64_RCX, jc->pa_page1); /* 5B */
+        emit_call_to(b, jc->jit->chain_exit_same_off);/* 5B -> total 20B! */
         return;
     }
 
-    /* Cross-page static exit: jump to compact shared O(1) L1 VA jump cache dispatcher */
-    emit_mov_r64_imm64(b, X64_RAX, target_pc);
+    bool fetch_sv39 = (jc->priv != RV_PRIV_M) && ((jc->tb_flags & TB_FLAG_SV39) != 0U);
+    int64_t page_delta = target_delta & ~0xFFFLL;
+    uint32_t page_off = (uint32_t)(target_delta & 0xFFFLL);
+    if (!fetch_sv39 && fit_i32((uint64_t)page_delta)) {
+        if (page_delta != 0LL) {
+            emit_alu_m64_imm(b, ALU_EXT_ADD, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page), (int32_t)page_delta);
+        }
+        (void)emit_jmp_rel32_placeholder(b); /* patch_off is at (ret_addr - code_buf - 14)! */
+        uint32_t packed = (jc->tb_flags << 12) | page_off;
+        emit_mov_r32_imm32(b, X64_RAX, packed);        /* 5B */
+        emit_call_to(b, jc->jit->chain_exit_cross_off);/* 5B -> total 15B + add! */
+        return;
+    }
+
+    /* Sv39 cross-page targets & >2GiB relative jumps: inline SATP-tagged L1 lookup */
+    emit_mov_r64_m64(b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+    if (fit_i32((uint64_t)target_delta)) {
+        if (target_delta != 0LL) {
+            emit_lea_disp(b, X64_RAX, X64_RAX, (int32_t)target_delta);
+        }
+    } else {
+        emit_mov_r64_imm64(b, X64_RCX, (uint64_t)target_delta);
+        emit_alu_r64_r64(b, 0x03U, X64_RAX, X64_RCX);
+    }
+    emit_mov_r32_imm32(b, X64_R8, jc->tb_flags);
+    emit_jmp_to(b, jc->jit->l1_lookup_off);
+}
+
+/* Emit an exit to a compile-time absolute VA (e.g. LUI+ADDI+JALR): SATP-tagged L1 lookup. */
+static void jit_emit_abs_exit(jit_ctx_t *jc, uint64_t target_va, bool sub_budget) {
+    jit_buf_t *b = &jc->b;
+    if (sub_budget && jc->tb_count > 0U) {
+        emit_alu_r64_imm(b, ALU_EXT_SUB, X64_R12, (int32_t)jc->tb_count);
+    }
+    emit_mov_r64_imm64(b, X64_RAX, target_va);
     emit_mov_r32_imm32(b, X64_R8, jc->tb_flags);
     emit_jmp_to(b, jc->jit->l1_lookup_off);
 }
 
 /* ============================================================================
- * Inline Load & Store Codegen (Bare RAM + Sv39 1024-Entry TLB, Int & FP)
+ * Inline SoftMMU Load & Store Codegen (~8 x86_64 insns, Unified Bare & Sv39!)
  * ========================================================================== */
 
 static void jit_emit_va_compute(jit_ctx_t *jc, uint32_t rs1, int32_t imm) {
@@ -2015,9 +2323,22 @@ static void jit_emit_va_compute(jit_ctx_t *jc, uint32_t rs1, int32_t imm) {
         emit_mov_r64_imm64(b, X64_RAX, (uint64_t)(int64_t)imm);
         return;
     }
-    if (jc->is_const[rs1]) {
+    if (jc->const_kind[rs1] == CONST_ABS) {
         uint64_t addr = jc->const_val[rs1] + (uint64_t)(int64_t)imm;
         emit_mov_r64_imm64(b, X64_RAX, addr);
+        return;
+    }
+    if (jc->const_kind[rs1] == CONST_PCREL) {
+        int64_t total = (int64_t)(int32_t)jc->const_val[rs1] + (int64_t)imm;
+        emit_mov_r64_m64(b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+        if (fit_i32((uint64_t)total)) {
+            if (total != 0LL) {
+                emit_lea_disp(b, X64_RAX, X64_RAX, (int32_t)total);
+            }
+        } else {
+            emit_mov_r64_imm64(b, X64_RCX, (uint64_t)total);
+            emit_alu_r64_r64(b, 0x03U, X64_RAX, X64_RCX);
+        }
         return;
     }
     int hr = jit_get_gpr_hreg_read(jc, rs1);
@@ -2035,225 +2356,80 @@ static void jit_emit_va_compute(jit_ctx_t *jc, uint32_t rs1, int32_t imm) {
     }
 }
 
-/* Emit Sv39 4096-entry TLB lookup & permission validation with inline TLB-refill fast recovery.
- * Input: RAX = va
- * Output on hit (or after inline refill): RCX = &ctx->tlb[idx] (when needs_tlb_ent or hit),
- *                                         RDX = ent->host_page (guaranteed != NULL), RAX = va
- * Clobbers: RCX, RDX, R8, EFLAGS
+/* Emit single-compare SoftMMU lookup (unified Bare & Sv39, zero extra SMC/LR-SC checks!).
+ * Input:  RAX = va, tlb_base_reg = R13 (tlb_r) or R14 (tlb_w) or R8 (SC real tlb_w)
+ * Output: RAX = host_ptr (and if save_va_to_r8: R8 = va, RCX = ((va >> 8) & 0xFFF0))
  */
-static void jit_emit_sv39_tlb_lookup(jit_ctx_t *jc, bool is_store, int width,
-                                     uint16_t stub_idx, bool needs_tlb_ent) {
+static void jit_emit_softmmu_translate(jit_ctx_t *jc, int tlb_base_reg, int width,
+                                       uint16_t stub_idx, uint8_t refill_kind,
+                                       bool save_va_to_r8) {
     jit_buf_t *b = &jc->b;
-    uint16_t refill_idx = jit_alloc_refill_stub(jc, stub_idx, is_store, needs_tlb_ent);
+    uint16_t refill_idx = jit_alloc_refill_stub(jc, stub_idx, refill_kind);
 
-    /* 1. Canonical Sv39 check: (va << 25) >> 25 == va */
-    emit_mov_r64_r64(b, X64_RDX, X64_RAX);
-    emit_shift_r64_imm(b, SH_EXT_SHL, X64_RDX, 25U);
-    emit_shift_r64_imm(b, SH_EXT_SAR, X64_RDX, 25U);
-    emit_alu_r64_r64(b, 0x3BU, X64_RDX, X64_RAX);
-    jit_emit_jcc_slow(jc, X64_CC_NE, stub_idx);
+    /* idx*16 = (va >> 8) & 0xFFF0 */
+    emit_mov_r64_r64(b, X64_RCX, X64_RAX);
+    emit_shift_r64_imm(b, SH_EXT_SHR, X64_RCX, 8U);
+    emit_alu_r32_imm(b, ALU_EXT_AND, X64_RCX, 0xFFF0);
 
-    /* 2. 4 KiB page-cross check */
+    /* expected_tag = (va + (width - 1)) & ~0xFFFULL (catches cross-page, wrap, invalid, bit-0 slow!) */
     if (width > 1) {
-        emit_mov_r32_r32(b, X64_RCX, X64_RAX);
-        emit_alu_r32_imm(b, ALU_EXT_AND, X64_RCX, 0xFFF);
-        emit_alu_r32_imm(b, ALU_EXT_CMP, X64_RCX, 4096 - width);
-        jit_emit_jcc_slow(jc, X64_CC_A, stub_idx);
-    }
-
-    /* 3. 4096-entry TLB lookup: rdx = va >> 12, rcx = &ctx->tlb[rdx & RV_TLB_MASK] (40 bytes/entry) */
-    emit_mov_r64_r64(b, X64_RDX, X64_RAX);
-    emit_shift_r64_imm(b, SH_EXT_SHR, X64_RDX, 12U);
-    emit_mov_r32_r32(b, X64_RCX, X64_RDX);
-    emit_alu_r32_imm(b, ALU_EXT_AND, X64_RCX, (int32_t)RV_TLB_MASK);
-    emit_lea_sib(b, X64_RCX, X64_RCX, X64_RCX, 2, 0); /* * 5 */
-    emit_lea_sib(b, X64_RCX, X64_RBX, X64_RCX, 3, (int32_t)offsetof(rv64_cpu_t, tlb)); /* * 8 + tlb */
-
-    /* 4. Validate valid, vpn, satp (on miss -> inline TLB refill!) */
-    emit_cmp_m8_imm8(b, X64_RCX, (int32_t)offsetof(rv64_tlb_entry_t, valid), 0U);
-    jit_emit_jcc_refill(jc, X64_CC_E, refill_idx);
-    emit_alu_r64_m64(b, 0x3BU, X64_RDX, X64_RCX, (int32_t)offsetof(rv64_tlb_entry_t, vpn));
-    jit_emit_jcc_refill(jc, X64_CC_NE, refill_idx);
-    emit_mov_r64_m64(b, X64_R8, X64_RBX, (int32_t)offsetof(rv64_cpu_t, satp));
-    emit_alu_r64_m64(b, 0x3BU, X64_R8, X64_RCX, (int32_t)offsetof(rv64_tlb_entry_t, satp));
-    jit_emit_jcc_refill(jc, X64_CC_NE, refill_idx);
-
-    /* 5. Exact mmu_check_perms (on mismatch -> re-walk via refill in case PTE was upgraded!) */
-    emit_movzx_r32_m8(b, X64_RDX, X64_RCX, (int32_t)offsetof(rv64_tlb_entry_t, flags));
-    if (is_store) {
-        uint8_t mask = (uint8_t)(RV_PTE_A | RV_PTE_D | RV_PTE_W);
-        uint8_t want = (uint8_t)(RV_PTE_A | RV_PTE_D | RV_PTE_W);
-        if (jc->eff_data_priv == RV_PRIV_U) {
-            mask |= (uint8_t)RV_PTE_U;
-            want |= (uint8_t)RV_PTE_U;
-        } else if (!jc->sum) {
-            mask |= (uint8_t)RV_PTE_U;
-        }
-        emit_alu_r32_imm(b, ALU_EXT_AND, X64_RDX, (int32_t)mask);
-        emit_alu_r32_imm(b, ALU_EXT_CMP, X64_RDX, (int32_t)want);
-        jit_emit_jcc_refill(jc, X64_CC_NE, refill_idx);
-    } else if (!jc->mxr) {
-        uint8_t mask = (uint8_t)(RV_PTE_A | RV_PTE_R);
-        uint8_t want = (uint8_t)(RV_PTE_A | RV_PTE_R);
-        if (jc->eff_data_priv == RV_PRIV_U) {
-            mask |= (uint8_t)RV_PTE_U;
-            want |= (uint8_t)RV_PTE_U;
-        } else if (!jc->sum) {
-            mask |= (uint8_t)RV_PTE_U;
-        }
-        emit_alu_r32_imm(b, ALU_EXT_AND, X64_RDX, (int32_t)mask);
-        emit_alu_r32_imm(b, ALU_EXT_CMP, X64_RDX, (int32_t)want);
-        jit_emit_jcc_refill(jc, X64_CC_NE, refill_idx);
+        emit_lea_disp(b, X64_RDX, X64_RAX, width - 1);
     } else {
-        emit_mov_r32_r32(b, X64_R8, X64_RDX);
-        uint8_t mask = (uint8_t)RV_PTE_A;
-        uint8_t want = (uint8_t)RV_PTE_A;
-        if (jc->eff_data_priv == RV_PRIV_U) {
-            mask |= (uint8_t)RV_PTE_U;
-            want |= (uint8_t)RV_PTE_U;
-        } else if (!jc->sum) {
-            mask |= (uint8_t)RV_PTE_U;
+        emit_mov_r64_r64(b, X64_RDX, X64_RAX);
+    }
+    emit_alu_r64_imm(b, ALU_EXT_AND, X64_RDX, -4096);
+
+    /* Single compare against tlb_base[idx].tag */
+    emit_alu_r64_sib(b, 0x3BU, X64_RDX, tlb_base_reg, X64_RCX, 0, 0);
+    jit_emit_jcc_refill(jc, X64_CC_NE, refill_idx);
+
+    if (save_va_to_r8) {
+        if (tlb_base_reg == X64_R8) {
+            /* tlb_base is in R8: preserve va via RDX before overwriting R8 */
+            emit_mov_r64_r64(b, X64_RDX, X64_RAX);
+            emit_alu_r64_sib(b, 0x03U, X64_RAX, X64_R8, X64_RCX, 0, 8);
+            emit_mov_r64_r64(b, X64_R8, X64_RDX);
+        } else {
+            emit_mov_r64_r64(b, X64_R8, X64_RAX);
+            emit_alu_r64_sib(b, 0x03U, X64_RAX, tlb_base_reg, X64_RCX, 0, 8);
         }
-        emit_alu_r32_imm(b, ALU_EXT_AND, X64_R8, (int32_t)mask);
-        emit_alu_r32_imm(b, ALU_EXT_CMP, X64_R8, (int32_t)want);
-        jit_emit_jcc_refill(jc, X64_CC_NE, refill_idx);
-        emit_test_r8_imm8(b, X64_RDX, (uint8_t)(RV_PTE_R | RV_PTE_X));
-        jit_emit_jcc_refill(jc, X64_CC_E, refill_idx);
+    } else {
+        /* RAX = va + tlb_base[idx].addend -> host_ptr! */
+        emit_alu_r64_sib(b, 0x03U, X64_RAX, tlb_base_reg, X64_RCX, 0, 8);
     }
 
-    /* 6. host_page != NULL (on NULL -> refill allocates zero-page on store, or falls to slow for MMIO/sparse load) */
-    emit_mov_r64_m64(b, X64_RDX, X64_RCX, (int32_t)offsetof(rv64_tlb_entry_t, host_page));
-    emit_test_r64_r64(b, X64_RDX, X64_RDX);
-    jit_emit_jcc_refill(jc, X64_CC_E, refill_idx);
-
-    /* Refill stub resumes right here with RDX = host_page != NULL (and RCX = &tlb[idx] if needs_tlb_ent) */
     jc->refill_stubs[refill_idx].resume_off = b->pos;
 }
 
 static void jit_emit_load(jit_ctx_t *jc, uint32_t rd, uint32_t rs1, int32_t imm,
                           int width, bool is_signed, bool is_fp,
-                          uint64_t insn_pc, uint16_t retired_before) {
+                          uint16_t insn_off, uint16_t retired_before) {
     jit_buf_t *b = &jc->b;
     jit_flush_const_pending(jc);
     jit_inval_zf(jc);
 
-    uint16_t stub_idx = jit_alloc_slow_stub(jc, insn_pc, retired_before);
-    jit_emit_va_compute(jc, rs1, imm);
-
-    if (!jc->data_sv39) {
-        if (jc->ram_size < width) {
-            uint32_t poff = emit_jmp_rel32_placeholder(b);
-            jit_add_slow_patch(jc, poff, stub_idx);
-            return;
-        }
-        emit_alu_r64_r64(b, 0x2BU, X64_RAX, X64_R14); /* off = va - ram_base */
-        emit_lea_disp(b, X64_RCX, X64_R15, -width);
-        emit_alu_r64_r64(b, 0x3BU, X64_RAX, X64_RCX);
-        jit_emit_jcc_slow(jc, X64_CC_A, stub_idx);
-
-        if (width > 1) {
-            emit_mov_r32_r32(b, X64_RCX, X64_RAX);
-            emit_alu_r32_imm(b, ALU_EXT_AND, X64_RCX, 0xFFFF);
-            emit_alu_r32_imm(b, ALU_EXT_CMP, X64_RCX, (int32_t)(RV_RAM_PAGE_SIZE - (uint32_t)width));
-            jit_emit_jcc_slow(jc, X64_CC_A, stub_idx);
-        }
-
-        emit_mov_r64_r64(b, X64_RDX, X64_RAX);
-        emit_shift_r64_imm(b, SH_EXT_SHR, X64_RDX, 16U);
-        emit_mov_r64_sib(b, X64_RDX, X64_R13, X64_RDX, 3, 0);
-        emit_test_r64_r64(b, X64_RDX, X64_RDX);
-        uint32_t jz_null_off = emit_jcc_rel32_placeholder(b, X64_CC_E);
-
-        emit_alu_r32_imm(b, ALU_EXT_AND, X64_RAX, 0xFFFF);
-        if (is_fp) {
-            if (width == 4) {
-                emit_mov_r32_sib(b, X64_RAX, X64_RDX, X64_RAX, 0, 0);
-                emit_mov_r64_imm64(b, X64_RCX, RV_NAN_BOX_MASK);
-                emit_alu_r64_r64(b, 0x0BU, X64_RAX, X64_RCX); /* or rax, rcx */
-                emit_mov_m64_r64(b, X64_RBX, rv_freg_off(rd), X64_RAX);
-            } else {
-                emit_mov_r64_sib(b, X64_RAX, X64_RDX, X64_RAX, 0, 0);
-                int hx = jit_get_fpr_xmm_write(jc, rd);
-                if (hx >= 0) {
-                    emit_movq_xmm_r64(b, hx, X64_RAX);
-                } else {
-                    emit_mov_m64_r64(b, X64_RBX, rv_freg_off(rd), X64_RAX);
-                }
-            }
-        } else if (rd != 0U) {
-            int hr = jit_get_gpr_hreg_write(jc, rd);
-            int dst = (hr >= 0) ? hr : X64_RAX;
-            if (width == 1) {
-                if (is_signed) emit_movsx_r64_m8_sib(b, dst, X64_RDX, X64_RAX);
-                else           emit_movzx_r32_m8_sib(b, dst, X64_RDX, X64_RAX);
-            } else if (width == 2) {
-                if (is_signed) emit_movsx_r64_m16_sib(b, dst, X64_RDX, X64_RAX);
-                else           emit_movzx_r32_m16_sib(b, dst, X64_RDX, X64_RAX);
-            } else if (width == 4) {
-                if (is_signed) emit_movsxd_r64_sib(b, dst, X64_RDX, X64_RAX, 0, 0);
-                else           emit_mov_r32_sib(b, dst, X64_RDX, X64_RAX, 0, 0);
-            } else {
-                emit_mov_r64_sib(b, dst, X64_RDX, X64_RAX, 0, 0);
-            }
-            if (hr < 0) {
-                emit_mov_m64_r64(b, X64_RBX, rv_reg_off(rd), X64_RAX);
-            }
-        }
-        uint32_t jmp_done_off = emit_jmp_rel32_placeholder(b);
-
-        /* Unallocated sparse RAM page reads as 0 (NaN-boxed if FLW!) */
-        if (JIT_LIKELY(!b->overflow)) {
-            patch_rel32(b->buf, jz_null_off, b->pos);
-        }
-        if (is_fp) {
-            if (width == 4) {
-                emit_mov_r64_imm64(b, X64_RAX, RV_NAN_BOX_MASK);
-                emit_mov_m64_r64(b, X64_RBX, rv_freg_off(rd), X64_RAX);
-            } else {
-                int hx = (jc->fpr_to_slot[rd] >= 0) ? k_fpr_slot_xmms[jc->fpr_to_slot[rd]] : -1;
-                if (hx >= 0) {
-                    emit_xor_r32_r32(b, X64_RAX, X64_RAX);
-                    emit_movq_xmm_r64(b, hx, X64_RAX);
-                } else {
-                    emit_mov_m64_imm32(b, X64_RBX, rv_freg_off(rd), 0);
-                }
-            }
-        } else if (rd != 0U) {
-            int hr = (jc->gpr_to_slot[rd] >= 0) ? k_gpr_slot_regs[jc->gpr_to_slot[rd]] : -1;
-            if (hr >= 0) {
-                emit_xor_r32_r32(b, hr, hr);
-            } else {
-                emit_mov_m64_imm32(b, X64_RBX, rv_reg_off(rd), 0);
-            }
-        }
-        if (JIT_LIKELY(!b->overflow)) {
-            patch_rel32(b->buf, jmp_done_off, b->pos);
-        }
-        if (is_fp) {
-            jc->fp_dirty_so_far = true;
-            if (jc->fp_dirty_inline) {
-                jit_emit_mark_fp_dirty(b);
-            }
-        }
+    uint16_t stub_idx = jit_alloc_slow_stub(jc, insn_off, retired_before);
+    if (jc->mprv_active) {
+        uint32_t poff = emit_jmp_rel32_placeholder(b);
+        jit_add_slow_patch(jc, poff, stub_idx);
         return;
     }
 
-    /* Sv39 4096-entry Software TLB fast path with inline refill */
-    jit_emit_sv39_tlb_lookup(jc, false, width, stub_idx, false);
+    jit_emit_va_compute(jc, rs1, imm);
+    jit_emit_softmmu_translate(jc, X64_R13, width, stub_idx, REFILL_READ, false);
 
     if (is_fp) {
-        emit_alu_r32_imm(b, ALU_EXT_AND, X64_RAX, 0xFFF);
         if (width == 4) {
-            emit_mov_r32_sib(b, X64_RAX, X64_RDX, X64_RAX, 0, 0);
+            emit_mov_r32_m32(b, X64_RAX, X64_RAX, 0);
             emit_mov_r64_imm64(b, X64_RCX, RV_NAN_BOX_MASK);
             emit_alu_r64_r64(b, 0x0BU, X64_RAX, X64_RCX);
             emit_mov_m64_r64(b, X64_RBX, rv_freg_off(rd), X64_RAX);
         } else {
-            emit_mov_r64_sib(b, X64_RAX, X64_RDX, X64_RAX, 0, 0);
             int hx = jit_get_fpr_xmm_write(jc, rd);
             if (hx >= 0) {
-                emit_movq_xmm_r64(b, hx, X64_RAX);
+                emit_movq_xmm_m64(b, hx, X64_RAX, 0);
             } else {
+                emit_mov_r64_m64(b, X64_RAX, X64_RAX, 0);
                 emit_mov_m64_r64(b, X64_RBX, rv_freg_off(rd), X64_RAX);
             }
         }
@@ -2262,20 +2438,19 @@ static void jit_emit_load(jit_ctx_t *jc, uint32_t rd, uint32_t rs1, int32_t imm,
             jit_emit_mark_fp_dirty(b);
         }
     } else if (rd != 0U) {
-        emit_alu_r32_imm(b, ALU_EXT_AND, X64_RAX, 0xFFF);
         int hr = jit_get_gpr_hreg_write(jc, rd);
         int dst = (hr >= 0) ? hr : X64_RAX;
         if (width == 1) {
-            if (is_signed) emit_movsx_r64_m8_sib(b, dst, X64_RDX, X64_RAX);
-            else           emit_movzx_r32_m8_sib(b, dst, X64_RDX, X64_RAX);
+            if (is_signed) emit_movsx_r64_m8(b, dst, X64_RAX, 0);
+            else           emit_movzx_r32_m8(b, dst, X64_RAX, 0);
         } else if (width == 2) {
-            if (is_signed) emit_movsx_r64_m16_sib(b, dst, X64_RDX, X64_RAX);
-            else           emit_movzx_r32_m16_sib(b, dst, X64_RDX, X64_RAX);
+            if (is_signed) emit_movsx_r64_m16(b, dst, X64_RAX, 0);
+            else           emit_movzx_r32_m16(b, dst, X64_RAX, 0);
         } else if (width == 4) {
-            if (is_signed) emit_movsxd_r64_sib(b, dst, X64_RDX, X64_RAX, 0, 0);
-            else           emit_mov_r32_sib(b, dst, X64_RDX, X64_RAX, 0, 0);
+            if (is_signed) emit_movsxd_r64_m32(b, dst, X64_RAX, 0);
+            else           emit_mov_r32_m32(b, dst, X64_RAX, 0);
         } else {
-            emit_mov_r64_sib(b, dst, X64_RDX, X64_RAX, 0, 0);
+            emit_mov_r64_m64(b, dst, X64_RAX, 0);
         }
         if (hr < 0) {
             emit_mov_m64_r64(b, X64_RBX, rv_reg_off(rd), X64_RAX);
@@ -2285,81 +2460,20 @@ static void jit_emit_load(jit_ctx_t *jc, uint32_t rd, uint32_t rs1, int32_t imm,
 
 static void jit_emit_store(jit_ctx_t *jc, uint32_t rs1, uint32_t rs2, int32_t imm,
                            int width, bool is_fp,
-                           uint64_t insn_pc, uint16_t retired_before) {
+                           uint16_t insn_off, uint16_t retired_before) {
     jit_buf_t *b = &jc->b;
     jit_flush_const_pending(jc);
     jit_inval_zf(jc);
 
-    uint16_t stub_idx = jit_alloc_slow_stub(jc, insn_pc, retired_before);
-    jit_emit_va_compute(jc, rs1, imm);
-
-    if (!jc->data_sv39) {
-        if (jc->ram_size < width) {
-            uint32_t poff = emit_jmp_rel32_placeholder(b);
-            jit_add_slow_patch(jc, poff, stub_idx);
-            return;
-        }
-        emit_alu_r64_r64(b, 0x2BU, X64_RAX, X64_R14);
-        emit_lea_disp(b, X64_RCX, X64_R15, -width);
-        emit_alu_r64_r64(b, 0x3BU, X64_RAX, X64_RCX);
-        jit_emit_jcc_slow(jc, X64_CC_A, stub_idx);
-
-        if (width > 1) {
-            emit_mov_r32_r32(b, X64_RCX, X64_RAX);
-            emit_alu_r32_imm(b, ALU_EXT_AND, X64_RCX, 0xFFF);
-            emit_alu_r32_imm(b, ALU_EXT_CMP, X64_RCX, 4096 - width);
-            jit_emit_jcc_slow(jc, X64_CC_A, stub_idx);
-        }
-
-        emit_mov_r64_r64(b, X64_RDX, X64_RAX);
-        emit_shift_r64_imm(b, SH_EXT_SHR, X64_RDX, 12U);
-        emit_cmp_m8_sib_imm8(b, X64_RBP, X64_RDX, 0U);
-        jit_emit_jcc_slow(jc, X64_CC_NE, stub_idx);
-
-        emit_mov_r64_r64(b, X64_RDX, X64_RAX);
-        emit_shift_r64_imm(b, SH_EXT_SHR, X64_RDX, 16U);
-        emit_mov_r64_sib(b, X64_RDX, X64_R13, X64_RDX, 3, 0);
-        emit_test_r64_r64(b, X64_RDX, X64_RDX);
-        jit_emit_jcc_slow(jc, X64_CC_E, stub_idx);
-
-        /* Inline exact reservation invalidation (after all slow-path checks passed!) */
-        emit_cmp_m32_imm(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, res_valid), 0);
-        uint32_t je_res_ok = emit_jcc_rel32_placeholder(b, X64_CC_E);
-        emit_lea_sib(b, X64_R8, X64_RAX, X64_R14, 0, 0); /* r8 = pa = off + ram_base */
-        emit_alu_r64_m64(b, 0x33U, X64_R8, X64_RBX, (int32_t)offsetof(rv64_cpu_t, res_addr));
-        emit_test_r64_imm32(b, X64_R8, -8);
-        uint32_t jne_res_ok = emit_jcc_rel32_placeholder(b, X64_CC_NE);
-        emit_mov_m32_imm32(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, res_valid), 0U);
-        if (JIT_LIKELY(!b->overflow)) {
-            patch_rel32(b->buf, je_res_ok, b->pos);
-            patch_rel32(b->buf, jne_res_ok, b->pos);
-        }
-
-        emit_alu_r32_imm(b, ALU_EXT_AND, X64_RAX, 0xFFFF);
-    } else {
-        jit_emit_sv39_tlb_lookup(jc, true, width, stub_idx, true);
-
-        emit_mov_r32_m32(b, X64_R8, X64_RCX, (int32_t)offsetof(rv64_tlb_entry_t, ram_page_4k));
-        emit_cmp_m8_sib_imm8(b, X64_RBP, X64_R8, 0U);
-        jit_emit_jcc_slow(jc, X64_CC_NE, stub_idx);
-
-        emit_alu_r32_imm(b, ALU_EXT_AND, X64_RAX, 0xFFF);
-
-        /* Inline exact reservation invalidation (after SMC check passed!) */
-        emit_cmp_m32_imm(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, res_valid), 0);
-        uint32_t je_res_ok = emit_jcc_rel32_placeholder(b, X64_CC_E);
-        emit_mov_r64_m64(b, X64_R8, X64_RCX, (int32_t)offsetof(rv64_tlb_entry_t, ppn));
-        emit_shift_r64_imm(b, SH_EXT_SHL, X64_R8, 12U);
-        emit_alu_r64_r64(b, 0x0BU, X64_R8, X64_RAX); /* r8 = pa */
-        emit_alu_r64_m64(b, 0x33U, X64_R8, X64_RBX, (int32_t)offsetof(rv64_cpu_t, res_addr));
-        emit_test_r64_imm32(b, X64_R8, -8);
-        uint32_t jne_res_ok = emit_jcc_rel32_placeholder(b, X64_CC_NE);
-        emit_mov_m32_imm32(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, res_valid), 0U);
-        if (JIT_LIKELY(!b->overflow)) {
-            patch_rel32(b->buf, je_res_ok, b->pos);
-            patch_rel32(b->buf, jne_res_ok, b->pos);
-        }
+    uint16_t stub_idx = jit_alloc_slow_stub(jc, insn_off, retired_before);
+    if (jc->mprv_active) {
+        uint32_t poff = emit_jmp_rel32_placeholder(b);
+        jit_add_slow_patch(jc, poff, stub_idx);
+        return;
     }
+
+    jit_emit_va_compute(jc, rs1, imm);
+    jit_emit_softmmu_translate(jc, X64_R14, width, stub_idx, REFILL_WRITE, false);
 
     int val_reg = X64_RCX;
     if (is_fp) {
@@ -2374,7 +2488,7 @@ static void jit_emit_store(jit_ctx_t *jc, uint32_t rs1, uint32_t rs2, int32_t im
             emit_mov_r32_m32(b, X64_RCX, X64_RBX, rv_freg_off(rs2));
         }
     } else {
-        int hr2 = (rs2 != 0U && !jc->is_const[rs2]) ? jit_get_gpr_hreg_read(jc, rs2) : -1;
+        int hr2 = (rs2 != 0U && jc->const_kind[rs2] == CONST_NONE) ? jit_get_gpr_hreg_read(jc, rs2) : -1;
         if (hr2 >= 0) {
             val_reg = hr2;
         } else {
@@ -2382,18 +2496,18 @@ static void jit_emit_store(jit_ctx_t *jc, uint32_t rs1, uint32_t rs2, int32_t im
         }
     }
 
-    if (width == 1)      emit_mov_sib_r8(b, X64_RDX, X64_RAX, val_reg);
-    else if (width == 2) emit_mov_sib_r16(b, X64_RDX, X64_RAX, val_reg);
-    else if (width == 4) emit_mov_sib_r32(b, X64_RDX, X64_RAX, val_reg);
-    else                 emit_mov_sib_r64(b, X64_RDX, X64_RAX, val_reg);
+    if (width == 1)      emit_mov_m8_r8(b, X64_RAX, 0, val_reg);
+    else if (width == 2) emit_mov_m16_r16(b, X64_RAX, 0, val_reg);
+    else if (width == 4) emit_mov_m32_r32(b, X64_RAX, 0, val_reg);
+    else                 emit_mov_m64_r64(b, X64_RAX, 0, val_reg);
 }
 
 /* ============================================================================
- * Inline RV64A Atomics (LR.W/D, SC.W/D, AMO*.W/D — Bare & Sv39 1024-TLB)
+ * Inline RV64A Atomics (LR.W/D, SC.W/D, AMO*.W/D — Unified SoftMMU!)
  * ========================================================================== */
 
 static void jit_emit_atomic(jit_ctx_t *jc, uint32_t rd, uint32_t f3, uint32_t rs1, uint32_t rs2,
-                            uint32_t f5, uint64_t insn_pc, uint16_t retired_before) {
+                            uint32_t f5, uint16_t insn_off, uint16_t retired_before) {
     jit_buf_t *b = &jc->b;
     jit_flush_const_pending(jc);
     jit_inval_zf(jc);
@@ -2401,9 +2515,13 @@ static void jit_emit_atomic(jit_ctx_t *jc, uint32_t rd, uint32_t f3, uint32_t rs
     int width = (f3 == 2U) ? 4 : 8;
     bool is_lr = (f5 == 0x02U);
     bool is_sc = (f5 == 0x03U);
-    bool is_store_acc = !is_lr;
 
-    uint16_t stub_idx = jit_alloc_slow_stub(jc, insn_pc, retired_before);
+    uint16_t stub_idx = jit_alloc_slow_stub(jc, insn_off, retired_before);
+    if (jc->mprv_active) {
+        uint32_t poff = emit_jmp_rel32_placeholder(b);
+        jit_add_slow_patch(jc, poff, stub_idx);
+        return;
+    }
 
     /* RAX = virtual address (ctx->regs[rs1]) */
     jit_load_gpr64(jc, X64_RAX, rs1);
@@ -2412,74 +2530,44 @@ static void jit_emit_atomic(jit_ctx_t *jc, uint32_t rd, uint32_t f3, uint32_t rs
     emit_test_r8_imm8(b, X64_RAX, (uint8_t)(width - 1));
     jit_emit_jcc_slow(jc, X64_CC_NE, stub_idx);
 
-    /* Resolve host address into RDX (host pointer to target element) and R8 (physical address `pa`).
-     * Note: Because addr is naturally aligned to 4/8 bytes, it NEVER crosses a 4 KiB or 64 KiB page!
-     */
-    if (!jc->data_sv39) {
-        if (jc->ram_size < width) {
-            uint32_t poff = emit_jmp_rel32_placeholder(b);
-            jit_add_slow_patch(jc, poff, stub_idx);
-            return;
-        }
-        emit_mov_r64_r64(b, X64_R8, X64_RAX);         /* R8 = pa */
-        emit_alu_r64_r64(b, 0x2BU, X64_RAX, X64_R14); /* RAX = off = pa - ram_base */
-        emit_lea_disp(b, X64_RCX, X64_R15, -width);
-        emit_alu_r64_r64(b, 0x3BU, X64_RAX, X64_RCX);
-        jit_emit_jcc_slow(jc, X64_CC_A, stub_idx);
-
-        if (is_store_acc) {
-            /* SMC 4 KiB code-page check */
-            emit_mov_r64_r64(b, X64_RDX, X64_RAX);
-            emit_shift_r64_imm(b, SH_EXT_SHR, X64_RDX, 12U);
-            emit_cmp_m8_sib_imm8(b, X64_RBP, X64_RDX, 0U);
-            jit_emit_jcc_slow(jc, X64_CC_NE, stub_idx);
-        }
-
-        /* Backing 64 KiB page pointer (if NULL, let interpreter handle zero-page / alloc) */
-        emit_mov_r64_r64(b, X64_RDX, X64_RAX);
-        emit_shift_r64_imm(b, SH_EXT_SHR, X64_RDX, 16U);
-        emit_mov_r64_sib(b, X64_RDX, X64_R13, X64_RDX, 3, 0);
-        emit_test_r64_r64(b, X64_RDX, X64_RDX);
-        jit_emit_jcc_slow(jc, X64_CC_E, stub_idx);
-
-        emit_alu_r32_imm(b, ALU_EXT_AND, X64_RAX, 0xFFFF);
-        emit_lea_sib(b, X64_RDX, X64_RDX, X64_RAX, 0, 0); /* RDX = host_ptr */
-    } else {
-        jit_emit_sv39_tlb_lookup(jc, is_store_acc, 1, stub_idx, true); /* aligned, so width=1 skips redundant cross check */
-
-        if (is_store_acc) {
-            emit_mov_r32_m32(b, X64_R8, X64_RCX, (int32_t)offsetof(rv64_tlb_entry_t, ram_page_4k));
-            emit_cmp_m8_sib_imm8(b, X64_RBP, X64_R8, 0U);
-            jit_emit_jcc_slow(jc, X64_CC_NE, stub_idx);
-        }
-
-        /* Compute R8 = pa = (ent->ppn << 12) | (va & 0xFFF), RDX = host_page + (va & 0xFFF) */
-        emit_alu_r32_imm(b, ALU_EXT_AND, X64_RAX, 0xFFF);
-        emit_lea_sib(b, X64_RDX, X64_RDX, X64_RAX, 0, 0); /* RDX = host_ptr */
-        if (is_lr || is_sc) {
-            emit_mov_r64_m64(b, X64_R8, X64_RCX, (int32_t)offsetof(rv64_tlb_entry_t, ppn));
-            emit_shift_r64_imm(b, SH_EXT_SHL, X64_R8, 12U);
-            emit_alu_r64_r64(b, 0x0BU, X64_R8, X64_RAX); /* R8 = pa */
-        }
-    }
-
     if (is_lr) {
-        /* LR.W / LR.D: read value, set res_valid=1, res_addr=pa */
+        /* LR.W / LR.D: SoftMMU read lookup (aligned -> width=1 check sufficient!) */
+        jit_emit_softmmu_translate(jc, X64_R13, 1, stub_idx, REFILL_READ, true);
+        /* Arrives with RAX = host_ptr, R8 = va, RCX = ((va >> 8) & 0xFFF0) */
         if (width == 4) {
-            emit_movsxd_r64_m32(b, X64_RAX, X64_RDX, 0);
+            emit_movsxd_r64_m32(b, X64_RDX, X64_RAX, 0);
         } else {
-            emit_mov_r64_m64(b, X64_RAX, X64_RDX, 0);
+            emit_mov_r64_m64(b, X64_RDX, X64_RAX, 0);
         }
+        emit_shift_r32_imm(b, SH_EXT_SHR, X64_RCX, 1U); /* idx * 8 */
+        emit_mov_r64_m64(b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, softmmu_r_pa_active));
+        emit_mov_r64_sib(b, X64_RAX, X64_RAX, X64_RCX, 0, 0); /* pa_page */
+        emit_alu_r32_imm(b, ALU_EXT_AND, X64_R8, 0xFFF);      /* va & 0xFFF */
+        emit_alu_r64_r64(b, 0x0BU, X64_R8, X64_RAX);          /* R8 = exact pa */
         emit_mov_m32_imm32(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, res_valid), 1U);
         emit_mov_m64_r64(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, res_addr), X64_R8);
-        jit_store_gpr64(jc, rd, X64_RAX);
+        /* Redirect R14 -> softmmu_empty so normal stores catch reservation with 0 inline checks! */
+        emit_mov_r64_m64(b, X64_R14, X64_RBX, (int32_t)offsetof(rv64_cpu_t, softmmu_empty));
+        jit_store_gpr64(jc, rd, X64_RDX);
         return;
     }
 
     if (is_sc) {
+        /* SC.W / SC.D: probe real softmmu_w_active (via R8) without disturbing R14 until translation succeeds! */
+        emit_mov_r64_m64(b, X64_R8, X64_RBX, (int32_t)offsetof(rv64_cpu_t, softmmu_w_active));
+        jit_emit_softmmu_translate(jc, X64_R8, 1, stub_idx, REFILL_WRITE_SC, true);
+        /* Arrives with RAX = host_ptr, R8 = va, RCX = ((va >> 8) & 0xFFF0) */
+        emit_mov_r64_r64(b, X64_RDX, X64_RAX); /* RDX = host_ptr */
+        emit_shift_r32_imm(b, SH_EXT_SHR, X64_RCX, 1U); /* idx * 8 */
+        emit_mov_r64_m64(b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, softmmu_w_pa_active));
+        emit_mov_r64_sib(b, X64_RAX, X64_RAX, X64_RCX, 0, 0); /* pa_page */
+        emit_alu_r32_imm(b, ALU_EXT_AND, X64_R8, 0xFFF);
+        emit_alu_r64_r64(b, 0x0BU, X64_R8, X64_RAX); /* R8 = exact pa */
+
         /* Load rs2 unconditionally BEFORE branching so lazy slot_loaded state is always valid! */
         jit_load_gpr64(jc, X64_RCX, rs2);
-        /* SC.W / SC.D: ok = (res_valid != 0 && res_addr == pa); res_valid = 0; */
+        /* Translation succeeded -> SC always clears res_valid, so restore R14 = softmmu_w_active! */
+        emit_mov_r64_m64(b, X64_R14, X64_RBX, (int32_t)offsetof(rv64_cpu_t, softmmu_w_active));
         emit_cmp_m32_imm(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, res_valid), 0);
         uint32_t je_fail1 = emit_jcc_rel32_placeholder(b, X64_CC_E);
         emit_mov_m32_imm32(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, res_valid), 0U);
@@ -2506,23 +2594,9 @@ static void jit_emit_atomic(jit_ctx_t *jc, uint32_t rd, uint32_t f3, uint32_t rs
         return;
     }
 
-    /* AMO*: inline exact invalidate_reservation(ctx, pa) (after all slow checks passed!) */
-    emit_cmp_m32_imm(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, res_valid), 0);
-    uint32_t je_amo_res = emit_jcc_rel32_placeholder(b, X64_CC_E);
-    if (jc->data_sv39) {
-        emit_mov_r64_m64(b, X64_R8, X64_RCX, (int32_t)offsetof(rv64_tlb_entry_t, ppn));
-        emit_shift_r64_imm(b, SH_EXT_SHL, X64_R8, 12U);
-        emit_alu_r64_r64(b, 0x0BU, X64_R8, X64_RAX); /* R8 = pa */
-    }
-    /* In Bare mode R8 already holds pa! */
-    emit_alu_r64_m64(b, 0x33U, X64_R8, X64_RBX, (int32_t)offsetof(rv64_cpu_t, res_addr));
-    emit_test_r64_imm32(b, X64_R8, -8);
-    uint32_t jne_amo_res = emit_jcc_rel32_placeholder(b, X64_CC_NE);
-    emit_mov_m32_imm32(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, res_valid), 0U);
-    if (JIT_LIKELY(!b->overflow)) {
-        patch_rel32(b->buf, je_amo_res, b->pos);
-        patch_rel32(b->buf, jne_amo_res, b->pos);
-    }
+    /* AMO*: SoftMMU write via R14 (if res_valid != 0, R14 == softmmu_empty -> clean slow path!) */
+    jit_emit_softmmu_translate(jc, X64_R14, 1, stub_idx, REFILL_WRITE, false);
+    emit_mov_r64_r64(b, X64_RDX, X64_RAX); /* RDX = host_ptr */
 
     /* Load src = rs2 into R8 BEFORE loading/writing rd */
     if (width == 4) {
@@ -2783,6 +2857,11 @@ static bool jit_is_supported_system(uint32_t insn, uint32_t flags,
     int priv     = (int)(flags & 3U);
 
     if (f3 == 0U) {
+        if (insn == 0x00000073U) { /* Delegated U-mode ECALL */
+            if ((flags & TB_FLAG_ECALL_U_DELEG) == 0U) return false;
+            *out_is_term = true;
+            return true;
+        }
         if (insn == 0x10200073U) { /* SRET */
             if (priv < RV_PRIV_S) return false;
             if (priv == RV_PRIV_S && (flags & TB_FLAG_TSR) != 0U) return false;
@@ -2815,6 +2894,25 @@ static bool jit_is_supported_system(uint32_t insn, uint32_t flags,
     }
 
     switch (csr) {
+        /* FP CSRs: fflags, frm, fcsr (only when FP is enabled!) */
+        case RV_CSR_FFLAGS:
+            return (flags & TB_FLAG_FP_ON) != 0U;
+        case RV_CSR_FRM:
+        case RV_CSR_FCSR:
+            if ((flags & TB_FLAG_FP_ON) == 0U) return false;
+            if (!is_pure_read) {
+                *out_is_term = true; /* FRM may change TB_FLAG_FRM_RNE */
+            }
+            return true;
+
+        /* SATP: pure read inline; write inline inside rv64_jit_run (zero C fallback!) */
+        case RV_CSR_SATP:
+            if (priv == RV_PRIV_S && (flags & TB_FLAG_TVM) != 0U) return false;
+            if (!is_pure_read) {
+                *out_is_term = true;
+            }
+            return true;
+
         /* Pure read-only CSRs */
         case RV_CSR_MHARTID:
             return is_pure_read;
@@ -3228,11 +3326,12 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
             stop_for_interp = true;
             break;
         }
-        /* Never mix inline MSTATUS/SSTATUS CSR ops with FP ops in the same TB (any order, incl. self-loops!) */
+        /* Never mix inline MSTATUS/SSTATUS/FCSR CSR ops with FP ops in the same TB (any order, incl. self-loops!) */
         bool is_status_csr_op = false;
         if ((insn & 0x7FU) == 0x73U && ((insn >> 12) & 0x7U) != 0U) {
             uint32_t csr = (insn >> 20) & 0xFFFU;
-            if (csr == RV_CSR_MSTATUS || csr == RV_CSR_SSTATUS) {
+            if (csr == RV_CSR_MSTATUS || csr == RV_CSR_SSTATUS ||
+                csr == RV_CSR_FFLAGS || csr == RV_CSR_FRM || csr == RV_CSR_FCSR) {
                 if (tb_writes_fp || tb_uses_fp_flags) {
                     break;
                 }
@@ -3249,6 +3348,8 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
         jit_insn_t *in = &insns[count];
         in->pc = cur_pc;
         in->insn = insn;
+        in->page_off = (uint16_t)(cur_pc - page_base_va);
+        in->jal_link_off = 0U;
         in->len = (uint8_t)insn_len;
         in->opcode = (uint8_t)(insn & 0x7FU);
         in->rd  = (uint8_t)((insn >> 7) & 0x1FU);
@@ -3258,7 +3359,6 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
         in->f7  = (uint8_t)((insn >> 25) & 0x7FU);
         in->rs3 = (uint8_t)((insn >> 27) & 0x1FU);
         in->is_inlined_jal = false;
-        in->jal_link_pc = 0ULL;
 
         if (uses_slow) {
             seen_slow_op = true;
@@ -3302,7 +3402,7 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                 (target_pc & 1ULL) == 0ULL && (target_pc & ~0xFFFULL) == page_base_va &&
                 (uint32_t)(target_pc & 0xFFFULL) + 2U <= limit_4k) {
                 in->is_inlined_jal = true;
-                in->jal_link_pc = cur_pc + (uint64_t)insn_len;
+                in->jal_link_off = (uint16_t)((cur_pc + (uint64_t)insn_len) - page_base_va);
                 inline_jal_budget--;
                 cur_pc = target_pc;
                 page_off = (uint32_t)(target_pc & 0xFFFULL);
@@ -3486,23 +3586,23 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
     jc.b.cap = jit->code_cap;
     jc.jit = jit;
     jc.tb_start_pc = start_pc;
+    jc.tb_page_base = page_base_va;
+    jc.tb_start_page_off = (uint16_t)(start_pc & 0xFFFULL);
     jc.tb_flags = flags;
     jc.pa_page1 = ram_page_4k;
     jc.is_cross_page_tb = is_cross_page_tb;
     jc.tb_count = count;
-    jc.data_sv39 = jit_data_is_sv39(flags);
-    jc.eff_data_priv = jit_eff_data_priv(flags);
     jc.priv = (int)(flags & 3U);
+    jc.mprv_active = (jc.priv == RV_PRIV_M) && ((flags & TB_FLAG_MPRV) != 0U);
     jc.sum = (flags & TB_FLAG_SUM) != 0U;
     jc.mxr = (flags & TB_FLAG_MXR) != 0U;
     jc.fp_on = (flags & TB_FLAG_FP_ON) != 0U;
-    jc.ram_size = ctx->ram_size;
     jc.is_self_loop = is_self_loop;
     jc.tb_uses_fp_flags = tb_uses_fp_flags;
     jc.tb_writes_fp = tb_writes_fp;
     jc.fp_dirty_inline = has_slow_before_first_fp_write;
     jc.zf_reg = -1;
-    jc.is_const[0] = true;
+    jc.const_kind[0] = CONST_ABS;
     jc.const_val[0] = 0ULL;
 
     for (int g = 0; g < 32; g++) {
@@ -3605,10 +3705,10 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                 break;
             }
 
-            case 0x17U: { /* AUIPC */
+            case 0x17U: { /* AUIPC (100% VA-independent PC-relative!) */
                 if (rd != 0U) {
-                    uint64_t val = in->pc + (uint64_t)(int64_t)(int32_t)(insn & 0xFFFFF000U);
-                    jit_set_gpr_const(&jc, rd, val);
+                    int64_t off = (int64_t)(int32_t)(insn & 0xFFFFF000U) + (int64_t)in->page_off;
+                    jit_set_gpr_pcrel(&jc, rd, (int32_t)off);
                 }
                 break;
             }
@@ -3617,11 +3717,21 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                 int32_t imm = jit_imm_i(insn);
                 if (rd == 0U) break;
 
+                /* VA-independent AUIPC + ADDI folding! */
+                if (f3 == 0U && jit_is_pcrel(&jc, rs1)) {
+                    int64_t total = (int64_t)(int32_t)jc.const_val[rs1] + (int64_t)imm;
+                    if (fit_i32((uint64_t)total)) {
+                        jit_set_gpr_pcrel(&jc, rd, (int32_t)total);
+                        break;
+                    }
+                }
+                jit_ensure_not_pcrel(&jc, rs1);
+
                 /* Scaled-Index Address Fusion: SLLI tmp, idx, 1/2/3 + ADD dst, base, tmp -> LEA! */
                 if (f3 == 1U && i + 1U < count) {
                     uint8_t shamt = (uint8_t)((insn >> 20) & 0x3FU);
                     const jit_insn_t *nxt = &insns[i + 1U];
-                    if (shamt >= 1U && shamt <= 3U && !jc.is_const[rs1] &&
+                    if (shamt >= 1U && shamt <= 3U && !jit_is_abs_const(&jc, rs1) &&
                         nxt->opcode == 0x33U && nxt->f3 == 0U && nxt->f7 == 0x00U && nxt->rd != 0U) {
                         uint32_t base_g = 0U;
                         if (nxt->rs2 == rd && nxt->rs1 != 0U) base_g = nxt->rs1;
@@ -3630,7 +3740,7 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                             (nxt->rd == rd || jit_gpr_is_dead_after(insns, count, (uint16_t)(i + 2U), rd))) {
                             int h_idx = jit_get_gpr_hreg_read(&jc, rs1);
                             if (h_idx < 0) { jit_load_gpr64(&jc, X64_RAX, rs1); h_idx = X64_RAX; }
-                            int h_base = jc.is_const[base_g] ? -1 : jit_get_gpr_hreg_read(&jc, base_g);
+                            int h_base = (jc.const_kind[base_g] != CONST_NONE) ? -1 : jit_get_gpr_hreg_read(&jc, base_g);
                             if (h_base < 0) { jit_load_gpr64(&jc, X64_RCX, base_g); h_base = X64_RCX; }
                             int h_dst = jit_get_gpr_hreg_write(&jc, nxt->rd);
                             int dst_r = (h_dst >= 0) ? h_dst : X64_RDX;
@@ -3639,7 +3749,7 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                                 emit_mov_m64_r64(b, X64_RBX, rv_reg_off(nxt->rd), dst_r);
                             }
                             if (nxt->rd != rd) {
-                                jc.is_const[rd] = false;
+                                jc.const_kind[rd] = CONST_NONE;
                                 jc.const_pending[rd] = false;
                             }
                             if (jc.zf_reg == (int)rd || jc.zf_reg == (int)nxt->rd) jit_inval_zf(&jc);
@@ -3649,8 +3759,8 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                     }
                 }
 
-                /* Compile-time constant folding when rs1 is known constant */
-                if (jc.is_const[rs1]) {
+                /* Compile-time constant folding when rs1 is known absolute constant */
+                if (jit_is_abs_const(&jc, rs1)) {
                     uint64_t a = jc.const_val[rs1];
                     uint64_t im = (uint64_t)(int64_t)imm;
                     uint64_t res;
@@ -3767,7 +3877,8 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
 
             case 0x1BU: { /* OP-IMM-32 (ADDIW, SLLIW, SRLIW, SRAIW) */
                 if (rd == 0U) break;
-                if (jc.is_const[rs1]) {
+                jit_ensure_not_pcrel(&jc, rs1);
+                if (jit_is_abs_const(&jc, rs1)) {
                     uint32_t a = (uint32_t)jc.const_val[rs1];
                     uint32_t res;
                     if (f3 == 0U)      res = a + (uint32_t)jit_imm_i(insn);
@@ -3799,17 +3910,19 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
 
             case 0x33U: { /* OP (64-bit R-type + RV64M) */
                 if (rd == 0U) break;
+                jit_ensure_not_pcrel(&jc, rs1);
+                jit_ensure_not_pcrel(&jc, rs2);
                 if (f7 == 0x01U) {
                     /* RV64M */
-                    if (jc.is_const[rs1] && jc.is_const[rs2] && f3 == 0U) {
+                    if (jit_is_abs_const(&jc, rs1) && jit_is_abs_const(&jc, rs2) && f3 == 0U) {
                         jit_set_gpr_const(&jc, rd, jc.const_val[rs1] * jc.const_val[rs2]);
                         break;
                     }
                     jit_inval_zf(&jc);
                     switch (f3) {
                         case 0U: { /* MUL */
-                            int h1 = jc.is_const[rs1] ? -1 : jit_get_gpr_hreg_read(&jc, rs1);
-                            int h2 = jc.is_const[rs2] ? -1 : jit_get_gpr_hreg_read(&jc, rs2);
+                            int h1 = jit_is_abs_const(&jc, rs1) ? -1 : jit_get_gpr_hreg_read(&jc, rs1);
+                            int h2 = jit_is_abs_const(&jc, rs2) ? -1 : jit_get_gpr_hreg_read(&jc, rs2);
                             if (h1 >= 0 && h2 >= 0) {
                                 int hd = jit_get_gpr_hreg_write(&jc, rd);
                                 if (hd >= 0 && hd != h2) {
@@ -3825,7 +3938,7 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                                 jit_load_gpr64(&jc, X64_RAX, rs1);
                                 if (h2 >= 0) {
                                     emit_imul_r64_r64(b, X64_RAX, h2);
-                                } else if (!jc.is_const[rs2]) {
+                                } else if (!jit_is_abs_const(&jc, rs2)) {
                                     emit_imul_r64_m64(b, X64_RAX, X64_RBX, rv_reg_off(rs2));
                                 } else {
                                     jit_load_gpr64(&jc, X64_RCX, rs2);
@@ -3866,7 +3979,7 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                 }
 
                 /* Both operands constant -> fold! */
-                if (jc.is_const[rs1] && jc.is_const[rs2]) {
+                if (jit_is_abs_const(&jc, rs1) && jit_is_abs_const(&jc, rs2)) {
                     uint64_t a = jc.const_val[rs1];
                     uint64_t v = jc.const_val[rs2];
                     uint64_t res;
@@ -3894,7 +4007,7 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                                   (f3 == 6U) ? ALU_EXT_OR : ALU_EXT_AND;
 
                     /* Constant RHS folded as imm32 */
-                    if (jc.is_const[rs2] && fit_i32(jc.const_val[rs2])) {
+                    if (jit_is_abs_const(&jc, rs2) && fit_i32(jc.const_val[rs2])) {
                         int32_t imm = (int32_t)(int64_t)jc.const_val[rs2];
                         int h1 = jit_get_gpr_hreg_read(&jc, rs1);
                         int hd = jit_get_gpr_hreg_write(&jc, rd);
@@ -3925,9 +4038,9 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                      * Snapshot rs1/rs2 constant state BEFORE jit_get_gpr_hreg_write(rd)
                      * so rd == rs1 and rd == rs2 never observe cleared is_const[].
                      */
-                    bool rs1_const = jc.is_const[rs1];
+                    bool rs1_const = jit_is_abs_const(&jc, rs1);
                     uint64_t rs1_cval = jc.const_val[rs1];
-                    bool rs2_const = jc.is_const[rs2];
+                    bool rs2_const = jit_is_abs_const(&jc, rs2);
                     uint64_t rs2_cval = jc.const_val[rs2];
                     int h1 = rs1_const ? -1 : jit_get_gpr_hreg_read(&jc, rs1);
                     int h2 = rs2_const ? -1 : jit_get_gpr_hreg_read(&jc, rs2);
@@ -3988,7 +4101,7 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                     }
                 } else if (f3 == 1U || f3 == 5U) { /* SLL / SRL / SRA */
                     int sh_ext = (f3 == 1U) ? SH_EXT_SHL : (f7 == 0x00U ? SH_EXT_SHR : SH_EXT_SAR);
-                    if (jc.is_const[rs2]) {
+                    if (jit_is_abs_const(&jc, rs2)) {
                         uint8_t shamt = (uint8_t)(jc.const_val[rs2] & 0x3FU);
                         int h1 = jit_get_gpr_hreg_read(&jc, rs1);
                         int hd = jit_get_gpr_hreg_write(&jc, rd);
@@ -4004,7 +4117,7 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                     }
                     if (jit->has_bmi2) {
                         /* BMI2 shlx / shrx / sarx: zero RCX contention, 3-operand, preserves flags! */
-                        int h1 = jc.is_const[rs1] ? -1 : jit_get_gpr_hreg_read(&jc, rs1);
+                        int h1 = jit_is_abs_const(&jc, rs1) ? -1 : jit_get_gpr_hreg_read(&jc, rs1);
                         int h2 = jit_get_gpr_hreg_read(&jc, rs2);
                         if (h1 < 0) { jit_load_gpr64(&jc, X64_RAX, rs1); h1 = X64_RAX; }
                         if (h2 < 0) { jit_load_gpr64(&jc, X64_RCX, rs2); h2 = X64_RCX; }
@@ -4022,15 +4135,15 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                     }
                 } else { /* SLT / SLTU */
                     jit_inval_zf(&jc);
-                    int h1 = jc.is_const[rs1] ? -1 : jit_get_gpr_hreg_read(&jc, rs1);
-                    int h2 = jc.is_const[rs2] ? -1 : jit_get_gpr_hreg_read(&jc, rs2);
+                    int h1 = jit_is_abs_const(&jc, rs1) ? -1 : jit_get_gpr_hreg_read(&jc, rs1);
+                    int h2 = jit_is_abs_const(&jc, rs2) ? -1 : jit_get_gpr_hreg_read(&jc, rs2);
                     int lhs = (h1 >= 0) ? h1 : X64_RAX;
                     if (h1 < 0) jit_load_gpr64(&jc, X64_RAX, rs1);
-                    if (jc.is_const[rs2] && fit_i32(jc.const_val[rs2])) {
+                    if (jit_is_abs_const(&jc, rs2) && fit_i32(jc.const_val[rs2])) {
                         emit_alu_r64_imm(b, ALU_EXT_CMP, lhs, (int32_t)(int64_t)jc.const_val[rs2]);
                     } else if (h2 >= 0) {
                         emit_alu_r64_r64(b, 0x3BU, lhs, h2);
-                    } else if (!jc.is_const[rs2]) {
+                    } else if (!jit_is_abs_const(&jc, rs2)) {
                         emit_alu_r64_m64(b, 0x3BU, lhs, X64_RBX, rv_reg_off(rs2));
                     } else {
                         emit_mov_r64_imm64(b, X64_RCX, jc.const_val[rs2]);
@@ -4050,15 +4163,17 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
 
             case 0x3BU: { /* OP-32 (RV64I/M 32-bit word R-type) */
                 if (rd == 0U) break;
+                jit_ensure_not_pcrel(&jc, rs1);
+                jit_ensure_not_pcrel(&jc, rs2);
                 if (f7 == 0x01U) {
                     jit_inval_zf(&jc);
                     switch (f3) {
                         case 0U: { /* MULW */
                             jit_load_gpr32(&jc, X64_RAX, rs1);
-                            int h2 = jc.is_const[rs2] ? -1 : jit_get_gpr_hreg_read(&jc, rs2);
+                            int h2 = jit_is_abs_const(&jc, rs2) ? -1 : jit_get_gpr_hreg_read(&jc, rs2);
                             if (h2 >= 0) {
                                 emit_imul_r32_r32(b, X64_RAX, h2);
-                            } else if (!jc.is_const[rs2]) {
+                            } else if (!jit_is_abs_const(&jc, rs2)) {
                                 emit_imul_r32_m32(b, X64_RAX, X64_RBX, rv_reg_off(rs2));
                             } else {
                                 jit_load_gpr32(&jc, X64_RCX, rs2);
@@ -4076,7 +4191,7 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                     break;
                 }
 
-                if (jc.is_const[rs1] && jc.is_const[rs2]) {
+                if (jit_is_abs_const(&jc, rs1) && jit_is_abs_const(&jc, rs2)) {
                     uint32_t a = (uint32_t)jc.const_val[rs1];
                     uint32_t v = (uint32_t)jc.const_val[rs2];
                     uint32_t res;
@@ -4091,11 +4206,11 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                 jit_inval_zf(&jc);
                 if (f3 == 0U) {
                     jit_load_gpr32(&jc, X64_RAX, rs1);
-                    int h2 = jc.is_const[rs2] ? -1 : jit_get_gpr_hreg_read(&jc, rs2);
+                    int h2 = jit_is_abs_const(&jc, rs2) ? -1 : jit_get_gpr_hreg_read(&jc, rs2);
                     uint8_t op32 = (f7 == 0x00U) ? 0x03U : 0x2BU;
                     if (h2 >= 0) {
                         emit_alu_r32_r32(b, op32, X64_RAX, h2);
-                    } else if (!jc.is_const[rs2]) {
+                    } else if (!jit_is_abs_const(&jc, rs2)) {
                         emit_alu_r32_m32(b, op32, X64_RAX, X64_RBX, rv_reg_off(rs2));
                     } else if ((uint32_t)jc.const_val[rs2] != 0U) {
                         emit_alu_r32_imm(b, (f7 == 0x00U) ? ALU_EXT_ADD : ALU_EXT_SUB,
@@ -4105,8 +4220,8 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                     jit_store_gpr64(&jc, rd, X64_RAX);
                 } else {
                     int sh_ext = (f3 == 1U) ? SH_EXT_SHL : (f7 == 0x00U ? SH_EXT_SHR : SH_EXT_SAR);
-                    if (jit->has_bmi2 && !jc.is_const[rs2]) {
-                        int h1 = jc.is_const[rs1] ? -1 : jit_get_gpr_hreg_read(&jc, rs1);
+                    if (jit->has_bmi2 && !jit_is_abs_const(&jc, rs2)) {
+                        int h1 = jit_is_abs_const(&jc, rs1) ? -1 : jit_get_gpr_hreg_read(&jc, rs1);
                         int h2 = jit_get_gpr_hreg_read(&jc, rs2);
                         if (h1 < 0) { jit_load_gpr32(&jc, X64_RAX, rs1); h1 = X64_RAX; }
                         if (h2 < 0) { jit_load_gpr32(&jc, X64_RCX, rs2); h2 = X64_RCX; }
@@ -4127,31 +4242,31 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                             (f3 == 1U || f3 == 5U) ? 2 :
                             (f3 == 2U || f3 == 6U) ? 4 : 8;
                 bool is_signed = (f3 <= 2U);
-                jit_emit_load(&jc, rd, rs1, jit_imm_i(insn), width, is_signed, false, in->pc, i);
+                jit_emit_load(&jc, rd, rs1, jit_imm_i(insn), width, is_signed, false, in->page_off, i);
                 break;
             }
 
             case 0x23U: { /* STORE */
                 int width = (f3 == 0U) ? 1 : (f3 == 1U) ? 2 : (f3 == 2U) ? 4 : 8;
-                jit_emit_store(&jc, rs1, rs2, jit_imm_s(insn), width, false, in->pc, i);
+                jit_emit_store(&jc, rs1, rs2, jit_imm_s(insn), width, false, in->page_off, i);
                 break;
             }
 
             case 0x07U: { /* LOAD-FP (FLW, FLD) */
                 int width = (f3 == 2U) ? 4 : 8;
-                jit_emit_load(&jc, rd, rs1, jit_imm_i(insn), width, false, true, in->pc, i);
+                jit_emit_load(&jc, rd, rs1, jit_imm_i(insn), width, false, true, in->page_off, i);
                 break;
             }
 
             case 0x27U: { /* STORE-FP (FSW, FSD) */
                 int width = (f3 == 2U) ? 4 : 8;
-                jit_emit_store(&jc, rs1, rs2, jit_imm_s(insn), width, true, in->pc, i);
+                jit_emit_store(&jc, rs1, rs2, jit_imm_s(insn), width, true, in->page_off, i);
                 break;
             }
 
             case 0x2FU: { /* RV64A Atomics */
                 uint32_t f5 = (insn >> 27) & 0x1FU;
-                jit_emit_atomic(&jc, rd, f3, rs1, rs2, f5, in->pc, i);
+                jit_emit_atomic(&jc, rd, f3, rs1, rs2, f5, in->page_off, i);
                 break;
             }
 
@@ -4412,7 +4527,7 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                         break;
                     }
                     case 0x79U: { /* FMV.D.X */
-                        int h1 = jc.is_const[rs1] ? -1 : jit_get_gpr_hreg_read(&jc, rs1);
+                        int h1 = (jc.const_kind[rs1] != CONST_NONE) ? -1 : jit_get_gpr_hreg_read(&jc, rs1);
                         int xd = jit_get_fpr_xmm_write(&jc, rd);
                         if (h1 >= 0 && xd >= 0) {
                             emit_movq_xmm_r64(b, xd, h1);
@@ -4432,8 +4547,42 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                 break;
             }
 
-            case 0x73U: { /* Hot non-trapping CSRs, SRET, SFENCE.VMA */
+            case 0x73U: { /* Hot non-trapping CSRs, ECALL_U, SRET, SFENCE.VMA, SATP, FCSR */
                 if (f3 == 0U) {
+                    if (insn == 0x00000073U) { /* Delegated U-mode ECALL (terminates TB; ZERO C fallback!) */
+                        jit_emit_full_exit_commit(&jc);
+                        emit_alu_r64_imm(b, ALU_EXT_SUB, X64_R12, (int32_t)count);
+                        emit_mov_m32_imm32(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, res_valid), 0U);
+                        /* sepc = cur_va_page + in->page_off */
+                        emit_mov_r64_m64(b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+                        if (in->page_off != 0U) {
+                            emit_lea_disp(b, X64_RAX, X64_RAX, (int32_t)in->page_off);
+                        }
+                        emit_mov_m64_r64(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, sepc), X64_RAX);
+                        emit_mov_m64_imm32(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, scause), (int32_t)RV_CAUSE_ECALL_U);
+                        emit_mov_m64_imm32(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, stval), 0);
+                        /* mstatus: SPIE = SIE, SIE = 0, SPP = 0 (since old priv == U) */
+                        emit_mov_r64_m64(b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, mstatus));
+                        emit_mov_r64_r64(b, X64_RDX, X64_RAX);
+                        emit_alu_r32_imm(b, ALU_EXT_AND, X64_RDX, (int32_t)RV_MSTATUS_SIE);
+                        emit_shift_r32_imm(b, SH_EXT_SHL, X64_RDX, 4U); /* SIE (bit 1) -> SPIE (bit 5) */
+                        emit_mov_r64_imm64(b, X64_RCX, ~(RV_MSTATUS_SIE | RV_MSTATUS_SPIE | RV_MSTATUS_SPP));
+                        emit_alu_r64_r64(b, 0x23U, X64_RAX, X64_RCX);
+                        emit_alu_r64_r64(b, 0x0BU, X64_RAX, X64_RDX);
+                        emit_mov_m64_r64(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, mstatus), X64_RAX);
+                        /* privilege = S (1) */
+                        emit_mov_m32_imm32(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, privilege), (uint32_t)RV_PRIV_S);
+                        /* Exact STEP_TRAP parity: trap step counts toward steps/clint, NOT mcycle/minstret! */
+                        emit_dec_m64(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, mcycle));
+                        emit_dec_m64(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, minstret));
+                        /* pc = stvec & ~3ULL */
+                        emit_mov_r64_m64(b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, stvec));
+                        emit_alu_r64_imm(b, ALU_EXT_AND, X64_RAX, -4);
+                        emit_mov_m64_r64(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
+                        emit_mov_m8_imm8(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_flags_dirty), 1U);
+                        emit_jmp_to(b, jit->exit_epilogue_off);
+                        break;
+                    }
                     if (insn == 0x10200073U) { /* SRET (terminates TB) */
                         jit_emit_full_exit_commit(&jc);
                         emit_alu_r64_imm(b, ALU_EXT_SUB, X64_R12, (int32_t)count);
@@ -4462,7 +4611,7 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                         break;
                     }
                     /* SFENCE.VMA rs1, rs2 (terminates TB; ZERO JIT cache flush!) */
-                    uint64_t next_pc = in->pc + (uint64_t)in->len;
+                    int32_t next_off = (int32_t)in->page_off + (int32_t)in->len;
                     jit_emit_full_exit_commit(&jc);
                     emit_alu_r64_imm(b, ALU_EXT_SUB, X64_R12, (int32_t)count);
                     if (rs1 == 0U) {
@@ -4472,7 +4621,8 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                         emit_mov_m64_r64(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_sfence_va), X64_RAX);
                         emit_mov_m8_imm8(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_sfence_pending), 2U);
                     }
-                    emit_mov_r64_imm64(b, X64_RAX, next_pc);
+                    emit_mov_r64_m64(b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+                    emit_lea_disp(b, X64_RAX, X64_RAX, next_off);
                     emit_mov_m64_r64(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
                     emit_jmp_to(b, jit->exit_epilogue_off);
                     break;
@@ -4509,6 +4659,151 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                     break;
                 }
 
+                /* FP CSRs: fflags (0x001), frm (0x002), fcsr (0x003) */
+                if (csr == RV_CSR_FFLAGS || csr == RV_CSR_FRM || csr == RV_CSR_FCSR) {
+                    if (is_pure_read) {
+                        if (rd != 0U) {
+                            emit_mov_r32_m32(b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, fcsr));
+                            if (csr == RV_CSR_FFLAGS) {
+                                emit_alu_r32_imm(b, ALU_EXT_AND, X64_RAX, 0x1F);
+                            } else if (csr == RV_CSR_FRM) {
+                                emit_shift_r32_imm(b, SH_EXT_SHR, X64_RAX, 5U);
+                                emit_alu_r32_imm(b, ALU_EXT_AND, X64_RAX, 0x7);
+                            } else {
+                                emit_alu_r32_imm(b, ALU_EXT_AND, X64_RAX, 0xFF);
+                            }
+                            jit_inval_zf(&jc);
+                            jit_store_gpr64(&jc, rd, X64_RAX);
+                        }
+                        break;
+                    }
+                    if (csr == RV_CSR_FFLAGS) {
+                        /* FFLAGS write: inline without terminating TB! */
+                        if (f3 >= 5U) emit_mov_r32_imm32(b, X64_RCX, rs1);
+                        else          jit_load_gpr32(&jc, X64_RCX, rs1);
+                        emit_mov_r32_m32(b, X64_RDX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, fcsr));
+                        emit_mov_r32_r32(b, X64_RAX, X64_RDX);
+                        emit_alu_r32_imm(b, ALU_EXT_AND, X64_RAX, 0x1F); /* RAX = old fflags */
+                        if (f3 == 2U || f3 == 6U) {
+                            emit_alu_r32_r32(b, 0x0BU, X64_RCX, X64_RAX);
+                        } else if (f3 == 3U || f3 == 7U) {
+                            emit_not_r32(b, X64_RCX);
+                            emit_alu_r32_r32(b, 0x23U, X64_RCX, X64_RAX);
+                        }
+                        emit_alu_r32_imm(b, ALU_EXT_AND, X64_RCX, 0x1F);
+                        emit_alu_r32_imm(b, ALU_EXT_AND, X64_RDX, ~0x1F);
+                        emit_alu_r32_r32(b, 0x0BU, X64_RDX, X64_RCX);
+                        emit_mov_m32_r32(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, fcsr), X64_RDX);
+                        jit_emit_mark_fp_dirty(b);
+                        jit_inval_zf(&jc);
+                        if (rd != 0U) {
+                            jit_store_gpr64(&jc, rd, X64_RAX);
+                        }
+                        break;
+                    }
+                    /* FRM / FCSR write (terminates TB to refresh TB_FLAG_FRM_RNE) */
+                    int32_t next_off = (int32_t)in->page_off + (int32_t)in->len;
+                    jit_emit_full_exit_commit(&jc);
+                    if (f3 >= 5U)      emit_mov_r32_imm32(b, X64_R8, rs1);
+                    else if (rs1 == 0U) emit_xor_r32_r32(b, X64_R8, X64_R8);
+                    else               emit_mov_r32_m32(b, X64_R8, X64_RBX, rv_reg_off(rs1));
+                    emit_mov_r32_m32(b, X64_RDX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, fcsr));
+                    emit_mov_r32_r32(b, X64_RAX, X64_RDX);
+                    if (csr == RV_CSR_FRM) {
+                        emit_shift_r32_imm(b, SH_EXT_SHR, X64_RAX, 5U);
+                        emit_alu_r32_imm(b, ALU_EXT_AND, X64_RAX, 0x7); /* RAX = old frm */
+                        if (f3 == 2U || f3 == 6U) {
+                            emit_alu_r32_r32(b, 0x0BU, X64_R8, X64_RAX);
+                        } else if (f3 == 3U || f3 == 7U) {
+                            emit_not_r32(b, X64_R8);
+                            emit_alu_r32_r32(b, 0x23U, X64_R8, X64_RAX);
+                        }
+                        emit_alu_r32_imm(b, ALU_EXT_AND, X64_R8, 0x7);
+                        emit_shift_r32_imm(b, SH_EXT_SHL, X64_R8, 5U);
+                        emit_alu_r32_imm(b, ALU_EXT_AND, X64_RDX, 0x1F);
+                        emit_alu_r32_r32(b, 0x0BU, X64_RDX, X64_R8);
+                    } else {
+                        emit_alu_r32_imm(b, ALU_EXT_AND, X64_RAX, 0xFF); /* RAX = old fcsr */
+                        if (f3 == 2U || f3 == 6U) {
+                            emit_alu_r32_r32(b, 0x0BU, X64_R8, X64_RAX);
+                        } else if (f3 == 3U || f3 == 7U) {
+                            emit_not_r32(b, X64_R8);
+                            emit_alu_r32_r32(b, 0x23U, X64_R8, X64_RAX);
+                        }
+                        emit_mov_r32_r32(b, X64_RDX, X64_R8);
+                        emit_alu_r32_imm(b, ALU_EXT_AND, X64_RDX, 0xFF);
+                    }
+                    emit_mov_m32_r32(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, fcsr), X64_RDX);
+                    jit_emit_mark_fp_dirty(b);
+                    if (rd != 0U) {
+                        emit_mov_m64_r64(b, X64_RBX, rv_reg_off(rd), X64_RAX);
+                    }
+                    emit_alu_r64_imm(b, ALU_EXT_SUB, X64_R12, (int32_t)count);
+                    emit_mov_r64_m64(b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+                    emit_lea_disp(b, X64_RAX, X64_RAX, next_off);
+                    emit_mov_m64_r64(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
+                    emit_mov_m8_imm8(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_flags_dirty), 1U);
+                    emit_jmp_to(b, jit->exit_epilogue_off);
+                    break;
+                }
+
+                /* SATP (0x180): inline pure read & inline write (ZERO C fallback, ZERO JIT/L1 flush!) */
+                if (csr == RV_CSR_SATP) {
+                    if (is_pure_read) {
+                        if (rd != 0U) {
+                            emit_mov_r64_m64(b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, satp));
+                            jit_store_gpr64(&jc, rd, X64_RAX);
+                        }
+                        break;
+                    }
+                    int32_t next_off = (int32_t)in->page_off + (int32_t)in->len;
+                    jit_emit_full_exit_commit(&jc);
+                    if (f3 >= 5U)       emit_mov_r32_imm32(b, X64_R8, rs1);
+                    else if (rs1 == 0U) emit_xor_r32_r32(b, X64_R8, X64_R8);
+                    else                emit_mov_r64_m64(b, X64_R8, X64_RBX, rv_reg_off(rs1));
+                    emit_mov_r64_m64(b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, satp)); /* old satp */
+                    if (f3 == 2U || f3 == 6U) {
+                        emit_alu_r64_r64(b, 0x0BU, X64_R8, X64_RAX);
+                    } else if (f3 == 3U || f3 == 7U) {
+                        emit_not_r64(b, X64_R8);
+                        emit_alu_r64_r64(b, 0x23U, X64_R8, X64_RAX);
+                    }
+                    /* Exact csr_set_satp: accept mode 0 (BARE) or 8 (SV39), ignore unsupported modes */
+                    emit_mov_r64_r64(b, X64_RCX, X64_R8);
+                    emit_shift_r64_imm(b, SH_EXT_SHR, X64_RCX, 60U);
+                    emit_mov_r64_imm64(b, X64_RDX, RV_PPN_MASK);
+                    emit_test_r32_r32(b, X64_RCX, X64_RCX);
+                    uint32_t jz_bare = emit_jcc_rel32_placeholder(b, X64_CC_E);
+                    emit_alu_r32_imm(b, ALU_EXT_CMP, X64_RCX, RV_SATP_MODE_SV39);
+                    uint32_t jne_keep = emit_jcc_rel32_placeholder(b, X64_CC_NE);
+                    emit_alu_r64_r64(b, 0x23U, X64_R8, X64_RDX);
+                    emit_mov_r64_imm64(b, X64_RCX, ((uint64_t)RV_SATP_MODE_SV39) << 60);
+                    emit_alu_r64_r64(b, 0x0BU, X64_R8, X64_RCX);
+                    uint32_t jmp_store = emit_jmp_rel32_placeholder(b);
+                    if (JIT_LIKELY(!b->overflow)) {
+                        patch_rel32(b->buf, jz_bare, b->pos);
+                    }
+                    emit_alu_r64_r64(b, 0x23U, X64_R8, X64_RDX);
+                    if (JIT_LIKELY(!b->overflow)) {
+                        patch_rel32(b->buf, jmp_store, b->pos);
+                    }
+                    emit_mov_m64_r64(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, satp), X64_R8);
+                    if (JIT_LIKELY(!b->overflow)) {
+                        patch_rel32(b->buf, jne_keep, b->pos);
+                    }
+                    if (rd != 0U) {
+                        emit_mov_m64_r64(b, X64_RBX, rv_reg_off(rd), X64_RAX);
+                    }
+                    emit_alu_r64_imm(b, ALU_EXT_SUB, X64_R12, (int32_t)count);
+                    emit_mov_r64_m64(b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+                    emit_lea_disp(b, X64_RAX, X64_RAX, next_off);
+                    emit_mov_m64_r64(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
+                    emit_mov_m8_imm8(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_satp_changed), 1U);
+                    emit_mov_m8_imm8(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_flags_dirty), 1U);
+                    emit_jmp_to(b, jit->exit_epilogue_off);
+                    break;
+                }
+
                 if (csr == RV_CSR_SIE) {
                     if (is_pure_read) {
                         if (rd != 0U) {
@@ -4519,8 +4814,8 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                         }
                         break;
                     }
-                    /* SIE write (terminates TB to recheck pending IRQs) */
-                    uint64_t next_pc = in->pc + (uint64_t)in->len;
+                    /* SIE write (terminates TB to recheck pending IRQs & re-clamp CLINT) */
+                    int32_t next_off = (int32_t)in->page_off + (int32_t)in->len;
                     jit_emit_full_exit_commit(&jc);
                     if (f3 >= 5U) {
                         emit_mov_r32_imm32(b, X64_R8, rs1);
@@ -4548,9 +4843,10 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                         emit_mov_m64_r64(b, X64_RBX, rv_reg_off(rd), X64_RDX);
                     }
                     emit_alu_r64_imm(b, ALU_EXT_SUB, X64_R12, (int32_t)count);
-                    emit_mov_r64_imm64(b, X64_RAX, next_pc);
+                    emit_mov_r64_m64(b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+                    emit_lea_disp(b, X64_RAX, X64_RAX, next_off);
                     emit_mov_m64_r64(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
-                    emit_mov_m8_imm8(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_check_irq), 1U);
+                    emit_mov_m8_imm8(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_check_irq), 2U);
                     emit_jmp_to(b, jit->exit_epilogue_off);
                     break;
                 }
@@ -4592,7 +4888,7 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                             emit_alu_m64_imm(b, ALU_EXT_OR, X64_RBX, (int32_t)offsetof(rv64_cpu_t, mstatus), 2);
                             jit_flush_const_pending(&jc);
                             jit_inval_zf(&jc);
-                            uint16_t irq_stub = jit_alloc_slow_stub_ex(&jc, in->pc + (uint64_t)in->len,
+                            uint16_t irq_stub = jit_alloc_slow_stub_ex(&jc, (uint16_t)(in->page_off + in->len),
                                                                        (uint16_t)(i + 1U), false, true);
                             emit_mov_r64_m64(b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, mip));
                             emit_alu_r64_m64(b, 0x85U, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, mie));
@@ -4601,7 +4897,7 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                         break;
                     }
                     /* CSRRW / CSRRS (rs1!=0) / CSRRC (rs1!=0) / CSRRWI on sstatus (terminates TB) */
-                    uint64_t next_pc = in->pc + (uint64_t)in->len;
+                    int64_t next_delta = (int64_t)in->page_off + (int64_t)in->len;
                     jit_emit_full_exit_commit(&jc);
                     if (f3 == 5U) {
                         emit_mov_r32_imm32(b, X64_R8, rs1);
@@ -4652,7 +4948,7 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                     emit_alu_r64_m64(b, 0x85U, X64_RCX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, mie));
                     uint32_t ss_slow3 = emit_jcc_rel32_placeholder(b, X64_CC_NE);
 
-                    jit_emit_chainable_exit(&jc, next_pc, true);
+                    jit_emit_chainable_exit_delta(&jc, next_delta, true);
 
                     if (JIT_LIKELY(!b->overflow)) {
                         patch_rel32(b->buf, ss_slow1, b->pos);
@@ -4660,7 +4956,8 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                         patch_rel32(b->buf, ss_slow3, b->pos);
                     }
                     emit_alu_r64_imm(b, ALU_EXT_SUB, X64_R12, (int32_t)count);
-                    emit_mov_r64_imm64(b, X64_RAX, next_pc);
+                    emit_mov_r64_m64(b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+                    emit_lea_disp(b, X64_RAX, X64_RAX, (int32_t)next_delta);
                     emit_mov_m64_r64(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
                     emit_mov_m8_imm8(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_flags_dirty), 1U);
                     emit_mov_m8_imm8(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_check_irq), 1U);
@@ -4713,59 +5010,78 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                 break;
             }
 
-            case 0x6FU: { /* JAL (either trace-inlined or TB terminator) */
+            case 0x6FU: { /* JAL (either trace-inlined or TB terminator; 100% VA-independent!) */
                 if (in->is_inlined_jal) {
                     if (rd != 0U) {
-                        jit_set_gpr_const(&jc, rd, in->jal_link_pc);
+                        jit_set_gpr_pcrel(&jc, rd, (int32_t)in->jal_link_off);
                     }
                     break;
                 }
-                uint64_t target_pc = in->pc + (uint64_t)jit_imm_j(insn);
-                uint64_t link_pc   = in->pc + (uint64_t)in->len;
+                int64_t target_delta = (int64_t)in->page_off + jit_imm_j(insn);
+                int32_t link_off     = (int32_t)in->page_off + (int32_t)in->len;
                 if (rd != 0U) {
-                    jit_set_gpr_const(&jc, rd, link_pc);
+                    jit_set_gpr_pcrel(&jc, rd, link_off);
                 }
-                if (jc.is_self_loop && target_pc == start_pc) {
+                if (jc.is_self_loop && target_delta == (int64_t)jc.tb_start_page_off) {
                     jit_emit_self_loop_backedge(&jc);
                 } else {
                     jit_emit_full_exit_commit(&jc);
-                    jit_emit_chainable_exit(&jc, target_pc, !jc.is_self_loop);
+                    jit_emit_chainable_exit_delta(&jc, target_delta, !jc.is_self_loop);
                 }
                 break;
             }
 
-            case 0x63U: { /* BRANCH (terminates TB) */
-                uint64_t taken_pc = in->pc + (uint64_t)jit_imm_b(insn);
-                uint64_t fall_pc  = in->pc + (uint64_t)in->len;
+            case 0x63U: { /* BRANCH (terminates TB; 100% VA-independent!) */
+                int64_t taken_delta = (int64_t)in->page_off + jit_imm_b(insn);
+                int64_t fall_delta  = (int64_t)in->page_off + (int64_t)in->len;
+
+                jit_ensure_not_pcrel(&jc, rs1);
+                jit_ensure_not_pcrel(&jc, rs2);
 
                 /* Compile-time constant branch folding */
-                if (jc.is_const[rs1] && jc.is_const[rs2]) {
+                if (jit_is_abs_const(&jc, rs1) && jit_is_abs_const(&jc, rs2)) {
                     bool taken = eval_branch_const(f3, jc.const_val[rs1], jc.const_val[rs2]);
-                    uint64_t dst_pc = taken ? taken_pc : fall_pc;
-                    if (jc.is_self_loop && dst_pc == start_pc) {
+                    int64_t dst_delta = taken ? taken_delta : fall_delta;
+                    if (jc.is_self_loop && dst_delta == (int64_t)jc.tb_start_page_off) {
                         jit_emit_self_loop_backedge(&jc);
                     } else {
                         jit_emit_full_exit_commit(&jc);
-                        jit_emit_chainable_exit(&jc, dst_pc, !jc.is_self_loop);
+                        jit_emit_chainable_exit_delta(&jc, dst_delta, !jc.is_self_loop);
                     }
                     break;
                 }
 
                 /* Degenerate self-loop where both targets == start_pc */
-                if (jc.is_self_loop && taken_pc == start_pc && fall_pc == start_pc) {
+                if (jc.is_self_loop &&
+                    taken_delta == (int64_t)jc.tb_start_page_off &&
+                    fall_delta == (int64_t)jc.tb_start_page_off) {
                     jit_emit_self_loop_backedge(&jc);
                     break;
                 }
 
                 /* Compare-and-Branch Macro-Fusion: reuse live ZF if testing zf_reg against x0! */
-                bool zf_fused = ((f3 == 0U || f3 == 1U) && jc.zf_reg > 0 &&
+                bool is_hot_self_loop_br = (jc.is_self_loop && taken_delta == (int64_t)jc.tb_start_page_off);
+                bool need_fs_dirty = jc.fp_dirty_so_far && !jc.fp_dirty_inline;
+                bool need_fp_commit = !is_hot_self_loop_br && (jc.fp_flags_so_far || need_fs_dirty);
+
+                bool zf_fused = (!need_fp_commit && (f3 == 0U || f3 == 1U) && jc.zf_reg > 0 &&
                                  ((rs1 == (uint32_t)jc.zf_reg && rs2 == 0U) ||
                                   (rs2 == (uint32_t)jc.zf_reg && rs1 == 0U)));
 
+                if (need_fp_commit) {
+                    /* Hoist FP harvest/dirty ONCE before branch compare (never duplicated on both arms!) */
+                    if (jc.fp_flags_so_far) {
+                        jit_emit_harvest_mxcsr(b, !need_fs_dirty);
+                    }
+                    if (need_fs_dirty) {
+                        jit_emit_mark_fp_dirty(b);
+                    }
+                }
+
                 if (!zf_fused) {
-                    int h1 = jc.is_const[rs1] ? -1 : jit_get_gpr_hreg_read(&jc, rs1);
-                    int h2 = jc.is_const[rs2] ? -1 : jit_get_gpr_hreg_read(&jc, rs2);
-                    if (jc.is_const[rs2] && fit_i32(jc.const_val[rs2])) {
+                    int h1 = jit_is_abs_const(&jc, rs1) ? -1 : jit_get_gpr_hreg_read(&jc, rs1);
+                    int h2 = jit_is_abs_const(&jc, rs2) ? -1 : jit_get_gpr_hreg_read(&jc, rs2);
+                    if (jit_is_abs_const(&jc, rs2) && fit_i32(jc.const_val[rs2])) {
                         int32_t imm = (int32_t)(int64_t)jc.const_val[rs2];
                         if (h1 >= 0) {
                             if (imm == 0) emit_test_r64_r64(b, h1, h1);
@@ -4780,7 +5096,7 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                         if (h1 < 0) jit_load_gpr64(&jc, X64_RAX, rs1);
                         if (h2 >= 0) {
                             emit_alu_r64_r64(b, 0x3BU, lhs, h2);
-                        } else if (!jc.is_const[rs2]) {
+                        } else if (!jit_is_abs_const(&jc, rs2)) {
                             emit_alu_r64_m64(b, 0x3BU, lhs, X64_RBX, rv_reg_off(rs2));
                         } else {
                             emit_mov_r64_imm64(b, X64_RCX, jc.const_val[rs2]);
@@ -4789,7 +5105,7 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                     }
                 }
 
-                if (jc.is_self_loop && taken_pc == start_pc) {
+                if (is_hot_self_loop_br) {
                     /* Hot self-loop: branch NOT-taken jumps out; taken falls straight into back-edge! */
                     bool saved_const_pending[32];
                     memcpy(saved_const_pending, jc.const_pending, sizeof(saved_const_pending));
@@ -4800,29 +5116,27 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                     }
                     memcpy(jc.const_pending, saved_const_pending, sizeof(saved_const_pending));
                     jit_emit_full_exit_commit(&jc);
-                    jit_emit_chainable_exit(&jc, fall_pc, false /* r12 already decremented! */);
+                    jit_emit_chainable_exit_delta(&jc, fall_delta, false /* r12 already decremented! */);
                 } else {
+                    /* Hoist ALL shared exit commits (consts + dirty slots + lea r12) ONCE — ZERO EFLAGS touched! */
+                    jit_flush_const_pending(&jc);
+                    jit_emit_flush_slots(&jc, jit_current_dirty_gpr_mask(&jc), jit_current_dirty_fpr_mask(&jc));
+                    if (!jc.is_self_loop && jc.tb_count > 0U) {
+                        emit_lea_disp(b, X64_R12, X64_R12, -(int32_t)jc.tb_count);
+                    }
                     uint32_t jcc_taken_off = emit_jcc_rel32_placeholder(b, branch_cc_from_f3(f3, false));
-                    /* Save pending-const snapshot because both paths need identical flush! */
-                    bool saved_const_pending[32];
-                    memcpy(saved_const_pending, jc.const_pending, sizeof(saved_const_pending));
-
-                    jit_emit_full_exit_commit(&jc);
-                    jit_emit_chainable_exit(&jc, fall_pc, !jc.is_self_loop);
-
+                    jit_emit_chainable_exit_delta(&jc, fall_delta, false);
                     if (JIT_LIKELY(!b->overflow)) {
                         patch_rel32(b->buf, jcc_taken_off, b->pos);
                     }
-                    memcpy(jc.const_pending, saved_const_pending, sizeof(saved_const_pending));
-                    jit_emit_full_exit_commit(&jc);
-                    jit_emit_chainable_exit(&jc, taken_pc, !jc.is_self_loop);
+                    jit_emit_chainable_exit_delta(&jc, taken_delta, false);
                 }
                 break;
             }
 
-            case 0x67U: { /* JALR (terminates TB; constant target -> chainable, dynamic -> inline 16K hash!) */
+            case 0x67U: { /* JALR (PC-rel folded -> direct chainable!, abs const/dynamic -> SATP-tagged L1!) */
                 int32_t imm = jit_imm_i(insn);
-                uint64_t link_pc = in->pc + (uint64_t)in->len;
+                int32_t link_off = (int32_t)in->page_off + (int32_t)in->len;
 
                 /* Commit all dirty regs + MXCSR + mstatus.FS BEFORE computing target (zero reg clashes!) */
                 jit_flush_const_pending(&jc);
@@ -4835,14 +5149,26 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                     jit_emit_mark_fp_dirty(b);
                 }
 
-                if (jc.is_const[rs1]) {
-                    /* Constant JALR target (e.g., AUIPC+JALR or inlined leaf RET!) -> direct chainable exit! */
-                    uint64_t target_pc = (jc.const_val[rs1] + (uint64_t)(int64_t)imm) & ~1ULL;
+                if (jit_is_pcrel(&jc, rs1)) {
+                    /* VA-independent AUIPC+JALR or inlined leaf RET! Direct same-page/cross-page chainable! */
+                    int64_t target_delta = ((int64_t)(int32_t)jc.const_val[rs1] + (int64_t)imm) & ~1LL;
                     if (rd != 0U) {
-                        emit_mov_r64_imm64(b, X64_RAX, link_pc);
+                        emit_mov_r64_m64(b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+                        emit_lea_disp(b, X64_RAX, X64_RAX, link_off);
                         emit_mov_m64_r64(b, X64_RBX, rv_reg_off(rd), X64_RAX);
                     }
-                    jit_emit_chainable_exit(&jc, target_pc, true);
+                    jit_emit_chainable_exit_delta(&jc, target_delta, true);
+                    break;
+                }
+
+                if (jit_is_abs_const(&jc, rs1)) {
+                    uint64_t target_pc = (jc.const_val[rs1] + (uint64_t)(int64_t)imm) & ~1ULL;
+                    if (rd != 0U) {
+                        emit_mov_r64_m64(b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+                        emit_lea_disp(b, X64_RAX, X64_RAX, link_off);
+                        emit_mov_m64_r64(b, X64_RBX, rv_reg_off(rd), X64_RAX);
+                    }
+                    jit_emit_abs_exit(&jc, target_pc, true);
                     break;
                 }
 
@@ -4858,19 +5184,20 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                 emit_alu_r64_imm(b, ALU_EXT_AND, X64_RAX, -2);
 
                 if (rd != 0U) {
-                    emit_mov_r64_imm64(b, X64_RCX, link_pc);
+                    emit_mov_r64_m64(b, X64_RCX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+                    emit_lea_disp(b, X64_RCX, X64_RCX, link_off);
                     emit_mov_m64_r64(b, X64_RBX, rv_reg_off(rd), X64_RCX);
                 }
 
                 emit_alu_r64_imm(b, ALU_EXT_SUB, X64_R12, (int32_t)count);
 
-                /* Shared O(1) L1 VA Jump Cache dispatcher (RAX = target_va, R8D = flags) */
+                /* Shared O(1) SATP-tagged L1 VA Jump Cache dispatcher (RAX = target_va, R8D = flags) */
                 emit_mov_r32_imm32(b, X64_R8, flags);
                 emit_jmp_to(b, jit->l1_lookup_off);
                 break;
             }
 
-            case 0x0FU: /* FENCE / FENCE.I -> NOP (store-time SMC maintains coherence!) */
+            case 0x0FU: /* FENCE / FENCE.I -> NOP (SoftMMU bit-0 SMC maintains coherence!) */
                 break;
 
             default:
@@ -4878,30 +5205,88 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
         }
     }
 
-    /* Fallthrough / Stop-for-interpreter exit */
+    /* Fallthrough / Stop-for-interpreter exit (100% VA-independent!) */
     if (!ended_with_term) {
+        int64_t fall_delta = (int64_t)(cur_pc - page_base_va);
         jit_emit_full_exit_commit(&jc);
         if (stop_for_interp) {
             emit_alu_r64_imm(&jc.b, ALU_EXT_SUB, X64_R12, (int32_t)count);
-            emit_mov_r64_imm64(&jc.b, X64_RAX, cur_pc);
+            emit_mov_r64_m64(&jc.b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+            if (fall_delta != 0LL) {
+                emit_lea_disp(&jc.b, X64_RAX, X64_RAX, (int32_t)fall_delta);
+            }
             emit_mov_m64_r64(&jc.b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
             emit_mov_m8_imm8(&jc.b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_need_interp), 1U);
             emit_jmp_to(&jc.b, jit->exit_epilogue_off);
         } else {
-            jit_emit_chainable_exit(&jc, cur_pc, true);
+            jit_emit_chainable_exit_delta(&jc, fall_delta, true);
         }
     }
 
-    /* Cold entry budget exit stub (r12 < count at TB entry, nothing loaded/modified yet!) */
+    /* Ultra-compact cold entry budget exit stub (r12 < count at TB entry: 7..10 bytes!) */
     uint32_t entry_budget_exit_off = jc.b.pos;
-    emit_mov_r64_imm64(&jc.b, X64_RAX, start_pc);
-    emit_mov_m64_r64(&jc.b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
-    emit_jmp_to(&jc.b, jit->exit_epilogue_off);
+    if (jc.tb_start_page_off == 0U) {
+        emit_xor_r32_r32(&jc.b, X64_RAX, X64_RAX);
+    } else {
+        emit_mov_r32_imm32(&jc.b, X64_RAX, (uint32_t)jc.tb_start_page_off);
+    }
+    emit_jmp_to(&jc.b, jit->entry_budget_exit_off);
     if (JIT_LIKELY(!jc.b.overflow)) {
         patch_rel32(jc.b.buf, jc.entry_budget_jl_off, entry_budget_exit_off);
     }
 
-    /* Cold Sv39 TLB refill stubs (tlb_refill_off already returns RDX=host_page & RCX=&tlb[idx]!) */
+    /* Deduplicate per-TB slow-exit flush epilogues (usually only 0..2 per TB!) */
+    jit_flush_exit_t flush_exits[JIT_MAX_FLUSH_EXITS];
+    uint16_t num_flush_exits = 0U;
+    uint32_t stub_flush_target[JIT_MAX_SLOW_STUBS];
+
+    for (uint16_t s = 0U; s < jc.num_slow_stubs; s++) {
+        const jit_slow_stub_t *st = &jc.slow_stubs[s];
+        if (!jc.is_self_loop &&
+            st->dirty_gpr_mask == 0U && st->dirty_fpr_mask == 0U &&
+            !st->fp_dirty_before && !st->fp_flags_before) {
+            stub_flush_target[s] = jit->slow_exit_common_off;
+            continue;
+        }
+        int found = -1;
+        for (uint16_t k = 0U; k < num_flush_exits; k++) {
+            if (flush_exits[k].dirty_gpr_mask == st->dirty_gpr_mask &&
+                flush_exits[k].dirty_fpr_mask == st->dirty_fpr_mask &&
+                flush_exits[k].fp_dirty_before == st->fp_dirty_before &&
+                flush_exits[k].fp_flags_before == st->fp_flags_before) {
+                found = (int)k;
+                break;
+            }
+        }
+        if (found < 0 && num_flush_exits < JIT_MAX_FLUSH_EXITS) {
+            found = (int)num_flush_exits++;
+            jit_flush_exit_t *fe = &flush_exits[found];
+            fe->dirty_gpr_mask = st->dirty_gpr_mask;
+            fe->dirty_fpr_mask = st->dirty_fpr_mask;
+            fe->fp_dirty_before = st->fp_dirty_before;
+            fe->fp_flags_before = st->fp_flags_before;
+            fe->code_off = jc.b.pos;
+            if (jc.is_self_loop) {
+                emit_alu_r64_imm(&jc.b, ALU_EXT_ADD, X64_R12, (int32_t)count);
+            }
+            jit_emit_flush_slots(&jc, fe->dirty_gpr_mask, fe->dirty_fpr_mask);
+            if (fe->fp_flags_before) {
+                jit_emit_harvest_mxcsr(&jc.b, !fe->fp_dirty_before);
+            }
+            if (fe->fp_dirty_before) {
+                jit_emit_mark_fp_dirty(&jc.b);
+            }
+            emit_jmp_to(&jc.b, jit->slow_exit_common_off);
+        }
+        if (found >= 0) {
+            stub_flush_target[s] = flush_exits[found].code_off;
+        } else {
+            jc.b.overflow = true;
+            stub_flush_target[s] = jit->slow_exit_common_off;
+        }
+    }
+
+    /* Ultra-compact Cold SoftMMU Refill Stubs (~25 bytes each, jump directly to shared flush exit!) */
     for (uint16_t r = 0U; r < jc.num_refill_stubs; r++) {
         uint32_t r_off = jc.b.pos;
         for (uint16_t p = 0U; p < jc.num_refill_patches; p++) {
@@ -4910,59 +5295,42 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
             }
         }
         const jit_refill_stub_t *rf = &jc.refill_stubs[r];
-        emit_mov_r32_imm32(&jc.b, X64_RDX, rf->is_store ? 2U : 1U);
-        emit_call_to(&jc.b, jit->tlb_refill_off);
-        emit_test_r64_r64(&jc.b, X64_RDX, X64_RDX);
-        jit_emit_jcc_slow(&jc, X64_CC_E, rf->slow_stub_idx);
-        emit_jmp_to(&jc.b, rf->resume_off);
+        uint32_t tramp = (rf->kind == REFILL_READ)     ? jit->softmmu_refill_r_off :
+                         (rf->kind == REFILL_WRITE)    ? jit->softmmu_refill_w_off :
+                                                         jit->softmmu_refill_w_sc_off;
+        emit_call_to(&jc.b, tramp);
+        emit_test_r64_r64(&jc.b, X64_RAX, X64_RAX);
+        emit_jcc_to(&jc.b, X64_CC_NE, rf->resume_off);
+        uint32_t packed = jit_pack_slow_meta(&jc.slow_stubs[rf->slow_stub_idx]);
+        emit_mov_r32_imm32(&jc.b, X64_R8, packed);
+        emit_jmp_to(&jc.b, stub_flush_target[rf->slow_stub_idx]);
     }
 
-    /* Cold slow-path stubs for loads, stores, atomics & post-CSRRSI IRQ exits */
+    /* Ultra-compact Direct Cold Slow Stubs (only for atomics alignment / MPRV / CSRRSI IRQ; 11B each!) */
     for (uint16_t s = 0U; s < jc.num_slow_stubs; s++) {
+        const jit_slow_stub_t *st = &jc.slow_stubs[s];
+        if (!st->has_direct_patch) {
+            continue;
+        }
         uint32_t stub_off = jc.b.pos;
         for (uint16_t p = 0U; p < jc.num_slow_patches; p++) {
             if (jc.slow_patches[p].stub_idx == s && JIT_LIKELY(!jc.b.overflow)) {
                 patch_rel32(jc.b.buf, jc.slow_patches[p].patch_off, stub_off);
             }
         }
-        const jit_slow_stub_t *st = &jc.slow_stubs[s];
-        if (jc.is_self_loop) {
-            /* r12 was pre-decremented by count; restore (count - retired_before) */
-            int32_t adj = (int32_t)count - (int32_t)st->retired_before;
-            if (adj != 0) {
-                emit_alu_r64_imm(&jc.b, ALU_EXT_ADD, X64_R12, adj);
-            }
-        } else if (st->retired_before > 0U) {
-            emit_alu_r64_imm(&jc.b, ALU_EXT_SUB, X64_R12, (int32_t)st->retired_before);
-        }
-        jit_emit_flush_slots(&jc, st->dirty_gpr_mask, st->dirty_fpr_mask);
-        if (st->fp_flags_before) {
-            jit_emit_harvest_mxcsr(&jc.b, !st->fp_dirty_before);
-        }
-        if (st->fp_dirty_before) {
-            jit_emit_mark_fp_dirty(&jc.b);
-        }
-        emit_mov_r64_imm64(&jc.b, X64_RAX, st->insn_pc);
-        emit_mov_m64_r64(&jc.b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
-        if (st->need_interp) {
-            emit_mov_m8_imm8(&jc.b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_need_interp), 1U);
-        }
-        if (st->check_irq) {
-            emit_mov_m8_imm8(&jc.b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_check_irq), 1U);
-        }
-        emit_jmp_to(&jc.b, jit->exit_epilogue_off);
+        emit_mov_r32_imm32(&jc.b, X64_R8, jit_pack_slow_meta(st));
+        emit_jmp_to(&jc.b, stub_flush_target[s]);
     }
 
     if (JIT_UNLIKELY(jc.b.overflow || jit->tb_alloc_used >= RV_JIT_MAX_TBS)) {
         return NULL;
     }
 
-    /* Commit compiled TB into Physical-PC pool, hash table & per-page SMC lists */
+    /* Commit compiled VA-independent TB into Physical-PC pool, hash table & SoftMMU SMC tracking */
     jit->code_used = jc.b.pos;
     int32_t tid = (int32_t)(jit->tb_alloc_used++);
     rv64_tb_t *tb = &jit->tb_pool[tid];
     tb->pa_pc = start_pa;
-    tb->va_pc = start_pc;
     tb->code = jit->code_buf + tb_start_off;
     tb->flags = flags;
     tb->pa_page1 = ram_page_4k;
@@ -4974,13 +5342,19 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
     tb->next_in_ht = jit->phys_ht_head[h];
     jit->phys_ht_head[h] = tid;
 
-    jit->code_page_4k[ram_page_4k] = 1U;
+    if (jit->code_page_4k[ram_page_4k] == 0U) {
+        jit->code_page_4k[ram_page_4k] = 1U;
+        rv64_softmmu_mark_code_page(ctx, ram_page_4k);
+    }
     tb->next_on_page1 = jit->page_tb_head[ram_page_4k];
     jit->page_tb_head[ram_page_4k] = tid;
     tb->next_on_page2 = -1;
 
     if (is_cross_page_tb && ram_page_4k_2 != ram_page_4k) {
-        jit->code_page_4k[ram_page_4k_2] = 1U;
+        if (jit->code_page_4k[ram_page_4k_2] == 0U) {
+            jit->code_page_4k[ram_page_4k_2] = 1U;
+            rv64_softmmu_mark_code_page(ctx, ram_page_4k_2);
+        }
         tb->next_on_page2 = jit->page_tb_head[ram_page_4k_2];
         jit->page_tb_head[ram_page_4k_2] = tid;
     }
@@ -4990,7 +5364,7 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
 }
 
 /* ============================================================================
- * Main JIT Execution Dispatcher (Physical-PC Cache + O(1) L1 VA Jump Cache)
+ * Main JIT Execution Dispatcher (VA-Independent Physical-PC + SATP-Tagged L1)
  * ========================================================================== */
 
 int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget) {
@@ -5012,16 +5386,27 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget) {
     }
 
     rv64_jit_state_t *jit = ctx->jit;
+    rv64_softmmu_sync_active(ctx);
+    jit_update_l1_tag(ctx);
     uint32_t flags = jit_compute_flags(ctx);
     uint32_t pending_patch_off = 0U;
     uint32_t pending_patch_flags = 0U;
     uint32_t pending_patch_pa_page = 0U;
+    uint8_t  pending_patch_is_cross = 0U;
     uint64_t pending_flush_gen = jit->flush_gen;
     uint64_t pending_smc_gen = jit->smc_gen;
     int64_t start_budget = budget;
 
     while (budget > 0) {
-        /* 1. Handle deferred SFENCE.VMA without flushing the JIT code cache! */
+        /* 1. Handle inline CSRW satp (O(1) lazy SoftMMU + SATP-tagged L1 — ZERO flush!) */
+        if (JIT_UNLIKELY(ctx->jit_satp_changed != 0U)) {
+            ctx->jit_satp_changed = 0U;
+            pending_patch_off = 0U;
+            rv64_softmmu_on_satp_change(ctx);
+            rv64_jit_on_satp_change(ctx);
+        }
+
+        /* 2. Handle deferred SFENCE.VMA without flushing the JIT code cache! */
         if (JIT_UNLIKELY(ctx->jit_sfence_pending != 0U)) {
             uint8_t kind = ctx->jit_sfence_pending;
             ctx->jit_sfence_pending = 0U;
@@ -5039,18 +5424,19 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget) {
             }
         }
 
-        /* 2. Deliver pending interrupts immediately after SRET / sstatus / sie enable
-         *    (also exit to runSlice when CLINT ticking is active so newly enabled STIE/MTIE re-clamps budget!)
+        /* 3. Deliver pending interrupts immediately after SRET / sstatus / sie enable
+         *    (check_irq == 2 from SIE write also exits when CLINT ticking to re-clamp timer budget!)
          */
         if (JIT_UNLIKELY(ctx->jit_check_irq != 0U)) {
+            uint8_t irq_mode = ctx->jit_check_irq;
             ctx->jit_check_irq = 0U;
-            if ((ctx->mip & ctx->mie) != 0ULL || ctx->jit_clint_ticking != 0U) {
+            if ((ctx->mip & ctx->mie) != 0ULL || (irq_mode >= 2U && ctx->jit_clint_ticking != 0U)) {
                 ctx->jit_need_interp = 0U;
                 break;
             }
         }
 
-        /* 3. Recompute execution flags after SRET / sstatus register write */
+        /* 4. Recompute execution flags & sync SoftMMU bank after ECALL_U / SRET / sstatus / satp / frm */
         if (JIT_UNLIKELY(ctx->jit_flags_dirty != 0U)) {
             ctx->jit_flags_dirty = 0U;
             pending_patch_off = 0U;
@@ -5058,6 +5444,8 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget) {
             if (sm != RV_SATP_MODE_BARE && sm != RV_SATP_MODE_SV39) {
                 break;
             }
+            rv64_softmmu_sync_active(ctx);
+            jit_update_l1_tag(ctx);
             flags = jit_compute_flags(ctx);
         }
 
@@ -5066,17 +5454,17 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget) {
             break;
         }
 
-        uint32_t l1_idx = (uint32_t)((pc >> 1) & RV_JIT_L1_MASK);
+        uint32_t l1_idx = (uint32_t)(((pc >> 1) ^ (uint32_t)ctx->jit_l1_tag) & RV_JIT_L1_MASK);
         rv64_l1_entry_t *l1 = &jit->l1_cache[l1_idx];
         uint8_t *entry_code = NULL;
         uint16_t entry_insns = 0U;
 
         if (JIT_LIKELY(pending_patch_off == 0U &&
-                       l1->gen == ctx->jit_l1_gen && l1->va_pc == pc && l1->flags == flags)) {
+                       l1->tag == ctx->jit_l1_tag && l1->va_pc == pc && l1->flags == flags)) {
             entry_code = l1->code;
             entry_insns = l1->insn_count;
         } else {
-            /* Resolve physical PC & probe Physical-PC TB cache (survives SATP/SFENCE.VMA!) */
+            /* Resolve physical PC & probe VA-Independent Physical-PC TB cache! */
             uint64_t pa_pc = 0ULL;
             const uint8_t *host_page = NULL;
             uint32_t ram_page_4k = 0U;
@@ -5089,7 +5477,8 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget) {
             uint32_t h = jit_phys_hash(pa_pc, flags);
             for (int32_t tid = jit->phys_ht_head[h]; tid >= 0; tid = jit->tb_pool[tid].next_in_ht) {
                 rv64_tb_t *cand = &jit->tb_pool[tid];
-                if (!cand->valid || cand->pa_pc != pa_pc || cand->va_pc != pc || cand->flags != flags) {
+                /* VA-Independent match: (pa_pc, flags) ONLY — ZERO ASLR rejections! */
+                if (!cand->valid || cand->pa_pc != pa_pc || cand->flags != flags) {
                     continue;
                 }
                 if (JIT_UNLIKELY(cand->pa_page2 != RV_JIT_NO_PAGE2)) {
@@ -5114,10 +5503,10 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget) {
                 }
             }
 
-            /* Populate O(1) L1 VA jump cache & active VA-page filter */
+            /* Populate O(1) SATP-tagged L1 VA jump cache & active VA-page filter */
             l1->va_pc = pc;
             l1->code = tb->code;
-            l1->gen = ctx->jit_l1_gen;
+            l1->tag = ctx->jit_l1_tag;
             l1->flags = flags;
             l1->insn_count = tb->insn_count;
             jit->l1_va_page_filter[(uint32_t)((pc >> 12) & RV_JIT_L1_FILTER_MASK)] = 1U;
@@ -5125,15 +5514,25 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget) {
                 jit->l1_va_page_filter[(uint32_t)(((pc + 0x1000ULL) >> 12) & RV_JIT_L1_FILTER_MASK)] = 1U;
             }
 
-            /* Apply same-page direct TB-to-TB chaining if verified safe */
+            /* Apply direct TB-to-TB chaining (both same-page & unlinkable cross-page!) */
             if (pending_patch_off != 0U) {
                 if (pending_flush_gen == jit->flush_gen &&
                     pending_smc_gen == jit->smc_gen &&
                     pending_patch_flags == flags &&
-                    tb->pa_page1 == pending_patch_pa_page &&
                     tb->pa_page2 == RV_JIT_NO_PAGE2) {
-                    uint32_t target_off = (uint32_t)(tb->code - jit->code_buf);
-                    patch_rel32(jit->code_buf, pending_patch_off, target_off);
+                    if (pending_patch_is_cross == 0U) {
+                        if (tb->pa_page1 == pending_patch_pa_page) {
+                            uint32_t target_off = (uint32_t)(tb->code - jit->code_buf);
+                            patch_rel32(jit->code_buf, pending_patch_off, target_off);
+                        }
+                    } else if (((flags & 3U) == RV_PRIV_M || (flags & TB_FLAG_SV39) == 0U) &&
+                               jit->cross_chain_cnt < RV_JIT_MAX_CROSS_CHAINS) {
+                        uint32_t target_off = (uint32_t)(tb->code - jit->code_buf);
+                        patch_rel32(jit->code_buf, pending_patch_off, target_off);
+                        jit->cross_chains[jit->cross_chain_cnt].patch_off = pending_patch_off;
+                        jit->cross_chains[jit->cross_chain_cnt].target_va_page = pc & ~0xFFFULL;
+                        jit->cross_chain_cnt++;
+                    }
                 }
                 pending_patch_off = 0U;
             }
@@ -5146,6 +5545,7 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget) {
             break;
         }
 
+        ctx->cur_va_page = pc & ~0xFFFULL;
         ctx->jit_last_patch_off = 0U;
         ctx->jit_need_interp = 0U;
         pending_flush_gen = jit->flush_gen;
@@ -5165,9 +5565,15 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget) {
         pending_patch_off = ctx->jit_last_patch_off;
         pending_patch_flags = ctx->jit_last_patch_flags;
         pending_patch_pa_page = ctx->jit_last_patch_pa_page;
+        pending_patch_is_cross = ctx->jit_last_patch_is_cross;
     }
 
-    /* Ensure any deferred SFENCE.VMA from the very last TB before budget==0 is executed before leaving! */
+    /* Ensure any deferred SATP/SFENCE.VMA from the very last TB before budget==0 is executed! */
+    if (JIT_UNLIKELY(ctx->jit_satp_changed != 0U)) {
+        ctx->jit_satp_changed = 0U;
+        rv64_softmmu_on_satp_change(ctx);
+        rv64_jit_on_satp_change(ctx);
+    }
     if (JIT_UNLIKELY(ctx->jit_sfence_pending != 0U)) {
         uint8_t kind = ctx->jit_sfence_pending;
         ctx->jit_sfence_pending = 0U;
@@ -5207,6 +5613,7 @@ void rv64_jit_flush(rv64_cpu_t *ctx) { (void)ctx; }
 void rv64_jit_invalidate_va_cache(rv64_cpu_t *ctx) { (void)ctx; }
 void rv64_jit_invalidate_va_page(rv64_cpu_t *ctx, uint64_t va) { (void)ctx; (void)va; }
 void rv64_jit_invalidate_phys_page(rv64_cpu_t *ctx, uint32_t ram_page_4k) { (void)ctx; (void)ram_page_4k; }
+void rv64_jit_on_satp_change(rv64_cpu_t *ctx) { (void)ctx; }
 void rv64_jit_on_ram_resize(rv64_cpu_t *ctx) { (void)ctx; }
 int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget) { (void)ctx; return budget; }
 bool rv64_jit_is_active(rv64_cpu_t *ctx) { (void)ctx; return false; }

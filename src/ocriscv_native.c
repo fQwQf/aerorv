@@ -103,14 +103,231 @@ RV_INLINE double bits_to_f64(uint64_t bits) {
 }
 
 /* ============================================================================
- * TLB & Sparse 64 KiB Paged RAM Management
+ * SoftMMU (3-Bank 16B Direct-Mapped TLB) & Epoch-Tagged Sv39 TLB Management
  * ========================================================================== */
 
-static void tlb_flush(rv64_cpu_t *ctx) {
-    for (int i = 0; i < RV_TLB_SIZE; i++) {
-        ctx->tlb[i].valid = 0;
+static const uint8_t k_zero_page_4k[4096] = { 0 };
+static rv64_softmmu_entry_t k_softmmu_empty[RV_SOFTMMU_SIZE];
+static volatile int k_softmmu_empty_state = 0;
+
+static void ensure_softmmu_empty_init(void) {
+    if (RV_LIKELY(__atomic_load_n(&k_softmmu_empty_state, __ATOMIC_ACQUIRE) == 2)) {
+        return;
+    }
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&k_softmmu_empty_state, &expected, 1, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        for (uint32_t i = 0U; i < RV_SOFTMMU_SIZE; i++) {
+            k_softmmu_empty[i].tag = RV_SOFTMMU_INVALID;
+            k_softmmu_empty[i].addend = 0;
+        }
+        __atomic_store_n(&k_softmmu_empty_state, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&k_softmmu_empty_state, __ATOMIC_ACQUIRE) != 2) {
+            /* brief spin during one-time init */
+        }
+    }
+}
+
+RV_INLINE int softmmu_bank_index(const rv64_cpu_t *ctx) {
+    uint32_t satp_mode = (uint32_t)((ctx->satp >> 60) & 0xFULL);
+    if (ctx->privilege == RV_PRIV_M || satp_mode != RV_SATP_MODE_SV39) {
+        return 1; /* Bare / M-mode */
+    }
+    if (ctx->privilege == RV_PRIV_U) {
+        return 0; /* U-mode Sv39 */
+    }
+    return ((ctx->mstatus & RV_MSTATUS_SUM) != 0ULL) ? 2 : 1; /* S-mode Sv39 */
+}
+
+static void softmmu_flush_bank_r(rv64_cpu_t *ctx, int b) {
+    uint64_t mask = ctx->softmmu_r_dirty[b];
+    if (mask == 0ULL) {
+        ctx->softmmu_r_has_zero[b] = 0U;
+        return;
+    }
+    rv64_softmmu_entry_t *tbl = ctx->softmmu_r[b];
+    while (mask != 0ULL) {
+        uint32_t chunk = (uint32_t)__builtin_ctzll(mask);
+        mask &= mask - 1ULL;
+        uint32_t base = chunk << 6;
+        for (uint32_t i = 0U; i < 64U; i++) {
+            tbl[base + i].tag = RV_SOFTMMU_INVALID;
+        }
+    }
+    ctx->softmmu_r_dirty[b] = 0ULL;
+    ctx->softmmu_r_has_zero[b] = 0U;
+}
+
+static void softmmu_flush_bank_w(rv64_cpu_t *ctx, int b) {
+    uint64_t mask = ctx->softmmu_w_dirty[b];
+    if (mask == 0ULL) {
+        return;
+    }
+    rv64_softmmu_entry_t *tbl = ctx->softmmu_w[b];
+    while (mask != 0ULL) {
+        uint32_t chunk = (uint32_t)__builtin_ctzll(mask);
+        mask &= mask - 1ULL;
+        uint32_t base = chunk << 6;
+        for (uint32_t i = 0U; i < 64U; i++) {
+            tbl[base + i].tag = RV_SOFTMMU_INVALID;
+        }
+    }
+    ctx->softmmu_w_dirty[b] = 0ULL;
+}
+
+static bool softmmu_init(rv64_cpu_t *ctx) {
+    ensure_softmmu_empty_init();
+    ctx->softmmu_empty = k_softmmu_empty;
+    for (uint32_t b = 0U; b < RV_SOFTMMU_BANKS; b++) {
+        ctx->softmmu_r[b] = (rv64_softmmu_entry_t *)malloc(RV_SOFTMMU_SIZE * sizeof(rv64_softmmu_entry_t));
+        ctx->softmmu_w[b] = (rv64_softmmu_entry_t *)malloc(RV_SOFTMMU_SIZE * sizeof(rv64_softmmu_entry_t));
+        ctx->softmmu_r_pa[b] = (uint64_t *)calloc(RV_SOFTMMU_SIZE, sizeof(uint64_t));
+        ctx->softmmu_w_pa[b] = (uint64_t *)calloc(RV_SOFTMMU_SIZE, sizeof(uint64_t));
+        if (ctx->softmmu_r[b] == NULL || ctx->softmmu_w[b] == NULL ||
+            ctx->softmmu_r_pa[b] == NULL || ctx->softmmu_w_pa[b] == NULL) {
+            return false;
+        }
+        for (uint32_t i = 0U; i < RV_SOFTMMU_SIZE; i++) {
+            ctx->softmmu_r[b][i].tag = RV_SOFTMMU_INVALID;
+            ctx->softmmu_r[b][i].addend = 0;
+            ctx->softmmu_w[b][i].tag = RV_SOFTMMU_INVALID;
+            ctx->softmmu_w[b][i].addend = 0;
+        }
+        ctx->softmmu_r_dirty[b] = 0ULL;
+        ctx->softmmu_w_dirty[b] = 0ULL;
+        ctx->softmmu_bank_satp[b] = UINT64_MAX;
+        ctx->softmmu_bank_mxr[b] = 0xFFU;
+        ctx->softmmu_bank_is_sv39[b] = 0xFFU;
+        ctx->softmmu_r_has_zero[b] = 0U;
+    }
+    ctx->softmmu_initialized = 1U;
+    ctx->softmmu_r_active = ctx->softmmu_r[1];
+    ctx->softmmu_w_active = ctx->softmmu_w[1];
+    ctx->softmmu_r_pa_active = ctx->softmmu_r_pa[1];
+    ctx->softmmu_w_pa_active = ctx->softmmu_w_pa[1];
+    return true;
+}
+
+static void softmmu_destroy(rv64_cpu_t *ctx) {
+    for (uint32_t b = 0U; b < RV_SOFTMMU_BANKS; b++) {
+        free(ctx->softmmu_r[b]);
+        free(ctx->softmmu_w[b]);
+        free(ctx->softmmu_r_pa[b]);
+        free(ctx->softmmu_w_pa[b]);
+        ctx->softmmu_r[b] = NULL;
+        ctx->softmmu_w[b] = NULL;
+        ctx->softmmu_r_pa[b] = NULL;
+        ctx->softmmu_w_pa[b] = NULL;
+    }
+    ctx->softmmu_initialized = 0U;
+    ctx->softmmu_r_active = NULL;
+    ctx->softmmu_w_active = NULL;
+    ctx->softmmu_r_pa_active = NULL;
+    ctx->softmmu_w_pa_active = NULL;
+}
+
+void rv64_softmmu_flush_all(rv64_cpu_t *ctx) {
+    if (RV_UNLIKELY(!ctx->softmmu_initialized)) {
+        return;
+    }
+    for (uint32_t b = 0U; b < RV_SOFTMMU_BANKS; b++) {
+        softmmu_flush_bank_r(ctx, (int)b);
+        softmmu_flush_bank_w(ctx, (int)b);
+        ctx->softmmu_bank_satp[b] = UINT64_MAX;
+        ctx->softmmu_bank_mxr[b] = 0xFFU;
+        ctx->softmmu_bank_is_sv39[b] = 0xFFU;
+    }
+}
+
+static void tlb_flush_c_only(rv64_cpu_t *ctx) {
+    ctx->tlb_epoch++;
+    if (RV_UNLIKELY(ctx->tlb_epoch == 0U)) {
+        for (int i = 0; i < RV_TLB_SIZE; i++) {
+            ctx->tlb[i].epoch = 0U;
+        }
+        ctx->tlb_epoch = 1U;
     }
     ctx->tlb_super_cnt = 0U;
+}
+
+void rv64_softmmu_on_satp_change(rv64_cpu_t *ctx) {
+    tlb_flush_c_only(ctx);
+    if (RV_UNLIKELY(!ctx->softmmu_initialized)) {
+        return;
+    }
+    for (uint32_t b = 0U; b < RV_SOFTMMU_BANKS; b++) {
+        ctx->softmmu_bank_satp[b] = UINT64_MAX;
+        ctx->softmmu_bank_is_sv39[b] = 0xFFU;
+    }
+}
+
+static void softmmu_on_zero_page_alloc(rv64_cpu_t *ctx) {
+    if (RV_UNLIKELY(!ctx->softmmu_initialized)) {
+        return;
+    }
+    for (uint32_t b = 0U; b < RV_SOFTMMU_BANKS; b++) {
+        if (ctx->softmmu_r_has_zero[b] != 0U) {
+            softmmu_flush_bank_r(ctx, (int)b);
+        }
+    }
+}
+
+void rv64_softmmu_sync_active(rv64_cpu_t *ctx) {
+    if (RV_UNLIKELY(!ctx->softmmu_initialized)) {
+        return;
+    }
+    int b = softmmu_bank_index(ctx);
+    uint32_t satp_mode = (uint32_t)((ctx->satp >> 60) & 0xFULL);
+    uint8_t is_sv39 = (ctx->privilege != RV_PRIV_M && satp_mode == RV_SATP_MODE_SV39) ? 1U : 0U;
+    uint64_t want_satp = is_sv39 ? ctx->satp : 0ULL;
+    uint8_t want_mxr = is_sv39 ? (uint8_t)((ctx->mstatus & RV_MSTATUS_MXR) != 0ULL) : 0U;
+
+    if (RV_UNLIKELY(ctx->softmmu_bank_is_sv39[b] != is_sv39 ||
+                    ctx->softmmu_bank_satp[b] != want_satp ||
+                    ctx->softmmu_bank_mxr[b] != want_mxr)) {
+        softmmu_flush_bank_r(ctx, b);
+        softmmu_flush_bank_w(ctx, b);
+        ctx->softmmu_bank_is_sv39[b] = is_sv39;
+        ctx->softmmu_bank_satp[b] = want_satp;
+        ctx->softmmu_bank_mxr[b] = want_mxr;
+    }
+
+    ctx->softmmu_r_active = ctx->softmmu_r[b];
+    ctx->softmmu_w_active = ctx->softmmu_w[b];
+    ctx->softmmu_r_pa_active = ctx->softmmu_r_pa[b];
+    ctx->softmmu_w_pa_active = ctx->softmmu_w_pa[b];
+}
+
+void rv64_softmmu_mark_code_page(rv64_cpu_t *ctx, uint32_t ram_page_4k) {
+    if (RV_UNLIKELY(!ctx->softmmu_initialized)) {
+        return;
+    }
+    uint64_t target_pa_page = ctx->ram_base + ((uint64_t)ram_page_4k << 12);
+    for (uint32_t b = 0U; b < RV_SOFTMMU_BANKS; b++) {
+        uint64_t mask = ctx->softmmu_w_dirty[b];
+        if (mask == 0ULL) {
+            continue;
+        }
+        rv64_softmmu_entry_t *tbl = ctx->softmmu_w[b];
+        const uint64_t *pa_tbl = ctx->softmmu_w_pa[b];
+        while (mask != 0ULL) {
+            uint32_t chunk = (uint32_t)__builtin_ctzll(mask);
+            mask &= mask - 1ULL;
+            uint32_t base = chunk << 6;
+            for (uint32_t i = 0U; i < 64U; i++) {
+                uint32_t idx = base + i;
+                if ((tbl[idx].tag & RV_SOFTMMU_SLOW_BIT) == 0ULL && pa_tbl[idx] == target_pa_page) {
+                    tbl[idx].tag |= RV_SOFTMMU_SLOW_BIT;
+                }
+            }
+        }
+    }
+}
+
+static void tlb_flush(rv64_cpu_t *ctx) {
+    tlb_flush_c_only(ctx);
+    rv64_softmmu_flush_all(ctx);
 }
 
 void rv64_tlb_flush_all(rv64_cpu_t *ctx) {
@@ -130,9 +347,16 @@ bool rv64_tlb_flush_va(rv64_cpu_t *ctx, uint64_t va) {
             return true;
         }
     }
-    rv64_tlb_entry_t *ent = &ctx->tlb[(uint32_t)(vpn & RV_TLB_MASK)];
-    if (ent->valid && ent->vpn == vpn) {
-        ent->valid = 0;
+    uint32_t idx = (uint32_t)(vpn & RV_TLB_MASK);
+    rv64_tlb_entry_t *ent = &ctx->tlb[idx];
+    if (ent->epoch == ctx->tlb_epoch && ent->vpn == vpn) {
+        ent->epoch = 0U;
+    }
+    if (RV_LIKELY(ctx->softmmu_initialized)) {
+        for (uint32_t b = 0U; b < RV_SOFTMMU_BANKS; b++) {
+            ctx->softmmu_r[b][idx].tag = RV_SOFTMMU_INVALID;
+            ctx->softmmu_w[b][idx].tag = RV_SOFTMMU_INVALID;
+        }
     }
     return false;
 }
@@ -162,6 +386,9 @@ RV_INLINE uint8_t *ram_get_or_alloc_page(rv64_cpu_t *ctx, uint32_t page_idx) {
     if (RV_UNLIKELY(page == NULL)) {
         page = (uint8_t *)calloc(1U, RV_RAM_PAGE_SIZE);
         ctx->pages[page_idx] = page;
+        if (page != NULL) {
+            softmmu_on_zero_page_alloc(ctx);
+        }
     }
     return page;
 }
@@ -866,8 +1093,8 @@ static bool mmu_walk_sv39(rv64_cpu_t *ctx, uint64_t va, uint64_t vpn, uint32_t t
         ent->ppn = resolved_ppn;
         ent->host_page = host_page;
         ent->ram_page_4k = (host_page != NULL) ? (uint32_t)((pa_base - ctx->ram_base) >> 12) : 0U;
+        ent->epoch = ctx->tlb_epoch;
         ent->flags = flags;
-        ent->valid = 1;
         ent->level = (uint8_t)level;
         if (RV_UNLIKELY(level > 0)) {
             uint64_t smask = (level == 1) ? ~0x1FFULL : ~0x3FFFFULL;
@@ -947,7 +1174,7 @@ RV_INLINE bool mmu_translate(rv64_cpu_t *ctx, uint64_t va, int acc,
     uint64_t vpn = va >> 12;
     uint32_t idx = (uint32_t)(vpn & RV_TLB_MASK);
     rv64_tlb_entry_t *ent = &ctx->tlb[idx];
-    if (RV_LIKELY(ent->valid && ent->vpn == vpn && ent->satp == satp)) {
+    if (RV_LIKELY(ent->epoch == ctx->tlb_epoch && ent->vpn == vpn && ent->satp == satp)) {
         if (RV_LIKELY(mmu_check_perms(ent->flags, acc, eff_priv, mstatus))) {
             uint64_t pa_base = ent->ppn << 12;
             uint8_t *hp = ent->host_page;
@@ -977,15 +1204,133 @@ bool rv64_mmu_translate_fetch(rv64_cpu_t *ctx, uint64_t va, uint64_t *out_pa, ui
     return mmu_translate(ctx, va, RV_ACC_FETCH, out_pa, out_host_page, &tc, &tv);
 }
 
-uint8_t *rv64_jit_tlb_fill(rv64_cpu_t *ctx, uint64_t va, int acc) {
-    uint64_t pa = 0ULL;
-    uint8_t *hp = NULL;
-    uint64_t tc = 0ULL;
-    uint64_t tv = 0ULL;
-    if (RV_UNLIKELY(!mmu_translate(ctx, va, acc, &pa, &hp, &tc, &tv))) {
+uint8_t *rv64_softmmu_fill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag) {
+    uint64_t va_page = va & ~0xFFFULL;
+    if (RV_UNLIKELY(va_page != expected_tag || !ctx->softmmu_initialized)) {
         return NULL;
     }
-    return hp;
+    if (RV_UNLIKELY(ctx->privilege == RV_PRIV_M && (ctx->mstatus & RV_MSTATUS_MPRV) != 0ULL)) {
+        return NULL;
+    }
+
+    uint32_t satp_mode = (uint32_t)((ctx->satp >> 60) & 0xFULL);
+    bool sv39 = (ctx->privilege != RV_PRIV_M) && (satp_mode == RV_SATP_MODE_SV39);
+    if (RV_UNLIKELY(ctx->privilege != RV_PRIV_M && satp_mode != RV_SATP_MODE_BARE && !sv39)) {
+        return NULL;
+    }
+
+    int bank = softmmu_bank_index(ctx);
+    uint64_t pa_page = va_page;
+    uint8_t *hp = NULL;
+
+    if (sv39) {
+        uint64_t pa = 0ULL;
+        uint64_t tc = 0ULL;
+        uint64_t tv = 0ULL;
+        if (RV_UNLIKELY(!mmu_translate(ctx, va, RV_ACC_LOAD, &pa, &hp, &tc, &tv))) {
+            return NULL;
+        }
+        pa_page = pa & ~0xFFFULL;
+        if (RV_UNLIKELY(hp == NULL)) {
+            /* Allow unallocated sparse 4 KiB RAM page to map to shared zero page without allocating */
+            if (ctx->ram_size >= 4096 &&
+                (pa_page - ctx->ram_base) <= (uint64_t)(uint32_t)ctx->ram_size - 4096ULL) {
+                hp = (uint8_t *)(uintptr_t)k_zero_page_4k;
+                ctx->softmmu_r_has_zero[bank] = 1U;
+            } else {
+                return NULL;
+            }
+        }
+    } else {
+        if (RV_UNLIKELY(ctx->ram_size < 4096 ||
+                        (pa_page - ctx->ram_base) > (uint64_t)(uint32_t)ctx->ram_size - 4096ULL)) {
+            return NULL;
+        }
+        uint64_t ram_off = pa_page - ctx->ram_base;
+        uint8_t *backing = ctx->pages[(uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT)];
+        if (RV_LIKELY(backing != NULL)) {
+            hp = backing + (ram_off & 0xF000ULL);
+        } else {
+            hp = (uint8_t *)(uintptr_t)k_zero_page_4k;
+            ctx->softmmu_r_has_zero[bank] = 1U;
+        }
+    }
+
+    uint32_t idx = (uint32_t)((va_page >> 12) & RV_SOFTMMU_MASK);
+    ctx->softmmu_r[bank][idx].tag = va_page;
+    ctx->softmmu_r[bank][idx].addend = (intptr_t)((uintptr_t)hp - (uintptr_t)va_page);
+    ctx->softmmu_r_pa[bank][idx] = pa_page;
+    ctx->softmmu_r_dirty[bank] |= (1ULL << (idx >> 6));
+    return hp + (va & 0xFFFULL);
+}
+
+uint8_t *rv64_softmmu_fill_w(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag_and_flags) {
+    bool is_sc = (expected_tag_and_flags & 1ULL) != 0ULL;
+    uint64_t expected_tag = expected_tag_and_flags & ~1ULL;
+    uint64_t va_page = va & ~0xFFFULL;
+    if (RV_UNLIKELY(va_page != expected_tag || !ctx->softmmu_initialized)) {
+        return NULL;
+    }
+    if (RV_UNLIKELY(!is_sc && ctx->res_valid != 0)) {
+        return NULL;
+    }
+    if (RV_UNLIKELY(ctx->privilege == RV_PRIV_M && (ctx->mstatus & RV_MSTATUS_MPRV) != 0ULL)) {
+        return NULL;
+    }
+
+    uint32_t satp_mode = (uint32_t)((ctx->satp >> 60) & 0xFULL);
+    bool sv39 = (ctx->privilege != RV_PRIV_M) && (satp_mode == RV_SATP_MODE_SV39);
+    if (RV_UNLIKELY(ctx->privilege != RV_PRIV_M && satp_mode != RV_SATP_MODE_BARE && !sv39)) {
+        return NULL;
+    }
+
+    int bank = softmmu_bank_index(ctx);
+    uint32_t idx = (uint32_t)((va_page >> 12) & RV_SOFTMMU_MASK);
+    uint64_t pa_page = va_page;
+    uint8_t *hp = NULL;
+
+    if (sv39) {
+        uint64_t pa = 0ULL;
+        uint64_t tc = 0ULL;
+        uint64_t tv = 0ULL;
+        if (RV_UNLIKELY(!mmu_translate(ctx, va, RV_ACC_STORE, &pa, &hp, &tc, &tv) || hp == NULL)) {
+            return NULL;
+        }
+        pa_page = pa & ~0xFFFULL;
+        uint32_t p4k = (uint32_t)((pa_page - ctx->ram_base) >> 12);
+        if (RV_UNLIKELY(ctx->jit_code_page_4k != NULL && p4k < ctx->jit_code_page_4k_len &&
+                        ctx->jit_code_page_4k[p4k] != 0U)) {
+            ctx->softmmu_w[bank][idx].tag = va_page | RV_SOFTMMU_SLOW_BIT;
+            ctx->softmmu_w_pa[bank][idx] = pa_page;
+            ctx->softmmu_w_dirty[bank] |= (1ULL << (idx >> 6));
+            return NULL;
+        }
+    } else {
+        if (RV_UNLIKELY(ctx->ram_size < 4096 ||
+                        (pa_page - ctx->ram_base) > (uint64_t)(uint32_t)ctx->ram_size - 4096ULL)) {
+            return NULL;
+        }
+        uint64_t ram_off = pa_page - ctx->ram_base;
+        uint32_t p4k = (uint32_t)(ram_off >> 12);
+        if (RV_UNLIKELY(ctx->jit_code_page_4k != NULL && p4k < ctx->jit_code_page_4k_len &&
+                        ctx->jit_code_page_4k[p4k] != 0U)) {
+            ctx->softmmu_w[bank][idx].tag = va_page | RV_SOFTMMU_SLOW_BIT;
+            ctx->softmmu_w_pa[bank][idx] = pa_page;
+            ctx->softmmu_w_dirty[bank] |= (1ULL << (idx >> 6));
+            return NULL;
+        }
+        uint8_t *backing = ram_get_or_alloc_page(ctx, (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT));
+        if (RV_UNLIKELY(backing == NULL)) {
+            return NULL;
+        }
+        hp = backing + (ram_off & 0xF000ULL);
+    }
+
+    ctx->softmmu_w[bank][idx].tag = va_page;
+    ctx->softmmu_w[bank][idx].addend = (intptr_t)((uintptr_t)hp - (uintptr_t)va_page);
+    ctx->softmmu_w_pa[bank][idx] = pa_page;
+    ctx->softmmu_w_dirty[bank] |= (1ULL << (idx >> 6));
+    return hp + (va & 0xFFFULL);
 }
 
 RV_INLINE bool needs_data_translation(const rv64_cpu_t *ctx) {
@@ -2636,8 +2981,8 @@ static bool execute_csr(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t f3
     }
 
     if (wrote && csr == RV_CSR_SATP) {
-        tlb_flush(ctx);
-        rv64_jit_invalidate_va_cache(ctx);
+        rv64_softmmu_on_satp_change(ctx);
+        rv64_jit_on_satp_change(ctx);
     }
     return true;
 }
@@ -3241,6 +3586,13 @@ JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_create(
             return 0;
         }
     }
+    if (!softmmu_init(ctx)) {
+        softmmu_destroy(ctx);
+        free(ctx->pages);
+        free(ctx);
+        return 0;
+    }
+    ctx->tlb_epoch = 1U;
     ctx->time_value = 0ULL;
     ctx->jit_enabled = 1;
     cpu_reset(ctx, ctx->ram_base);
@@ -3257,6 +3609,7 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_destroy(
     }
     rv64_jit_destroy(ctx);
     ram_clear(ctx);
+    softmmu_destroy(ctx);
     free(ctx->pages);
     ctx->pages = NULL;
     free(ctx);
@@ -3635,8 +3988,8 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncCpuRegsToNative(
     ctx->mmio_pending = 0;
     ctx->unhandled_trap_pending = 0;
     if (ctx->satp != old_satp) {
-        tlb_flush(ctx);
-        rv64_jit_invalidate_va_cache(ctx);
+        rv64_softmmu_on_satp_change(ctx);
+        rv64_jit_on_satp_change(ctx);
     }
 }
 

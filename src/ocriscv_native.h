@@ -31,10 +31,17 @@ extern "C" {
 #define RV_RAM_PAGE_SIZE  (1U << RV_RAM_PAGE_SHIFT)
 #define RV_RAM_PAGE_MASK  (RV_RAM_PAGE_SIZE - 1U)
 
-/* Sv39 TLB geometry (4096-entry direct-mapped, ~160 KiB) */
+/* Sv39 TLB geometry (4096-entry direct-mapped, epoch-tagged for O(1) flush) */
 #define RV_TLB_SIZE      4096
 #define RV_TLB_MASK      (RV_TLB_SIZE - 1)
 #define RV_TLB_MAX_SUPER 16
+
+/* QEMU-style SoftMMU geometry (3 banks: U-mode, S(SUM=0)/Bare, S(SUM=1)) */
+#define RV_SOFTMMU_BANKS    3U
+#define RV_SOFTMMU_SIZE     4096U
+#define RV_SOFTMMU_MASK     (RV_SOFTMMU_SIZE - 1U)
+#define RV_SOFTMMU_SLOW_BIT 1ULL
+#define RV_SOFTMMU_INVALID  1ULL
 
 /* Trap exception causes */
 #define RV_CAUSE_INSN_MISALIGNED    0ULL
@@ -194,16 +201,21 @@ extern "C" {
 #define RV_SIGN_MASK_F     0x80000000U
 #define RV_SIGN_MASK_D     0x8000000000000000ULL
 
+typedef struct rv64_softmmu_entry {
+    uint64_t tag;     /* (va & ~0xFFFULL) | flags (bit 0 = RV_SOFTMMU_SLOW_BIT; invalid = 1ULL) */
+    intptr_t addend;  /* (intptr_t)((uintptr_t)host_page - (uintptr_t)(va & ~0xFFFULL)) */
+} rv64_softmmu_entry_t;
+
 typedef struct rv64_tlb_entry {
     uint64_t satp;
     uint64_t vpn;
     uint64_t ppn;
     uint8_t *host_page; /* Direct pointer to 4 KiB slice in RAM page, or NULL if unallocated/non-RAM/partial */
-    uint32_t ram_page_4k; /* Physical 4 KiB RAM page index when host_page != NULL (for JIT SMC check) */
+    uint32_t ram_page_4k; /* Physical 4 KiB RAM page index when host_page != NULL */
+    uint32_t epoch;       /* Must match ctx->tlb_epoch for valid entry (O(1) flush!) */
     uint8_t flags;
-    uint8_t valid;
     uint8_t level; /* 0=4KiB, 1=2MiB megapage, 2=1GiB gigapage */
-    uint8_t _pad;
+    uint8_t _pad[6];
 } rv64_tlb_entry_t;
 
 struct rv64_l1_entry;
@@ -216,6 +228,7 @@ typedef struct rv64_cpu {
 
     /* Architectural execution state */
     uint64_t pc;
+    uint64_t cur_va_page; /* Active 4 KiB VA page base (va & ~0xFFFULL) for VA-independent TBs */
     int32_t privilege;
     int32_t host_sbi_enabled;
     int32_t res_valid;
@@ -250,6 +263,27 @@ typedef struct rv64_cpu {
     uint64_t time_value;
     uint32_t clint_insn_accum;
 
+    /* Hot SoftMMU & TCG-JIT v4 pointers (kept near struct start for compact RBX+disp addressing!) */
+    rv64_softmmu_entry_t *softmmu_r_active;
+    rv64_softmmu_entry_t *softmmu_w_active;
+    const rv64_softmmu_entry_t *softmmu_empty;
+    uint64_t *softmmu_r_pa_active;
+    uint64_t *softmmu_w_pa_active;
+    uint64_t jit_l1_tag;
+    struct rv64_l1_entry *jit_l1_cache;
+    uint32_t jit_last_patch_off;
+    uint32_t jit_last_patch_flags;
+    uint32_t jit_last_patch_pa_page;
+    uint8_t jit_last_patch_is_cross;
+    uint8_t jit_need_interp;
+    uint8_t jit_flags_dirty;
+    uint8_t jit_check_irq;      /* 0=none, 1=check mip&mie, 2=also re-clamp CLINT */
+    uint8_t jit_sfence_pending; /* 0=none, 1=full(rs1==0), 2=va(rs1!=0) */
+    uint8_t jit_satp_changed;   /* 1 when CSRW satp executed inline */
+    uint8_t jit_clint_ticking;  /* 1 when ticks_per_256 > 0 during runSlice */
+    uint8_t _jit_pad;
+    uint64_t jit_sfence_va;
+
     /* Pending MMIO handoff state */
     int32_t mmio_pending;
     int32_t mmio_is_write;
@@ -273,38 +307,45 @@ typedef struct rv64_cpu {
     uint32_t page_count;
     uint8_t **pages;
 
-    /* 4096-entry direct-mapped Sv39 TLB + cached superpage range tracker */
-    rv64_tlb_entry_t tlb[RV_TLB_SIZE];
-    uint64_t tlb_super_base[RV_TLB_MAX_SUPER];
-    uint64_t tlb_super_mask[RV_TLB_MAX_SUPER];
-    uint32_t tlb_super_cnt;
+    /* SoftMMU 3-bank backing storage (heap-allocated on CPU create) */
+    rv64_softmmu_entry_t *softmmu_r[RV_SOFTMMU_BANKS];
+    rv64_softmmu_entry_t *softmmu_w[RV_SOFTMMU_BANKS];
+    uint64_t *softmmu_r_pa[RV_SOFTMMU_BANKS];
+    uint64_t *softmmu_w_pa[RV_SOFTMMU_BANKS];
+    uint64_t softmmu_r_dirty[RV_SOFTMMU_BANKS];
+    uint64_t softmmu_w_dirty[RV_SOFTMMU_BANKS];
+    uint64_t softmmu_bank_satp[RV_SOFTMMU_BANKS];
+    uint8_t softmmu_bank_mxr[RV_SOFTMMU_BANKS];
+    uint8_t softmmu_bank_is_sv39[RV_SOFTMMU_BANKS];
+    uint8_t softmmu_r_has_zero[RV_SOFTMMU_BANKS];
+    uint8_t softmmu_initialized;
 
-    /* QEMU TCG-style x86_64 JIT v3 state */
+    /* QEMU TCG-style x86_64 JIT v4 state */
     int32_t jit_enabled;
     int32_t jit_failed;
-    uint32_t jit_last_patch_off;
-    uint32_t jit_last_patch_flags;
-    uint32_t jit_last_patch_pa_page;
-    uint8_t jit_need_interp;
-    uint8_t jit_flags_dirty;
-    uint8_t jit_check_irq;
-    uint8_t jit_sfence_pending; /* 0=none, 1=full(rs1==0), 2=va(rs1!=0) */
-    uint8_t jit_clint_ticking;  /* 1 when ticks_per_256 > 0 during runSlice */
-    uint8_t _jit_pad[3];
-    uint64_t jit_sfence_va;
-    uint64_t jit_l1_gen;
-    struct rv64_l1_entry *jit_l1_cache;
     uint8_t *jit_code_page_4k;
     uint32_t jit_code_page_4k_len;
     struct rv64_jit_state *jit;
     uint64_t jit_exec_steps;
     uint64_t jit_fallback_steps;
+
+    /* 4096-entry epoch-tagged direct-mapped Sv39 TLB + cached superpage range tracker */
+    uint32_t tlb_epoch;
+    uint32_t tlb_super_cnt;
+    uint64_t tlb_super_base[RV_TLB_MAX_SUPER];
+    uint64_t tlb_super_mask[RV_TLB_MAX_SUPER];
+    rv64_tlb_entry_t tlb[RV_TLB_SIZE];
 } rv64_cpu_t;
 
 /* Shared internal helpers exported from ocriscv_native.c for ocriscv_jit.c */
 bool rv64_expand_compressed(uint32_t insn16, uint32_t *out_insn);
 bool rv64_mmu_translate_fetch(rv64_cpu_t *ctx, uint64_t va, uint64_t *out_pa, uint8_t **out_host_page);
-uint8_t *rv64_jit_tlb_fill(rv64_cpu_t *ctx, uint64_t va, int acc);
+uint8_t *rv64_softmmu_fill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag);
+uint8_t *rv64_softmmu_fill_w(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag_and_flags);
+void rv64_softmmu_sync_active(rv64_cpu_t *ctx);
+void rv64_softmmu_flush_all(rv64_cpu_t *ctx);
+void rv64_softmmu_on_satp_change(rv64_cpu_t *ctx);
+void rv64_softmmu_mark_code_page(rv64_cpu_t *ctx, uint32_t ram_page_4k);
 void rv64_tlb_flush_all(rv64_cpu_t *ctx);
 bool rv64_tlb_flush_va(rv64_cpu_t *ctx, uint64_t va);
 

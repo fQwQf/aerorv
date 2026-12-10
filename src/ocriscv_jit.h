@@ -33,30 +33,33 @@ extern "C" {
 /* Sentinel indicating a TB lies completely within a single 4 KiB physical page */
 #define RV_JIT_NO_PAGE2      UINT32_MAX
 
+/* Cross-page direct chain tracking capacity & SATP-to-ID cache */
+#define RV_JIT_MAX_CROSS_CHAINS 16384U
+#define RV_JIT_SATP_CACHE_SIZE  64U
+
 /* Maximum RV64 instructions translated per Translation Block (<= 127 for imm8 budget cmp) */
 #define RV_JIT_MAX_TB_INSNS  96U
 
 /*
  * 32-byte L1 Virtual-PC Jump Cache entry (exact power-of-2 size for fast inline x86_64 shift-5 lookup).
- * Invalidated in O(1) by incrementing ctx->jit_l1_gen (no memset, no full JIT flush!).
+ * Tagged with composite 64-bit `(va_gen << 32) | satp_id` so CSRW satp NEVER wipes L1!
  */
 typedef struct rv64_l1_entry {
     uint64_t va_pc;       /* offset 0  */
     uint8_t *code;        /* offset 8  */
-    uint64_t gen;         /* offset 16 (must equal ctx->jit_l1_gen) */
+    uint64_t tag;         /* offset 16 (must equal ctx->jit_l1_tag) */
     uint32_t flags;       /* offset 24 */
     uint16_t insn_count;  /* offset 28 */
     uint16_t _pad;        /* offset 30 */
 } rv64_l1_entry_t;
 
 /*
- * Physical-PC Translation Block descriptor (survives SATP switches & SFENCE.VMA!).
+ * VA-Independent Physical-PC Translation Block descriptor (survives ASLR, SATP & SFENCE.VMA!).
  */
 typedef struct rv64_tb {
     uint64_t pa_pc;        /* Physical start PC (ram_base + offset) */
-    uint64_t va_pc;        /* Virtual start PC (needed for AUIPC/JAL/exception PCs) */
     uint8_t *code;         /* Native x86_64 code entry pointer */
-    uint32_t flags;        /* Execution mode flags (priv, Sv39, SUM, MXR, FP, FRM, TSR, TVM, TIME_OK) */
+    uint32_t flags;        /* Execution mode flags */
     uint32_t pa_page1;     /* Primary 4 KiB physical RAM page index */
     uint32_t pa_page2;     /* Second 4 KiB physical RAM page index for 0xFFE cross-page TB, else RV_JIT_NO_PAGE2 */
     uint16_t insn_count;   /* Number of RV64 instructions in TB */
@@ -67,6 +70,18 @@ typedef struct rv64_tb {
     int32_t  next_on_page2; /* Next TB index on physical page pa_page2, or -1 */
 } rv64_tb_t;
 
+typedef struct rv64_cross_chain {
+    uint32_t patch_off;
+    uint32_t _pad;
+    uint64_t target_va_page;
+} rv64_cross_chain_t;
+
+typedef struct rv64_satp_id_entry {
+    uint64_t satp;
+    uint32_t id;
+    uint32_t used;
+} rv64_satp_id_entry_t;
+
 typedef int64_t (*rv64_jit_enter_fn)(rv64_cpu_t *ctx, int64_t budget, void *tb_entry);
 
 typedef struct rv64_jit_state {
@@ -75,7 +90,13 @@ typedef struct rv64_jit_state {
     uint32_t code_used;
     uint32_t trampoline_end;
     uint32_t exit_epilogue_off;
-    uint32_t tlb_refill_off;
+    uint32_t entry_budget_exit_off;
+    uint32_t softmmu_refill_r_off;
+    uint32_t softmmu_refill_w_off;
+    uint32_t softmmu_refill_w_sc_off;
+    uint32_t slow_exit_common_off;
+    uint32_t chain_exit_same_off;
+    uint32_t chain_exit_cross_off;
     uint32_t l1_lookup_off;
     rv64_jit_enter_fn enter_fn;
 
@@ -84,9 +105,16 @@ typedef struct rv64_jit_state {
     int32_t   *phys_ht_head;
     uint32_t   tb_alloc_used;
 
-    /* O(1) L1 Virtual-PC Jump Cache & active VA-page filter */
+    /* O(1) SATP-tagged L1 Virtual-PC Jump Cache & active VA-page filter */
     rv64_l1_entry_t *l1_cache;
     uint8_t l1_va_page_filter[RV_JIT_L1_FILTER_SIZE];
+    uint64_t va_gen;
+    uint32_t next_satp_id;
+    rv64_satp_id_entry_t satp_cache[RV_JIT_SATP_CACHE_SIZE];
+
+    /* Cross-page direct jmp rel32 unlink tracker */
+    rv64_cross_chain_t *cross_chains;
+    uint32_t cross_chain_cnt;
 
     /* Per-4KiB physical RAM page SMC bitmap & per-page TB lists */
     uint8_t  *code_page_4k;
@@ -110,6 +138,7 @@ void rv64_jit_flush(rv64_cpu_t *ctx);
 void rv64_jit_invalidate_va_cache(rv64_cpu_t *ctx);
 void rv64_jit_invalidate_va_page(rv64_cpu_t *ctx, uint64_t va);
 void rv64_jit_invalidate_phys_page(rv64_cpu_t *ctx, uint32_t ram_page_4k);
+void rv64_jit_on_satp_change(rv64_cpu_t *ctx);
 void rv64_jit_on_ram_resize(rv64_cpu_t *ctx);
 
 /* Execution & introspection */

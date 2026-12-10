@@ -147,19 +147,20 @@ bool rv64_jit_is_active(rv64_cpu_t *ctx);
 int32_t rv64_jit_compiled_blocks(const rv64_cpu_t *ctx);
 
 /* Inline targeted SMC check helper for C RAM writers (4 KiB granularity — NEVER wipes unrelated pages!) */
-static inline void rv64_jit_smc_write_range(rv64_cpu_t *ctx, uint32_t ram_off, uint32_t len) {
+static inline void rv64_jit_smc_write_range(rv64_cpu_t *ctx, uint64_t ram_off, uint32_t len) {
     uint8_t *map = ctx->jit_code_page_4k;
     if (map == NULL || len == 0U || ctx->jit_code_page_4k_len == 0U) {
         return;
     }
-    uint32_t p_start = ram_off >> 12;
-    if (p_start >= ctx->jit_code_page_4k_len) {
+    uint64_t p_start64 = ram_off >> 12;
+    if (p_start64 >= (uint64_t)ctx->jit_code_page_4k_len) {
         return;
     }
-    uint32_t p_end = (ram_off + len - 1U) >> 12;
-    if (p_end >= ctx->jit_code_page_4k_len) {
-        p_end = ctx->jit_code_page_4k_len - 1U;
-    }
+    uint32_t p_start = (uint32_t)p_start64;
+    uint64_t p_end64 = (ram_off + (uint64_t)len - 1ULL) >> 12;
+    uint32_t p_end = (p_end64 >= (uint64_t)ctx->jit_code_page_4k_len)
+        ? (ctx->jit_code_page_4k_len - 1U)
+        : (uint32_t)p_end64;
     for (uint32_t p = p_start; p <= p_end; p++) {
         if (map[p] != 0U) {
             rv64_jit_invalidate_phys_page(ctx, p);

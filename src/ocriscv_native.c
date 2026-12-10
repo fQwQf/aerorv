@@ -361,24 +361,30 @@ bool rv64_tlb_flush_va(rv64_cpu_t *ctx, uint64_t va) {
     return false;
 }
 
-RV_INLINE uint32_t ram_page_count_for_size(int32_t size_bytes) {
-    if (size_bytes <= 0) {
+#define RV_MAX_NATIVE_RAM_BYTES (64ULL * 1024ULL * 1024ULL * 1024ULL)
+
+RV_INLINE uint32_t ram_page_count_for_size(uint64_t size_bytes) {
+    if (size_bytes == 0ULL) {
         return 0U;
     }
-    return (uint32_t)(((uint64_t)(uint32_t)size_bytes + RV_RAM_PAGE_SIZE - 1ULL) >> RV_RAM_PAGE_SHIFT);
+    return (uint32_t)((size_bytes + RV_RAM_PAGE_SIZE - 1ULL) >> RV_RAM_PAGE_SHIFT);
 }
 
 RV_INLINE uint32_t ram_page_length(const rv64_cpu_t *ctx, uint32_t page_idx) {
-    uint32_t remaining = (uint32_t)ctx->ram_size - (page_idx << RV_RAM_PAGE_SHIFT);
-    return remaining < RV_RAM_PAGE_SIZE ? remaining : RV_RAM_PAGE_SIZE;
+    uint64_t page_base = ((uint64_t)page_idx) << RV_RAM_PAGE_SHIFT;
+    if (page_base >= ctx->ram_size) {
+        return 0U;
+    }
+    uint64_t remaining = ctx->ram_size - page_base;
+    return remaining < (uint64_t)RV_RAM_PAGE_SIZE ? (uint32_t)remaining : RV_RAM_PAGE_SIZE;
 }
 
 RV_INLINE bool ram_in_bounds(const rv64_cpu_t *ctx, uint64_t phys_addr, uint64_t width) {
-    if (RV_UNLIKELY(ctx->ram_size <= 0 || width > (uint64_t)(uint32_t)ctx->ram_size)) {
+    if (RV_UNLIKELY(ctx->ram_size == 0ULL || width > ctx->ram_size)) {
         return false;
     }
     uint64_t offset = phys_addr - ctx->ram_base;
-    return offset <= (uint64_t)(uint32_t)ctx->ram_size - width;
+    return offset <= ctx->ram_size - width;
 }
 
 RV_INLINE uint8_t *ram_get_or_alloc_page(rv64_cpu_t *ctx, uint32_t page_idx) {
@@ -393,58 +399,58 @@ RV_INLINE uint8_t *ram_get_or_alloc_page(rv64_cpu_t *ctx, uint32_t page_idx) {
     return page;
 }
 
-RV_INLINE uint8_t ram_read_u8_off(const rv64_cpu_t *ctx, uint32_t off) {
-    const uint8_t *page = ctx->pages[off >> RV_RAM_PAGE_SHIFT];
+RV_INLINE uint8_t ram_read_u8_off(const rv64_cpu_t *ctx, uint64_t off) {
+    const uint8_t *page = ctx->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)];
     return page ? page[off & RV_RAM_PAGE_MASK] : 0U;
 }
 
-RV_INLINE void ram_write_u8_off(rv64_cpu_t *ctx, uint32_t off, uint8_t val) {
-    uint8_t *page = ram_get_or_alloc_page(ctx, off >> RV_RAM_PAGE_SHIFT);
+RV_INLINE void ram_write_u8_off(rv64_cpu_t *ctx, uint64_t off, uint8_t val) {
+    uint8_t *page = ram_get_or_alloc_page(ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
     if (RV_LIKELY(page != NULL)) {
         page[off & RV_RAM_PAGE_MASK] = val;
         rv64_jit_smc_write_range(ctx, off, 1U);
     }
 }
 
-RV_INLINE uint16_t ram_read_u16_off(const rv64_cpu_t *ctx, uint32_t off) {
-    uint32_t page_off = off & RV_RAM_PAGE_MASK;
+RV_INLINE uint16_t ram_read_u16_off(const rv64_cpu_t *ctx, uint64_t off) {
+    uint32_t page_off = (uint32_t)(off & RV_RAM_PAGE_MASK);
     if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 2U)) {
-        const uint8_t *page = ctx->pages[off >> RV_RAM_PAGE_SHIFT];
+        const uint8_t *page = ctx->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)];
         return page ? read_le16(page + page_off) : 0U;
     }
     return (uint16_t)((uint16_t)ram_read_u8_off(ctx, off) |
-                      ((uint16_t)ram_read_u8_off(ctx, off + 1U) << 8));
+                      ((uint16_t)ram_read_u8_off(ctx, off + 1ULL) << 8));
 }
 
-RV_INLINE uint32_t ram_read_u32_off(const rv64_cpu_t *ctx, uint32_t off) {
-    uint32_t page_off = off & RV_RAM_PAGE_MASK;
+RV_INLINE uint32_t ram_read_u32_off(const rv64_cpu_t *ctx, uint64_t off) {
+    uint32_t page_off = (uint32_t)(off & RV_RAM_PAGE_MASK);
     if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 4U)) {
-        const uint8_t *page = ctx->pages[off >> RV_RAM_PAGE_SHIFT];
+        const uint8_t *page = ctx->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)];
         return page ? read_le32(page + page_off) : 0U;
     }
     return (uint32_t)ram_read_u8_off(ctx, off) |
-           ((uint32_t)ram_read_u8_off(ctx, off + 1U) << 8) |
-           ((uint32_t)ram_read_u8_off(ctx, off + 2U) << 16) |
-           ((uint32_t)ram_read_u8_off(ctx, off + 3U) << 24);
+           ((uint32_t)ram_read_u8_off(ctx, off + 1ULL) << 8) |
+           ((uint32_t)ram_read_u8_off(ctx, off + 2ULL) << 16) |
+           ((uint32_t)ram_read_u8_off(ctx, off + 3ULL) << 24);
 }
 
-RV_INLINE uint64_t ram_read_u64_off(const rv64_cpu_t *ctx, uint32_t off) {
-    uint32_t page_off = off & RV_RAM_PAGE_MASK;
+RV_INLINE uint64_t ram_read_u64_off(const rv64_cpu_t *ctx, uint64_t off) {
+    uint32_t page_off = (uint32_t)(off & RV_RAM_PAGE_MASK);
     if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 8U)) {
-        const uint8_t *page = ctx->pages[off >> RV_RAM_PAGE_SHIFT];
+        const uint8_t *page = ctx->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)];
         return page ? read_le64(page + page_off) : 0ULL;
     }
     uint64_t r = 0ULL;
     for (uint32_t i = 0; i < 8U; i++) {
-        r |= ((uint64_t)ram_read_u8_off(ctx, off + i)) << (i * 8U);
+        r |= ((uint64_t)ram_read_u8_off(ctx, off + (uint64_t)i)) << (i * 8U);
     }
     return r;
 }
 
-RV_INLINE void ram_write_u16_off(rv64_cpu_t *ctx, uint32_t off, uint16_t val) {
-    uint32_t page_off = off & RV_RAM_PAGE_MASK;
+RV_INLINE void ram_write_u16_off(rv64_cpu_t *ctx, uint64_t off, uint16_t val) {
+    uint32_t page_off = (uint32_t)(off & RV_RAM_PAGE_MASK);
     if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 2U)) {
-        uint8_t *page = ram_get_or_alloc_page(ctx, off >> RV_RAM_PAGE_SHIFT);
+        uint8_t *page = ram_get_or_alloc_page(ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
         if (RV_LIKELY(page != NULL)) {
             write_le16(page + page_off, val);
             rv64_jit_smc_write_range(ctx, off, 2U);
@@ -452,13 +458,13 @@ RV_INLINE void ram_write_u16_off(rv64_cpu_t *ctx, uint32_t off, uint16_t val) {
         return;
     }
     ram_write_u8_off(ctx, off, (uint8_t)(val & 0xFFU));
-    ram_write_u8_off(ctx, off + 1U, (uint8_t)(val >> 8));
+    ram_write_u8_off(ctx, off + 1ULL, (uint8_t)(val >> 8));
 }
 
-RV_INLINE void ram_write_u32_off(rv64_cpu_t *ctx, uint32_t off, uint32_t val) {
-    uint32_t page_off = off & RV_RAM_PAGE_MASK;
+RV_INLINE void ram_write_u32_off(rv64_cpu_t *ctx, uint64_t off, uint32_t val) {
+    uint32_t page_off = (uint32_t)(off & RV_RAM_PAGE_MASK);
     if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 4U)) {
-        uint8_t *page = ram_get_or_alloc_page(ctx, off >> RV_RAM_PAGE_SHIFT);
+        uint8_t *page = ram_get_or_alloc_page(ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
         if (RV_LIKELY(page != NULL)) {
             write_le32(page + page_off, val);
             rv64_jit_smc_write_range(ctx, off, 4U);
@@ -466,15 +472,15 @@ RV_INLINE void ram_write_u32_off(rv64_cpu_t *ctx, uint32_t off, uint32_t val) {
         return;
     }
     ram_write_u8_off(ctx, off, (uint8_t)(val & 0xFFU));
-    ram_write_u8_off(ctx, off + 1U, (uint8_t)((val >> 8) & 0xFFU));
-    ram_write_u8_off(ctx, off + 2U, (uint8_t)((val >> 16) & 0xFFU));
-    ram_write_u8_off(ctx, off + 3U, (uint8_t)((val >> 24) & 0xFFU));
+    ram_write_u8_off(ctx, off + 1ULL, (uint8_t)((val >> 8) & 0xFFU));
+    ram_write_u8_off(ctx, off + 2ULL, (uint8_t)((val >> 16) & 0xFFU));
+    ram_write_u8_off(ctx, off + 3ULL, (uint8_t)((val >> 24) & 0xFFU));
 }
 
-RV_INLINE void ram_write_u64_off(rv64_cpu_t *ctx, uint32_t off, uint64_t val) {
-    uint32_t page_off = off & RV_RAM_PAGE_MASK;
+RV_INLINE void ram_write_u64_off(rv64_cpu_t *ctx, uint64_t off, uint64_t val) {
+    uint32_t page_off = (uint32_t)(off & RV_RAM_PAGE_MASK);
     if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 8U)) {
-        uint8_t *page = ram_get_or_alloc_page(ctx, off >> RV_RAM_PAGE_SHIFT);
+        uint8_t *page = ram_get_or_alloc_page(ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
         if (RV_LIKELY(page != NULL)) {
             write_le64(page + page_off, val);
             rv64_jit_smc_write_range(ctx, off, 8U);
@@ -482,7 +488,7 @@ RV_INLINE void ram_write_u64_off(rv64_cpu_t *ctx, uint32_t off, uint64_t val) {
         return;
     }
     for (uint32_t i = 0; i < 8U; i++) {
-        ram_write_u8_off(ctx, off + i, (uint8_t)((val >> (i * 8U)) & 0xFFU));
+        ram_write_u8_off(ctx, off + (uint64_t)i, (uint8_t)((val >> (i * 8U)) & 0xFFU));
     }
 }
 
@@ -499,11 +505,11 @@ static void ram_clear(rv64_cpu_t *ctx) {
     rv64_jit_flush(ctx);
 }
 
-static void ram_resize(rv64_cpu_t *ctx, int32_t new_size) {
-    if (new_size < 0 || new_size == ctx->ram_size) {
+static void ram_resize(rv64_cpu_t *ctx, uint64_t new_size) {
+    if (new_size > RV_MAX_NATIVE_RAM_BYTES || new_size == ctx->ram_size) {
         return;
     }
-    int32_t old_size = ctx->ram_size;
+    uint64_t old_size = ctx->ram_size;
     uint32_t old_count = ctx->page_count;
     uint32_t new_count = ram_page_count_for_size(new_size);
 
@@ -535,8 +541,8 @@ static void ram_resize(rv64_cpu_t *ctx, int32_t new_size) {
     ctx->ram_size = new_size;
 
     /* Zero trailing bytes in the last page if shrunk */
-    if (new_size < old_size && new_size > 0) {
-        uint32_t last_idx = ((uint32_t)(new_size - 1)) >> RV_RAM_PAGE_SHIFT;
+    if (new_size < old_size && new_size > 0ULL) {
+        uint32_t last_idx = (uint32_t)((new_size - 1ULL) >> RV_RAM_PAGE_SHIFT);
         uint8_t *last_page = ctx->pages[last_idx];
         if (last_page != NULL) {
             uint32_t valid_len = ram_page_length(ctx, last_idx);
@@ -1005,9 +1011,9 @@ RV_INLINE bool mmu_check_perms(uint8_t flags, int acc, int eff_priv, uint64_t ms
 }
 
 RV_INLINE uint8_t *mmu_resolve_host_page(rv64_cpu_t *ctx, uint64_t pa_page_base, bool alloc_on_write) {
-    if (ctx->ram_size >= 4096) {
+    if (ctx->ram_size >= 4096ULL) {
         uint64_t ram_off = pa_page_base - ctx->ram_base;
-        if (ram_off <= (uint64_t)(uint32_t)ctx->ram_size - 4096ULL) {
+        if (ram_off <= ctx->ram_size - 4096ULL) {
             uint32_t page_idx = (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT);
             uint8_t *backing = alloc_on_write ? ram_get_or_alloc_page(ctx, page_idx) : ctx->pages[page_idx];
             if (backing != NULL) {
@@ -1033,7 +1039,7 @@ static bool mmu_walk_sv39(rv64_cpu_t *ctx, uint64_t va, uint64_t vpn, uint32_t t
             *trap_tval = va;
             return false;
         }
-        uint64_t pte = ram_read_u64_off(ctx, (uint32_t)(pte_addr - ctx->ram_base));
+        uint64_t pte = ram_read_u64_off(ctx, pte_addr - ctx->ram_base);
 
         if ((pte & RV_PTE_RESERVED_MASK) != 0ULL) {
             *trap_cause = mmu_page_fault_cause(acc);
@@ -1233,8 +1239,8 @@ uint8_t *rv64_softmmu_fill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
         pa_page = pa & ~0xFFFULL;
         if (RV_UNLIKELY(hp == NULL)) {
             /* Allow unallocated sparse 4 KiB RAM page to map to shared zero page without allocating */
-            if (ctx->ram_size >= 4096 &&
-                (pa_page - ctx->ram_base) <= (uint64_t)(uint32_t)ctx->ram_size - 4096ULL) {
+            if (ctx->ram_size >= 4096ULL &&
+                (pa_page - ctx->ram_base) <= ctx->ram_size - 4096ULL) {
                 hp = (uint8_t *)(uintptr_t)k_zero_page_4k;
                 ctx->softmmu_r_has_zero[bank] = 1U;
             } else {
@@ -1242,8 +1248,8 @@ uint8_t *rv64_softmmu_fill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
             }
         }
     } else {
-        if (RV_UNLIKELY(ctx->ram_size < 4096 ||
-                        (pa_page - ctx->ram_base) > (uint64_t)(uint32_t)ctx->ram_size - 4096ULL)) {
+        if (RV_UNLIKELY(ctx->ram_size < 4096ULL ||
+                        (pa_page - ctx->ram_base) > ctx->ram_size - 4096ULL)) {
             return NULL;
         }
         uint64_t ram_off = pa_page - ctx->ram_base;
@@ -1306,8 +1312,8 @@ uint8_t *rv64_softmmu_fill_w(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
             return NULL;
         }
     } else {
-        if (RV_UNLIKELY(ctx->ram_size < 4096 ||
-                        (pa_page - ctx->ram_base) > (uint64_t)(uint32_t)ctx->ram_size - 4096ULL)) {
+        if (RV_UNLIKELY(ctx->ram_size < 4096ULL ||
+                        (pa_page - ctx->ram_base) > ctx->ram_size - 4096ULL)) {
             return NULL;
         }
         uint64_t ram_off = pa_page - ctx->ram_base;
@@ -2605,7 +2611,7 @@ RV_INLINE int guest_load(rv64_cpu_t *ctx, uint64_t va, int width, bool is_signed
             if (all_ram) {
                 uint64_t raw = 0ULL;
                 for (int i = 0; i < width; i++) {
-                    raw |= ((uint64_t)ram_read_u8_off(ctx, (uint32_t)(pas[i] - ctx->ram_base))) << (i * 8);
+                    raw |= ((uint64_t)ram_read_u8_off(ctx, pas[i] - ctx->ram_base)) << (i * 8);
                 }
                 *out_val = raw;
                 return STEP_OK;
@@ -2629,7 +2635,7 @@ RV_INLINE int guest_load(rv64_cpu_t *ctx, uint64_t va, int width, bool is_signed
     }
 
     if (RV_LIKELY(ram_in_bounds(ctx, pa, (uint64_t)width))) {
-        uint32_t off = (uint32_t)(pa - ctx->ram_base);
+        uint64_t off = pa - ctx->ram_base;
         switch (width) {
             case 1: *out_val = ram_read_u8_off(ctx, off); break;
             case 2: *out_val = ram_read_u16_off(ctx, off); break;
@@ -2677,7 +2683,7 @@ RV_INLINE int guest_store(rv64_cpu_t *ctx, uint64_t va, int width, uint64_t val,
                     case 4: write_le32(hp + page_off, (uint32_t)val); break;
                     default: write_le64(hp + page_off, val); break;
                 }
-                rv64_jit_smc_write_range(ctx, (uint32_t)(pa - ctx->ram_base), (uint32_t)width);
+                rv64_jit_smc_write_range(ctx, pa - ctx->ram_base, (uint32_t)width);
                 return STEP_OK;
             }
         } else {
@@ -2695,7 +2701,7 @@ RV_INLINE int guest_store(rv64_cpu_t *ctx, uint64_t va, int width, uint64_t val,
             if (all_ram) {
                 for (int i = 0; i < width; i++) {
                     invalidate_reservation(ctx, pas[i]);
-                    ram_write_u8_off(ctx, (uint32_t)(pas[i] - ctx->ram_base),
+                    ram_write_u8_off(ctx, pas[i] - ctx->ram_base,
                                      (uint8_t)((val >> (i * 8)) & 0xFFULL));
                 }
                 return STEP_OK;
@@ -2719,7 +2725,7 @@ RV_INLINE int guest_store(rv64_cpu_t *ctx, uint64_t va, int width, uint64_t val,
 
     if (RV_LIKELY(ram_in_bounds(ctx, pa, (uint64_t)width))) {
         invalidate_reservation(ctx, pa);
-        uint32_t off = (uint32_t)(pa - ctx->ram_base);
+        uint64_t off = pa - ctx->ram_base;
         switch (width) {
             case 1: ram_write_u8_off(ctx, off, (uint8_t)val); break;
             case 2: ram_write_u16_off(ctx, off, (uint16_t)val); break;
@@ -2768,7 +2774,7 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
                 *trap_tval = pa;
                 return false;
             }
-            uint32_t val = ram_read_u32_off(ctx, (uint32_t)(pa - ctx->ram_base));
+            uint32_t val = ram_read_u32_off(ctx, pa - ctx->ram_base);
             ctx->res_valid = 1;
             ctx->res_addr = pa;
             if (rd != 0U) ctx->regs[rd] = sext32_to_64(val);
@@ -2787,7 +2793,7 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
                     *trap_tval = pa;
                     return false;
                 }
-                ram_write_u32_off(ctx, (uint32_t)(pa - ctx->ram_base), (uint32_t)ctx->regs[rs2]);
+                ram_write_u32_off(ctx, pa - ctx->ram_base, (uint32_t)ctx->regs[rs2]);
                 if (rd != 0U) ctx->regs[rd] = 0ULL;
             } else {
                 if (rd != 0U) ctx->regs[rd] = 1ULL;
@@ -2803,7 +2809,7 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
             *trap_tval = pa;
             return false;
         }
-        uint32_t off = (uint32_t)(pa - ctx->ram_base);
+        uint64_t off = pa - ctx->ram_base;
         uint32_t old_u = ram_read_u32_off(ctx, off);
         uint32_t src_u = (uint32_t)ctx->regs[rs2];
         int32_t old_s = (int32_t)old_u;
@@ -2842,7 +2848,7 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
                 *trap_tval = pa;
                 return false;
             }
-            uint64_t val = ram_read_u64_off(ctx, (uint32_t)(pa - ctx->ram_base));
+            uint64_t val = ram_read_u64_off(ctx, pa - ctx->ram_base);
             ctx->res_valid = 1;
             ctx->res_addr = pa;
             if (rd != 0U) ctx->regs[rd] = val;
@@ -2861,7 +2867,7 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
                     *trap_tval = pa;
                     return false;
                 }
-                ram_write_u64_off(ctx, (uint32_t)(pa - ctx->ram_base), ctx->regs[rs2]);
+                ram_write_u64_off(ctx, pa - ctx->ram_base, ctx->regs[rs2]);
                 if (rd != 0U) ctx->regs[rd] = 0ULL;
             } else {
                 if (rd != 0U) ctx->regs[rd] = 1ULL;
@@ -2877,7 +2883,7 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
             *trap_tval = pa;
             return false;
         }
-        uint32_t off = (uint32_t)(pa - ctx->ram_base);
+        uint64_t off = pa - ctx->ram_base;
         uint64_t old_u = ram_read_u64_off(ctx, off);
         uint64_t src_u = ctx->regs[rs2];
         int64_t old_s = (int64_t)old_u;
@@ -3416,7 +3422,7 @@ RV_INLINE bool fetch16_phys(const rv64_cpu_t *ctx, uint64_t pa, uint16_t *out_ha
         *trap_tval = pa;
         return false;
     }
-    *out_half = ram_read_u16_off(ctx, (uint32_t)(pa - ctx->ram_base));
+    *out_half = ram_read_u16_off(ctx, pa - ctx->ram_base);
     return true;
 }
 
@@ -3433,7 +3439,7 @@ RV_INLINE bool fetch_insn(rv64_cpu_t *ctx, uint32_t *out_insn, int *out_len,
     if (ctx->privilege == RV_PRIV_M || ctx->satp == 0ULL) {
         /* Ultra-fast M-mode / Bare RAM fetch path */
         uint64_t off = pc - ctx->ram_base;
-        if (RV_LIKELY(ctx->ram_size >= 4 && off <= (uint64_t)(uint32_t)ctx->ram_size - 4ULL &&
+        if (RV_LIKELY(ctx->ram_size >= 4ULL && off <= ctx->ram_size - 4ULL &&
                       (off & RV_RAM_PAGE_MASK) <= RV_RAM_PAGE_SIZE - 4U)) {
             const uint8_t *page = ctx->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)];
             uint32_t poff = (uint32_t)(off & RV_RAM_PAGE_MASK);
@@ -3566,10 +3572,10 @@ RV_INLINE rv64_cpu_t *handle_to_ctx(jlong handle) {
 }
 
 JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_create(
-    JNIEnv *env, jclass cls, jlong ramBase, jint ramSize) {
+    JNIEnv *env, jclass cls, jlong ramBase, jlong ramSize) {
     (void)env;
     (void)cls;
-    if (ramSize < 0) {
+    if (ramSize < 0 || (uint64_t)ramSize > RV_MAX_NATIVE_RAM_BYTES) {
         return 0;
     }
     rv64_cpu_t *ctx = (rv64_cpu_t *)calloc(1U, sizeof(rv64_cpu_t));
@@ -3577,7 +3583,7 @@ JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_create(
         return 0;
     }
     ctx->ram_base = (uint64_t)ramBase;
-    ctx->ram_size = (int32_t)ramSize;
+    ctx->ram_size = (uint64_t)ramSize;
     ctx->page_count = ram_page_count_for_size(ctx->ram_size);
     if (ctx->page_count > 0U) {
         ctx->pages = (uint8_t **)calloc(ctx->page_count, sizeof(uint8_t *));
@@ -3638,14 +3644,14 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_clearRam(
 }
 
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_resizeRam(
-    JNIEnv *env, jclass cls, jlong handle, jint newSize) {
+    JNIEnv *env, jclass cls, jlong handle, jlong newSize) {
     (void)env;
     (void)cls;
     rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL) {
+    if (ctx == NULL || newSize < 0) {
         return;
     }
-    ram_resize(ctx, (int32_t)newSize);
+    ram_resize(ctx, (uint64_t)newSize);
 }
 
 JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getAllocatedPageCount(
@@ -3685,7 +3691,7 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRamByte(
     if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 1ULL)) {
         return 0;
     }
-    uint8_t v = ram_read_u8_off(ctx, (uint32_t)((uint64_t)physAddr - ctx->ram_base));
+    uint8_t v = ram_read_u8_off(ctx, (uint64_t)physAddr - ctx->ram_base);
     return (jint)(int8_t)v;
 }
 
@@ -3697,7 +3703,7 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRam16(
     if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 2ULL)) {
         return 0;
     }
-    uint16_t v = ram_read_u16_off(ctx, (uint32_t)((uint64_t)physAddr - ctx->ram_base));
+    uint16_t v = ram_read_u16_off(ctx, (uint64_t)physAddr - ctx->ram_base);
     return (jint)(int16_t)v;
 }
 
@@ -3709,7 +3715,7 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRam32(
     if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 4ULL)) {
         return 0;
     }
-    uint32_t v = ram_read_u32_off(ctx, (uint32_t)((uint64_t)physAddr - ctx->ram_base));
+    uint32_t v = ram_read_u32_off(ctx, (uint64_t)physAddr - ctx->ram_base);
     return (jint)(int32_t)v;
 }
 
@@ -3721,7 +3727,7 @@ JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRam64(
     if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 8ULL)) {
         return 0;
     }
-    uint64_t v = ram_read_u64_off(ctx, (uint32_t)((uint64_t)physAddr - ctx->ram_base));
+    uint64_t v = ram_read_u64_off(ctx, (uint64_t)physAddr - ctx->ram_base);
     return (jlong)v;
 }
 
@@ -3733,7 +3739,7 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRam8(
     if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 1ULL)) {
         return;
     }
-    ram_write_u8_off(ctx, (uint32_t)((uint64_t)physAddr - ctx->ram_base), (uint8_t)val);
+    ram_write_u8_off(ctx, (uint64_t)physAddr - ctx->ram_base, (uint8_t)val);
 }
 
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRam16(
@@ -3744,7 +3750,7 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRam16(
     if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 2ULL)) {
         return;
     }
-    ram_write_u16_off(ctx, (uint32_t)((uint64_t)physAddr - ctx->ram_base), (uint16_t)val);
+    ram_write_u16_off(ctx, (uint64_t)physAddr - ctx->ram_base, (uint16_t)val);
 }
 
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRam32(
@@ -3755,7 +3761,7 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRam32(
     if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 4ULL)) {
         return;
     }
-    ram_write_u32_off(ctx, (uint32_t)((uint64_t)physAddr - ctx->ram_base), (uint32_t)val);
+    ram_write_u32_off(ctx, (uint64_t)physAddr - ctx->ram_base, (uint32_t)val);
 }
 
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRam64(
@@ -3766,7 +3772,7 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRam64(
     if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 8ULL)) {
         return;
     }
-    ram_write_u64_off(ctx, (uint32_t)((uint64_t)physAddr - ctx->ram_base), (uint64_t)val);
+    ram_write_u64_off(ctx, (uint64_t)physAddr - ctx->ram_base, (uint64_t)val);
 }
 
 JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRamBytes(
@@ -3788,13 +3794,13 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRamBytes(
     }
 
     static const jbyte zero_chunk[4096] = { 0 };
-    uint32_t cur = (uint32_t)((uint64_t)physAddr - ctx->ram_base);
+    uint64_t cur = (uint64_t)physAddr - ctx->ram_base;
     uint32_t remaining = (uint32_t)len;
     jint cur_dst = dstOff;
 
     while (remaining > 0U) {
-        uint32_t page_idx = cur >> RV_RAM_PAGE_SHIFT;
-        uint32_t page_off = cur & RV_RAM_PAGE_MASK;
+        uint32_t page_idx = (uint32_t)(cur >> RV_RAM_PAGE_SHIFT);
+        uint32_t page_off = (uint32_t)(cur & RV_RAM_PAGE_MASK);
         uint32_t chunk = RV_RAM_PAGE_SIZE - page_off;
         if (chunk > remaining) chunk = remaining;
 
@@ -3811,7 +3817,7 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRamBytes(
                 zrem -= zc;
             }
         }
-        cur += chunk;
+        cur += (uint64_t)chunk;
         cur_dst += (jint)chunk;
         remaining -= chunk;
     }
@@ -3836,13 +3842,13 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRamBytes(
         return JNI_FALSE;
     }
 
-    uint32_t cur = (uint32_t)((uint64_t)physAddr - ctx->ram_base);
+    uint64_t cur = (uint64_t)physAddr - ctx->ram_base;
     uint32_t remaining = (uint32_t)len;
     jint cur_src = srcOff;
 
     while (remaining > 0U) {
-        uint32_t page_idx = cur >> RV_RAM_PAGE_SHIFT;
-        uint32_t page_off = cur & RV_RAM_PAGE_MASK;
+        uint32_t page_idx = (uint32_t)(cur >> RV_RAM_PAGE_SHIFT);
+        uint32_t page_off = (uint32_t)(cur & RV_RAM_PAGE_MASK);
         uint32_t chunk = RV_RAM_PAGE_SIZE - page_off;
         if (chunk > remaining) chunk = remaining;
 
@@ -3851,11 +3857,11 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRamBytes(
             return JNI_FALSE;
         }
         (*env)->GetByteArrayRegion(env, src, cur_src, (jsize)chunk, (jbyte *)(page + page_off));
-        cur += chunk;
+        cur += (uint64_t)chunk;
         cur_src += (jint)chunk;
         remaining -= chunk;
     }
-    rv64_jit_smc_write_range(ctx, (uint32_t)((uint64_t)physAddr - ctx->ram_base), (uint32_t)len);
+    rv64_jit_smc_write_range(ctx, (uint64_t)physAddr - ctx->ram_base, (uint32_t)len);
     return JNI_TRUE;
 }
 
@@ -3874,13 +3880,13 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_zeroRamBytes(
         return JNI_FALSE;
     }
 
-    uint32_t cur = (uint32_t)((uint64_t)physAddr - ctx->ram_base);
+    uint64_t cur = (uint64_t)physAddr - ctx->ram_base;
     uint32_t remaining = (uint32_t)len;
     bool freed_any = false;
 
     while (remaining > 0U) {
-        uint32_t page_idx = cur >> RV_RAM_PAGE_SHIFT;
-        uint32_t page_off = cur & RV_RAM_PAGE_MASK;
+        uint32_t page_idx = (uint32_t)(cur >> RV_RAM_PAGE_SHIFT);
+        uint32_t page_off = (uint32_t)(cur & RV_RAM_PAGE_MASK);
         uint32_t p_len = ram_page_length(ctx, page_idx);
         uint32_t chunk = p_len - page_off;
         if (chunk > remaining) chunk = remaining;
@@ -3895,14 +3901,14 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_zeroRamBytes(
                 memset(page + page_off, 0, chunk);
             }
         }
-        cur += chunk;
+        cur += (uint64_t)chunk;
         remaining -= chunk;
     }
     if (freed_any) {
         tlb_flush(ctx);
         rv64_jit_invalidate_va_cache(ctx);
     }
-    rv64_jit_smc_write_range(ctx, (uint32_t)((uint64_t)physAddr - ctx->ram_base), (uint32_t)len);
+    rv64_jit_smc_write_range(ctx, (uint64_t)physAddr - ctx->ram_base, (uint32_t)len);
     return JNI_TRUE;
 }
 

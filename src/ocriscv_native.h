@@ -303,7 +303,7 @@ typedef struct rv64_cpu {
 
     /* Sparse 64 KiB paged physical RAM */
     uint64_t ram_base;
-    int32_t ram_size;
+    uint64_t ram_size;
     uint32_t page_count;
     uint8_t **pages;
 

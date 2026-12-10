@@ -1326,11 +1326,15 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
  * Lifecycle, Allocation, SATP-Tagging, Cross-Chain Unlinking & Flush
  * ========================================================================== */
 
-static uint32_t calc_code_page_4k_len(int32_t ram_size) {
-    if (ram_size <= 0) {
+static uint32_t calc_code_page_4k_len(uint64_t ram_size) {
+    if (ram_size == 0ULL) {
         return 1U;
     }
-    return (uint32_t)(((uint64_t)(uint32_t)ram_size + 4095ULL) >> 12);
+    uint64_t pages = (ram_size + 4095ULL) >> 12;
+    if (pages > 0xFFFFFFFFULL) {
+        pages = 0xFFFFFFFFULL;
+    }
+    return (uint32_t)pages;
 }
 
 static void jit_unlink_cross_chains(rv64_jit_state_t *jit) {
@@ -3202,7 +3206,7 @@ static bool jit_resolve_fetch_page(rv64_cpu_t *ctx, uint64_t va, uint32_t flags,
             return false;
         }
         uint64_t ram_off = pa - ctx->ram_base;
-        if (JIT_UNLIKELY(ctx->ram_size < 4096 || ram_off >= (uint64_t)(uint32_t)ctx->ram_size)) {
+        if (JIT_UNLIKELY(ctx->ram_size < 4096ULL || ram_off >= ctx->ram_size)) {
             return false;
         }
         uint32_t p4k = (uint32_t)(ram_off >> 12);
@@ -3216,11 +3220,11 @@ static bool jit_resolve_fetch_page(rv64_cpu_t *ctx, uint64_t va, uint32_t flags,
         return true;
     }
 
-    if (JIT_UNLIKELY(ctx->ram_size < 2)) {
+    if (JIT_UNLIKELY(ctx->ram_size < 2ULL)) {
         return false;
     }
     uint64_t ram_off = va - ctx->ram_base;
-    if (JIT_UNLIKELY(ram_off > (uint64_t)(uint32_t)ctx->ram_size - 2ULL)) {
+    if (JIT_UNLIKELY(ram_off > ctx->ram_size - 2ULL)) {
         return false;
     }
     uint32_t page64_idx = (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT);
@@ -3234,7 +3238,7 @@ static bool jit_resolve_fetch_page(rv64_cpu_t *ctx, uint64_t va, uint32_t flags,
     }
     uint32_t lim = 4096U;
     uint64_t page_start_off = ram_off & ~0xFFFULL;
-    uint64_t avail = (uint64_t)(uint32_t)ctx->ram_size - page_start_off;
+    uint64_t avail = ctx->ram_size - page_start_off;
     if (avail < 4096ULL) {
         lim = (uint32_t)avail;
     }

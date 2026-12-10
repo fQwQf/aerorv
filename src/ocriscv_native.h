@@ -324,6 +324,17 @@ typedef struct rv64_cpu {
     uint32_t page_count;
     uint8_t **pages;
 
+    /* Optional linear 32bpp VRAM aperture (x8r8g8b8, 32x32 dirty tiles, zero VM-exit) */
+    uint64_t vram_base;
+    uint64_t vram_size;
+    uint32_t *vram_pixels;
+    uint32_t vram_w;
+    uint32_t vram_h;
+    uint32_t vram_tiles_x;
+    uint32_t vram_tiles_y;
+    uint64_t vram_dirty_tiles[64];
+    uint8_t  vram_has_writes;
+
     /* SoftMMU 3-bank backing storage (heap-allocated on CPU create) */
     rv64_softmmu_entry_t *softmmu_r[RV_SOFTMMU_BANKS];
     rv64_softmmu_entry_t *softmmu_w[RV_SOFTMMU_BANKS];

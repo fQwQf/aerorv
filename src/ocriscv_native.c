@@ -387,6 +387,140 @@ RV_INLINE bool ram_in_bounds(const rv64_cpu_t *ctx, uint64_t phys_addr, uint64_t
     return offset <= ctx->ram_size - width;
 }
 
+/* ============================================================================
+ * Native Linear 32bpp VRAM Aperture (Zero JNI VM-Exit, 32x32 Dirty Tiles)
+ * ========================================================================== */
+
+#define RV_VRAM_MAX_BYTES (16ULL * 1024ULL * 1024ULL)
+#define RV_VRAM_MAX_TILES (64U * 64U)
+
+RV_INLINE bool vram_in_bounds(const rv64_cpu_t *ctx, uint64_t phys_addr, uint64_t width) {
+    if (RV_UNLIKELY(ctx->vram_pixels == NULL || ctx->vram_size == 0ULL)) {
+        return false;
+    }
+    if (RV_UNLIKELY(width > ctx->vram_size)) {
+        return false;
+    }
+    uint64_t offset = phys_addr - ctx->vram_base;
+    return offset <= ctx->vram_size - width;
+}
+
+RV_INLINE void vram_mark_pixel_dirty(rv64_cpu_t *ctx, uint32_t pixel_idx) {
+    uint32_t w = ctx->vram_w;
+    uint32_t py = pixel_idx / w;
+    uint32_t px = pixel_idx - py * w;
+    uint32_t tile_idx = (py >> 5) * ctx->vram_tiles_x + (px >> 5);
+    uint32_t word_idx = tile_idx >> 6;
+    if (RV_LIKELY(word_idx < 64U)) {
+        uint64_t mask = 1ULL << (tile_idx & 63U);
+        __atomic_fetch_or(&ctx->vram_dirty_tiles[word_idx], mask, __ATOMIC_SEQ_CST);
+    }
+    if (RV_UNLIKELY(__atomic_load_n(&ctx->vram_has_writes, __ATOMIC_RELAXED) == 0U)) {
+        __atomic_store_n(&ctx->vram_has_writes, 1U, __ATOMIC_RELEASE);
+    }
+}
+
+RV_INLINE uint64_t vram_read(const rv64_cpu_t *ctx, uint64_t off, int width) {
+    const uint8_t *base = ((const uint8_t *)ctx->vram_pixels) + off;
+    switch (width) {
+        case 1: return (uint64_t)base[0];
+        case 2: return (uint64_t)read_le16(base);
+        case 4: return (uint64_t)read_le32(base);
+        default: return read_le64(base);
+    }
+}
+
+RV_INLINE void vram_write(rv64_cpu_t *ctx, uint64_t off, int width, uint64_t val) {
+    uint8_t first_write = (__atomic_load_n(&ctx->vram_has_writes, __ATOMIC_RELAXED) == 0U) ? 1U : 0U;
+    if (width == 4 && (off & 3ULL) == 0ULL) {
+        uint32_t idx = (uint32_t)(off >> 2);
+        uint32_t nv = (uint32_t)val;
+        uint32_t ov = ctx->vram_pixels[idx];
+        ctx->vram_pixels[idx] = nv;
+        if (nv != ov || first_write != 0U) {
+            vram_mark_pixel_dirty(ctx, idx);
+        }
+        return;
+    }
+    if (width == 8 && (off & 3ULL) == 0ULL) {
+        uint32_t idx0 = (uint32_t)(off >> 2);
+        uint32_t lo = (uint32_t)val;
+        uint32_t hi = (uint32_t)(val >> 32);
+        uint32_t o0 = ctx->vram_pixels[idx0];
+        uint32_t o1 = ctx->vram_pixels[idx0 + 1U];
+        ctx->vram_pixels[idx0] = lo;
+        ctx->vram_pixels[idx0 + 1U] = hi;
+        bool d0 = (lo != o0 || first_write != 0U);
+        bool d1 = (hi != o1 || first_write != 0U);
+        if (d0 || d1) {
+            uint32_t w = ctx->vram_w;
+            uint32_t py0 = idx0 / w;
+            uint32_t px0 = idx0 - py0 * w;
+            if (d0) {
+                uint32_t t0 = (py0 >> 5) * ctx->vram_tiles_x + (px0 >> 5);
+                uint32_t w0 = t0 >> 6;
+                if (RV_LIKELY(w0 < 64U)) {
+                    __atomic_fetch_or(&ctx->vram_dirty_tiles[w0], 1ULL << (t0 & 63U), __ATOMIC_SEQ_CST);
+                }
+            }
+            if (d1) {
+                uint32_t px1 = px0 + 1U;
+                uint32_t py1 = py0;
+                if (RV_UNLIKELY(px1 >= w)) {
+                    px1 = 0U;
+                    py1 = py0 + 1U;
+                }
+                if (!d0 || (px1 & 31U) == 0U) {
+                    uint32_t t1 = (py1 >> 5) * ctx->vram_tiles_x + (px1 >> 5);
+                    uint32_t w1 = t1 >> 6;
+                    if (RV_LIKELY(w1 < 64U)) {
+                        __atomic_fetch_or(&ctx->vram_dirty_tiles[w1], 1ULL << (t1 & 63U), __ATOMIC_SEQ_CST);
+                    }
+                }
+            }
+            if (RV_UNLIKELY(first_write != 0U)) {
+                __atomic_store_n(&ctx->vram_has_writes, 1U, __ATOMIC_RELEASE);
+            }
+        }
+        return;
+    }
+
+    /* 1-byte, 2-byte, or unaligned 4/8-byte store */
+    uint32_t p_first = (uint32_t)(off >> 2);
+    uint32_t p_last = (uint32_t)((off + (uint64_t)(width - 1)) >> 2);
+    uint32_t saved[3];
+    uint32_t p_count = p_last - p_first + 1U;
+    for (uint32_t i = 0U; i < p_count; i++) {
+        saved[i] = ctx->vram_pixels[p_first + i];
+    }
+    uint8_t *dst = ((uint8_t *)ctx->vram_pixels) + off;
+    for (int i = 0; i < width; i++) {
+        dst[i] = (uint8_t)((val >> (i * 8)) & 0xFFULL);
+    }
+    for (uint32_t i = 0U; i < p_count; i++) {
+        if (ctx->vram_pixels[p_first + i] != saved[i] || first_write != 0U) {
+            vram_mark_pixel_dirty(ctx, p_first + i);
+            first_write = 0U;
+        }
+    }
+}
+
+static void vram_destroy(rv64_cpu_t *ctx) {
+    if (ctx == NULL) {
+        return;
+    }
+    free(ctx->vram_pixels);
+    ctx->vram_pixels = NULL;
+    ctx->vram_base = 0ULL;
+    ctx->vram_size = 0ULL;
+    ctx->vram_w = 0U;
+    ctx->vram_h = 0U;
+    ctx->vram_tiles_x = 0U;
+    ctx->vram_tiles_y = 0U;
+    memset(ctx->vram_dirty_tiles, 0, sizeof(ctx->vram_dirty_tiles));
+    __atomic_store_n(&ctx->vram_has_writes, 0U, __ATOMIC_RELEASE);
+}
+
 RV_INLINE uint8_t *ram_get_or_alloc_page(rv64_cpu_t *ctx, uint32_t page_idx) {
     uint8_t *page = ctx->pages[page_idx];
     if (RV_UNLIKELY(page == NULL)) {
@@ -2619,6 +2753,7 @@ RV_INLINE int guest_load(rv64_cpu_t *ctx, uint64_t va, int width, bool is_signed
             /* Cross-4KiB-page virtual load */
             uint64_t pas[8];
             bool all_ram = true;
+            bool all_vram = (ctx->vram_pixels != NULL);
             for (int i = 0; i < width; i++) {
                 if (RV_UNLIKELY(!mmu_translate(ctx, va + (uint64_t)i, RV_ACC_LOAD, &pas[i], NULL, trap_cause, trap_tval))) {
                     return STEP_TRAP;
@@ -2626,11 +2761,22 @@ RV_INLINE int guest_load(rv64_cpu_t *ctx, uint64_t va, int width, bool is_signed
                 if (!ram_in_bounds(ctx, pas[i], 1ULL)) {
                     all_ram = false;
                 }
+                if (all_vram && !vram_in_bounds(ctx, pas[i], 1ULL)) {
+                    all_vram = false;
+                }
             }
             if (all_ram) {
                 uint64_t raw = 0ULL;
                 for (int i = 0; i < width; i++) {
                     raw |= ((uint64_t)ram_read_u8_off(ctx, pas[i] - ctx->ram_base)) << (i * 8);
+                }
+                *out_val = raw;
+                return STEP_OK;
+            }
+            if (all_vram) {
+                uint64_t raw = 0ULL;
+                for (int i = 0; i < width; i++) {
+                    raw |= vram_read(ctx, pas[i] - ctx->vram_base, 1) << (i * 8);
                 }
                 *out_val = raw;
                 return STEP_OK;
@@ -2661,6 +2807,11 @@ RV_INLINE int guest_load(rv64_cpu_t *ctx, uint64_t va, int width, bool is_signed
             case 4: *out_val = ram_read_u32_off(ctx, off); break;
             default: *out_val = ram_read_u64_off(ctx, off); break;
         }
+        return STEP_OK;
+    }
+
+    if (vram_in_bounds(ctx, pa, (uint64_t)width)) {
+        *out_val = vram_read(ctx, pa - ctx->vram_base, width);
         return STEP_OK;
     }
 
@@ -2709,6 +2860,7 @@ RV_INLINE int guest_store(rv64_cpu_t *ctx, uint64_t va, int width, uint64_t val,
             /* Translate all byte addresses first so second-page fault leaves memory unmodified */
             uint64_t pas[8];
             bool all_ram = true;
+            bool all_vram = (ctx->vram_pixels != NULL);
             for (int i = 0; i < width; i++) {
                 if (RV_UNLIKELY(!mmu_translate(ctx, va + (uint64_t)i, RV_ACC_STORE, &pas[i], NULL, trap_cause, trap_tval))) {
                     return STEP_TRAP;
@@ -2716,12 +2868,22 @@ RV_INLINE int guest_store(rv64_cpu_t *ctx, uint64_t va, int width, uint64_t val,
                 if (!ram_in_bounds(ctx, pas[i], 1ULL)) {
                     all_ram = false;
                 }
+                if (all_vram && !vram_in_bounds(ctx, pas[i], 1ULL)) {
+                    all_vram = false;
+                }
             }
             if (all_ram) {
                 for (int i = 0; i < width; i++) {
                     invalidate_reservation(ctx, pas[i]);
                     ram_write_u8_off(ctx, pas[i] - ctx->ram_base,
                                      (uint8_t)((val >> (i * 8)) & 0xFFULL));
+                }
+                return STEP_OK;
+            }
+            if (all_vram) {
+                for (int i = 0; i < width; i++) {
+                    invalidate_reservation(ctx, pas[i]);
+                    vram_write(ctx, pas[i] - ctx->vram_base, 1, (val >> (i * 8)) & 0xFFULL);
                 }
                 return STEP_OK;
             }
@@ -2751,6 +2913,12 @@ RV_INLINE int guest_store(rv64_cpu_t *ctx, uint64_t va, int width, uint64_t val,
             case 4: ram_write_u32_off(ctx, off, (uint32_t)val); break;
             default: ram_write_u64_off(ctx, off, val); break;
         }
+        return STEP_OK;
+    }
+
+    if (vram_in_bounds(ctx, pa, (uint64_t)width)) {
+        invalidate_reservation(ctx, pa);
+        vram_write(ctx, pa - ctx->vram_base, width, val);
         return STEP_OK;
     }
 
@@ -3862,6 +4030,7 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_destroy(
         return;
     }
     rv64_jit_destroy(ctx);
+    vram_destroy(ctx);
     ram_clear(ctx);
     softmmu_destroy(ctx);
     free(ctx->pages);
@@ -4877,4 +5046,172 @@ JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getJitVmExitSteps(
         return 0;
     }
     return (jlong)ctx->jit_vm_exit_steps;
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeConfigureVram(
+    JNIEnv *env, jclass cls, jlong handle, jlong base, jint width, jint height) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL) {
+        return;
+    }
+    if (base == 0 || width <= 0 || height <= 0) {
+        vram_destroy(ctx);
+        return;
+    }
+    uint32_t w = (uint32_t)width;
+    uint32_t h = (uint32_t)height;
+    uint64_t byte_size = (uint64_t)w * (uint64_t)h * 4ULL;
+    uint32_t tx = (w + 31U) >> 5;
+    uint32_t ty = (h + 31U) >> 5;
+    if (byte_size == 0ULL || byte_size > RV_VRAM_MAX_BYTES || (uint64_t)tx * (uint64_t)ty > RV_VRAM_MAX_TILES) {
+        return;
+    }
+    if (ctx->vram_pixels != NULL && ctx->vram_w == w && ctx->vram_h == h) {
+        ctx->vram_base = (uint64_t)base;
+        ctx->vram_size = byte_size;
+        return;
+    }
+    uint32_t *new_buf = (uint32_t *)calloc((size_t)w * (size_t)h, sizeof(uint32_t));
+    if (new_buf == NULL) {
+        return;
+    }
+    free(ctx->vram_pixels);
+    ctx->vram_pixels = new_buf;
+    ctx->vram_base = (uint64_t)base;
+    ctx->vram_size = byte_size;
+    ctx->vram_w = w;
+    ctx->vram_h = h;
+    ctx->vram_tiles_x = tx;
+    ctx->vram_tiles_y = ty;
+    memset(ctx->vram_dirty_tiles, 0, sizeof(ctx->vram_dirty_tiles));
+    __atomic_store_n(&ctx->vram_has_writes, 0U, __ATOMIC_RELEASE);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeWriteVramPixels(
+    JNIEnv *env, jclass cls, jlong handle, jintArray srcPixels, jboolean markDirty, jboolean hasWrites) {
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || ctx->vram_pixels == NULL || ctx->vram_w == 0U || ctx->vram_h == 0U) {
+        return;
+    }
+    uint32_t total_pixels = ctx->vram_w * ctx->vram_h;
+    if (srcPixels == NULL) {
+        memset(ctx->vram_pixels, 0, (size_t)total_pixels * sizeof(uint32_t));
+    } else {
+        jsize arr_len = (*env)->GetArrayLength(env, srcPixels);
+        if (arr_len > 0) {
+            uint32_t copy_count = ((uint32_t)arr_len < total_pixels) ? (uint32_t)arr_len : total_pixels;
+            jint *src = (jint *)(*env)->GetPrimitiveArrayCritical(env, srcPixels, NULL);
+            if (src != NULL) {
+                memcpy(ctx->vram_pixels, src, (size_t)copy_count * sizeof(uint32_t));
+                (*env)->ReleasePrimitiveArrayCritical(env, srcPixels, src, JNI_ABORT);
+            }
+            if (copy_count < total_pixels) {
+                memset(ctx->vram_pixels + copy_count, 0, (size_t)(total_pixels - copy_count) * sizeof(uint32_t));
+            }
+        }
+    }
+
+    uint32_t total_tiles = ctx->vram_tiles_x * ctx->vram_tiles_y;
+    uint32_t words = (total_tiles + 63U) >> 6;
+    if (words > 64U) {
+        words = 64U;
+    }
+    if (markDirty != JNI_FALSE) {
+        uint32_t full_words = total_tiles >> 6;
+        if (full_words > 64U) {
+            full_words = 64U;
+        }
+        for (uint32_t wi = 0U; wi < full_words; wi++) {
+            __atomic_store_n(&ctx->vram_dirty_tiles[wi], ~0ULL, __ATOMIC_SEQ_CST);
+        }
+        uint32_t rem = total_tiles & 63U;
+        if (rem > 0U && full_words < 64U) {
+            __atomic_store_n(&ctx->vram_dirty_tiles[full_words], (1ULL << rem) - 1ULL, __ATOMIC_SEQ_CST);
+        }
+    } else {
+        for (uint32_t wi = 0U; wi < words; wi++) {
+            __atomic_store_n(&ctx->vram_dirty_tiles[wi], 0ULL, __ATOMIC_SEQ_CST);
+        }
+    }
+    __atomic_store_n(&ctx->vram_has_writes, (hasWrites != JNI_FALSE) ? 1U : 0U, __ATOMIC_RELEASE);
+}
+
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeDrainVramDirtyTiles(
+    JNIEnv *env, jclass cls, jlong handle, jintArray dstPixels, jlongArray outDirtyBits) {
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || ctx->vram_pixels == NULL || ctx->vram_w == 0U || ctx->vram_h == 0U) {
+        return JNI_FALSE;
+    }
+    uint32_t w = ctx->vram_w;
+    uint32_t h = ctx->vram_h;
+    uint32_t tx = ctx->vram_tiles_x;
+    uint32_t ty = ctx->vram_tiles_y;
+    uint32_t total_tiles = tx * ty;
+    uint32_t words = (total_tiles + 63U) >> 6;
+    if (words > 64U) {
+        words = 64U;
+    }
+
+    uint64_t drained[64];
+    bool any_dirty = false;
+    for (uint32_t wi = 0U; wi < words; wi++) {
+        uint64_t bits = __atomic_exchange_n(&ctx->vram_dirty_tiles[wi], 0ULL, __ATOMIC_SEQ_CST);
+        drained[wi] = bits;
+        if (bits != 0ULL) {
+            any_dirty = true;
+        }
+    }
+    uint8_t has_writes = __atomic_load_n(&ctx->vram_has_writes, __ATOMIC_ACQUIRE);
+
+    if (outDirtyBits != NULL) {
+        jsize out_len = (*env)->GetArrayLength(env, outDirtyBits);
+        if (out_len > 0) {
+            uint32_t copy_words = ((uint32_t)out_len < words) ? (uint32_t)out_len : words;
+            jlong tmp[64];
+            for (uint32_t wi = 0U; wi < copy_words; wi++) {
+                tmp[wi] = (jlong)drained[wi];
+            }
+            (*env)->SetLongArrayRegion(env, outDirtyBits, 0, (jsize)copy_words, tmp);
+        }
+    }
+
+    if (any_dirty && dstPixels != NULL) {
+        jsize dst_len = (*env)->GetArrayLength(env, dstPixels);
+        uint64_t needed = (uint64_t)w * (uint64_t)h;
+        if (dst_len > 0 && (uint64_t)(uint32_t)dst_len >= needed) {
+            jint *dst = (jint *)(*env)->GetPrimitiveArrayCritical(env, dstPixels, NULL);
+            if (dst != NULL) {
+                const uint32_t *src = ctx->vram_pixels;
+                for (uint32_t wi = 0U; wi < words; wi++) {
+                    uint64_t bits = drained[wi];
+                    while (bits != 0ULL) {
+                        uint32_t bit = (uint32_t)__builtin_ctzll(bits);
+                        bits &= bits - 1ULL;
+                        uint32_t tile_idx = (wi << 6) + bit;
+                        if (tile_idx >= total_tiles) {
+                            break;
+                        }
+                        uint32_t tile_y = tile_idx / tx;
+                        uint32_t tile_x = tile_idx - tile_y * tx;
+                        uint32_t px0 = tile_x << 5;
+                        uint32_t py0 = tile_y << 5;
+                        uint32_t tw = (px0 + 32U <= w) ? 32U : (w - px0);
+                        uint32_t th = (py0 + 32U <= h) ? 32U : (h - py0);
+                        size_t row_bytes = (size_t)tw * sizeof(uint32_t);
+                        for (uint32_t r = 0U; r < th; r++) {
+                            uint32_t row_off = (py0 + r) * w + px0;
+                            memcpy(dst + row_off, src + row_off, row_bytes);
+                        }
+                    }
+                }
+                (*env)->ReleasePrimitiveArrayCritical(env, dstPixels, dst, 0);
+            }
+        }
+    }
+
+    return (has_writes != 0U || any_dirty) ? JNI_TRUE : JNI_FALSE;
 }

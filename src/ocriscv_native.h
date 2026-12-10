@@ -31,9 +31,10 @@ extern "C" {
 #define RV_RAM_PAGE_SIZE  (1U << RV_RAM_PAGE_SHIFT)
 #define RV_RAM_PAGE_MASK  (RV_RAM_PAGE_SIZE - 1U)
 
-/* Sv39 TLB geometry (1024-entry direct-mapped, ~40 KiB) */
-#define RV_TLB_SIZE 1024
-#define RV_TLB_MASK (RV_TLB_SIZE - 1)
+/* Sv39 TLB geometry (4096-entry direct-mapped, ~160 KiB) */
+#define RV_TLB_SIZE      4096
+#define RV_TLB_MASK      (RV_TLB_SIZE - 1)
+#define RV_TLB_MAX_SUPER 16
 
 /* Trap exception causes */
 #define RV_CAUSE_INSN_MISALIGNED    0ULL
@@ -201,10 +202,11 @@ typedef struct rv64_tlb_entry {
     uint32_t ram_page_4k; /* Physical 4 KiB RAM page index when host_page != NULL (for JIT SMC check) */
     uint8_t flags;
     uint8_t valid;
-    uint8_t _pad[2];
+    uint8_t level; /* 0=4KiB, 1=2MiB megapage, 2=1GiB gigapage */
+    uint8_t _pad;
 } rv64_tlb_entry_t;
 
-struct rv64_tb;
+struct rv64_l1_entry;
 struct rv64_jit_state;
 
 typedef struct rv64_cpu {
@@ -271,18 +273,29 @@ typedef struct rv64_cpu {
     uint32_t page_count;
     uint8_t **pages;
 
-    /* 1024-entry direct-mapped Sv39 TLB */
+    /* 4096-entry direct-mapped Sv39 TLB + cached superpage range tracker */
     rv64_tlb_entry_t tlb[RV_TLB_SIZE];
+    uint64_t tlb_super_base[RV_TLB_MAX_SUPER];
+    uint64_t tlb_super_mask[RV_TLB_MAX_SUPER];
+    uint32_t tlb_super_cnt;
 
-    /* QEMU TCG-style x86_64 JIT state */
+    /* QEMU TCG-style x86_64 JIT v3 state */
     int32_t jit_enabled;
     int32_t jit_failed;
     uint32_t jit_last_patch_off;
+    uint32_t jit_last_patch_flags;
+    uint32_t jit_last_patch_pa_page;
     uint8_t jit_need_interp;
+    uint8_t jit_flags_dirty;
+    uint8_t jit_check_irq;
+    uint8_t jit_sfence_pending; /* 0=none, 1=full(rs1==0), 2=va(rs1!=0) */
+    uint8_t jit_clint_ticking;  /* 1 when ticks_per_256 > 0 during runSlice */
     uint8_t _jit_pad[3];
+    uint64_t jit_sfence_va;
+    uint64_t jit_l1_gen;
+    struct rv64_l1_entry *jit_l1_cache;
     uint8_t *jit_code_page_4k;
     uint32_t jit_code_page_4k_len;
-    struct rv64_tb *jit_tb_cache;
     struct rv64_jit_state *jit;
     uint64_t jit_exec_steps;
     uint64_t jit_fallback_steps;
@@ -291,6 +304,9 @@ typedef struct rv64_cpu {
 /* Shared internal helpers exported from ocriscv_native.c for ocriscv_jit.c */
 bool rv64_expand_compressed(uint32_t insn16, uint32_t *out_insn);
 bool rv64_mmu_translate_fetch(rv64_cpu_t *ctx, uint64_t va, uint64_t *out_pa, uint8_t **out_host_page);
+uint8_t *rv64_jit_tlb_fill(rv64_cpu_t *ctx, uint64_t va, int acc);
+void rv64_tlb_flush_all(rv64_cpu_t *ctx);
+bool rv64_tlb_flush_va(rv64_cpu_t *ctx, uint64_t va);
 
 #ifdef __cplusplus
 }

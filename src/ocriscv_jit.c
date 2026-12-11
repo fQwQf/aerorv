@@ -1711,6 +1711,7 @@ void rv64_jit_invalidate_va_cache(rv64_cpu_t *ctx) {
         jit->va_gen = 1ULL;
     }
     memset(jit->l1_va_page_filter, 0, sizeof(jit->l1_va_page_filter));
+    jit->l1_super_cnt = 0U;
     jit_update_l1_tag(ctx);
     ctx->jit_last_patch_off = 0U;
 }
@@ -1725,11 +1726,50 @@ void rv64_jit_on_satp_change(rv64_cpu_t *ctx) {
     ctx->jit_last_patch_off = 0U;
 }
 
+void rv64_jit_record_superpage(rv64_cpu_t *ctx, uint64_t vpn, uint8_t level) {
+    if (ctx == NULL || ctx->jit == NULL || level == 0U) {
+        return;
+    }
+    rv64_jit_state_t *jit = ctx->jit;
+    uint32_t scnt = jit->l1_super_cnt;
+    if (scnt > RV_TLB_MAX_SUPER) {
+        return;
+    }
+    uint64_t smask = (level == 1U) ? ~0x1FFULL : ~0x3FFFFULL;
+    uint64_t sbase = vpn & smask;
+    for (uint32_t si = 0U; si < scnt; si++) {
+        if (jit->l1_super_base[si] == sbase && jit->l1_super_mask[si] == smask) {
+            return;
+        }
+    }
+    if (scnt < RV_TLB_MAX_SUPER) {
+        jit->l1_super_base[scnt] = sbase;
+        jit->l1_super_mask[scnt] = smask;
+        jit->l1_super_cnt = scnt + 1U;
+    } else {
+        jit->l1_super_cnt = RV_TLB_MAX_SUPER + 1U;
+    }
+}
+
 void rv64_jit_invalidate_va_page(rv64_cpu_t *ctx, uint64_t va) {
     if (ctx == NULL || ctx->jit == NULL) {
         return;
     }
     rv64_jit_state_t *jit = ctx->jit;
+    uint32_t scnt = jit->l1_super_cnt;
+    if (JIT_UNLIKELY(scnt != 0U)) {
+        if (scnt > RV_TLB_MAX_SUPER) {
+            rv64_jit_invalidate_va_cache(ctx);
+            return;
+        }
+        uint64_t vpn = va >> 12;
+        for (uint32_t i = 0U; i < scnt; i++) {
+            if ((vpn & jit->l1_super_mask[i]) == jit->l1_super_base[i]) {
+                rv64_jit_invalidate_va_cache(ctx);
+                return;
+            }
+        }
+    }
     jit_unlink_cross_chains_va_page(jit, va & ~0xFFFULL);
     uint32_t bucket = (uint32_t)((va >> 12) & RV_JIT_L1_FILTER_MASK);
     if (jit->l1_va_page_filter[bucket] != 0U) {
@@ -6492,6 +6532,7 @@ void rv64_jit_destroy(rv64_cpu_t *ctx) { (void)ctx; }
 void rv64_jit_flush(rv64_cpu_t *ctx) { (void)ctx; }
 void rv64_jit_invalidate_va_cache(rv64_cpu_t *ctx) { (void)ctx; }
 void rv64_jit_invalidate_va_page(rv64_cpu_t *ctx, uint64_t va) { (void)ctx; (void)va; }
+void rv64_jit_record_superpage(rv64_cpu_t *ctx, uint64_t vpn, uint8_t level) { (void)ctx; (void)vpn; (void)level; }
 void rv64_jit_invalidate_phys_page(rv64_cpu_t *ctx, uint32_t ram_page_4k) { (void)ctx; (void)ram_page_4k; }
 void rv64_jit_on_satp_change(rv64_cpu_t *ctx) { (void)ctx; }
 void rv64_jit_on_ram_resize(rv64_cpu_t *ctx) { (void)ctx; }

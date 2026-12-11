@@ -1321,10 +1321,10 @@ RV_INLINE bool mmu_translate(rv64_cpu_t *ctx, uint64_t va, int acc,
         if (RV_LIKELY(mmu_check_perms(ent->flags, acc, eff_priv, mstatus))) {
             uint64_t pa_base = ent->ppn << 12;
             uint8_t *hp = ent->host_page;
-            if (hp == NULL && acc == RV_ACC_STORE) {
-                hp = mmu_resolve_host_page(ctx, pa_base, true);
-                ent->host_page = hp;
+            if (hp == NULL) {
+                hp = mmu_resolve_host_page(ctx, pa_base, acc == RV_ACC_STORE);
                 if (hp != NULL) {
+                    ent->host_page = hp;
                     ent->ram_page_4k = (uint32_t)((pa_base - ctx->ram_base) >> 12);
                 }
             }
@@ -1349,7 +1349,18 @@ bool rv64_mmu_translate_fetch(rv64_cpu_t *ctx, uint64_t va, uint64_t *out_pa, ui
 
 bool rv64_mmu_translate_fetch_ex(rv64_cpu_t *ctx, uint64_t va, uint64_t *out_pa,
                                  uint8_t **out_host_page, uint64_t *trap_cause, uint64_t *trap_tval) {
-    return mmu_translate(ctx, va, RV_ACC_FETCH, out_pa, out_host_page, trap_cause, trap_tval);
+    if (!mmu_translate(ctx, va, RV_ACC_FETCH, out_pa, out_host_page, trap_cause, trap_tval)) {
+        return false;
+    }
+    if (ctx->privilege != RV_PRIV_M && ((ctx->satp >> 60) & 0xFULL) == RV_SATP_MODE_SV39) {
+        uint64_t vpn = va >> 12;
+        uint32_t idx = (uint32_t)(vpn & RV_TLB_MASK);
+        uint8_t lvl = ctx->tlb[idx].level;
+        if (RV_UNLIKELY(lvl > 0U)) {
+            rv64_jit_record_superpage(ctx, vpn, lvl);
+        }
+    }
+    return true;
 }
 
 uint8_t *rv64_softmmu_fill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag) {
@@ -1387,8 +1398,14 @@ uint8_t *rv64_softmmu_fill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
             /* Allow unallocated sparse 4 KiB RAM page to map to shared zero page without allocating */
             if (ctx->ram_size >= 4096ULL &&
                 (pa_page - ctx->ram_base) <= ctx->ram_size - 4096ULL) {
-                hp = (uint8_t *)(uintptr_t)k_zero_page_4k;
-                ctx->softmmu_r_has_zero[bank] = 1U;
+                uint64_t ram_off = pa_page - ctx->ram_base;
+                uint8_t *backing = ctx->pages[(uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT)];
+                if (backing != NULL) {
+                    hp = backing + (ram_off & 0xF000ULL);
+                } else {
+                    hp = (uint8_t *)(uintptr_t)k_zero_page_4k;
+                    ctx->softmmu_r_has_zero[bank] = 1U;
+                }
             } else {
                 return NULL;
             }
@@ -1507,9 +1524,14 @@ RV_INLINE bool needs_data_translation(const rv64_cpu_t *ctx) {
     return mpp != RV_PRIV_M;
 }
 
-RV_INLINE void invalidate_reservation(rv64_cpu_t *ctx, uint64_t phys_addr) {
-    if (RV_UNLIKELY(ctx->res_valid && ((phys_addr & ~7ULL) == (ctx->res_addr & ~7ULL)))) {
-        ctx->res_valid = 0;
+RV_INLINE void invalidate_reservation(rv64_cpu_t *ctx, uint64_t phys_addr, uint64_t width) {
+    if (RV_UNLIKELY(ctx->res_valid != 0 && width > 0ULL)) {
+        uint64_t res_granule = ctx->res_addr & ~7ULL;
+        uint64_t first_granule = phys_addr & ~7ULL;
+        uint64_t last_granule = (phys_addr + width - 1ULL) & ~7ULL;
+        if (res_granule == first_granule || res_granule == last_granule) {
+            ctx->res_valid = 0;
+        }
     }
 }
 
@@ -2846,7 +2868,7 @@ RV_INLINE int guest_store(rv64_cpu_t *ctx, uint64_t va, int width, uint64_t val,
                 return STEP_TRAP;
             }
             if (RV_LIKELY(hp != NULL)) {
-                invalidate_reservation(ctx, pa);
+                invalidate_reservation(ctx, pa, (uint64_t)width);
                 switch (width) {
                     case 1: hp[page_off] = (uint8_t)val; break;
                     case 2: write_le16(hp + page_off, (uint16_t)val); break;
@@ -2874,7 +2896,7 @@ RV_INLINE int guest_store(rv64_cpu_t *ctx, uint64_t va, int width, uint64_t val,
             }
             if (all_ram) {
                 for (int i = 0; i < width; i++) {
-                    invalidate_reservation(ctx, pas[i]);
+                    invalidate_reservation(ctx, pas[i], 1ULL);
                     ram_write_u8_off(ctx, pas[i] - ctx->ram_base,
                                      (uint8_t)((val >> (i * 8)) & 0xFFULL));
                 }
@@ -2882,7 +2904,7 @@ RV_INLINE int guest_store(rv64_cpu_t *ctx, uint64_t va, int width, uint64_t val,
             }
             if (all_vram) {
                 for (int i = 0; i < width; i++) {
-                    invalidate_reservation(ctx, pas[i]);
+                    invalidate_reservation(ctx, pas[i], 1ULL);
                     vram_write(ctx, pas[i] - ctx->vram_base, 1, (val >> (i * 8)) & 0xFFULL);
                 }
                 return STEP_OK;
@@ -2905,7 +2927,7 @@ RV_INLINE int guest_store(rv64_cpu_t *ctx, uint64_t va, int width, uint64_t val,
     }
 
     if (RV_LIKELY(ram_in_bounds(ctx, pa, (uint64_t)width))) {
-        invalidate_reservation(ctx, pa);
+        invalidate_reservation(ctx, pa, (uint64_t)width);
         uint64_t off = pa - ctx->ram_base;
         switch (width) {
             case 1: ram_write_u8_off(ctx, off, (uint8_t)val); break;
@@ -2917,13 +2939,13 @@ RV_INLINE int guest_store(rv64_cpu_t *ctx, uint64_t va, int width, uint64_t val,
     }
 
     if (vram_in_bounds(ctx, pa, (uint64_t)width)) {
-        invalidate_reservation(ctx, pa);
+        invalidate_reservation(ctx, pa, (uint64_t)width);
         vram_write(ctx, pa - ctx->vram_base, width, val);
         return STEP_OK;
     }
 
 mmio_handoff:
-    invalidate_reservation(ctx, pa);
+    invalidate_reservation(ctx, pa, (uint64_t)width);
     ctx->mmio_pending = 1;
     ctx->mmio_is_write = 1;
     ctx->mmio_rd = 0;
@@ -2941,17 +2963,34 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
                            uint32_t rs1, uint32_t rs2,
                            uint64_t *trap_cause, uint64_t *trap_tval) {
     uint32_t f5 = (insn >> 27) & 0x1FU;
+
+    /* Validate RV64A encoding before alignment or translation (RISC-V Priv Spec trap priority). */
+    if (f3 != 2U && f3 != 3U) {
+        goto illegal;
+    }
+    bool is_lr = (f5 == 0x02U);
+    bool is_sc = (f5 == 0x03U);
+    if (is_lr) {
+        if (rs2 != 0U) {
+            goto illegal;
+        }
+    } else if (!is_sc &&
+               f5 != 0x01U && f5 != 0x00U && f5 != 0x04U &&
+               f5 != 0x0CU && f5 != 0x08U && f5 != 0x10U &&
+               f5 != 0x14U && f5 != 0x18U && f5 != 0x1CU) {
+        goto illegal;
+    }
+
     uint64_t addr = ctx->regs[rs1];
     bool xlate = needs_data_translation(ctx);
 
     if (f3 == 2U) { /* 32-bit .W */
         if ((addr & 3ULL) != 0ULL) {
-            *trap_cause = RV_CAUSE_STORE_MISALIGNED;
+            *trap_cause = is_lr ? RV_CAUSE_LOAD_MISALIGNED : RV_CAUSE_STORE_MISALIGNED;
             *trap_tval = addr;
             return false;
         }
-        if (f5 == 0x02U) { /* LR.W */
-            if (rs2 != 0U) goto illegal;
+        if (is_lr) { /* LR.W */
             uint64_t pa = addr;
             if (xlate && !mmu_translate(ctx, addr, RV_ACC_LOAD, &pa, NULL, trap_cause, trap_tval)) {
                 return false;
@@ -2967,7 +3006,7 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
             if (rd != 0U) ctx->regs[rd] = sext32_to_64(val);
             return true;
         }
-        if (f5 == 0x03U) { /* SC.W */
+        if (is_sc) { /* SC.W */
             uint64_t pa = addr;
             if (xlate && !mmu_translate(ctx, addr, RV_ACC_STORE, &pa, NULL, trap_cause, trap_tval)) {
                 return false;
@@ -2992,7 +3031,7 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
             return false;
         }
         if (!ram_in_bounds(ctx, pa, 4ULL)) {
-            *trap_cause = RV_CAUSE_LOAD_ACCESS_FAULT;
+            *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
             *trap_tval = pa;
             return false;
         }
@@ -3014,18 +3053,17 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
             case 0x1C: new_u = (old_u > src_u) ? old_u : src_u; break;
             default: goto illegal;
         }
-        invalidate_reservation(ctx, pa);
+        invalidate_reservation(ctx, pa, 4ULL);
         ram_write_u32_off(ctx, off, new_u);
         if (rd != 0U) ctx->regs[rd] = sext32_to_64(old_u);
         return true;
-    } else if (f3 == 3U) { /* 64-bit .D */
+    } else { /* 64-bit .D */
         if ((addr & 7ULL) != 0ULL) {
-            *trap_cause = RV_CAUSE_STORE_MISALIGNED;
+            *trap_cause = is_lr ? RV_CAUSE_LOAD_MISALIGNED : RV_CAUSE_STORE_MISALIGNED;
             *trap_tval = addr;
             return false;
         }
-        if (f5 == 0x02U) { /* LR.D */
-            if (rs2 != 0U) goto illegal;
+        if (is_lr) { /* LR.D */
             uint64_t pa = addr;
             if (xlate && !mmu_translate(ctx, addr, RV_ACC_LOAD, &pa, NULL, trap_cause, trap_tval)) {
                 return false;
@@ -3041,7 +3079,7 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
             if (rd != 0U) ctx->regs[rd] = val;
             return true;
         }
-        if (f5 == 0x03U) { /* SC.D */
+        if (is_sc) { /* SC.D */
             uint64_t pa = addr;
             if (xlate && !mmu_translate(ctx, addr, RV_ACC_STORE, &pa, NULL, trap_cause, trap_tval)) {
                 return false;
@@ -3066,7 +3104,7 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
             return false;
         }
         if (!ram_in_bounds(ctx, pa, 8ULL)) {
-            *trap_cause = RV_CAUSE_LOAD_ACCESS_FAULT;
+            *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
             *trap_tval = pa;
             return false;
         }
@@ -3088,7 +3126,7 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
             case 0x1C: new_u = (old_u > src_u) ? old_u : src_u; break;
             default: goto illegal;
         }
-        invalidate_reservation(ctx, pa);
+        invalidate_reservation(ctx, pa, 8ULL);
         ram_write_u64_off(ctx, off, new_u);
         if (rd != 0U) ctx->regs[rd] = old_u;
         return true;
@@ -4100,6 +4138,17 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_flushTlb(
     rv64_jit_invalidate_va_cache(ctx);
 }
 
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_flushJitCache(
+    JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL) {
+        return;
+    }
+    rv64_jit_flush(ctx);
+}
+
 JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRamByte(
     JNIEnv *env, jclass cls, jlong handle, jlong physAddr) {
     (void)env;
@@ -5071,6 +5120,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeConfigureVram(
     if (ctx->vram_pixels != NULL && ctx->vram_w == w && ctx->vram_h == h) {
         ctx->vram_base = (uint64_t)base;
         ctx->vram_size = byte_size;
+        memset(ctx->vram_pixels, 0, (size_t)w * (size_t)h * sizeof(uint32_t));
+        memset(ctx->vram_dirty_tiles, 0, sizeof(ctx->vram_dirty_tiles));
+        __atomic_store_n(&ctx->vram_has_writes, 0U, __ATOMIC_RELEASE);
         return;
     }
     uint32_t *new_buf = (uint32_t *)calloc((size_t)w * (size_t)h, sizeof(uint32_t));

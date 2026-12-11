@@ -132,6 +132,9 @@ typedef struct rv64_jit_state {
     /* O(1) SATP-tagged L1 Virtual-PC Jump Cache & active VA-page filter */
     rv64_l1_entry_t *l1_cache;
     uint8_t l1_va_page_filter[RV_JIT_L1_FILTER_SIZE];
+    uint32_t l1_super_cnt;
+    uint64_t l1_super_base[RV_TLB_MAX_SUPER];
+    uint64_t l1_super_mask[RV_TLB_MAX_SUPER];
     uint64_t va_gen;
     uint32_t next_satp_id;
     rv64_satp_id_entry_t satp_cache[RV_JIT_SATP_CACHE_SIZE];
@@ -161,6 +164,7 @@ void rv64_jit_destroy(rv64_cpu_t *ctx);
 void rv64_jit_flush(rv64_cpu_t *ctx);
 void rv64_jit_invalidate_va_cache(rv64_cpu_t *ctx);
 void rv64_jit_invalidate_va_page(rv64_cpu_t *ctx, uint64_t va);
+void rv64_jit_record_superpage(rv64_cpu_t *ctx, uint64_t vpn, uint8_t level);
 void rv64_jit_invalidate_phys_page(rv64_cpu_t *ctx, uint32_t ram_page_4k);
 void rv64_jit_on_satp_change(rv64_cpu_t *ctx);
 void rv64_jit_on_ram_resize(rv64_cpu_t *ctx);

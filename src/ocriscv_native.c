@@ -78,6 +78,56 @@ RV_INLINE uint64_t sext32_to_64(uint32_t val) {
     return (uint64_t)(int64_t)(int32_t)val;
 }
 
+RV_INLINE uint64_t rv_clz64(uint64_t x) {
+    return (x == 0ULL) ? 64ULL : (uint64_t)__builtin_clzll(x);
+}
+
+RV_INLINE uint64_t rv_ctz64(uint64_t x) {
+    return (x == 0ULL) ? 64ULL : (uint64_t)__builtin_ctzll(x);
+}
+
+RV_INLINE uint64_t rv_cpop64(uint64_t x) {
+    return (uint64_t)__builtin_popcountll(x);
+}
+
+RV_INLINE uint32_t rv_clz32(uint32_t x) {
+    return (x == 0U) ? 32U : (uint32_t)__builtin_clz(x);
+}
+
+RV_INLINE uint32_t rv_ctz32(uint32_t x) {
+    return (x == 0U) ? 32U : (uint32_t)__builtin_ctz(x);
+}
+
+RV_INLINE uint32_t rv_cpop32(uint32_t x) {
+    return (uint32_t)__builtin_popcount(x);
+}
+
+RV_INLINE uint64_t rv_rol64(uint64_t a, uint32_t sh) {
+    sh &= 63U;
+    return (sh == 0U) ? a : ((a << sh) | (a >> (64U - sh)));
+}
+
+RV_INLINE uint64_t rv_ror64(uint64_t a, uint32_t sh) {
+    sh &= 63U;
+    return (sh == 0U) ? a : ((a >> sh) | (a << (64U - sh)));
+}
+
+RV_INLINE uint32_t rv_rol32(uint32_t a, uint32_t sh) {
+    sh &= 31U;
+    return (sh == 0U) ? a : ((a << sh) | (a >> (32U - sh)));
+}
+
+RV_INLINE uint32_t rv_ror32(uint32_t a, uint32_t sh) {
+    sh &= 31U;
+    return (sh == 0U) ? a : ((a >> sh) | (a << (32U - sh)));
+}
+
+RV_INLINE uint64_t rv_orc_b(uint64_t a) {
+    uint64_t lo = (a & 0x7F7F7F7F7F7F7F7FULL) + 0x7F7F7F7F7F7F7F7FULL;
+    uint64_t msb = (lo | a) & 0x8080808080808080ULL;
+    return (msb - (msb >> 7)) | msb;
+}
+
 RV_INLINE uint32_t f32_to_bits(float v) {
     uint32_t bits;
     memcpy(&bits, &v, sizeof(bits));
@@ -3535,17 +3585,47 @@ RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
                 case 7: res = a & imm; break;
                 case 1: {
                     uint32_t top6 = insn >> 26;
-                    if (RV_UNLIKELY(top6 != 0x00U)) goto illegal;
-                    res = a << ((insn >> 20) & 0x3FU);
+                    uint32_t imm12 = (insn >> 20) & 0xFFFU;
+                    uint32_t shamt = imm12 & 0x3FU;
+                    if (top6 == 0x00U) {
+                        res = a << shamt;
+                    } else if (top6 == 0x0AU) { /* BSETI (Zbs) */
+                        res = a | (1ULL << shamt);
+                    } else if (top6 == 0x12U) { /* BCLRI (Zbs) */
+                        res = a & ~(1ULL << shamt);
+                    } else if (top6 == 0x1AU) { /* BINVI (Zbs) */
+                        res = a ^ (1ULL << shamt);
+                    } else if (imm12 == 0x600U) { /* CLZ (Zbb) */
+                        res = rv_clz64(a);
+                    } else if (imm12 == 0x601U) { /* CTZ (Zbb) */
+                        res = rv_ctz64(a);
+                    } else if (imm12 == 0x602U) { /* CPOP (Zbb) */
+                        res = rv_cpop64(a);
+                    } else if (imm12 == 0x604U) { /* SEXT.B (Zbb) */
+                        res = (uint64_t)(int64_t)(int8_t)a;
+                    } else if (imm12 == 0x605U) { /* SEXT.H (Zbb) */
+                        res = (uint64_t)(int64_t)(int16_t)a;
+                    } else {
+                        goto illegal;
+                    }
                     break;
                 }
                 case 5: {
                     uint32_t top6 = insn >> 26;
-                    uint32_t shamt = (insn >> 20) & 0x3FU;
+                    uint32_t imm12 = (insn >> 20) & 0xFFFU;
+                    uint32_t shamt = imm12 & 0x3FU;
                     if (top6 == 0x00U) {
                         res = a >> shamt;
                     } else if (top6 == 0x10U) {
                         res = (uint64_t)((int64_t)a >> shamt);
+                    } else if (top6 == 0x18U) { /* RORI (Zbb) */
+                        res = rv_ror64(a, shamt);
+                    } else if (top6 == 0x12U) { /* BEXTI (Zbs) */
+                        res = (a >> shamt) & 1ULL;
+                    } else if (imm12 == 0x287U) { /* ORC.B (Zbb) */
+                        res = rv_orc_b(a);
+                    } else if (imm12 == 0x6B8U) { /* REV8 (Zbb RV64) */
+                        res = __builtin_bswap64(a);
                     } else {
                         goto illegal;
                     }
@@ -3556,22 +3636,39 @@ RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
             if (rd != 0U) ctx->regs[rd] = res;
             break;
         }
-        case 0x1B: { /* OP-IMM-32 (RV64I word ops) */
+        case 0x1B: { /* OP-IMM-32 (RV64I word ops + Zba SLLI.UW + Zbb CLZW/CTZW/CPOPW/RORIW) */
             uint32_t a = (uint32_t)ctx->regs[rs1];
             uint32_t res;
             switch (f3) {
                 case 0: /* ADDIW */
                     res = a + (uint32_t)imm_i(insn);
                     break;
-                case 1: /* SLLIW */
-                    if (RV_UNLIKELY(f7 != 0x00U)) goto illegal;
-                    res = a << (rs2 & 0x1FU);
+                case 1: {
+                    uint32_t top6 = insn >> 26;
+                    uint32_t imm12 = (insn >> 20) & 0xFFFU;
+                    if (f7 == 0x00U) { /* SLLIW */
+                        res = a << (rs2 & 0x1FU);
+                    } else if (top6 == 0x02U) { /* SLLI.UW (Zba: full 64-bit) */
+                        if (rd != 0U) ctx->regs[rd] = ((uint64_t)a) << (imm12 & 0x3FU);
+                        goto op_imm_32_done;
+                    } else if (imm12 == 0x600U) { /* CLZW (Zbb) */
+                        res = rv_clz32(a);
+                    } else if (imm12 == 0x601U) { /* CTZW (Zbb) */
+                        res = rv_ctz32(a);
+                    } else if (imm12 == 0x602U) { /* CPOPW (Zbb) */
+                        res = rv_cpop32(a);
+                    } else {
+                        goto illegal;
+                    }
                     break;
-                case 5: /* SRLIW / SRAIW */
+                }
+                case 5: /* SRLIW / SRAIW / RORIW */
                     if (f7 == 0x00U) {
                         res = a >> (rs2 & 0x1FU);
                     } else if (f7 == 0x20U) {
                         res = (uint32_t)((int32_t)a >> (rs2 & 0x1FU));
+                    } else if (f7 == 0x30U) { /* RORIW (Zbb) */
+                        res = rv_ror32(a, rs2 & 0x1FU);
                     } else {
                         goto illegal;
                     }
@@ -3579,6 +3676,7 @@ RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
                 default: goto illegal;
             }
             if (rd != 0U) ctx->regs[rd] = sext32_to_64(res);
+op_imm_32_done:
             break;
         }
         case 0x33: { /* OP (64-bit R-type + RV64M) */
@@ -3623,33 +3721,49 @@ RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
                         else goto illegal;
                         break;
                     case 1:
-                        if (f7 != 0x00U) goto illegal;
-                        res = a << (b & 0x3FU);
+                        if (f7 == 0x00U) res = a << (b & 0x3FU);
+                        else if (f7 == 0x14U) res = a | (1ULL << (b & 0x3FU)); /* BSET */
+                        else if (f7 == 0x24U) res = a & ~(1ULL << (b & 0x3FU)); /* BCLR */
+                        else if (f7 == 0x30U) res = rv_rol64(a, (uint32_t)b); /* ROL */
+                        else if (f7 == 0x34U) res = a ^ (1ULL << (b & 0x3FU)); /* BINV */
+                        else goto illegal;
                         break;
                     case 2:
-                        if (f7 != 0x00U) goto illegal;
-                        res = ((int64_t)a < (int64_t)b) ? 1ULL : 0ULL;
+                        if (f7 == 0x00U) res = ((int64_t)a < (int64_t)b) ? 1ULL : 0ULL;
+                        else if (f7 == 0x10U) res = (a << 1) + b; /* SH1ADD */
+                        else goto illegal;
                         break;
                     case 3:
                         if (f7 != 0x00U) goto illegal;
                         res = (a < b) ? 1ULL : 0ULL;
                         break;
                     case 4:
-                        if (f7 != 0x00U) goto illegal;
-                        res = a ^ b;
+                        if (f7 == 0x00U) res = a ^ b;
+                        else if (f7 == 0x05U) res = ((int64_t)a < (int64_t)b) ? a : b; /* MIN */
+                        else if (f7 == 0x10U) res = (a << 2) + b; /* SH2ADD */
+                        else if (f7 == 0x20U) res = ~(a ^ b); /* XNOR */
+                        else goto illegal;
                         break;
                     case 5:
                         if (f7 == 0x00U) res = a >> (b & 0x3FU);
+                        else if (f7 == 0x05U) res = (a < b) ? a : b; /* MINU */
                         else if (f7 == 0x20U) res = (uint64_t)((int64_t)a >> (b & 0x3FU));
+                        else if (f7 == 0x24U) res = (a >> (b & 0x3FU)) & 1ULL; /* BEXT */
+                        else if (f7 == 0x30U) res = rv_ror64(a, (uint32_t)b); /* ROR */
                         else goto illegal;
                         break;
                     case 6:
-                        if (f7 != 0x00U) goto illegal;
-                        res = a | b;
+                        if (f7 == 0x00U) res = a | b;
+                        else if (f7 == 0x05U) res = ((int64_t)a > (int64_t)b) ? a : b; /* MAX */
+                        else if (f7 == 0x10U) res = (a << 3) + b; /* SH3ADD */
+                        else if (f7 == 0x20U) res = a | ~b; /* ORN */
+                        else goto illegal;
                         break;
                     case 7:
-                        if (f7 != 0x00U) goto illegal;
-                        res = a & b;
+                        if (f7 == 0x00U) res = a & b;
+                        else if (f7 == 0x05U) res = (a > b) ? a : b; /* MAXU */
+                        else if (f7 == 0x20U) res = a & ~b; /* ANDN */
+                        else goto illegal;
                         break;
                     default: goto illegal;
                 }
@@ -3657,7 +3771,20 @@ RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
             if (rd != 0U) ctx->regs[rd] = res;
             break;
         }
-        case 0x3B: { /* OP-32 (RV64I/M word R-type) */
+        case 0x3B: { /* OP-32 (RV64I/M word R-type + Zba *.UW + Zbb ZEXT.H/ROLW/RORW) */
+            if (f7 == 0x04U && f3 == 0U) { /* ADD.UW (Zba: full 64-bit) */
+                if (rd != 0U) ctx->regs[rd] = ((uint64_t)(uint32_t)ctx->regs[rs1]) + ctx->regs[rs2];
+                break;
+            }
+            if (f7 == 0x10U && (f3 == 2U || f3 == 4U || f3 == 6U)) { /* SH{1,2,3}ADD.UW (Zba: full 64-bit) */
+                uint32_t sh = f3 >> 1;
+                if (rd != 0U) ctx->regs[rd] = (((uint64_t)(uint32_t)ctx->regs[rs1]) << sh) + ctx->regs[rs2];
+                break;
+            }
+            if (f7 == 0x04U && f3 == 4U && rs2 == 0U) { /* ZEXT.H (Zbb RV64) */
+                if (rd != 0U) ctx->regs[rd] = (uint64_t)(uint16_t)ctx->regs[rs1];
+                break;
+            }
             uint32_t a = (uint32_t)ctx->regs[rs1];
             uint32_t b = (uint32_t)ctx->regs[rs2];
             uint32_t res;
@@ -3690,12 +3817,14 @@ RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
                         else goto illegal;
                         break;
                     case 1:
-                        if (f7 != 0x00U) goto illegal;
-                        res = a << (b & 0x1FU);
+                        if (f7 == 0x00U) res = a << (b & 0x1FU);
+                        else if (f7 == 0x30U) res = rv_rol32(a, b); /* ROLW */
+                        else goto illegal;
                         break;
                     case 5:
                         if (f7 == 0x00U) res = a >> (b & 0x1FU);
                         else if (f7 == 0x20U) res = (uint32_t)((int32_t)a >> (b & 0x1FU));
+                        else if (f7 == 0x30U) res = rv_ror32(a, b); /* RORW */
                         else goto illegal;
                         break;
                     default: goto illegal;

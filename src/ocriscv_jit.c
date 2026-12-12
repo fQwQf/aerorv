@@ -1778,7 +1778,7 @@ void rv64_jit_invalidate_va_page(rv64_cpu_t *ctx, uint64_t va) {
 }
 
 void rv64_jit_invalidate_phys_page(rv64_cpu_t *ctx, uint32_t ram_page_4k) {
-    if (ctx == NULL || ctx->jit == NULL) {
+    if (ctx == NULL || ctx->jit == NULL || (ram_page_4k & RV_JIT_ROM_PAGE_FLAG) != 0U) {
         return;
     }
     rv64_jit_state_t *jit = ctx->jit;
@@ -1804,11 +1804,18 @@ void rv64_jit_invalidate_phys_page(rv64_cpu_t *ctx, uint32_t ram_page_4k) {
 }
 
 void rv64_jit_flush(rv64_cpu_t *ctx) {
-    if (ctx == NULL || ctx->jit == NULL) {
+    if (ctx == NULL) {
+        return;
+    }
+    for (uint32_t s = 0U; s < RV_MAX_PFLASH_SLOTS; s++) {
+        ctx->pflash[s].has_jit_tb = 0U;
+    }
+    if (ctx->jit == NULL) {
         return;
     }
     rv64_jit_state_t *jit = ctx->jit;
-    if (jit->compiled_blocks == 0 && jit->tb_alloc_used == 0U && jit->code_used == jit->trampoline_end) {
+    if (jit->compiled_blocks == 0 && jit->tb_alloc_used == 0U &&
+        jit->code_used == jit->trampoline_end && jit->ss_code_used == 0U) {
         rv64_jit_invalidate_va_cache(ctx);
         return;
     }
@@ -3650,17 +3657,23 @@ static bool jit_resolve_fetch_page(rv64_cpu_t *ctx, uint64_t va, uint32_t flags,
         if (JIT_UNLIKELY(!rv64_mmu_translate_fetch_ex(ctx, va, &pa, &hp, out_trap_cause, out_trap_tval))) {
             return false;
         }
-        if (JIT_UNLIKELY(ctx->ram_size < 2ULL)) {
+        bool in_ram = (ctx->ram_size >= 2ULL) && ((pa - ctx->ram_base) <= ctx->ram_size - 2ULL);
+        if (JIT_UNLIKELY(!in_ram)) {
+            uint32_t pf_slot = 0U;
+            uint32_t pf_p4k = 0U;
+            const uint8_t *pf_hp = rv64_pflash_resolve_read_page(ctx, pa & ~0xFFFULL, &pf_slot, &pf_p4k);
+            if (pf_hp != NULL) {
+                *out_pa = pa;
+                *out_host_page = pf_hp;
+                *out_ram_page_4k = RV_JIT_ROM_PAGE_FLAG | (pf_slot << 28) | pf_p4k;
+                *out_limit_4k = 4096U;
+                return true;
+            }
             *out_trap_cause = RV_CAUSE_INSN_ACCESS_FAULT;
             *out_trap_tval = pa;
             return false;
         }
         uint64_t ram_off = pa - ctx->ram_base;
-        if (JIT_UNLIKELY(ram_off > ctx->ram_size - 2ULL)) {
-            *out_trap_cause = RV_CAUSE_INSN_ACCESS_FAULT;
-            *out_trap_tval = pa;
-            return false;
-        }
         uint32_t p4k = (uint32_t)(ram_off >> 12);
         if (JIT_UNLIKELY(p4k >= ctx->jit->code_page_4k_len)) {
             *out_trap_cause = RV_CAUSE_INSN_ACCESS_FAULT;
@@ -3697,17 +3710,23 @@ static bool jit_resolve_fetch_page(rv64_cpu_t *ctx, uint64_t va, uint32_t flags,
         return true;
     }
 
-    if (JIT_UNLIKELY(ctx->ram_size < 2ULL)) {
+    bool in_ram = (ctx->ram_size >= 2ULL) && ((va - ctx->ram_base) <= ctx->ram_size - 2ULL);
+    if (JIT_UNLIKELY(!in_ram)) {
+        uint32_t pf_slot = 0U;
+        uint32_t pf_p4k = 0U;
+        const uint8_t *pf_hp = rv64_pflash_resolve_read_page(ctx, va & ~0xFFFULL, &pf_slot, &pf_p4k);
+        if (pf_hp != NULL) {
+            *out_pa = va;
+            *out_host_page = pf_hp;
+            *out_ram_page_4k = RV_JIT_ROM_PAGE_FLAG | (pf_slot << 28) | pf_p4k;
+            *out_limit_4k = 4096U;
+            return true;
+        }
         *out_trap_cause = RV_CAUSE_INSN_ACCESS_FAULT;
         *out_trap_tval = va;
         return false;
     }
     uint64_t ram_off = va - ctx->ram_base;
-    if (JIT_UNLIKELY(ram_off > ctx->ram_size - 2ULL)) {
-        *out_trap_cause = RV_CAUSE_INSN_ACCESS_FAULT;
-        *out_trap_tval = va;
-        return false;
-    }
     uint32_t p4k = (uint32_t)(ram_off >> 12);
     if (JIT_UNLIKELY(p4k >= ctx->jit->code_page_4k_len)) {
         *out_trap_cause = RV_CAUSE_INSN_ACCESS_FAULT;
@@ -6106,14 +6125,28 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
     }
 
     /* Mark physical code page(s) for SMC invalidation (both normal & single-step TBs!) */
-    if (jit->code_page_4k[ram_page_4k] == 0U) {
-        jit->code_page_4k[ram_page_4k] = 1U;
-        rv64_softmmu_mark_code_page(ctx, ram_page_4k);
+    if ((ram_page_4k & RV_JIT_ROM_PAGE_FLAG) == 0U) {
+        if (jit->code_page_4k[ram_page_4k] == 0U) {
+            jit->code_page_4k[ram_page_4k] = 1U;
+            rv64_softmmu_mark_code_page(ctx, ram_page_4k);
+        }
+    } else {
+        uint32_t pf_slot = (ram_page_4k >> 28) & 0x7U;
+        if (pf_slot < RV_MAX_PFLASH_SLOTS) {
+            ctx->pflash[pf_slot].has_jit_tb = 1U;
+        }
     }
     if (is_cross_page_tb && ram_page_4k_2 != ram_page_4k) {
-        if (jit->code_page_4k[ram_page_4k_2] == 0U) {
-            jit->code_page_4k[ram_page_4k_2] = 1U;
-            rv64_softmmu_mark_code_page(ctx, ram_page_4k_2);
+        if ((ram_page_4k_2 & RV_JIT_ROM_PAGE_FLAG) == 0U) {
+            if (jit->code_page_4k[ram_page_4k_2] == 0U) {
+                jit->code_page_4k[ram_page_4k_2] = 1U;
+                rv64_softmmu_mark_code_page(ctx, ram_page_4k_2);
+            }
+        } else {
+            uint32_t pf_slot2 = (ram_page_4k_2 >> 28) & 0x7U;
+            if (pf_slot2 < RV_MAX_PFLASH_SLOTS) {
+                ctx->pflash[pf_slot2].has_jit_tb = 1U;
+            }
         }
     }
 
@@ -6150,13 +6183,19 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
     tb->next_in_ht = jit->phys_ht_head[h];
     jit->phys_ht_head[h] = tid;
 
-    tb->next_on_page1 = jit->page_tb_head[ram_page_4k];
-    jit->page_tb_head[ram_page_4k] = tid;
+    if ((ram_page_4k & RV_JIT_ROM_PAGE_FLAG) == 0U) {
+        tb->next_on_page1 = jit->page_tb_head[ram_page_4k];
+        jit->page_tb_head[ram_page_4k] = tid;
+    } else {
+        tb->next_on_page1 = -1;
+    }
     tb->next_on_page2 = -1;
 
     if (is_cross_page_tb && ram_page_4k_2 != ram_page_4k) {
-        tb->next_on_page2 = jit->page_tb_head[ram_page_4k_2];
-        jit->page_tb_head[ram_page_4k_2] = tid;
+        if ((ram_page_4k_2 & RV_JIT_ROM_PAGE_FLAG) == 0U) {
+            tb->next_on_page2 = jit->page_tb_head[ram_page_4k_2];
+            jit->page_tb_head[ram_page_4k_2] = tid;
+        }
     }
 
     jit->compiled_blocks++;
@@ -6529,7 +6568,13 @@ bool rv64_jit_ensure_init(rv64_cpu_t *ctx) {
 }
 
 void rv64_jit_destroy(rv64_cpu_t *ctx) { (void)ctx; }
-void rv64_jit_flush(rv64_cpu_t *ctx) { (void)ctx; }
+void rv64_jit_flush(rv64_cpu_t *ctx) {
+    if (ctx != NULL) {
+        for (uint32_t s = 0U; s < RV_MAX_PFLASH_SLOTS; s++) {
+            ctx->pflash[s].has_jit_tb = 0U;
+        }
+    }
+}
 void rv64_jit_invalidate_va_cache(rv64_cpu_t *ctx) { (void)ctx; }
 void rv64_jit_invalidate_va_page(rv64_cpu_t *ctx, uint64_t va) { (void)ctx; (void)va; }
 void rv64_jit_record_superpage(rv64_cpu_t *ctx, uint64_t vpn, uint8_t level) { (void)ctx; (void)vpn; (void)level; }

@@ -31,6 +31,13 @@ extern "C" {
 #define RV_RAM_PAGE_SIZE  (1U << RV_RAM_PAGE_SHIFT)
 #define RV_RAM_PAGE_MASK  (RV_RAM_PAGE_SIZE - 1U)
 
+/* Sparse PFlash read-array mirror geometry (2 slots, 64 KiB chunks) */
+#define RV_MAX_PFLASH_SLOTS   2U
+#define RV_PFLASH_CHUNK_SHIFT 16
+#define RV_PFLASH_CHUNK_SIZE  (1U << RV_PFLASH_CHUNK_SHIFT)
+#define RV_PFLASH_CHUNK_MASK  (RV_PFLASH_CHUNK_SIZE - 1U)
+#define RV_PFLASH_MAX_BYTES   (128ULL * 1024ULL * 1024ULL)
+
 /* Sv39 TLB geometry (4096-entry direct-mapped, epoch-tagged for O(1) flush) */
 #define RV_TLB_SIZE      4096
 #define RV_TLB_MASK      (RV_TLB_SIZE - 1)
@@ -233,6 +240,17 @@ typedef struct rv64_clint_live {
     int64_t  jit_budget_base;
 } rv64_clint_live_t;
 
+typedef struct rv64_pflash_slot {
+    uint64_t  base;
+    uint64_t  size;
+    uint8_t **chunks_64k;   /* NULL chunk = uniform default_fill[chunkIdx] (0x00 or 0xFF) */
+    uint8_t  *default_fill; /* num_chunks bytes (0x00 or 0xFF when chunk is NULL) */
+    uint32_t  num_chunks;
+    uint8_t   array_mode;   /* 1 = fast-path read & XIP; 0 = CFI query/ID/status -> MMIO_READ exit */
+    uint8_t   has_jit_tb;   /* 1 if any JIT TB (normal or single-step) was compiled from this slot */
+    uint8_t   _pad[2];
+} rv64_pflash_slot_t;
+
 typedef struct rv64_cpu {
     /* Integer and floating-point register files */
     uint64_t regs[32];
@@ -335,6 +353,9 @@ typedef struct rv64_cpu {
     uint64_t vram_dirty_tiles[64];
     uint8_t  vram_has_writes;
 
+    /* Sparse 64 KiB PFlash0/PFlash1 read-array mirror slots (zero VM-exit read & XIP) */
+    rv64_pflash_slot_t pflash[RV_MAX_PFLASH_SLOTS];
+
     /* SoftMMU 3-bank backing storage (heap-allocated on CPU create) */
     rv64_softmmu_entry_t *softmmu_r[RV_SOFTMMU_BANKS];
     rv64_softmmu_entry_t *softmmu_w[RV_SOFTMMU_BANKS];
@@ -377,6 +398,8 @@ void rv64_softmmu_sync_active(rv64_cpu_t *ctx);
 void rv64_softmmu_flush_all(rv64_cpu_t *ctx);
 void rv64_softmmu_on_satp_change(rv64_cpu_t *ctx);
 void rv64_softmmu_mark_code_page(rv64_cpu_t *ctx, uint32_t ram_page_4k);
+const uint8_t *rv64_pflash_resolve_read_page(const rv64_cpu_t *ctx, uint64_t pa_page,
+                                             uint32_t *out_slot, uint32_t *out_page_4k);
 void rv64_tlb_flush_all(rv64_cpu_t *ctx);
 bool rv64_tlb_flush_va(rv64_cpu_t *ctx, uint64_t va);
 void rv64_clint_flush_steps(rv64_cpu_t *ctx, int64_t current_r12);

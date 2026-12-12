@@ -107,6 +107,18 @@ RV_INLINE double bits_to_f64(uint64_t bits) {
  * ========================================================================== */
 
 static const uint8_t k_zero_page_4k[4096] = { 0 };
+
+/* Immutable static 4 KiB uniform pages shared across all sparse PFlash read-array slots */
+#define RV_PFLASH_FF_16  0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, \
+                         0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU
+#define RV_PFLASH_FF_64  RV_PFLASH_FF_16, RV_PFLASH_FF_16, RV_PFLASH_FF_16, RV_PFLASH_FF_16
+#define RV_PFLASH_FF_256 RV_PFLASH_FF_64, RV_PFLASH_FF_64, RV_PFLASH_FF_64, RV_PFLASH_FF_64
+#define RV_PFLASH_FF_1K  RV_PFLASH_FF_256, RV_PFLASH_FF_256, RV_PFLASH_FF_256, RV_PFLASH_FF_256
+static const uint8_t k_pflash_ff_page[4096] = {
+    RV_PFLASH_FF_1K, RV_PFLASH_FF_1K, RV_PFLASH_FF_1K, RV_PFLASH_FF_1K
+};
+static const uint8_t k_pflash_zero_page[4096] = { 0 };
+
 static rv64_softmmu_entry_t k_softmmu_empty[RV_SOFTMMU_SIZE];
 static volatile int k_softmmu_empty_state = 0;
 
@@ -300,7 +312,7 @@ void rv64_softmmu_sync_active(rv64_cpu_t *ctx) {
 }
 
 void rv64_softmmu_mark_code_page(rv64_cpu_t *ctx, uint32_t ram_page_4k) {
-    if (RV_UNLIKELY(!ctx->softmmu_initialized)) {
+    if (RV_UNLIKELY(!ctx->softmmu_initialized || (ram_page_4k & RV_JIT_ROM_PAGE_FLAG) != 0U)) {
         return;
     }
     uint64_t target_pa_page = ctx->ram_base + ((uint64_t)ram_page_4k << 12);
@@ -519,6 +531,125 @@ static void vram_destroy(rv64_cpu_t *ctx) {
     ctx->vram_tiles_y = 0U;
     memset(ctx->vram_dirty_tiles, 0, sizeof(ctx->vram_dirty_tiles));
     __atomic_store_n(&ctx->vram_has_writes, 0U, __ATOMIC_RELEASE);
+}
+
+/* ============================================================================
+ * Sparse 64 KiB PFlash0/PFlash1 Read-Array Mirror (Zero VM-Exit Read & XIP)
+ * ========================================================================== */
+
+static void pflash_destroy_slot(rv64_cpu_t *ctx, uint32_t slot) {
+    if (ctx == NULL || slot >= RV_MAX_PFLASH_SLOTS) {
+        return;
+    }
+    rv64_pflash_slot_t *pf = &ctx->pflash[slot];
+    bool had_mapping = (pf->size != 0ULL);
+    bool had_jit_tb = (pf->has_jit_tb != 0U);
+    if (pf->chunks_64k != NULL) {
+        for (uint32_t i = 0U; i < pf->num_chunks; i++) {
+            free(pf->chunks_64k[i]);
+        }
+        free(pf->chunks_64k);
+        pf->chunks_64k = NULL;
+    }
+    free(pf->default_fill);
+    pf->default_fill = NULL;
+    pf->base = 0ULL;
+    pf->size = 0ULL;
+    pf->num_chunks = 0U;
+    pf->array_mode = 0U;
+    pf->has_jit_tb = 0U;
+    if (had_mapping) {
+        rv64_softmmu_flush_all(ctx);
+    }
+    if (had_jit_tb) {
+        rv64_jit_flush(ctx);
+    }
+}
+
+static void pflash_destroy_all(rv64_cpu_t *ctx) {
+    if (ctx == NULL) {
+        return;
+    }
+    for (uint32_t s = 0U; s < RV_MAX_PFLASH_SLOTS; s++) {
+        pflash_destroy_slot(ctx, s);
+    }
+}
+
+const uint8_t *rv64_pflash_resolve_read_page(const rv64_cpu_t *ctx, uint64_t pa_page,
+                                             uint32_t *out_slot, uint32_t *out_page_4k) {
+    pa_page &= ~0xFFFULL;
+    for (uint32_t s = 0U; s < RV_MAX_PFLASH_SLOTS; s++) {
+        const rv64_pflash_slot_t *pf = &ctx->pflash[s];
+        if (pf->size < 4096ULL || pf->array_mode == 0U ||
+            pf->chunks_64k == NULL || pf->default_fill == NULL) {
+            continue;
+        }
+        uint64_t off = pa_page - pf->base;
+        if (off > pf->size - 4096ULL) {
+            continue;
+        }
+        uint32_t chunk_idx = (uint32_t)(off >> RV_PFLASH_CHUNK_SHIFT);
+        if (RV_UNLIKELY(chunk_idx >= pf->num_chunks)) {
+            continue;
+        }
+        if (out_slot != NULL) {
+            *out_slot = s;
+        }
+        if (out_page_4k != NULL) {
+            *out_page_4k = (uint32_t)(off >> 12);
+        }
+        const uint8_t *chunk = pf->chunks_64k[chunk_idx];
+        if (chunk != NULL) {
+            return chunk + (off & 0xF000ULL);
+        }
+        return (pf->default_fill[chunk_idx] == 0U) ? k_pflash_zero_page : k_pflash_ff_page;
+    }
+    return NULL;
+}
+
+RV_INLINE const uint8_t *pflash_resolve_read_page(const rv64_cpu_t *ctx, uint64_t pa_page) {
+    return rv64_pflash_resolve_read_page(ctx, pa_page, NULL, NULL);
+}
+
+RV_INLINE bool pflash_read_phys(const rv64_cpu_t *ctx, uint64_t pa, int width, uint64_t *out_val) {
+    uint64_t uwidth = (uint64_t)(uint32_t)width;
+    for (uint32_t s = 0U; s < RV_MAX_PFLASH_SLOTS; s++) {
+        const rv64_pflash_slot_t *pf = &ctx->pflash[s];
+        if (pf->size < uwidth || pf->array_mode == 0U ||
+            pf->chunks_64k == NULL || pf->default_fill == NULL) {
+            continue;
+        }
+        uint64_t off = pa - pf->base;
+        if (off > pf->size - uwidth) {
+            continue;
+        }
+        uint32_t page_off = (uint32_t)(off & 0xFFFULL);
+        if (RV_LIKELY(page_off <= (uint32_t)(4096 - width))) {
+            uint32_t chunk_idx = (uint32_t)(off >> RV_PFLASH_CHUNK_SHIFT);
+            const uint8_t *chunk = pf->chunks_64k[chunk_idx];
+            const uint8_t *pg = (chunk != NULL)
+                ? (chunk + (off & 0xF000ULL))
+                : ((pf->default_fill[chunk_idx] == 0U) ? k_pflash_zero_page : k_pflash_ff_page);
+            switch (width) {
+                case 1: *out_val = (uint64_t)pg[page_off]; break;
+                case 2: *out_val = (uint64_t)read_le16(pg + page_off); break;
+                case 4: *out_val = (uint64_t)read_le32(pg + page_off); break;
+                default: *out_val = read_le64(pg + page_off); break;
+            }
+            return true;
+        }
+        uint64_t raw = 0ULL;
+        for (int i = 0; i < width; i++) {
+            uint64_t o = off + (uint64_t)i;
+            uint32_t ci = (uint32_t)(o >> RV_PFLASH_CHUNK_SHIFT);
+            const uint8_t *ch = pf->chunks_64k[ci];
+            uint8_t b = (ch != NULL) ? ch[o & RV_PFLASH_CHUNK_MASK] : pf->default_fill[ci];
+            raw |= ((uint64_t)b) << (i * 8);
+        }
+        *out_val = raw;
+        return true;
+    }
+    return false;
 }
 
 RV_INLINE uint8_t *ram_get_or_alloc_page(rv64_cpu_t *ctx, uint32_t page_idx) {
@@ -1407,21 +1538,32 @@ uint8_t *rv64_softmmu_fill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
                     ctx->softmmu_r_has_zero[bank] = 1U;
                 }
             } else {
-                return NULL;
+                const uint8_t *pf_hp = pflash_resolve_read_page(ctx, pa_page);
+                if (pf_hp != NULL) {
+                    hp = (uint8_t *)(uintptr_t)pf_hp;
+                } else {
+                    return NULL;
+                }
             }
         }
     } else {
-        if (RV_UNLIKELY(ctx->ram_size < 4096ULL ||
-                        (pa_page - ctx->ram_base) > ctx->ram_size - 4096ULL)) {
-            return NULL;
-        }
-        uint64_t ram_off = pa_page - ctx->ram_base;
-        uint8_t *backing = ctx->pages[(uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT)];
-        if (RV_LIKELY(backing != NULL)) {
-            hp = backing + (ram_off & 0xF000ULL);
+        if (RV_LIKELY(ctx->ram_size >= 4096ULL &&
+                      (pa_page - ctx->ram_base) <= ctx->ram_size - 4096ULL)) {
+            uint64_t ram_off = pa_page - ctx->ram_base;
+            uint8_t *backing = ctx->pages[(uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT)];
+            if (RV_LIKELY(backing != NULL)) {
+                hp = backing + (ram_off & 0xF000ULL);
+            } else {
+                hp = (uint8_t *)(uintptr_t)k_zero_page_4k;
+                ctx->softmmu_r_has_zero[bank] = 1U;
+            }
         } else {
-            hp = (uint8_t *)(uintptr_t)k_zero_page_4k;
-            ctx->softmmu_r_has_zero[bank] = 1U;
+            const uint8_t *pf_hp = pflash_resolve_read_page(ctx, pa_page);
+            if (pf_hp != NULL) {
+                hp = (uint8_t *)(uintptr_t)pf_hp;
+            } else {
+                return NULL;
+            }
         }
     }
 
@@ -2776,15 +2918,21 @@ RV_INLINE int guest_load(rv64_cpu_t *ctx, uint64_t va, int width, bool is_signed
             uint64_t pas[8];
             bool all_ram = true;
             bool all_vram = (ctx->vram_pixels != NULL);
+            bool all_fast = true;
             for (int i = 0; i < width; i++) {
                 if (RV_UNLIKELY(!mmu_translate(ctx, va + (uint64_t)i, RV_ACC_LOAD, &pas[i], NULL, trap_cause, trap_tval))) {
                     return STEP_TRAP;
                 }
-                if (!ram_in_bounds(ctx, pas[i], 1ULL)) {
+                bool in_ram = ram_in_bounds(ctx, pas[i], 1ULL);
+                bool in_vram = vram_in_bounds(ctx, pas[i], 1ULL);
+                if (!in_ram) {
                     all_ram = false;
                 }
-                if (all_vram && !vram_in_bounds(ctx, pas[i], 1ULL)) {
+                if (all_vram && !in_vram) {
                     all_vram = false;
+                }
+                if (!in_ram && !in_vram && pflash_resolve_read_page(ctx, pas[i] & ~0xFFFULL) == NULL) {
+                    all_fast = false;
                 }
             }
             if (all_ram) {
@@ -2799,6 +2947,23 @@ RV_INLINE int guest_load(rv64_cpu_t *ctx, uint64_t va, int width, bool is_signed
                 uint64_t raw = 0ULL;
                 for (int i = 0; i < width; i++) {
                     raw |= vram_read(ctx, pas[i] - ctx->vram_base, 1) << (i * 8);
+                }
+                *out_val = raw;
+                return STEP_OK;
+            }
+            if (all_fast) {
+                uint64_t raw = 0ULL;
+                for (int i = 0; i < width; i++) {
+                    uint8_t b;
+                    if (ram_in_bounds(ctx, pas[i], 1ULL)) {
+                        b = ram_read_u8_off(ctx, pas[i] - ctx->ram_base);
+                    } else if (vram_in_bounds(ctx, pas[i], 1ULL)) {
+                        b = (uint8_t)vram_read(ctx, pas[i] - ctx->vram_base, 1);
+                    } else {
+                        const uint8_t *pf_pg = pflash_resolve_read_page(ctx, pas[i] & ~0xFFFULL);
+                        b = pf_pg[pas[i] & 0xFFFULL];
+                    }
+                    raw |= ((uint64_t)b) << (i * 8);
                 }
                 *out_val = raw;
                 return STEP_OK;
@@ -2835,6 +3000,14 @@ RV_INLINE int guest_load(rv64_cpu_t *ctx, uint64_t va, int width, bool is_signed
     if (vram_in_bounds(ctx, pa, (uint64_t)width)) {
         *out_val = vram_read(ctx, pa - ctx->vram_base, width);
         return STEP_OK;
+    }
+
+    {
+        uint64_t pf_val = 0ULL;
+        if (pflash_read_phys(ctx, pa, width, &pf_val)) {
+            *out_val = pf_val;
+            return STEP_OK;
+        }
     }
 
 mmio_handoff:
@@ -3642,13 +3815,20 @@ illegal:
 
 RV_INLINE bool fetch16_phys(const rv64_cpu_t *ctx, uint64_t pa, uint16_t *out_half,
                             uint64_t *trap_cause, uint64_t *trap_tval) {
-    if (RV_UNLIKELY(!ram_in_bounds(ctx, pa, 2ULL))) {
-        *trap_cause = RV_CAUSE_INSN_ACCESS_FAULT;
-        *trap_tval = pa;
-        return false;
+    if (RV_LIKELY(ram_in_bounds(ctx, pa, 2ULL))) {
+        *out_half = ram_read_u16_off(ctx, pa - ctx->ram_base);
+        return true;
     }
-    *out_half = ram_read_u16_off(ctx, pa - ctx->ram_base);
-    return true;
+    if ((pa & 1ULL) == 0ULL) {
+        const uint8_t *pf_page = pflash_resolve_read_page(ctx, pa & ~0xFFFULL);
+        if (pf_page != NULL) {
+            *out_half = read_le16(pf_page + (pa & 0xFFFULL));
+            return true;
+        }
+    }
+    *trap_cause = RV_CAUSE_INSN_ACCESS_FAULT;
+    *trap_tval = pa;
+    return false;
 }
 
 RV_INLINE bool fetch_insn(rv64_cpu_t *ctx, uint32_t *out_insn, int *out_len,
@@ -3682,6 +3862,37 @@ RV_INLINE bool fetch_insn(rv64_cpu_t *ctx, uint32_t *out_insn, int *out_len,
             *out_len = 4;
             *out_insn = (uint32_t)low16 | ((uint32_t)high16 << 16);
             return true;
+        }
+
+        /* Fast M-mode / Bare PFlash XIP fetch path (same 4 KiB page) */
+        {
+            const uint8_t *pf_page = pflash_resolve_read_page(ctx, pc & ~0xFFFULL);
+            if (pf_page != NULL) {
+                uint32_t poff = (uint32_t)(pc & 0xFFFULL);
+                low16 = read_le16(pf_page + poff);
+                if ((low16 & 0x3U) != 0x3U) {
+                    *out_len = 2;
+                    if (RV_UNLIKELY(!rv64_expand_compressed(low16, out_insn))) {
+                        *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                        *trap_tval = (uint64_t)low16;
+                        return false;
+                    }
+                    return true;
+                }
+                if (RV_LIKELY(poff != 0xFFEU)) {
+                    uint16_t high16 = read_le16(pf_page + poff + 2U);
+                    *out_len = 4;
+                    *out_insn = (uint32_t)low16 | ((uint32_t)high16 << 16);
+                    return true;
+                }
+                uint16_t high16;
+                if (!fetch16_phys(ctx, pc + 2ULL, &high16, trap_cause, trap_tval)) {
+                    return false;
+                }
+                *out_len = 4;
+                *out_insn = (uint32_t)low16 | ((uint32_t)high16 << 16);
+                return true;
+            }
         }
 
         if (!fetch16_phys(ctx, pc, &low16, trap_cause, trap_tval)) {
@@ -4069,6 +4280,7 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_destroy(
     }
     rv64_jit_destroy(ctx);
     vram_destroy(ctx);
+    pflash_destroy_all(ctx);
     ram_clear(ctx);
     softmmu_destroy(ctx);
     free(ctx->pages);
@@ -5266,4 +5478,226 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeDrainVramD
     }
 
     return (has_writes != 0U || any_dirty) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeConfigurePFlash(
+    JNIEnv *env, jclass cls, jlong handle, jint slot, jlong base, jlong size, jbyteArray defaultFillPer64k) {
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || slot < 0 || slot >= (jint)RV_MAX_PFLASH_SLOTS) {
+        return;
+    }
+    uint32_t s = (uint32_t)slot;
+    pflash_destroy_slot(ctx, s);
+
+    if (size <= 0) {
+        return;
+    }
+    uint64_t ubase = (uint64_t)base;
+    uint64_t usize = (uint64_t)size;
+    if (usize > RV_PFLASH_MAX_BYTES ||
+        (usize & RV_PFLASH_CHUNK_MASK) != 0ULL ||
+        (ubase & 0xFFFULL) != 0ULL ||
+        ubase > UINT64_MAX - usize) {
+        return;
+    }
+
+    uint32_t num_chunks = (uint32_t)(usize >> RV_PFLASH_CHUNK_SHIFT);
+    if (num_chunks == 0U) {
+        return;
+    }
+
+    uint8_t **chunks = (uint8_t **)calloc(num_chunks, sizeof(uint8_t *));
+    uint8_t *fills = (uint8_t *)malloc(num_chunks);
+    if (chunks == NULL || fills == NULL) {
+        free(chunks);
+        free(fills);
+        return;
+    }
+    memset(fills, 0xFF, num_chunks);
+
+    if (defaultFillPer64k != NULL) {
+        jsize arr_len = (*env)->GetArrayLength(env, defaultFillPer64k);
+        if (arr_len > 0) {
+            uint32_t copy_n = ((uint32_t)arr_len < num_chunks) ? (uint32_t)arr_len : num_chunks;
+            (*env)->GetByteArrayRegion(env, defaultFillPer64k, 0, (jsize)copy_n, (jbyte *)fills);
+        }
+    }
+
+    for (uint32_t i = 0U; i < num_chunks; i++) {
+        uint8_t fb = fills[i];
+        if (fb != 0x00U && fb != 0xFFU) {
+            uint8_t *ch = (uint8_t *)malloc(RV_PFLASH_CHUNK_SIZE);
+            if (ch == NULL) {
+                for (uint32_t k = 0U; k < i; k++) {
+                    free(chunks[k]);
+                }
+                free(chunks);
+                free(fills);
+                return;
+            }
+            memset(ch, fb, RV_PFLASH_CHUNK_SIZE);
+            chunks[i] = ch;
+        }
+    }
+
+    rv64_pflash_slot_t *pf = &ctx->pflash[s];
+    pf->base = ubase;
+    pf->size = usize;
+    pf->chunks_64k = chunks;
+    pf->default_fill = fills;
+    pf->num_chunks = num_chunks;
+    pf->array_mode = 1U;
+    pf->has_jit_tb = 0U;
+    rv64_softmmu_flush_all(ctx);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeSetPFlashArrayMode(
+    JNIEnv *env, jclass cls, jlong handle, jint slot, jboolean arrayMode) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || slot < 0 || slot >= (jint)RV_MAX_PFLASH_SLOTS) {
+        return;
+    }
+    rv64_pflash_slot_t *pf = &ctx->pflash[(uint32_t)slot];
+    if (pf->size == 0ULL) {
+        return;
+    }
+    uint8_t old_mode = pf->array_mode;
+    uint8_t new_mode = (arrayMode != JNI_FALSE) ? 1U : 0U;
+    pf->array_mode = new_mode;
+    if (old_mode != 0U && new_mode == 0U) {
+        rv64_softmmu_flush_all(ctx);
+        if (pf->has_jit_tb != 0U) {
+            rv64_jit_flush(ctx);
+        }
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativePatchPFlash(
+    JNIEnv *env, jclass cls, jlong handle, jint slot, jint offset, jbyteArray data, jint dataOff, jint len) {
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || slot < 0 || slot >= (jint)RV_MAX_PFLASH_SLOTS ||
+        data == NULL || offset < 0 || dataOff < 0 || len <= 0) {
+        return;
+    }
+    rv64_pflash_slot_t *pf = &ctx->pflash[(uint32_t)slot];
+    if (pf->size == 0ULL || pf->chunks_64k == NULL || pf->default_fill == NULL) {
+        return;
+    }
+    uint64_t uoff = (uint64_t)(uint32_t)offset;
+    uint64_t ulen = (uint64_t)(uint32_t)len;
+    if (uoff > pf->size || ulen > pf->size - uoff) {
+        return;
+    }
+    jsize arr_len = (*env)->GetArrayLength(env, data);
+    if (dataOff > arr_len || len > arr_len - dataOff) {
+        return;
+    }
+
+    bool allocated_new_chunk = false;
+    uint64_t cur = uoff;
+    uint64_t rem = ulen;
+    jsize src_pos = dataOff;
+
+    while (rem > 0ULL) {
+        uint32_t c = (uint32_t)(cur >> RV_PFLASH_CHUNK_SHIFT);
+        uint32_t in_chunk = (uint32_t)(cur & RV_PFLASH_CHUNK_MASK);
+        uint32_t step = RV_PFLASH_CHUNK_SIZE - in_chunk;
+        if ((uint64_t)step > rem) {
+            step = (uint32_t)rem;
+        }
+        uint8_t *ch = pf->chunks_64k[c];
+        if (ch == NULL) {
+            ch = (uint8_t *)malloc(RV_PFLASH_CHUNK_SIZE);
+            if (ch == NULL) {
+                break;
+            }
+            memset(ch, pf->default_fill[c], RV_PFLASH_CHUNK_SIZE);
+            pf->chunks_64k[c] = ch;
+            allocated_new_chunk = true;
+        }
+        (*env)->GetByteArrayRegion(env, data, src_pos, (jsize)step, (jbyte *)(ch + in_chunk));
+        cur += (uint64_t)step;
+        rem -= (uint64_t)step;
+        src_pos += (jsize)step;
+    }
+
+    if (allocated_new_chunk) {
+        rv64_softmmu_flush_all(ctx);
+    }
+    if (pf->has_jit_tb != 0U) {
+        rv64_jit_flush(ctx);
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeFillPFlash(
+    JNIEnv *env, jclass cls, jlong handle, jint slot, jint offset, jint len, jbyte fillByte) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || slot < 0 || slot >= (jint)RV_MAX_PFLASH_SLOTS || offset < 0 || len <= 0) {
+        return;
+    }
+    rv64_pflash_slot_t *pf = &ctx->pflash[(uint32_t)slot];
+    if (pf->size == 0ULL || pf->chunks_64k == NULL || pf->default_fill == NULL) {
+        return;
+    }
+    uint64_t uoff = (uint64_t)(uint32_t)offset;
+    uint64_t ulen = (uint64_t)(uint32_t)len;
+    if (uoff > pf->size || ulen > pf->size - uoff) {
+        return;
+    }
+
+    uint8_t fb = (uint8_t)fillByte;
+    bool ptr_changed = false;
+    uint64_t cur = uoff;
+    uint64_t rem = ulen;
+
+    while (rem > 0ULL) {
+        uint32_t c = (uint32_t)(cur >> RV_PFLASH_CHUNK_SHIFT);
+        uint32_t in_chunk = (uint32_t)(cur & RV_PFLASH_CHUNK_MASK);
+        uint32_t step = RV_PFLASH_CHUNK_SIZE - in_chunk;
+        if ((uint64_t)step > rem) {
+            step = (uint32_t)rem;
+        }
+        if (in_chunk == 0U && step == RV_PFLASH_CHUNK_SIZE && (fb == 0x00U || fb == 0xFFU)) {
+            if (pf->chunks_64k[c] != NULL) {
+                free(pf->chunks_64k[c]);
+                pf->chunks_64k[c] = NULL;
+                ptr_changed = true;
+            }
+            if (pf->default_fill[c] != fb) {
+                pf->default_fill[c] = fb;
+                ptr_changed = true;
+            }
+        } else {
+            uint8_t *ch = pf->chunks_64k[c];
+            if (ch == NULL) {
+                if (pf->default_fill[c] != fb) {
+                    ch = (uint8_t *)malloc(RV_PFLASH_CHUNK_SIZE);
+                    if (ch == NULL) {
+                        break;
+                    }
+                    memset(ch, pf->default_fill[c], RV_PFLASH_CHUNK_SIZE);
+                    memset(ch + in_chunk, fb, step);
+                    pf->chunks_64k[c] = ch;
+                    ptr_changed = true;
+                }
+            } else {
+                memset(ch + in_chunk, fb, step);
+            }
+        }
+        cur += (uint64_t)step;
+        rem -= (uint64_t)step;
+    }
+
+    if (ptr_changed) {
+        rv64_softmmu_flush_all(ctx);
+    }
+    if (pf->has_jit_tb != 0U) {
+        rv64_jit_flush(ctx);
+    }
 }

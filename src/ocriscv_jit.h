@@ -39,6 +39,13 @@ extern "C" {
 /* Sentinel indicating a TB lies completely within a single 4 KiB physical page */
 #define RV_JIT_NO_PAGE2      UINT32_MAX
 
+/* Bit 31 tags a 4 KiB physical page index as belonging to a PFlash ROM/NVRAM slot:
+ *   bit 31      = RV_JIT_ROM_PAGE_FLAG
+ *   bits 30..28 = PFlash slot index (0..RV_MAX_PFLASH_SLOTS-1)
+ *   bits 27..0  = 4 KiB page index within that PFlash slot
+ */
+#define RV_JIT_ROM_PAGE_FLAG 0x80000000U
+
 /* Cross-page direct chain tracking capacity & SATP-to-ID cache */
 #define RV_JIT_MAX_CROSS_CHAINS 16384U
 #define RV_JIT_SATP_CACHE_SIZE  64U

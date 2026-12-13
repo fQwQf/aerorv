@@ -13,9 +13,10 @@ extern "C" {
 #define RV_JIT_SUPPORTED 0
 #endif
 
-/* Executable code buffer size (64 MiB — lazy-paged on Linux, holds full Linux kernel + userspace) */
-#define RV_JIT_CODE_CAP      (64U * 1024U * 1024U)
-#define RV_JIT_MAX_TB_BYTES  24576U
+/* Executable code buffer sizes (lazy demand-paged on Linux & Windows; 0 extra RAM when secondary hart unused) */
+#define RV_JIT_CODE_CAP           (64U * 1024U * 1024U)
+#define RV_JIT_SECONDARY_CODE_CAP (32U * 1024U * 1024U)
+#define RV_JIT_MAX_TB_BYTES       24576U
 
 /* Dedicated 1-insn TB sub-cache for BUDGET_LT_TB (inside code_buf tail; zero main-cache pollution!) */
 #define RV_JIT_SS_CODE_CAP     (256U * 1024U)
@@ -28,8 +29,8 @@ extern "C" {
 #define RV_JIT_PHYS_HT_SIZE  131072U
 #define RV_JIT_PHYS_HT_MASK  (RV_JIT_PHYS_HT_SIZE - 1U)
 
-/* O(1) L1 Virtual-PC Jump Cache (16,384 * 32B = 512 KiB, generation-tagged) */
-#define RV_JIT_L1_SIZE       16384U
+/* O(1) L1 Virtual-PC Jump Cache (32,768 * 32B = 1 MiB, generation-tagged, bit-mixed hash) */
+#define RV_JIT_L1_SIZE       32768U
 #define RV_JIT_L1_MASK       (RV_JIT_L1_SIZE - 1U)
 
 /* Compact VA code-page filter for selective SFENCE.VMA L1 preservation */
@@ -46,9 +47,13 @@ extern "C" {
  */
 #define RV_JIT_ROM_PAGE_FLAG 0x80000000U
 
-/* Cross-page direct chain tracking capacity & SATP-to-ID cache */
-#define RV_JIT_MAX_CROSS_CHAINS 16384U
-#define RV_JIT_SATP_CACHE_SIZE  64U
+/* Cross-page direct chain tracking capacity (grows dynamically up to MAX_CAP) & SATP-to-ID cache */
+#define RV_JIT_MAX_CROSS_CHAINS     32768U
+#define RV_JIT_MAX_CROSS_CHAINS_CAP 262144U
+#define RV_JIT_SATP_CACHE_SIZE      64U
+
+/* Sentinel indicating a physical page has been observed at >1 VA in the same SATP */
+#define RV_VA_PAGE_ALIASED          0xFFFFFFFFFFFFFFFEULL
 
 /* Maximum RV64 instructions translated per Translation Block (<= 127 for imm8 budget cmp) */
 #define RV_JIT_MAX_TB_INSNS  96U
@@ -81,11 +86,14 @@ typedef struct rv64_tb {
     int32_t  next_in_ht;    /* Next TB index in phys_ht bucket, or -1 */
     int32_t  next_on_page1; /* Next TB index on physical page pa_page1, or -1 */
     int32_t  next_on_page2; /* Next TB index on physical page pa_page2, or -1 */
+    uint64_t sv39_va_tag;   /* Canonical page-head Sv39 L1 tag for alias-safe cross-page chaining */
+    uint64_t sv39_va_page;  /* Canonical VA page under sv39_va_tag, or RV_VA_PAGE_ALIASED */
 } rv64_tb_t;
 
 typedef struct rv64_cross_chain {
     uint32_t patch_off;
     uint32_t _pad;
+    uint64_t source_va_page;
     uint64_t target_va_page;
 } rv64_cross_chain_t;
 
@@ -110,6 +118,7 @@ typedef int64_t (*rv64_jit_enter_fn)(rv64_cpu_t *ctx, int64_t budget, void *tb_e
 
 typedef struct rv64_jit_state {
     uint8_t *code_buf;
+    uint32_t code_alloc_size;
     uint32_t code_cap;
     uint32_t code_used;
     uint32_t trampoline_end;
@@ -149,20 +158,24 @@ typedef struct rv64_jit_state {
     /* Cross-page direct jmp rel32 unlink tracker */
     rv64_cross_chain_t *cross_chains;
     uint32_t cross_chain_cnt;
+    uint32_t cross_chain_cap;
 
-    /* Per-4KiB physical RAM page SMC bitmap & per-page TB lists */
-    uint8_t  *code_page_4k;
+    /* Per-4KiB physical RAM page local TB lists (SMC bitmask lives shared on rv64_machine_t) */
     int32_t  *page_tb_head;
-    uint32_t  code_page_4k_len;
+    uint32_t  page_tb_head_len;
 
     int32_t  compiled_blocks;
     uint64_t flush_gen;
     uint64_t smc_gen;
 
-    /* Host CPUID feature flags (detected once at JIT init) */
+    /* Host CPUID feature flags & SMP mode flag (detected once at JIT init) */
+    bool is_smp;
     bool has_bmi2;
     bool has_avx;
     bool has_fma3;
+    bool has_popcnt;
+    bool has_lzcnt;
+    bool has_tzcnt;
 } rv64_jit_state_t;
 
 /* Lifecycle & management */
@@ -181,24 +194,50 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_l
 bool rv64_jit_is_active(rv64_cpu_t *ctx);
 int32_t rv64_jit_compiled_blocks(const rv64_cpu_t *ctx);
 
-/* Inline targeted SMC check helper for C RAM writers (4 KiB granularity — NEVER wipes unrelated pages!) */
-static inline void rv64_jit_smc_write_range(rv64_cpu_t *ctx, uint64_t ram_off, uint32_t len) {
-    uint8_t *map = ctx->jit_code_page_4k;
-    if (map == NULL || len == 0U || ctx->jit_code_page_4k_len == 0U) {
+/* Inline targeted SMC check helpers for C RAM writers (4 KiB granularity — cross-hart bitmask aware!) */
+static inline void rv64_jit_smc_write_range_machine(rv64_machine_t *m, uint64_t ram_off, uint32_t len) {
+    if (m == NULL || len == 0U) {
+        return;
+    }
+    uint8_t *map = m->smc_code_page_4k;
+    uint32_t map_len = m->smc_code_page_4k_len;
+    if (map == NULL || map_len == 0U) {
         return;
     }
     uint64_t p_start64 = ram_off >> 12;
-    if (p_start64 >= (uint64_t)ctx->jit_code_page_4k_len) {
+    if (p_start64 >= (uint64_t)map_len) {
         return;
     }
     uint32_t p_start = (uint32_t)p_start64;
     uint64_t p_end64 = (ram_off + (uint64_t)len - 1ULL) >> 12;
-    uint32_t p_end = (p_end64 >= (uint64_t)ctx->jit_code_page_4k_len)
-        ? (ctx->jit_code_page_4k_len - 1U)
-        : (uint32_t)p_end64;
+    uint32_t p_end = (p_end64 >= (uint64_t)map_len) ? (map_len - 1U) : (uint32_t)p_end64;
     for (uint32_t p = p_start; p <= p_end; p++) {
-        if (map[p] != 0U) {
-            rv64_jit_invalidate_phys_page(ctx, p);
+        if (__atomic_load_n(&map[p], __ATOMIC_ACQUIRE) != 0U) {
+            rv64_smc_notify_write_page(NULL, m, p);
+        }
+    }
+}
+
+static inline void rv64_jit_smc_write_range(rv64_cpu_t *ctx, uint64_t ram_off, uint32_t len) {
+    if (ctx == NULL || ctx->machine == NULL || len == 0U) {
+        return;
+    }
+    rv64_machine_t *m = ctx->machine;
+    uint8_t *map = m->smc_code_page_4k;
+    uint32_t map_len = m->smc_code_page_4k_len;
+    if (map == NULL || map_len == 0U) {
+        return;
+    }
+    uint64_t p_start64 = ram_off >> 12;
+    if (p_start64 >= (uint64_t)map_len) {
+        return;
+    }
+    uint32_t p_start = (uint32_t)p_start64;
+    uint64_t p_end64 = (ram_off + (uint64_t)len - 1ULL) >> 12;
+    uint32_t p_end = (p_end64 >= (uint64_t)map_len) ? (map_len - 1U) : (uint32_t)p_end64;
+    for (uint32_t p = p_start; p <= p_end; p++) {
+        if (__atomic_load_n(&map[p], __ATOMIC_ACQUIRE) != 0U) {
+            rv64_smc_notify_write_page(ctx, m, p);
         }
     }
 }

@@ -32,6 +32,30 @@ extern "C" {
 #define RV_VREG_LONGS  64U
 #define RV_VTYPE_VILL  0x8000000000000000ULL
 
+/* QEMU MTTCG Multi-Core SMP limits & states (pure C11, Linux .so & Windows MinGW .dll identical) */
+#define RV_MAX_HARTS                8U
+#define RV_HART_STATE_STOPPED       0U
+#define RV_HART_STATE_START_PENDING 1U
+#define RV_HART_STATE_STARTED       2U
+#define RV_HART_STATE_SUSPENDED     3U
+
+/* Async cross-hart exit flags (atomic bitmask in rv64_cpu_t.async_exit_flags) */
+#define RV_EXIT_FLAG_IRQ        (1U << 0)
+#define RV_EXIT_FLAG_SMC        (1U << 1)
+#define RV_EXIT_FLAG_RFENCE     (1U << 2)
+#define RV_EXIT_FLAG_PAUSE      (1U << 3)
+#define RV_EXIT_FLAG_STOP       (1U << 4)
+#define RV_EXIT_FLAG_VRAM_FLUSH (1U << 5)
+
+/* Remote fence request bits (rv64_cpu_t.rfence_mask) */
+#define RV_RFENCE_FENCE_I        (1U << 0)
+#define RV_RFENCE_SFENCE_VMA_ALL (1U << 1)
+#define RV_RFENCE_SFENCE_VMA_VA  (1U << 2)
+
+/* Per-hart SMC invalidation ring capacity & mark-code-page sentinel bit */
+#define RV_SMC_RING_SIZE          64U
+#define RV_SMC_RING_MARK_CODE_BIT 0x80000000U
+
 /* Sparse RAM geometry (64 KiB backing pages) */
 #define RV_RAM_PAGE_SHIFT 16
 #define RV_RAM_PAGE_SIZE  (1U << RV_RAM_PAGE_SHIFT)
@@ -247,6 +271,7 @@ typedef struct rv64_tlb_entry {
 
 struct rv64_l1_entry;
 struct rv64_jit_state;
+struct rv64_cpu;
 
 typedef struct rv64_clint_live {
     bool     has_clint;
@@ -271,8 +296,62 @@ typedef struct rv64_pflash_slot {
     uint8_t   _pad[2];
 } rv64_pflash_slot_t;
 
+/*
+ * Shared MTTCG machine state across 1..RV_MAX_HARTS harts.
+ * Owned by the native handle returned from NativeCpuBridge.create / createMachine.
+ */
+typedef struct rv64_machine {
+    uint32_t num_harts;
+    uint32_t _pad0;
+    struct rv64_cpu *harts[RV_MAX_HARTS];
+
+    /* Lock-free CAS sparse 64 KiB paged physical RAM */
+    uint64_t ram_base;
+    uint64_t ram_size;
+    uint32_t page_count;
+    uint32_t _ram_pad;
+    uint8_t **pages;
+
+    /* Shared linear 32bpp VRAM aperture (primary + optional alias) with QEMU dirty-page tracking */
+    uint64_t vram_base;
+    uint64_t vram_alias_base;
+    uint64_t vram_size;
+    uint32_t *vram_pixels;
+    uint32_t vram_w;
+    uint32_t vram_h;
+    uint32_t vram_scanout_pixels;
+    uint32_t vram_tiles_x;
+    uint32_t vram_tiles_y;
+    uint64_t vram_w_recip_mul;     /* ceil(2^40 / vram_w) for exact division-free y = (idx * mul) >> 40 */
+    uint64_t vram_dirty_tiles[64];
+    uint64_t vram_dirty_pages[64]; /* 4,096 bits = 16 MiB of 4 KiB pages (QEMU VGA dirty-page tracking) */
+    uint32_t vram_dirty_page_count;
+    uint32_t vram_w_flush_gen;     /* Monotonic generation bumped on drain/reconfigure for cross-hart coherence */
+    uint8_t  vram_has_writes;
+    uint8_t  vram_softmmu_mapped_w;
+    uint8_t  _vram_pad[2];
+
+    /* Sparse 64 KiB PFlash0/PFlash1 read-array mirror slots (zero VM-exit read & XIP) */
+    rv64_pflash_slot_t pflash[RV_MAX_PFLASH_SLOTS];
+
+    /* Shared per-4KiB physical RAM page SMC hart bitmask (bit h = hart h holds compiled TBs on page) */
+    uint8_t  *smc_code_page_4k;
+    uint32_t  smc_code_page_4k_len;
+    uint32_t  config_lock;
+
+    /* Shared monotonic 10 MHz CLINT state (protected by mtime_anchor_seq seqlock) */
+    uint64_t mtime_anchor_ns;
+    uint64_t mtime_anchor_val;
+    uint32_t mtime_live_wallclock;
+    uint32_t mtime_anchor_seq;
+    uint32_t clint_msip[RV_MAX_HARTS];
+    uint64_t clint_mtimecmp[RV_MAX_HARTS];
+    uint64_t clint_stimecmp[RV_MAX_HARTS];
+    uint8_t  clint_sbi_timer_armed[RV_MAX_HARTS];
+} rv64_machine_t;
+
 typedef struct rv64_cpu {
-    /* Integer and floating-point register files */
+    /* Integer and floating-point register files (regs MUST stay at offset 0!) */
     uint64_t regs[32];
     uint64_t fregs[32];
 
@@ -283,7 +362,16 @@ typedef struct rv64_cpu {
     int32_t host_sbi_enabled;
     int32_t res_valid;
     uint64_t res_addr;
+    uint64_t lr_res_val; /* Snapshot value loaded by LR.{W,D} for lockless host-atomic SC CAS */
     int32_t pending_ecall_len;
+
+    /* Per-hart identity & MTTCG async control (near struct start for compact RBX+disp in JIT!) */
+    uint32_t hart_id;
+    uint32_t num_harts;
+    uint32_t hart_state;
+    uint32_t async_exit_flags;
+    uint32_t in_slice;
+    rv64_machine_t *machine;
 
     /* CSRs */
     uint64_t mstatus;
@@ -312,6 +400,10 @@ typedef struct rv64_cpu {
     uint32_t fcsr;
     uint64_t time_value;
     uint32_t clint_insn_accum;
+    uint8_t  mtime_live_wallclock;
+    uint8_t  _mtime_pad[3];
+    uint64_t mtime_anchor_ns;
+    uint64_t mtime_anchor_val;
 
     /* Hot SoftMMU & TCG-JIT v4 pointers (kept near struct start for compact RBX+disp addressing!) */
     rv64_softmmu_entry_t *softmmu_r_active;
@@ -364,31 +456,24 @@ typedef struct rv64_cpu {
     uint32_t vcsr;
     uint32_t _vcsr_pad;
 
-    /* Sparse 64 KiB paged physical RAM */
-    uint64_t ram_base;
-    uint64_t ram_size;
-    uint32_t page_count;
-    uint8_t **pages;
+    /* Per-hart cross-hart SMC invalidation mailbox & SBI RFENCE mailbox */
+    uint32_t vram_w_seen_gen;
+    uint32_t smc_lock;
+    uint32_t smc_inv_ring[RV_SMC_RING_SIZE];
+    uint32_t smc_inv_count;
+    uint8_t  smc_flush_all;
+    uint8_t  _smc_ring_pad[3];
+    uint64_t smc_req_seq;
+    uint64_t smc_ack_seq;
 
-    /* Optional linear 32bpp VRAM aperture (x8r8g8b8, 32x32 dirty tiles, zero VM-exit).
-     * vram_size may exceed vram_w * vram_h * 4 (up to 16 MiB) when a PCI display device
-     * exposes offscreen VidMm VRAM beyond the active scanout; dirty tiles track only the
-     * first vram_scanout_pixels = vram_w * vram_h pixels. */
-    uint64_t vram_base;
-    uint64_t vram_size;
-    uint32_t *vram_pixels;
-    uint32_t vram_w;
-    uint32_t vram_h;
-    uint32_t vram_scanout_pixels;
-    uint32_t vram_tiles_x;
-    uint32_t vram_tiles_y;
-    uint64_t vram_dirty_tiles[64];
-    uint8_t  vram_has_writes;
+    uint32_t rfence_lock;
+    uint32_t rfence_mask;
+    uint64_t rfence_va;
+    uint64_t rfence_size;
+    uint64_t rfence_req_seq;
+    uint64_t rfence_ack_seq;
 
-    /* Sparse 64 KiB PFlash0/PFlash1 read-array mirror slots (zero VM-exit read & XIP) */
-    rv64_pflash_slot_t pflash[RV_MAX_PFLASH_SLOTS];
-
-    /* SoftMMU 3-bank backing storage (heap-allocated on CPU create) */
+    /* SoftMMU 3-bank backing storage (heap-allocated on hart create) */
     rv64_softmmu_entry_t *softmmu_r[RV_SOFTMMU_BANKS];
     rv64_softmmu_entry_t *softmmu_w[RV_SOFTMMU_BANKS];
     uint64_t *softmmu_r_pa[RV_SOFTMMU_BANKS];
@@ -401,11 +486,9 @@ typedef struct rv64_cpu {
     uint8_t softmmu_r_has_zero[RV_SOFTMMU_BANKS];
     uint8_t softmmu_initialized;
 
-    /* QEMU TCG-style x86_64 JIT v4 state */
+    /* Private QEMU TCG-style x86_64 JIT v4 state (lazily initialized on first execution!) */
     int32_t jit_enabled;
     int32_t jit_failed;
-    uint8_t *jit_code_page_4k;
-    uint32_t jit_code_page_4k_len;
     struct rv64_jit_state *jit;
     uint64_t jit_exec_steps;
     uint64_t jit_fallback_steps;
@@ -428,6 +511,7 @@ uint8_t *rv64_softmmu_fill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
 uint8_t *rv64_softmmu_fill_w(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag_and_flags);
 void rv64_softmmu_sync_active(rv64_cpu_t *ctx);
 void rv64_softmmu_flush_all(rv64_cpu_t *ctx);
+void rv64_softmmu_invalidate_vram_w(rv64_cpu_t *ctx);
 void rv64_softmmu_on_satp_change(rv64_cpu_t *ctx);
 void rv64_softmmu_mark_code_page(rv64_cpu_t *ctx, uint32_t ram_page_4k);
 const uint8_t *rv64_pflash_resolve_read_page(const rv64_cpu_t *ctx, uint64_t pa_page,
@@ -436,6 +520,11 @@ void rv64_tlb_flush_all(rv64_cpu_t *ctx);
 bool rv64_tlb_flush_va(rv64_cpu_t *ctx, uint64_t va);
 void rv64_clint_flush_steps(rv64_cpu_t *ctx, int64_t current_r12);
 int  rv64_jit_handle_trap_raw(rv64_cpu_t *ctx, uint64_t cause, uint64_t tval);
+bool rv64_process_async_flags(rv64_cpu_t *ctx);
+void rv64_smc_notify_write_page(rv64_cpu_t *writer_ctx, rv64_machine_t *m, uint32_t page_4k);
+void rv64_smc_notify_code_page_cross_hart(rv64_cpu_t *compiler_ctx, uint32_t page_4k);
+uint64_t rv64_mip_load_atomic(const rv64_cpu_t *ctx);
+void rv64_mip_update_atomic(rv64_cpu_t *ctx, uint64_t set_bits, uint64_t clear_bits);
 
 /* TCG Zero-Fallback typed C runtime helpers (<= 4 scalar integer args for SysV + Win64 ABI!) */
 int64_t rv64_jit_helper_ld_slow(rv64_cpu_t *ctx, uint64_t insn, uint64_t insn_len, uint64_t retired_before);
@@ -447,6 +536,9 @@ int64_t rv64_jit_helper_wfi(rv64_cpu_t *ctx, uint64_t insn_len, uint64_t retired
 int64_t rv64_jit_helper_csr(rv64_cpu_t *ctx, uint64_t insn, uint64_t packed_len_ret, uint64_t r12_tb_start);
 int64_t rv64_jit_helper_fp_mid(rv64_cpu_t *ctx, uint64_t insn);
 int64_t rv64_jit_helper_vec(rv64_cpu_t *ctx, uint64_t insn, uint64_t packed_len_ret, uint64_t r12_tb_start);
+int64_t rv64_jit_helper_vec_slow(rv64_cpu_t *ctx, uint64_t insn, uint64_t insn_len, uint64_t retired_before);
+int64_t rv64_jit_helper_vec_mid(rv64_cpu_t *ctx, uint64_t insn);
+uint64_t rv64_jit_helper_rdtime(rv64_cpu_t *ctx);
 
 #ifdef __cplusplus
 }

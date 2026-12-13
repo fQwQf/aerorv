@@ -5,6 +5,10 @@
  * Pure portable C11: compiles cleanly for Linux x86_64 (.so) and Windows x86_64 (.dll).
  */
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "ocriscv_native.h"
 #include "ocriscv_jit.h"
 
@@ -12,6 +16,15 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sched.h>
+#include <time.h>
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define RV_LIKELY(x)   __builtin_expect(!!(x), 1)
@@ -76,6 +89,75 @@ RV_INLINE int32_t sign_extend32(uint32_t val, int bits) {
 
 RV_INLINE uint64_t sext32_to_64(uint32_t val) {
     return (uint64_t)(int64_t)(int32_t)val;
+}
+
+static uint64_t rv_host_monotonic_ns(void) {
+#if defined(_WIN32)
+    static uint64_t cached_freq = 0ULL;
+    uint64_t f = __atomic_load_n(&cached_freq, __ATOMIC_ACQUIRE);
+    if (RV_UNLIKELY(f == 0ULL)) {
+        LARGE_INTEGER freq;
+        if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+            f = (uint64_t)freq.QuadPart;
+            __atomic_store_n(&cached_freq, f, __ATOMIC_RELEASE);
+        } else {
+            return 0ULL;
+        }
+    }
+    LARGE_INTEGER cnt;
+    QueryPerformanceCounter(&cnt);
+    uint64_t q = (uint64_t)cnt.QuadPart;
+    uint64_t secs = q / f;
+    uint64_t rem  = q % f;
+#if defined(__SIZEOF_INT128__)
+    return secs * 1000000000ULL + (uint64_t)(((unsigned __int128)rem * 1000000000ULL) / f);
+#else
+    return secs * 1000000000ULL + (rem * 1000000000ULL) / f;
+#endif
+#else
+    struct timespec ts;
+    if (RV_UNLIKELY(clock_gettime(CLOCK_MONOTONIC, &ts) != 0)) {
+        return 0ULL;
+    }
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+static inline void rv_thread_yield(void) {
+#if defined(_WIN32)
+    SwitchToThread();
+#else
+    sched_yield();
+#endif
+}
+
+/* Lock-free seqlock snapshot of machine-wide live monotonic 10 MHz mtime (zero torn reads!). */
+static bool rv_read_machine_live_mtime(const rv64_machine_t *m, uint64_t *out_mtime) {
+    if (m == NULL || __atomic_load_n(&m->mtime_live_wallclock, __ATOMIC_ACQUIRE) == 0U) {
+        return false;
+    }
+    uint64_t anchor_ns;
+    uint64_t anchor_val;
+    for (;;) {
+        uint32_t s1 = __atomic_load_n(&m->mtime_anchor_seq, __ATOMIC_ACQUIRE);
+        if (RV_UNLIKELY((s1 & 1U) != 0U)) {
+            continue;
+        }
+        if (RV_UNLIKELY(__atomic_load_n(&m->mtime_live_wallclock, __ATOMIC_RELAXED) == 0U)) {
+            return false;
+        }
+        anchor_ns = __atomic_load_n(&m->mtime_anchor_ns, __ATOMIC_RELAXED);
+        anchor_val = __atomic_load_n(&m->mtime_anchor_val, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        uint32_t s2 = __atomic_load_n(&m->mtime_anchor_seq, __ATOMIC_RELAXED);
+        if (RV_LIKELY(s1 == s2)) {
+            break;
+        }
+    }
+    uint64_t now_ns = rv_host_monotonic_ns();
+    uint64_t delta_ns = (now_ns >= anchor_ns) ? (now_ns - anchor_ns) : 0ULL;
+    *out_mtime = anchor_val + (delta_ns / 100ULL);
+    return true;
 }
 
 RV_INLINE uint64_t rv_clz64(uint64_t x) {
@@ -362,12 +444,13 @@ void rv64_softmmu_sync_active(rv64_cpu_t *ctx) {
 }
 
 void rv64_softmmu_mark_code_page(rv64_cpu_t *ctx, uint32_t ram_page_4k) {
-    if (RV_UNLIKELY(!ctx->softmmu_initialized || (ram_page_4k & RV_JIT_ROM_PAGE_FLAG) != 0U)) {
+    if (RV_UNLIKELY(ctx == NULL || ctx->machine == NULL || !ctx->softmmu_initialized ||
+                    (ram_page_4k & RV_JIT_ROM_PAGE_FLAG) != 0U)) {
         return;
     }
-    uint64_t target_pa_page = ctx->ram_base + ((uint64_t)ram_page_4k << 12);
+    uint64_t target_pa_page = ctx->machine->ram_base + ((uint64_t)ram_page_4k << 12);
     for (uint32_t b = 0U; b < RV_SOFTMMU_BANKS; b++) {
-        uint64_t mask = ctx->softmmu_w_dirty[b];
+        uint64_t mask = __atomic_load_n(&ctx->softmmu_w_dirty[b], __ATOMIC_ACQUIRE);
         if (mask == 0ULL) {
             continue;
         }
@@ -379,12 +462,286 @@ void rv64_softmmu_mark_code_page(rv64_cpu_t *ctx, uint32_t ram_page_4k) {
             uint32_t base = chunk << 6;
             for (uint32_t i = 0U; i < 64U; i++) {
                 uint32_t idx = base + i;
-                if ((tbl[idx].tag & RV_SOFTMMU_SLOW_BIT) == 0ULL && pa_tbl[idx] == target_pa_page) {
-                    tbl[idx].tag |= RV_SOFTMMU_SLOW_BIT;
+                uint64_t cur_tag = __atomic_load_n(&tbl[idx].tag, __ATOMIC_ACQUIRE);
+                if ((cur_tag & RV_SOFTMMU_SLOW_BIT) == 0ULL &&
+                    __atomic_load_n(&pa_tbl[idx], __ATOMIC_RELAXED) == target_pa_page) {
+                    (void)__atomic_compare_exchange_n(&tbl[idx].tag, &cur_tag, cur_tag | RV_SOFTMMU_SLOW_BIT,
+                                                      false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
                 }
             }
         }
     }
+}
+
+/* ============================================================================
+ * QEMU MTTCG Cross-Hart Atomic MIP, SMC Ring, RFENCE & Async Flag Engine
+ * ========================================================================== */
+
+uint64_t rv64_mip_load_atomic(const rv64_cpu_t *ctx) {
+    return __atomic_load_n(&ctx->mip, __ATOMIC_ACQUIRE);
+}
+
+void rv64_mip_update_atomic(rv64_cpu_t *ctx, uint64_t set_bits, uint64_t clear_bits) {
+    if (ctx == NULL || (set_bits == 0ULL && clear_bits == 0ULL)) {
+        return;
+    }
+    uint64_t cur = __atomic_load_n(&ctx->mip, __ATOMIC_RELAXED);
+    for (;;) {
+        uint64_t next = (cur & ~clear_bits) | set_bits;
+        if (next == cur) {
+            return;
+        }
+        if (__atomic_compare_exchange_n(&ctx->mip, &cur, next, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            return;
+        }
+    }
+}
+
+static void rv64_smc_enqueue_hart(rv64_cpu_t *target, uint32_t page_entry) {
+    if (target == NULL) {
+        return;
+    }
+    bool is_mark_code = (page_entry & RV_SMC_RING_MARK_CODE_BIT) != 0U;
+    while (__atomic_exchange_n(&target->smc_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {
+        /* Brief spin (~10 ns) */
+    }
+    /* smc_flush_all bitmask: bit 0 (1U) = full JIT + SoftMMU flush; bit 1 (2U) = SoftMMU-only flush. */
+    if ((target->smc_flush_all & 1U) == 0U) {
+        if (is_mark_code && (target->smc_flush_all & 2U) != 0U) {
+            /* Already scheduled a full SoftMMU write-cache flush; no need to enqueue more MARK_CODE entries. */
+        } else {
+            bool dup = false;
+            for (uint32_t i = 0U; i < target->smc_inv_count; i++) {
+                if (target->smc_inv_ring[i] == page_entry) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                if (target->smc_inv_count < RV_SMC_RING_SIZE) {
+                    target->smc_inv_ring[target->smc_inv_count++] = page_entry;
+                } else if (is_mark_code) {
+                    /* Evict existing MARK_CODE entries from ring and escalate ONLY SoftMMU-W flush (0 JIT flushes!). */
+                    uint32_t kept = 0U;
+                    for (uint32_t i = 0U; i < target->smc_inv_count; i++) {
+                        if ((target->smc_inv_ring[i] & RV_SMC_RING_MARK_CODE_BIT) == 0U) {
+                            target->smc_inv_ring[kept++] = target->smc_inv_ring[i];
+                        }
+                    }
+                    target->smc_inv_count = kept;
+                    target->smc_flush_all |= 2U;
+                } else {
+                    target->smc_flush_all |= 1U;
+                    target->smc_inv_count = 0U;
+                }
+            }
+        }
+    }
+    __atomic_store_n(&target->smc_lock, 0U, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&target->async_exit_flags, RV_EXIT_FLAG_SMC, __ATOMIC_SEQ_CST);
+}
+
+void rv64_smc_notify_write_page(rv64_cpu_t *writer_ctx, rv64_machine_t *m, uint32_t page_4k) {
+    if (m == NULL || m->smc_code_page_4k == NULL || page_4k >= m->smc_code_page_4k_len) {
+        return;
+    }
+    uint8_t mask = __atomic_load_n(&m->smc_code_page_4k[page_4k], __ATOMIC_ACQUIRE);
+    if (mask == 0U) {
+        return;
+    }
+    if (writer_ctx != NULL) {
+        uint8_t my_bit = (uint8_t)(1U << writer_ctx->hart_id);
+        if ((mask & my_bit) != 0U) {
+            rv64_jit_invalidate_phys_page(writer_ctx, page_4k);
+        }
+        uint8_t others = (uint8_t)(mask & ~my_bit);
+        if (others != 0U) {
+            for (uint32_t h = 0U; h < m->num_harts; h++) {
+                if ((others & (uint8_t)(1U << h)) != 0U && m->harts[h] != NULL) {
+                    __atomic_fetch_and(&m->smc_code_page_4k[page_4k], (uint8_t)~(1U << h), __ATOMIC_SEQ_CST);
+                    rv64_smc_enqueue_hart(m->harts[h], page_4k);
+                }
+            }
+        }
+    } else if (m->num_harts == 1U) {
+        if (m->harts[0] != NULL) {
+            rv64_jit_invalidate_phys_page(m->harts[0], page_4k);
+        }
+    } else {
+        for (uint32_t h = 0U; h < m->num_harts; h++) {
+            if ((mask & (uint8_t)(1U << h)) != 0U && m->harts[h] != NULL) {
+                __atomic_fetch_and(&m->smc_code_page_4k[page_4k], (uint8_t)~(1U << h), __ATOMIC_SEQ_CST);
+                rv64_smc_enqueue_hart(m->harts[h], page_4k);
+            }
+        }
+    }
+}
+
+void rv64_smc_notify_code_page_cross_hart(rv64_cpu_t *compiler_ctx, uint32_t page_4k) {
+    if (compiler_ctx == NULL || compiler_ctx->machine == NULL) {
+        return;
+    }
+    rv64_machine_t *m = compiler_ctx->machine;
+    if (m->num_harts <= 1U) {
+        return;
+    }
+    uint32_t entry = page_4k | RV_SMC_RING_MARK_CODE_BIT;
+    for (uint32_t h = 0U; h < m->num_harts; h++) {
+        if (h != compiler_ctx->hart_id && m->harts[h] != NULL) {
+            /* Synchronously CAS-set SLOW_BIT in target hart's softmmu_w so concurrent JIT stores
+             * on that hart IMMEDIATELY route through the slow path (zero race before ring drain!). */
+            rv64_softmmu_mark_code_page(m->harts[h], page_4k);
+            if (__atomic_load_n(&m->harts[h]->hart_state, __ATOMIC_ACQUIRE) != RV_HART_STATE_STOPPED) {
+                rv64_smc_enqueue_hart(m->harts[h], entry);
+            }
+        }
+    }
+}
+
+static uint64_t rv64_enqueue_rfence_hart(rv64_cpu_t *target, uint32_t rmask, uint64_t va, uint64_t size) {
+    if (target == NULL) {
+        return 0ULL;
+    }
+    while (__atomic_exchange_n(&target->rfence_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {
+        /* Brief spin */
+    }
+    if ((rmask & RV_RFENCE_SFENCE_VMA_VA) != 0U && (target->rfence_mask & RV_RFENCE_SFENCE_VMA_VA) != 0U) {
+        /* Multiple VA ranges queued before target drained -> escalate cleanly to full SFENCE_VMA_ALL */
+        target->rfence_mask |= RV_RFENCE_SFENCE_VMA_ALL;
+    } else {
+        target->rfence_mask |= rmask;
+        if ((rmask & RV_RFENCE_SFENCE_VMA_VA) != 0U) {
+            target->rfence_va = va;
+            target->rfence_size = size;
+        }
+    }
+    uint64_t seq = target->rfence_req_seq + 1ULL;
+    __atomic_store_n(&target->rfence_req_seq, seq, __ATOMIC_RELEASE);
+    __atomic_store_n(&target->rfence_lock, 0U, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&target->async_exit_flags, RV_EXIT_FLAG_RFENCE, __ATOMIC_SEQ_CST);
+    return seq;
+}
+
+static void rv64_drain_smc_ring(rv64_cpu_t *ctx) {
+    __atomic_fetch_and(&ctx->async_exit_flags, ~RV_EXIT_FLAG_SMC, __ATOMIC_SEQ_CST);
+    uint32_t local_ring[RV_SMC_RING_SIZE];
+    uint32_t local_cnt = 0U;
+    uint8_t flush_all = 0U;
+    uint64_t seen_req_seq = 0ULL;
+    while (__atomic_exchange_n(&ctx->smc_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {}
+    flush_all = ctx->smc_flush_all;
+    ctx->smc_flush_all = 0U;
+    seen_req_seq = ctx->smc_req_seq;
+    local_cnt = ctx->smc_inv_count;
+    if (local_cnt > RV_SMC_RING_SIZE) {
+        local_cnt = RV_SMC_RING_SIZE;
+    }
+    if (local_cnt > 0U) {
+        memcpy(local_ring, ctx->smc_inv_ring, (size_t)local_cnt * sizeof(uint32_t));
+        ctx->smc_inv_count = 0U;
+    }
+    __atomic_store_n(&ctx->smc_lock, 0U, __ATOMIC_RELEASE);
+
+    if ((flush_all & 1U) != 0U) {
+        rv64_jit_flush(ctx);
+        rv64_softmmu_flush_all(ctx);
+    } else {
+        if ((flush_all & 2U) != 0U) {
+            rv64_softmmu_flush_all(ctx);
+        }
+        for (uint32_t i = 0U; i < local_cnt; i++) {
+            uint32_t e = local_ring[i];
+            if ((e & RV_SMC_RING_MARK_CODE_BIT) != 0U) {
+                if ((flush_all & 2U) == 0U) {
+                    rv64_softmmu_mark_code_page(ctx, e & ~RV_SMC_RING_MARK_CODE_BIT);
+                }
+            } else {
+                rv64_jit_invalidate_phys_page(ctx, e);
+            }
+        }
+    }
+    if (seen_req_seq > 0ULL) {
+        __atomic_store_n(&ctx->smc_ack_seq, seen_req_seq, __ATOMIC_RELEASE);
+    }
+}
+
+bool rv64_process_async_flags(rv64_cpu_t *ctx) {
+    if (ctx == NULL) {
+        return false;
+    }
+    uint32_t flags = __atomic_load_n(&ctx->async_exit_flags, __ATOMIC_ACQUIRE);
+    if (flags == 0U) {
+        return false;
+    }
+
+    if ((flags & RV_EXIT_FLAG_SMC) != 0U) {
+        rv64_drain_smc_ring(ctx);
+    }
+
+    if ((flags & RV_EXIT_FLAG_RFENCE) != 0U) {
+        __atomic_fetch_and(&ctx->async_exit_flags, ~RV_EXIT_FLAG_RFENCE, __ATOMIC_SEQ_CST);
+        uint32_t rmask = 0U;
+        uint64_t rva = 0ULL;
+        uint64_t rsize = 0ULL;
+        uint64_t rseq = 0ULL;
+        while (__atomic_exchange_n(&ctx->rfence_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {}
+        rmask = ctx->rfence_mask;
+        rva = ctx->rfence_va;
+        rsize = ctx->rfence_size;
+        rseq = ctx->rfence_req_seq;
+        ctx->rfence_mask = 0U;
+        __atomic_store_n(&ctx->rfence_lock, 0U, __ATOMIC_RELEASE);
+
+        if ((rmask & RV_RFENCE_FENCE_I) != 0U) {
+            /* All cross-hart code-page stores are already tracked in smc_inv_ring at 4 KiB page
+             * granularity via m->smc_code_page_4k; draining smc_inv_ring guarantees exact I-cache
+             * coherency with ZERO full 32-64 MiB JIT code-cache flushes! */
+            rv64_drain_smc_ring(ctx);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        }
+        if ((rmask & RV_RFENCE_SFENCE_VMA_ALL) != 0U) {
+            rv64_tlb_flush_all(ctx);
+            rv64_jit_invalidate_va_cache(ctx);
+        } else if ((rmask & RV_RFENCE_SFENCE_VMA_VA) != 0U) {
+            if (rsize == 0ULL || rsize == UINT64_MAX || rsize > (64ULL * 4096ULL)) {
+                rv64_tlb_flush_all(ctx);
+                rv64_jit_invalidate_va_cache(ctx);
+            } else {
+                uint64_t start_pg = rva & ~0xFFFULL;
+                uint64_t end_pg = (rva + rsize - 1ULL) & ~0xFFFULL;
+                bool flushed_all = false;
+                for (uint64_t pg = start_pg; pg <= end_pg; pg += 4096ULL) {
+                    if (rv64_tlb_flush_va(ctx, pg)) {
+                        rv64_jit_invalidate_va_cache(ctx);
+                        flushed_all = true;
+                        break;
+                    }
+                    rv64_jit_invalidate_va_page(ctx, pg);
+                    if (pg == UINT64_MAX - 4095ULL) {
+                        break;
+                    }
+                }
+                (void)flushed_all;
+            }
+        }
+        if (rseq > __atomic_load_n(&ctx->rfence_ack_seq, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&ctx->rfence_ack_seq, rseq, __ATOMIC_RELEASE);
+        }
+    }
+
+    if ((flags & RV_EXIT_FLAG_VRAM_FLUSH) != 0U) {
+        __atomic_fetch_and(&ctx->async_exit_flags, ~RV_EXIT_FLAG_VRAM_FLUSH, __ATOMIC_SEQ_CST);
+        rv64_softmmu_invalidate_vram_w(ctx);
+        if (ctx->machine != NULL) {
+            ctx->vram_w_seen_gen = __atomic_load_n(&ctx->machine->vram_w_flush_gen, __ATOMIC_ACQUIRE);
+        }
+    }
+
+    if ((flags & RV_EXIT_FLAG_IRQ) != 0U) {
+        __atomic_fetch_and(&ctx->async_exit_flags, ~RV_EXIT_FLAG_IRQ, __ATOMIC_SEQ_CST);
+        ctx->jit_check_irq = 1U;
+    }
+    return (flags & (RV_EXIT_FLAG_PAUSE | RV_EXIT_FLAG_STOP)) != 0U;
 }
 
 static void tlb_flush(rv64_cpu_t *ctx) {
@@ -432,61 +789,312 @@ RV_INLINE uint32_t ram_page_count_for_size(uint64_t size_bytes) {
     return (uint32_t)((size_bytes + RV_RAM_PAGE_SIZE - 1ULL) >> RV_RAM_PAGE_SHIFT);
 }
 
-RV_INLINE uint32_t ram_page_length(const rv64_cpu_t *ctx, uint32_t page_idx) {
+RV_INLINE uint32_t smc_page_count_for_size(uint64_t size_bytes) {
+    uint64_t p = (size_bytes + 4095ULL) >> 12;
+    if (p == 0ULL) {
+        p = 1ULL;
+    }
+    return (uint32_t)p;
+}
+
+RV_INLINE uint32_t ram_page_length_m(const rv64_machine_t *m, uint32_t page_idx) {
     uint64_t page_base = ((uint64_t)page_idx) << RV_RAM_PAGE_SHIFT;
-    if (page_base >= ctx->ram_size) {
+    if (page_base >= m->ram_size) {
         return 0U;
     }
-    uint64_t remaining = ctx->ram_size - page_base;
+    uint64_t remaining = m->ram_size - page_base;
     return remaining < (uint64_t)RV_RAM_PAGE_SIZE ? (uint32_t)remaining : RV_RAM_PAGE_SIZE;
 }
 
-RV_INLINE bool ram_in_bounds(const rv64_cpu_t *ctx, uint64_t phys_addr, uint64_t width) {
-    if (RV_UNLIKELY(ctx->ram_size == 0ULL || width > ctx->ram_size)) {
+RV_INLINE bool ram_in_bounds_m(const rv64_machine_t *m, uint64_t phys_addr, uint64_t width) {
+    if (RV_UNLIKELY(m->ram_size == 0ULL || width > m->ram_size)) {
         return false;
     }
-    uint64_t offset = phys_addr - ctx->ram_base;
-    return offset <= ctx->ram_size - width;
+    uint64_t offset = phys_addr - m->ram_base;
+    return offset <= m->ram_size - width;
+}
+
+RV_INLINE bool ram_in_bounds(const rv64_cpu_t *ctx, uint64_t phys_addr, uint64_t width) {
+    return ram_in_bounds_m(ctx->machine, phys_addr, width);
 }
 
 /* ============================================================================
- * Native Linear 32bpp VRAM Aperture (Zero JNI VM-Exit, 32x32 Dirty Tiles)
+ * Native Linear 32bpp VRAM Aperture (Zero JNI VM-Exit, 32x32 Dirty Tiles,
+ * Direct SoftMMU Mapping + QEMU Dirty-Page Tracking + Dual Aperture Support)
  * ========================================================================== */
 
 #define RV_VRAM_MAX_BYTES (16ULL * 1024ULL * 1024ULL)
 #define RV_VRAM_MAX_TILES (64U * 64U)
+#define RV_VRAM_MAX_PAGES (RV_VRAM_MAX_BYTES >> 12) /* 4,096 x 4 KiB pages */
 
-RV_INLINE bool vram_in_bounds(const rv64_cpu_t *ctx, uint64_t phys_addr, uint64_t width) {
-    if (RV_UNLIKELY(ctx->vram_pixels == NULL || ctx->vram_size == 0ULL)) {
-        return false;
+RV_INLINE uint64_t vram_compute_recip(uint32_t w) {
+    if (w == 0U) {
+        return 0ULL;
     }
-    if (RV_UNLIKELY(width > ctx->vram_size)) {
-        return false;
-    }
-    uint64_t offset = phys_addr - ctx->vram_base;
-    return offset <= ctx->vram_size - width;
+    /* Exact ceil(2^40 / w): for all 0 <= idx < 2^22 and 1 <= w <= 262144,
+     * ((uint64_t)idx * recip) >> 40 == idx / w with zero overflow and zero division! */
+    return ((1ULL << 40) + (uint64_t)w - 1ULL) / (uint64_t)w;
 }
 
-RV_INLINE void vram_mark_pixel_dirty(rv64_cpu_t *ctx, uint32_t pixel_idx) {
-    if (pixel_idx >= ctx->vram_scanout_pixels) {
-        return;
+RV_INLINE uint32_t vram_div_w_m(const rv64_machine_t *m, uint32_t pixel_idx) {
+    return (uint32_t)(((uint64_t)pixel_idx * m->vram_w_recip_mul) >> 40);
+}
+
+RV_INLINE bool vram_resolve_offset_m(const rv64_machine_t *m, uint64_t phys_addr, uint64_t width, uint64_t *out_off) {
+    uint64_t vsz = __atomic_load_n(&m->vram_size, __ATOMIC_ACQUIRE);
+    if (RV_UNLIKELY(vsz == 0ULL || width > vsz || m->vram_pixels == NULL)) {
+        return false;
     }
-    uint32_t w = ctx->vram_w;
-    uint32_t py = pixel_idx / w;
-    uint32_t px = pixel_idx - py * w;
-    uint32_t tile_idx = (py >> 5) * ctx->vram_tiles_x + (px >> 5);
+    uint64_t max_off = vsz - width;
+    if (m->vram_base != 0ULL) {
+        uint64_t off = phys_addr - m->vram_base;
+        if (off <= max_off) {
+            *out_off = off;
+            return true;
+        }
+    }
+    if (m->vram_alias_base != 0ULL) {
+        uint64_t off = phys_addr - m->vram_alias_base;
+        if (off <= max_off) {
+            *out_off = off;
+            return true;
+        }
+    }
+    return false;
+}
+
+RV_INLINE bool vram_resolve_offset(const rv64_cpu_t *ctx, uint64_t phys_addr, uint64_t width, uint64_t *out_off) {
+    return vram_resolve_offset_m(ctx->machine, phys_addr, width, out_off);
+}
+
+RV_INLINE bool vram_in_bounds(const rv64_cpu_t *ctx, uint64_t phys_addr, uint64_t width) {
+    uint64_t off = 0ULL;
+    return vram_resolve_offset_m(ctx->machine, phys_addr, width, &off);
+}
+
+RV_INLINE void vram_or_tile_bit_m(rv64_machine_t *m, uint32_t tile_idx) {
     uint32_t word_idx = tile_idx >> 6;
     if (RV_LIKELY(word_idx < 64U)) {
         uint64_t mask = 1ULL << (tile_idx & 63U);
-        __atomic_fetch_or(&ctx->vram_dirty_tiles[word_idx], mask, __ATOMIC_SEQ_CST);
-    }
-    if (RV_UNLIKELY(__atomic_load_n(&ctx->vram_has_writes, __ATOMIC_RELAXED) == 0U)) {
-        __atomic_store_n(&ctx->vram_has_writes, 1U, __ATOMIC_RELEASE);
+        if ((__atomic_load_n(&m->vram_dirty_tiles[word_idx], __ATOMIC_RELAXED) & mask) == 0ULL) {
+            __atomic_fetch_or(&m->vram_dirty_tiles[word_idx], mask, __ATOMIC_SEQ_CST);
+        }
     }
 }
 
+RV_INLINE void vram_or_tile_range_m(rv64_machine_t *m, uint32_t tile_start, uint32_t tile_end_incl) {
+    uint32_t w_lo = tile_start >> 6;
+    uint32_t w_hi = tile_end_incl >> 6;
+    if (w_hi >= 64U) {
+        w_hi = 63U;
+    }
+    for (uint32_t wi = w_lo; wi <= w_hi; wi++) {
+        uint32_t b_lo = (wi == w_lo) ? (tile_start & 63U) : 0U;
+        uint32_t b_hi = (wi == w_hi) ? (tile_end_incl & 63U) : 63U;
+        uint32_t cnt = b_hi - b_lo + 1U;
+        uint64_t mask = (cnt >= 64U) ? ~0ULL : (((1ULL << cnt) - 1ULL) << b_lo);
+        if ((__atomic_load_n(&m->vram_dirty_tiles[wi], __ATOMIC_RELAXED) & mask) != mask) {
+            __atomic_fetch_or(&m->vram_dirty_tiles[wi], mask, __ATOMIC_SEQ_CST);
+        }
+    }
+}
+
+RV_INLINE void vram_mark_pixel_dirty(rv64_cpu_t *ctx, uint32_t pixel_idx) {
+    rv64_machine_t *m = ctx->machine;
+    if (pixel_idx >= m->vram_scanout_pixels) {
+        return;
+    }
+    uint32_t w = m->vram_w;
+    uint32_t py = vram_div_w_m(m, pixel_idx);
+    uint32_t px = pixel_idx - py * w;
+    uint32_t tile_idx = (py >> 5) * m->vram_tiles_x + (px >> 5);
+    vram_or_tile_bit_m(m, tile_idx);
+    if (RV_UNLIKELY(__atomic_load_n(&m->vram_has_writes, __ATOMIC_RELAXED) == 0U)) {
+        __atomic_store_n(&m->vram_has_writes, 1U, __ATOMIC_RELEASE);
+    }
+}
+
+/* Marks all 32x32 tiles intersecting a 4 KiB VRAM page (1,024 pixels = 1..2 scanlines) with
+ * ZERO integer division and minimal (often 0!) atomic operations. */
+static void vram_mark_page_dirty_tiles_m(rv64_machine_t *m, uint32_t vpage_4k) {
+    uint32_t scanout = m->vram_scanout_pixels;
+    uint32_t p_start = vpage_4k << 10;
+    if (p_start >= scanout || m->vram_w == 0U || m->vram_tiles_x == 0U) {
+        return;
+    }
+    uint32_t p_last = p_start + 1023U;
+    if (p_last >= scanout) {
+        p_last = scanout - 1U;
+    }
+    uint32_t w = m->vram_w;
+    uint32_t tx = m->vram_tiles_x;
+    uint32_t y0 = vram_div_w_m(m, p_start);
+    uint32_t x0 = p_start - y0 * w;
+    uint32_t y1 = vram_div_w_m(m, p_last);
+    uint32_t x1 = p_last - y1 * w;
+    uint32_t ty0 = y0 >> 5;
+    uint32_t ty1 = y1 >> 5;
+
+    for (uint32_t ty = ty0; ty <= ty1; ty++) {
+        uint32_t row_base = ty * tx;
+        uint32_t band_y0 = ty << 5;
+        uint32_t band_y1 = band_y0 + 31U;
+        uint32_t sy0 = (y0 > band_y0) ? y0 : band_y0;
+        uint32_t sy1 = (y1 < band_y1) ? y1 : band_y1;
+        if (sy0 == sy1) {
+            uint32_t lx0 = (sy0 == y0) ? (x0 >> 5) : 0U;
+            uint32_t lx1 = (sy1 == y1) ? (x1 >> 5) : (tx - 1U);
+            vram_or_tile_range_m(m, row_base + lx0, row_base + lx1);
+        } else if (sy1 == sy0 + 1U && sy0 == y0 && sy1 == y1) {
+            uint32_t tx_hi_prev = x1 >> 5;
+            uint32_t tx_lo_curr = x0 >> 5;
+            if (tx_lo_curr <= tx_hi_prev + 1U) {
+                vram_or_tile_range_m(m, row_base, row_base + tx - 1U);
+            } else {
+                vram_or_tile_range_m(m, row_base, row_base + tx_hi_prev);
+                vram_or_tile_range_m(m, row_base + tx_lo_curr, row_base + tx - 1U);
+            }
+        } else {
+            vram_or_tile_range_m(m, row_base, row_base + tx - 1U);
+        }
+    }
+
+    if (RV_UNLIKELY(__atomic_load_n(&m->vram_has_writes, __ATOMIC_RELAXED) == 0U)) {
+        __atomic_store_n(&m->vram_has_writes, 1U, __ATOMIC_RELEASE);
+    }
+}
+
+/* Atomically invalidates only VRAM entries cached in softmmu_w across all 3 banks (< 2 us)
+ * so the next frame's stores re-trigger QEMU dirty-page tracking cleanly without racing JIT! */
+void rv64_softmmu_invalidate_vram_w(rv64_cpu_t *ctx) {
+    if (RV_UNLIKELY(ctx == NULL || ctx->machine == NULL || !ctx->softmmu_initialized)) {
+        return;
+    }
+    rv64_machine_t *m = ctx->machine;
+    uint64_t vb1 = m->vram_base;
+    uint64_t vb2 = m->vram_alias_base;
+    uint64_t vsz = m->vram_size;
+    if (vsz < 4096ULL || (vb1 == 0ULL && vb2 == 0ULL)) {
+        return;
+    }
+    uint64_t max_off = vsz - 4096ULL;
+    for (uint32_t b = 0U; b < RV_SOFTMMU_BANKS; b++) {
+        uint64_t mask = __atomic_load_n(&ctx->softmmu_w_dirty[b], __ATOMIC_ACQUIRE);
+        if (mask == 0ULL) {
+            continue;
+        }
+        rv64_softmmu_entry_t *tbl = ctx->softmmu_w[b];
+        const uint64_t *pa_tbl = ctx->softmmu_w_pa[b];
+        while (mask != 0ULL) {
+            uint32_t chunk = (uint32_t)__builtin_ctzll(mask);
+            mask &= mask - 1ULL;
+            uint32_t base = chunk << 6;
+            for (uint32_t i = 0U; i < 64U; i++) {
+                uint32_t idx = base + i;
+                uint64_t cur_tag = __atomic_load_n(&tbl[idx].tag, __ATOMIC_ACQUIRE);
+                if ((cur_tag & RV_SOFTMMU_SLOW_BIT) != 0ULL) {
+                    continue;
+                }
+                uint64_t pa = __atomic_load_n(&pa_tbl[idx], __ATOMIC_RELAXED);
+                bool is_vram = (vb1 != 0ULL && (pa - vb1) <= max_off) ||
+                               (vb2 != 0ULL && (pa - vb2) <= max_off);
+                if (is_vram) {
+                    (void)__atomic_compare_exchange_n(&tbl[idx].tag, &cur_tag, RV_SOFTMMU_INVALID,
+                                                      false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+                }
+            }
+        }
+    }
+}
+
+static void machine_invalidate_vram_w_all_harts(rv64_machine_t *m) {
+    if (m == NULL) {
+        return;
+    }
+    __atomic_fetch_add(&m->vram_w_flush_gen, 1U, __ATOMIC_SEQ_CST);
+    for (uint32_t h = 0U; h < m->num_harts; h++) {
+        rv64_cpu_t *hart = m->harts[h];
+        if (hart != NULL) {
+            rv64_softmmu_invalidate_vram_w(hart);
+            if (m->num_harts > 1U &&
+                __atomic_load_n(&hart->hart_state, __ATOMIC_ACQUIRE) != RV_HART_STATE_STOPPED) {
+                __atomic_fetch_or(&hart->async_exit_flags, RV_EXIT_FLAG_VRAM_FLUSH, __ATOMIC_SEQ_CST);
+            }
+        }
+    }
+}
+
+static void machine_config_lock(rv64_machine_t *m) {
+    while (__atomic_exchange_n(&m->config_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {
+        rv_thread_yield();
+    }
+}
+
+static void machine_config_unlock(rv64_machine_t *m) {
+    __atomic_store_n(&m->config_lock, 0U, __ATOMIC_RELEASE);
+}
+
+/*
+ * Thread-safe cross-hart SoftMMU (and optional JIT) flush barrier.
+ * Never mutates another concurrently executing hart's SoftMMU/JIT tables directly: instead
+ * enqueues smc_flush_all + RV_EXIT_FLAG_SMC and waits until every hart is either outside
+ * run_hart_slice_core (in_slice == 0, guaranteeing flush on next entry) or has already drained
+ * our target sequence number (smc_ack_seq >= target_seq).
+ */
+static void machine_sync_flush_all_harts(rv64_machine_t *m, bool flush_jit) {
+    if (m == NULL) {
+        return;
+    }
+    if (m->num_harts <= 1U) {
+        rv64_cpu_t *h0 = m->harts[0];
+        if (h0 != NULL && __atomic_load_n(&h0->in_slice, __ATOMIC_SEQ_CST) == 0U) {
+            if (flush_jit) {
+                rv64_jit_flush(h0);
+            }
+            rv64_softmmu_flush_all(h0);
+            return;
+        }
+    }
+    uint64_t target_seq[RV_MAX_HARTS];
+    uint8_t flag_bit = flush_jit ? 1U : 2U;
+    for (uint32_t h = 0U; h < m->num_harts; h++) {
+        rv64_cpu_t *hart = m->harts[h];
+        target_seq[h] = 0ULL;
+        if (hart == NULL) {
+            continue;
+        }
+        while (__atomic_exchange_n(&hart->smc_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {}
+        hart->smc_flush_all |= flag_bit;
+        if (flush_jit) {
+            hart->smc_inv_count = 0U;
+        }
+        uint64_t seq = hart->smc_req_seq + 1ULL;
+        hart->smc_req_seq = seq;
+        target_seq[h] = seq;
+        __atomic_store_n(&hart->smc_lock, 0U, __ATOMIC_RELEASE);
+        __atomic_fetch_or(&hart->async_exit_flags, RV_EXIT_FLAG_SMC, __ATOMIC_SEQ_CST);
+    }
+    for (uint32_t h = 0U; h < m->num_harts; h++) {
+        rv64_cpu_t *hart = m->harts[h];
+        if (hart == NULL || target_seq[h] == 0ULL) {
+            continue;
+        }
+        uint32_t spins = 0U;
+        while (__atomic_load_n(&hart->in_slice, __ATOMIC_SEQ_CST) != 0U &&
+               __atomic_load_n(&hart->smc_ack_seq, __ATOMIC_ACQUIRE) < target_seq[h]) {
+            if (++spins >= 256U) {
+                rv_thread_yield();
+            }
+        }
+    }
+}
+
+static void machine_flush_softmmu_all_harts(rv64_machine_t *m) {
+    machine_sync_flush_all_harts(m, false);
+}
+
 RV_INLINE uint64_t vram_read(const rv64_cpu_t *ctx, uint64_t off, int width) {
-    const uint8_t *base = ((const uint8_t *)ctx->vram_pixels) + off;
+    const uint8_t *base = ((const uint8_t *)ctx->machine->vram_pixels) + off;
     switch (width) {
         case 1: return (uint64_t)base[0];
         case 2: return (uint64_t)read_le16(base);
@@ -496,13 +1104,14 @@ RV_INLINE uint64_t vram_read(const rv64_cpu_t *ctx, uint64_t off, int width) {
 }
 
 RV_INLINE void vram_write(rv64_cpu_t *ctx, uint64_t off, int width, uint64_t val) {
-    uint8_t first_write = (__atomic_load_n(&ctx->vram_has_writes, __ATOMIC_RELAXED) == 0U) ? 1U : 0U;
-    uint32_t scanout = ctx->vram_scanout_pixels;
+    rv64_machine_t *m = ctx->machine;
+    uint8_t first_write = (__atomic_load_n(&m->vram_has_writes, __ATOMIC_RELAXED) == 0U) ? 1U : 0U;
+    uint32_t scanout = m->vram_scanout_pixels;
     if (width == 4 && (off & 3ULL) == 0ULL) {
         uint32_t idx = (uint32_t)(off >> 2);
         uint32_t nv = (uint32_t)val;
-        uint32_t ov = ctx->vram_pixels[idx];
-        ctx->vram_pixels[idx] = nv;
+        uint32_t ov = m->vram_pixels[idx];
+        m->vram_pixels[idx] = nv;
         if (idx < scanout && (nv != ov || first_write != 0U)) {
             vram_mark_pixel_dirty(ctx, idx);
         }
@@ -512,22 +1121,18 @@ RV_INLINE void vram_write(rv64_cpu_t *ctx, uint64_t off, int width, uint64_t val
         uint32_t idx0 = (uint32_t)(off >> 2);
         uint32_t lo = (uint32_t)val;
         uint32_t hi = (uint32_t)(val >> 32);
-        uint32_t o0 = ctx->vram_pixels[idx0];
-        uint32_t o1 = ctx->vram_pixels[idx0 + 1U];
-        ctx->vram_pixels[idx0] = lo;
-        ctx->vram_pixels[idx0 + 1U] = hi;
+        uint32_t o0 = m->vram_pixels[idx0];
+        uint32_t o1 = m->vram_pixels[idx0 + 1U];
+        m->vram_pixels[idx0] = lo;
+        m->vram_pixels[idx0 + 1U] = hi;
         bool d0 = (idx0 < scanout) && (lo != o0 || first_write != 0U);
         bool d1 = (idx0 + 1U < scanout) && (hi != o1 || first_write != 0U);
         if (d0 || d1) {
-            uint32_t w = ctx->vram_w;
-            uint32_t py0 = idx0 / w;
+            uint32_t w = m->vram_w;
+            uint32_t py0 = vram_div_w_m(m, idx0);
             uint32_t px0 = idx0 - py0 * w;
             if (d0) {
-                uint32_t t0 = (py0 >> 5) * ctx->vram_tiles_x + (px0 >> 5);
-                uint32_t w0 = t0 >> 6;
-                if (RV_LIKELY(w0 < 64U)) {
-                    __atomic_fetch_or(&ctx->vram_dirty_tiles[w0], 1ULL << (t0 & 63U), __ATOMIC_SEQ_CST);
-                }
+                vram_or_tile_bit_m(m, (py0 >> 5) * m->vram_tiles_x + (px0 >> 5));
             }
             if (d1) {
                 uint32_t px1 = px0 + 1U;
@@ -537,15 +1142,11 @@ RV_INLINE void vram_write(rv64_cpu_t *ctx, uint64_t off, int width, uint64_t val
                     py1 = py0 + 1U;
                 }
                 if (!d0 || (px1 & 31U) == 0U) {
-                    uint32_t t1 = (py1 >> 5) * ctx->vram_tiles_x + (px1 >> 5);
-                    uint32_t w1 = t1 >> 6;
-                    if (RV_LIKELY(w1 < 64U)) {
-                        __atomic_fetch_or(&ctx->vram_dirty_tiles[w1], 1ULL << (t1 & 63U), __ATOMIC_SEQ_CST);
-                    }
+                    vram_or_tile_bit_m(m, (py1 >> 5) * m->vram_tiles_x + (px1 >> 5));
                 }
             }
             if (RV_UNLIKELY(first_write != 0U)) {
-                __atomic_store_n(&ctx->vram_has_writes, 1U, __ATOMIC_RELEASE);
+                __atomic_store_n(&m->vram_has_writes, 1U, __ATOMIC_RELEASE);
             }
         }
         return;
@@ -557,49 +1158,64 @@ RV_INLINE void vram_write(rv64_cpu_t *ctx, uint64_t off, int width, uint64_t val
     uint32_t saved[3];
     uint32_t p_count = p_last - p_first + 1U;
     for (uint32_t i = 0U; i < p_count; i++) {
-        saved[i] = ctx->vram_pixels[p_first + i];
+        saved[i] = m->vram_pixels[p_first + i];
     }
-    uint8_t *dst = ((uint8_t *)ctx->vram_pixels) + off;
+    uint8_t *dst = ((uint8_t *)m->vram_pixels) + off;
     for (int i = 0; i < width; i++) {
         dst[i] = (uint8_t)((val >> (i * 8)) & 0xFFULL);
     }
     for (uint32_t i = 0U; i < p_count; i++) {
         uint32_t pi = p_first + i;
-        if (pi < scanout && (ctx->vram_pixels[pi] != saved[i] || first_write != 0U)) {
+        if (pi < scanout && (m->vram_pixels[pi] != saved[i] || first_write != 0U)) {
             vram_mark_pixel_dirty(ctx, pi);
             first_write = 0U;
         }
     }
 }
 
-static void vram_destroy(rv64_cpu_t *ctx) {
-    if (ctx == NULL) {
+static void vram_destroy_m(rv64_machine_t *m) {
+    if (m == NULL) {
         return;
     }
-    free(ctx->vram_pixels);
-    ctx->vram_pixels = NULL;
-    ctx->vram_base = 0ULL;
-    ctx->vram_size = 0ULL;
-    ctx->vram_w = 0U;
-    ctx->vram_h = 0U;
-    ctx->vram_scanout_pixels = 0U;
-    ctx->vram_tiles_x = 0U;
-    ctx->vram_tiles_y = 0U;
-    memset(ctx->vram_dirty_tiles, 0, sizeof(ctx->vram_dirty_tiles));
-    __atomic_store_n(&ctx->vram_has_writes, 0U, __ATOMIC_RELEASE);
+    bool had_vram = (m->vram_pixels != NULL || m->vram_size != 0ULL);
+    __atomic_store_n(&m->vram_size, 0ULL, __ATOMIC_SEQ_CST);
+    if (had_vram) {
+        machine_flush_softmmu_all_harts(m);
+    }
+    free(m->vram_pixels);
+    m->vram_pixels = NULL;
+    m->vram_base = 0ULL;
+    m->vram_alias_base = 0ULL;
+    m->vram_w = 0U;
+    m->vram_h = 0U;
+    m->vram_scanout_pixels = 0U;
+    m->vram_tiles_x = 0U;
+    m->vram_tiles_y = 0U;
+    m->vram_w_recip_mul = 0ULL;
+    memset(m->vram_dirty_tiles, 0, sizeof(m->vram_dirty_tiles));
+    memset(m->vram_dirty_pages, 0, sizeof(m->vram_dirty_pages));
+    __atomic_store_n(&m->vram_dirty_page_count, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->vram_has_writes, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->vram_softmmu_mapped_w, 0U, __ATOMIC_RELEASE);
 }
 
 /* ============================================================================
  * Sparse 64 KiB PFlash0/PFlash1 Read-Array Mirror (Zero VM-Exit Read & XIP)
  * ========================================================================== */
 
-static void pflash_destroy_slot(rv64_cpu_t *ctx, uint32_t slot) {
-    if (ctx == NULL || slot >= RV_MAX_PFLASH_SLOTS) {
+static void pflash_destroy_slot_m(rv64_machine_t *m, uint32_t slot) {
+    if (m == NULL || slot >= RV_MAX_PFLASH_SLOTS) {
         return;
     }
-    rv64_pflash_slot_t *pf = &ctx->pflash[slot];
+    rv64_pflash_slot_t *pf = &m->pflash[slot];
     bool had_mapping = (pf->size != 0ULL);
-    bool had_jit_tb = (pf->has_jit_tb != 0U);
+    bool had_jit_tb = (__atomic_load_n(&pf->has_jit_tb, __ATOMIC_ACQUIRE) != 0U);
+    __atomic_store_n(&pf->array_mode, 0U, __ATOMIC_SEQ_CST);
+    pf->size = 0ULL;
+    pf->base = 0ULL;
+    if (had_mapping || had_jit_tb) {
+        machine_sync_flush_all_harts(m, had_jit_tb);
+    }
     if (pf->chunks_64k != NULL) {
         for (uint32_t i = 0U; i < pf->num_chunks; i++) {
             free(pf->chunks_64k[i]);
@@ -609,34 +1225,26 @@ static void pflash_destroy_slot(rv64_cpu_t *ctx, uint32_t slot) {
     }
     free(pf->default_fill);
     pf->default_fill = NULL;
-    pf->base = 0ULL;
-    pf->size = 0ULL;
     pf->num_chunks = 0U;
-    pf->array_mode = 0U;
     pf->has_jit_tb = 0U;
-    if (had_mapping) {
-        rv64_softmmu_flush_all(ctx);
-    }
-    if (had_jit_tb) {
-        rv64_jit_flush(ctx);
-    }
 }
 
-static void pflash_destroy_all(rv64_cpu_t *ctx) {
-    if (ctx == NULL) {
+static void pflash_destroy_all_m(rv64_machine_t *m) {
+    if (m == NULL) {
         return;
     }
     for (uint32_t s = 0U; s < RV_MAX_PFLASH_SLOTS; s++) {
-        pflash_destroy_slot(ctx, s);
+        pflash_destroy_slot_m(m, s);
     }
 }
 
 const uint8_t *rv64_pflash_resolve_read_page(const rv64_cpu_t *ctx, uint64_t pa_page,
                                              uint32_t *out_slot, uint32_t *out_page_4k) {
+    const rv64_machine_t *m = ctx->machine;
     pa_page &= ~0xFFFULL;
     for (uint32_t s = 0U; s < RV_MAX_PFLASH_SLOTS; s++) {
-        const rv64_pflash_slot_t *pf = &ctx->pflash[s];
-        if (pf->size < 4096ULL || pf->array_mode == 0U ||
+        const rv64_pflash_slot_t *pf = &m->pflash[s];
+        if (pf->size < 4096ULL || __atomic_load_n(&pf->array_mode, __ATOMIC_ACQUIRE) == 0U ||
             pf->chunks_64k == NULL || pf->default_fill == NULL) {
             continue;
         }
@@ -654,7 +1262,7 @@ const uint8_t *rv64_pflash_resolve_read_page(const rv64_cpu_t *ctx, uint64_t pa_
         if (out_page_4k != NULL) {
             *out_page_4k = (uint32_t)(off >> 12);
         }
-        const uint8_t *chunk = pf->chunks_64k[chunk_idx];
+        const uint8_t *chunk = __atomic_load_n(&pf->chunks_64k[chunk_idx], __ATOMIC_ACQUIRE);
         if (chunk != NULL) {
             return chunk + (off & 0xF000ULL);
         }
@@ -668,10 +1276,11 @@ RV_INLINE const uint8_t *pflash_resolve_read_page(const rv64_cpu_t *ctx, uint64_
 }
 
 RV_INLINE bool pflash_read_phys(const rv64_cpu_t *ctx, uint64_t pa, int width, uint64_t *out_val) {
+    const rv64_machine_t *m = ctx->machine;
     uint64_t uwidth = (uint64_t)(uint32_t)width;
     for (uint32_t s = 0U; s < RV_MAX_PFLASH_SLOTS; s++) {
-        const rv64_pflash_slot_t *pf = &ctx->pflash[s];
-        if (pf->size < uwidth || pf->array_mode == 0U ||
+        const rv64_pflash_slot_t *pf = &m->pflash[s];
+        if (pf->size < uwidth || __atomic_load_n(&pf->array_mode, __ATOMIC_ACQUIRE) == 0U ||
             pf->chunks_64k == NULL || pf->default_fill == NULL) {
             continue;
         }
@@ -682,7 +1291,7 @@ RV_INLINE bool pflash_read_phys(const rv64_cpu_t *ctx, uint64_t pa, int width, u
         uint32_t page_off = (uint32_t)(off & 0xFFFULL);
         if (RV_LIKELY(page_off <= (uint32_t)(4096 - width))) {
             uint32_t chunk_idx = (uint32_t)(off >> RV_PFLASH_CHUNK_SHIFT);
-            const uint8_t *chunk = pf->chunks_64k[chunk_idx];
+            const uint8_t *chunk = __atomic_load_n(&pf->chunks_64k[chunk_idx], __ATOMIC_ACQUIRE);
             const uint8_t *pg = (chunk != NULL)
                 ? (chunk + (off & 0xF000ULL))
                 : ((pf->default_fill[chunk_idx] == 0U) ? k_pflash_zero_page : k_pflash_ff_page);
@@ -698,7 +1307,7 @@ RV_INLINE bool pflash_read_phys(const rv64_cpu_t *ctx, uint64_t pa, int width, u
         for (int i = 0; i < width; i++) {
             uint64_t o = off + (uint64_t)i;
             uint32_t ci = (uint32_t)(o >> RV_PFLASH_CHUNK_SHIFT);
-            const uint8_t *ch = pf->chunks_64k[ci];
+            const uint8_t *ch = __atomic_load_n(&pf->chunks_64k[ci], __ATOMIC_ACQUIRE);
             uint8_t b = (ch != NULL) ? ch[o & RV_PFLASH_CHUNK_MASK] : pf->default_fill[ci];
             raw |= ((uint64_t)b) << (i * 8);
         }
@@ -708,21 +1317,39 @@ RV_INLINE bool pflash_read_phys(const rv64_cpu_t *ctx, uint64_t pa, int width, u
     return false;
 }
 
-RV_INLINE uint8_t *ram_get_or_alloc_page(rv64_cpu_t *ctx, uint32_t page_idx) {
-    uint8_t *page = ctx->pages[page_idx];
+RV_INLINE uint8_t *ram_get_or_alloc_page_m(rv64_machine_t *m, rv64_cpu_t *ctx, uint32_t page_idx) {
+    uint8_t *page = __atomic_load_n(&m->pages[page_idx], __ATOMIC_ACQUIRE);
     if (RV_UNLIKELY(page == NULL)) {
-        page = (uint8_t *)calloc(1U, RV_RAM_PAGE_SIZE);
-        ctx->pages[page_idx] = page;
-        if (page != NULL) {
-            softmmu_on_zero_page_alloc(ctx);
+        uint8_t *fresh = (uint8_t *)calloc(1U, RV_RAM_PAGE_SIZE);
+        if (fresh == NULL) {
+            return NULL;
+        }
+        uint8_t *expected = NULL;
+        if (__atomic_compare_exchange_n(&m->pages[page_idx], &expected, fresh, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            page = fresh;
+            if (m->num_harts == 1U && ctx != NULL) {
+                softmmu_on_zero_page_alloc(ctx);
+            }
+        } else {
+            free(fresh);
+            page = expected;
         }
     }
     return page;
 }
 
-RV_INLINE uint8_t ram_read_u8_off(const rv64_cpu_t *ctx, uint64_t off) {
-    const uint8_t *page = ctx->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)];
+RV_INLINE uint8_t *ram_get_or_alloc_page(rv64_cpu_t *ctx, uint32_t page_idx) {
+    return ram_get_or_alloc_page_m(ctx->machine, ctx, page_idx);
+}
+
+RV_INLINE uint8_t ram_read_u8_off_m(const rv64_machine_t *m, uint64_t off) {
+    const uint8_t *page = __atomic_load_n(&m->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)], __ATOMIC_ACQUIRE);
     return page ? page[off & RV_RAM_PAGE_MASK] : 0U;
+}
+
+RV_INLINE uint8_t ram_read_u8_off(const rv64_cpu_t *ctx, uint64_t off) {
+    return ram_read_u8_off_m(ctx->machine, off);
 }
 
 RV_INLINE void ram_write_u8_off(rv64_cpu_t *ctx, uint64_t off, uint8_t val) {
@@ -733,39 +1360,51 @@ RV_INLINE void ram_write_u8_off(rv64_cpu_t *ctx, uint64_t off, uint8_t val) {
     }
 }
 
-RV_INLINE uint16_t ram_read_u16_off(const rv64_cpu_t *ctx, uint64_t off) {
+RV_INLINE uint16_t ram_read_u16_off_m(const rv64_machine_t *m, uint64_t off) {
     uint32_t page_off = (uint32_t)(off & RV_RAM_PAGE_MASK);
     if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 2U)) {
-        const uint8_t *page = ctx->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)];
+        const uint8_t *page = __atomic_load_n(&m->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)], __ATOMIC_ACQUIRE);
         return page ? read_le16(page + page_off) : 0U;
     }
-    return (uint16_t)((uint16_t)ram_read_u8_off(ctx, off) |
-                      ((uint16_t)ram_read_u8_off(ctx, off + 1ULL) << 8));
+    return (uint16_t)((uint16_t)ram_read_u8_off_m(m, off) |
+                      ((uint16_t)ram_read_u8_off_m(m, off + 1ULL) << 8));
+}
+
+RV_INLINE uint16_t ram_read_u16_off(const rv64_cpu_t *ctx, uint64_t off) {
+    return ram_read_u16_off_m(ctx->machine, off);
+}
+
+RV_INLINE uint32_t ram_read_u32_off_m(const rv64_machine_t *m, uint64_t off) {
+    uint32_t page_off = (uint32_t)(off & RV_RAM_PAGE_MASK);
+    if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 4U)) {
+        const uint8_t *page = __atomic_load_n(&m->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)], __ATOMIC_ACQUIRE);
+        return page ? read_le32(page + page_off) : 0U;
+    }
+    return (uint32_t)ram_read_u8_off_m(m, off) |
+           ((uint32_t)ram_read_u8_off_m(m, off + 1ULL) << 8) |
+           ((uint32_t)ram_read_u8_off_m(m, off + 2ULL) << 16) |
+           ((uint32_t)ram_read_u8_off_m(m, off + 3ULL) << 24);
 }
 
 RV_INLINE uint32_t ram_read_u32_off(const rv64_cpu_t *ctx, uint64_t off) {
-    uint32_t page_off = (uint32_t)(off & RV_RAM_PAGE_MASK);
-    if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 4U)) {
-        const uint8_t *page = ctx->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)];
-        return page ? read_le32(page + page_off) : 0U;
-    }
-    return (uint32_t)ram_read_u8_off(ctx, off) |
-           ((uint32_t)ram_read_u8_off(ctx, off + 1ULL) << 8) |
-           ((uint32_t)ram_read_u8_off(ctx, off + 2ULL) << 16) |
-           ((uint32_t)ram_read_u8_off(ctx, off + 3ULL) << 24);
+    return ram_read_u32_off_m(ctx->machine, off);
 }
 
-RV_INLINE uint64_t ram_read_u64_off(const rv64_cpu_t *ctx, uint64_t off) {
+RV_INLINE uint64_t ram_read_u64_off_m(const rv64_machine_t *m, uint64_t off) {
     uint32_t page_off = (uint32_t)(off & RV_RAM_PAGE_MASK);
     if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 8U)) {
-        const uint8_t *page = ctx->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)];
+        const uint8_t *page = __atomic_load_n(&m->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)], __ATOMIC_ACQUIRE);
         return page ? read_le64(page + page_off) : 0ULL;
     }
     uint64_t r = 0ULL;
     for (uint32_t i = 0; i < 8U; i++) {
-        r |= ((uint64_t)ram_read_u8_off(ctx, off + (uint64_t)i)) << (i * 8U);
+        r |= ((uint64_t)ram_read_u8_off_m(m, off + (uint64_t)i)) << (i * 8U);
     }
     return r;
+}
+
+RV_INLINE uint64_t ram_read_u64_off(const rv64_cpu_t *ctx, uint64_t off) {
+    return ram_read_u64_off_m(ctx->machine, off);
 }
 
 RV_INLINE void ram_write_u16_off(rv64_cpu_t *ctx, uint64_t off, uint16_t val) {
@@ -813,33 +1452,100 @@ RV_INLINE void ram_write_u64_off(rv64_cpu_t *ctx, uint64_t off, uint64_t val) {
     }
 }
 
-static void ram_clear(rv64_cpu_t *ctx) {
-    if (ctx->pages != NULL) {
-        for (uint32_t i = 0; i < ctx->page_count; i++) {
-            if (ctx->pages[i] != NULL) {
-                free(ctx->pages[i]);
-                ctx->pages[i] = NULL;
+RV_INLINE void ram_write_u8_off_m(rv64_machine_t *m, uint64_t off, uint8_t val) {
+    uint8_t *page = ram_get_or_alloc_page_m(m, (m->num_harts == 1U) ? m->harts[0] : NULL,
+                                            (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
+    if (RV_LIKELY(page != NULL)) {
+        page[off & RV_RAM_PAGE_MASK] = val;
+        rv64_jit_smc_write_range_machine(m, off, 1U);
+    }
+}
+
+RV_INLINE void ram_write_u16_off_m(rv64_machine_t *m, uint64_t off, uint16_t val) {
+    uint32_t page_off = (uint32_t)(off & RV_RAM_PAGE_MASK);
+    if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 2U)) {
+        uint8_t *page = ram_get_or_alloc_page_m(m, (m->num_harts == 1U) ? m->harts[0] : NULL,
+                                                (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
+        if (RV_LIKELY(page != NULL)) {
+            write_le16(page + page_off, val);
+            rv64_jit_smc_write_range_machine(m, off, 2U);
+        }
+        return;
+    }
+    ram_write_u8_off_m(m, off, (uint8_t)(val & 0xFFU));
+    ram_write_u8_off_m(m, off + 1ULL, (uint8_t)(val >> 8));
+}
+
+RV_INLINE void ram_write_u32_off_m(rv64_machine_t *m, uint64_t off, uint32_t val) {
+    uint32_t page_off = (uint32_t)(off & RV_RAM_PAGE_MASK);
+    if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 4U)) {
+        uint8_t *page = ram_get_or_alloc_page_m(m, (m->num_harts == 1U) ? m->harts[0] : NULL,
+                                                (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
+        if (RV_LIKELY(page != NULL)) {
+            write_le32(page + page_off, val);
+            rv64_jit_smc_write_range_machine(m, off, 4U);
+        }
+        return;
+    }
+    ram_write_u8_off_m(m, off, (uint8_t)(val & 0xFFU));
+    ram_write_u8_off_m(m, off + 1ULL, (uint8_t)((val >> 8) & 0xFFU));
+    ram_write_u8_off_m(m, off + 2ULL, (uint8_t)((val >> 16) & 0xFFU));
+    ram_write_u8_off_m(m, off + 3ULL, (uint8_t)((val >> 24) & 0xFFU));
+}
+
+RV_INLINE void ram_write_u64_off_m(rv64_machine_t *m, uint64_t off, uint64_t val) {
+    uint32_t page_off = (uint32_t)(off & RV_RAM_PAGE_MASK);
+    if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 8U)) {
+        uint8_t *page = ram_get_or_alloc_page_m(m, (m->num_harts == 1U) ? m->harts[0] : NULL,
+                                                (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
+        if (RV_LIKELY(page != NULL)) {
+            write_le64(page + page_off, val);
+            rv64_jit_smc_write_range_machine(m, off, 8U);
+        }
+        return;
+    }
+    for (uint32_t i = 0; i < 8U; i++) {
+        ram_write_u8_off_m(m, off + (uint64_t)i, (uint8_t)((val >> (i * 8U)) & 0xFFU));
+    }
+}
+
+static void ram_clear_m(rv64_machine_t *m) {
+    if (m == NULL) {
+        return;
+    }
+    if (m->pages != NULL) {
+        for (uint32_t i = 0; i < m->page_count; i++) {
+            if (m->pages[i] != NULL) {
+                free(m->pages[i]);
+                m->pages[i] = NULL;
             }
         }
     }
-    tlb_flush(ctx);
-    rv64_jit_flush(ctx);
+    for (uint32_t h = 0U; h < m->num_harts; h++) {
+        if (m->harts[h] != NULL) {
+            tlb_flush(m->harts[h]);
+            rv64_jit_flush(m->harts[h]);
+        }
+    }
+    if (m->smc_code_page_4k != NULL && m->smc_code_page_4k_len > 0U) {
+        memset(m->smc_code_page_4k, 0, m->smc_code_page_4k_len);
+    }
 }
 
-static void ram_resize(rv64_cpu_t *ctx, uint64_t new_size) {
-    if (new_size > RV_MAX_NATIVE_RAM_BYTES || new_size == ctx->ram_size) {
+static void ram_resize_m(rv64_machine_t *m, uint64_t new_size) {
+    if (m == NULL || new_size > RV_MAX_NATIVE_RAM_BYTES || new_size == m->ram_size) {
         return;
     }
-    uint64_t old_size = ctx->ram_size;
-    uint32_t old_count = ctx->page_count;
+    uint64_t old_size = m->ram_size;
+    uint32_t old_count = m->page_count;
     uint32_t new_count = ram_page_count_for_size(new_size);
 
     /* Free pages beyond new_count if shrinking */
-    if (new_count < old_count && ctx->pages != NULL) {
+    if (new_count < old_count && m->pages != NULL) {
         for (uint32_t i = new_count; i < old_count; i++) {
-            if (ctx->pages[i] != NULL) {
-                free(ctx->pages[i]);
-                ctx->pages[i] = NULL;
+            if (m->pages[i] != NULL) {
+                free(m->pages[i]);
+                m->pages[i] = NULL;
             }
         }
     }
@@ -851,30 +1557,44 @@ static void ram_resize(rv64_cpu_t *ctx, uint64_t new_size) {
             return;
         }
         uint32_t copy_count = old_count < new_count ? old_count : new_count;
-        if (copy_count > 0U && ctx->pages != NULL) {
-            memcpy(new_pages, ctx->pages, copy_count * sizeof(uint8_t *));
+        if (copy_count > 0U && m->pages != NULL) {
+            memcpy(new_pages, m->pages, copy_count * sizeof(uint8_t *));
         }
     }
 
-    free(ctx->pages);
-    ctx->pages = new_pages;
-    ctx->page_count = new_count;
-    ctx->ram_size = new_size;
+    uint32_t new_smc_len = smc_page_count_for_size(new_size);
+    uint8_t *new_smc = (uint8_t *)calloc(new_smc_len, 1U);
+    if (new_smc == NULL) {
+        free(new_pages);
+        return;
+    }
+
+    free(m->pages);
+    m->pages = new_pages;
+    m->page_count = new_count;
+    m->ram_size = new_size;
+    free(m->smc_code_page_4k);
+    m->smc_code_page_4k = new_smc;
+    m->smc_code_page_4k_len = new_smc_len;
 
     /* Zero trailing bytes in the last page if shrunk */
     if (new_size < old_size && new_size > 0ULL) {
         uint32_t last_idx = (uint32_t)((new_size - 1ULL) >> RV_RAM_PAGE_SHIFT);
-        uint8_t *last_page = ctx->pages[last_idx];
+        uint8_t *last_page = m->pages[last_idx];
         if (last_page != NULL) {
-            uint32_t valid_len = ram_page_length(ctx, last_idx);
+            uint32_t valid_len = ram_page_length_m(m, last_idx);
             if (valid_len < RV_RAM_PAGE_SIZE) {
                 memset(last_page + valid_len, 0, RV_RAM_PAGE_SIZE - valid_len);
             }
         }
     }
 
-    tlb_flush(ctx);
-    rv64_jit_on_ram_resize(ctx);
+    for (uint32_t h = 0U; h < m->num_harts; h++) {
+        if (m->harts[h] != NULL) {
+            tlb_flush(m->harts[h]);
+            rv64_jit_on_ram_resize(m->harts[h]);
+        }
+    }
 }
 
 /* ============================================================================
@@ -920,6 +1640,7 @@ static void cpu_reset(rv64_cpu_t *ctx, uint64_t entry_pc) {
     ctx->host_sbi_enabled = 0;
     ctx->res_valid = 0;
     ctx->res_addr = 0ULL;
+    ctx->lr_res_val = 0ULL;
     ctx->pending_ecall_len = 4;
     ctx->mmio_pending = 0;
     ctx->unhandled_trap_pending = 0;
@@ -931,6 +1652,15 @@ static void cpu_reset(rv64_cpu_t *ctx, uint64_t entry_pc) {
     ctx->jit_vm_exit_steps = 0ULL;
     ctx->jit_exit_code = 0U;
     ctx->softmmu_fault_pending = 0U;
+    __atomic_store_n(&ctx->async_exit_flags, 0U, __ATOMIC_RELEASE);
+    ctx->smc_inv_count = 0U;
+    ctx->smc_flush_all = 0U;
+    ctx->rfence_mask = 0U;
+    ctx->rfence_va = 0ULL;
+    ctx->rfence_size = 0ULL;
+    ctx->rfence_req_seq = 0ULL;
+    ctx->rfence_ack_seq = 0ULL;
+    ctx->vram_w_seen_gen = 0U;
     tlb_flush(ctx);
     rv64_jit_flush(ctx);
 }
@@ -1123,7 +1853,7 @@ static bool csr_read(const rv64_cpu_t *ctx, int csr, int priv,
             *out_val = ctx->stval;
             return true;
         case RV_CSR_SIP:
-            *out_val = ctx->mip & ctx->mideleg;
+            *out_val = rv64_mip_load_atomic(ctx) & ctx->mideleg;
             return true;
         case RV_CSR_SATP:
             if (priv == RV_PRIV_S && (ctx->mstatus & RV_MSTATUS_TVM) != 0ULL) {
@@ -1144,6 +1874,8 @@ static bool csr_read(const rv64_cpu_t *ctx, int csr, int priv,
             *out_val = 0x00010000ULL;
             return true;
         case RV_CSR_MHARTID:
+            *out_val = (uint64_t)ctx->hart_id;
+            return true;
         case RV_CSR_MCONFIGPTR:
             *out_val = 0ULL;
             return true;
@@ -1185,7 +1917,7 @@ static bool csr_read(const rv64_cpu_t *ctx, int csr, int priv,
             *out_val = ctx->mtval;
             return true;
         case RV_CSR_MIP:
-            *out_val = ctx->mip;
+            *out_val = rv64_mip_load_atomic(ctx);
             return true;
         case RV_CSR_MCYCLE:
             *out_val = ctx->mcycle;
@@ -1199,12 +1931,23 @@ static bool csr_read(const rv64_cpu_t *ctx, int csr, int priv,
             }
             *out_val = ctx->mcycle;
             return true;
-        case RV_CSR_TIME:
+        case RV_CSR_TIME: {
             if (!csr_check_counter_access(ctx, 1, csr, priv, trap_cause, trap_tval)) {
                 return false;
             }
-            *out_val = ctx->time_value;
+            uint64_t live_m = 0ULL;
+            if (rv_read_machine_live_mtime(ctx->machine, &live_m)) {
+                *out_val = (live_m > ctx->time_value) ? live_m : ctx->time_value;
+            } else if (RV_UNLIKELY(ctx->mtime_live_wallclock != 0U)) {
+                uint64_t now_ns = rv_host_monotonic_ns();
+                uint64_t delta_ns = (now_ns >= ctx->mtime_anchor_ns) ? (now_ns - ctx->mtime_anchor_ns) : 0ULL;
+                uint64_t live = ctx->mtime_anchor_val + (delta_ns / 100ULL);
+                *out_val = (live > ctx->time_value) ? live : ctx->time_value;
+            } else {
+                *out_val = ctx->time_value;
+            }
             return true;
+        }
         case RV_CSR_INSTRET:
             if (!csr_check_counter_access(ctx, 2, csr, priv, trap_cause, trap_tval)) {
                 return false;
@@ -1326,7 +2069,7 @@ static bool csr_write(rv64_cpu_t *ctx, int csr, uint64_t value, int priv,
             return true;
         case RV_CSR_SIP: {
             uint64_t writable = ctx->mideleg & RV_MIP_SSIP;
-            ctx->mip = (ctx->mip & ~writable) | (value & writable);
+            rv64_mip_update_atomic(ctx, value & writable, writable & ~value);
             return true;
         }
         case RV_CSR_SATP:
@@ -1373,9 +2116,11 @@ static bool csr_write(rv64_cpu_t *ctx, int csr, uint64_t value, int priv,
         case RV_CSR_MTVAL:
             ctx->mtval = value;
             return true;
-        case RV_CSR_MIP:
-            ctx->mip = value & RV_MIP_ALL_MASK;
+        case RV_CSR_MIP: {
+            uint64_t masked = value & RV_MIP_ALL_MASK;
+            rv64_mip_update_atomic(ctx, masked, RV_MIP_ALL_MASK & ~masked);
             return true;
+        }
         case RV_CSR_MCYCLE:
             ctx->mcycle = value;
             return true;
@@ -1443,11 +2188,14 @@ RV_INLINE bool mmu_check_perms(uint8_t flags, int acc, int eff_priv, uint64_t ms
 }
 
 RV_INLINE uint8_t *mmu_resolve_host_page(rv64_cpu_t *ctx, uint64_t pa_page_base, bool alloc_on_write) {
-    if (ctx->ram_size >= 4096ULL) {
-        uint64_t ram_off = pa_page_base - ctx->ram_base;
-        if (ram_off <= ctx->ram_size - 4096ULL) {
+    rv64_machine_t *m = ctx->machine;
+    if (m->ram_size >= 4096ULL) {
+        uint64_t ram_off = pa_page_base - m->ram_base;
+        if (ram_off <= m->ram_size - 4096ULL) {
             uint32_t page_idx = (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT);
-            uint8_t *backing = alloc_on_write ? ram_get_or_alloc_page(ctx, page_idx) : ctx->pages[page_idx];
+            uint8_t *backing = alloc_on_write
+                ? ram_get_or_alloc_page_m(m, ctx, page_idx)
+                : __atomic_load_n(&m->pages[page_idx], __ATOMIC_ACQUIRE);
             if (backing != NULL) {
                 return backing + (ram_off & 0xF000ULL);
             }
@@ -1471,7 +2219,7 @@ static bool mmu_walk_sv39(rv64_cpu_t *ctx, uint64_t va, uint64_t vpn, uint32_t t
             *trap_tval = va;
             return false;
         }
-        uint64_t pte = ram_read_u64_off(ctx, pte_addr - ctx->ram_base);
+        uint64_t pte = ram_read_u64_off(ctx, pte_addr - ctx->machine->ram_base);
 
         if ((pte & RV_PTE_RESERVED_MASK) != 0ULL) {
             *trap_cause = mmu_page_fault_cause(acc);
@@ -1530,7 +2278,7 @@ static bool mmu_walk_sv39(rv64_cpu_t *ctx, uint64_t va, uint64_t vpn, uint32_t t
         ent->vpn = vpn;
         ent->ppn = resolved_ppn;
         ent->host_page = host_page;
-        ent->ram_page_4k = (host_page != NULL) ? (uint32_t)((pa_base - ctx->ram_base) >> 12) : 0U;
+        ent->ram_page_4k = (host_page != NULL) ? (uint32_t)((pa_base - ctx->machine->ram_base) >> 12) : 0U;
         ent->epoch = ctx->tlb_epoch;
         ent->flags = flags;
         ent->level = (uint8_t)level;
@@ -1620,7 +2368,7 @@ RV_INLINE bool mmu_translate(rv64_cpu_t *ctx, uint64_t va, int acc,
                 hp = mmu_resolve_host_page(ctx, pa_base, acc == RV_ACC_STORE);
                 if (hp != NULL) {
                     ent->host_page = hp;
-                    ent->ram_page_4k = (uint32_t)((pa_base - ctx->ram_base) >> 12);
+                    ent->ram_page_4k = (uint32_t)((pa_base - ctx->machine->ram_base) >> 12);
                 }
             }
             *out_pa = pa_base | (va & 0xFFFULL);
@@ -1678,6 +2426,7 @@ uint8_t *rv64_softmmu_fill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
     uint64_t pa_page = va_page;
     uint8_t *hp = NULL;
 
+    rv64_machine_t *m = ctx->machine;
     if (sv39) {
         uint64_t pa = 0ULL;
         uint64_t tc = 0ULL;
@@ -1690,17 +2439,53 @@ uint8_t *rv64_softmmu_fill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
         }
         pa_page = pa & ~0xFFFULL;
         if (RV_UNLIKELY(hp == NULL)) {
-            /* Allow unallocated sparse 4 KiB RAM page to map to shared zero page without allocating */
-            if (ctx->ram_size >= 4096ULL &&
-                (pa_page - ctx->ram_base) <= ctx->ram_size - 4096ULL) {
-                uint64_t ram_off = pa_page - ctx->ram_base;
-                uint8_t *backing = ctx->pages[(uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT)];
+            /* Single-hart: map unallocated sparse page to zero page.
+             * Multi-hart SMP: allocate real backing page via lock-free CAS to guarantee release/acquire coherence! */
+            if (m->ram_size >= 4096ULL &&
+                (pa_page - m->ram_base) <= m->ram_size - 4096ULL) {
+                uint64_t ram_off = pa_page - m->ram_base;
+                uint32_t page_idx = (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT);
+                uint8_t *backing = (m->num_harts > 1U)
+                    ? ram_get_or_alloc_page_m(m, ctx, page_idx)
+                    : __atomic_load_n(&m->pages[page_idx], __ATOMIC_ACQUIRE);
                 if (backing != NULL) {
                     hp = backing + (ram_off & 0xF000ULL);
                 } else {
                     hp = (uint8_t *)(uintptr_t)k_zero_page_4k;
                     ctx->softmmu_r_has_zero[bank] = 1U;
                 }
+            } else {
+                uint64_t vram_off = 0ULL;
+                if (vram_resolve_offset(ctx, pa_page, 4096ULL, &vram_off)) {
+                    hp = ((uint8_t *)m->vram_pixels) + vram_off;
+                } else {
+                    const uint8_t *pf_hp = pflash_resolve_read_page(ctx, pa_page);
+                    if (pf_hp != NULL) {
+                        hp = (uint8_t *)(uintptr_t)pf_hp;
+                    } else {
+                        return NULL;
+                    }
+                }
+            }
+        }
+    } else {
+        if (RV_LIKELY(m->ram_size >= 4096ULL &&
+                      (pa_page - m->ram_base) <= m->ram_size - 4096ULL)) {
+            uint64_t ram_off = pa_page - m->ram_base;
+            uint32_t page_idx = (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT);
+            uint8_t *backing = (m->num_harts > 1U)
+                ? ram_get_or_alloc_page_m(m, ctx, page_idx)
+                : __atomic_load_n(&m->pages[page_idx], __ATOMIC_ACQUIRE);
+            if (RV_LIKELY(backing != NULL)) {
+                hp = backing + (ram_off & 0xF000ULL);
+            } else {
+                hp = (uint8_t *)(uintptr_t)k_zero_page_4k;
+                ctx->softmmu_r_has_zero[bank] = 1U;
+            }
+        } else {
+            uint64_t vram_off = 0ULL;
+            if (vram_resolve_offset(ctx, pa_page, 4096ULL, &vram_off)) {
+                hp = ((uint8_t *)m->vram_pixels) + vram_off;
             } else {
                 const uint8_t *pf_hp = pflash_resolve_read_page(ctx, pa_page);
                 if (pf_hp != NULL) {
@@ -1710,32 +2495,13 @@ uint8_t *rv64_softmmu_fill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
                 }
             }
         }
-    } else {
-        if (RV_LIKELY(ctx->ram_size >= 4096ULL &&
-                      (pa_page - ctx->ram_base) <= ctx->ram_size - 4096ULL)) {
-            uint64_t ram_off = pa_page - ctx->ram_base;
-            uint8_t *backing = ctx->pages[(uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT)];
-            if (RV_LIKELY(backing != NULL)) {
-                hp = backing + (ram_off & 0xF000ULL);
-            } else {
-                hp = (uint8_t *)(uintptr_t)k_zero_page_4k;
-                ctx->softmmu_r_has_zero[bank] = 1U;
-            }
-        } else {
-            const uint8_t *pf_hp = pflash_resolve_read_page(ctx, pa_page);
-            if (pf_hp != NULL) {
-                hp = (uint8_t *)(uintptr_t)pf_hp;
-            } else {
-                return NULL;
-            }
-        }
     }
 
     uint32_t idx = (uint32_t)((va_page >> 12) & RV_SOFTMMU_MASK);
-    ctx->softmmu_r[bank][idx].tag = va_page;
-    ctx->softmmu_r[bank][idx].addend = (intptr_t)((uintptr_t)hp - (uintptr_t)va_page);
     ctx->softmmu_r_pa[bank][idx] = pa_page;
-    ctx->softmmu_r_dirty[bank] |= (1ULL << (idx >> 6));
+    ctx->softmmu_r[bank][idx].addend = (intptr_t)((uintptr_t)hp - (uintptr_t)va_page);
+    __atomic_store_n(&ctx->softmmu_r[bank][idx].tag, va_page, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctx->softmmu_r_dirty[bank], ctx->softmmu_r_dirty[bank] | (1ULL << (idx >> 6)), __ATOMIC_RELEASE);
     return hp + (va & 0xFFFULL);
 }
 
@@ -1764,7 +2530,9 @@ uint8_t *rv64_softmmu_fill_w(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
     uint32_t idx = (uint32_t)((va_page >> 12) & RV_SOFTMMU_MASK);
     uint64_t pa_page = va_page;
     uint8_t *hp = NULL;
+    bool mapped_vram = false;
 
+    rv64_machine_t *m = ctx->machine;
     if (sv39) {
         uint64_t pa = 0ULL;
         uint64_t tc = 0ULL;
@@ -1775,43 +2543,100 @@ uint8_t *rv64_softmmu_fill_w(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
             ctx->softmmu_fault_tval = tv;
             return NULL;
         }
-        if (RV_UNLIKELY(hp == NULL)) {
-            return NULL;
-        }
         pa_page = pa & ~0xFFFULL;
-        uint32_t p4k = (uint32_t)((pa_page - ctx->ram_base) >> 12);
-        if (RV_UNLIKELY(ctx->jit_code_page_4k != NULL && p4k < ctx->jit_code_page_4k_len &&
-                        ctx->jit_code_page_4k[p4k] != 0U)) {
-            ctx->softmmu_w[bank][idx].tag = va_page | RV_SOFTMMU_SLOW_BIT;
-            ctx->softmmu_w_pa[bank][idx] = pa_page;
-            ctx->softmmu_w_dirty[bank] |= (1ULL << (idx >> 6));
-            return NULL;
+        if (RV_UNLIKELY(hp == NULL)) {
+            uint64_t vram_off = 0ULL;
+            if (!is_sc && vram_resolve_offset(ctx, pa_page, 4096ULL, &vram_off) && (vram_off & 0xFFFULL) == 0ULL) {
+                uint32_t vpage = (uint32_t)(vram_off >> 12);
+                if (RV_LIKELY(vpage < RV_VRAM_MAX_PAGES)) {
+                    uint32_t pw = vpage >> 6;
+                    uint64_t pbit = 1ULL << (vpage & 63U);
+                    if ((__atomic_load_n(&m->vram_dirty_pages[pw], __ATOMIC_RELAXED) & pbit) == 0ULL) {
+                        uint64_t prev = __atomic_fetch_or(&m->vram_dirty_pages[pw], pbit, __ATOMIC_SEQ_CST);
+                        if ((prev & pbit) == 0ULL) {
+                            __atomic_fetch_add(&m->vram_dirty_page_count, 1U, __ATOMIC_RELAXED);
+                        }
+                    }
+                    vram_mark_page_dirty_tiles_m(m, vpage);
+                    hp = ((uint8_t *)m->vram_pixels) + vram_off;
+                    mapped_vram = true;
+                }
+            }
+            if (hp == NULL) {
+                return NULL;
+            }
+        } else {
+            uint32_t p4k = (uint32_t)((pa_page - m->ram_base) >> 12);
+            if (RV_UNLIKELY(m->smc_code_page_4k != NULL && p4k < m->smc_code_page_4k_len &&
+                            __atomic_load_n(&m->smc_code_page_4k[p4k], __ATOMIC_ACQUIRE) != 0U)) {
+                ctx->softmmu_w_pa[bank][idx] = pa_page;
+                __atomic_store_n(&ctx->softmmu_w[bank][idx].tag, va_page | RV_SOFTMMU_SLOW_BIT, __ATOMIC_RELEASE);
+                __atomic_store_n(&ctx->softmmu_w_dirty[bank], ctx->softmmu_w_dirty[bank] | (1ULL << (idx >> 6)), __ATOMIC_RELEASE);
+                return NULL;
+            }
         }
     } else {
-        if (RV_UNLIKELY(ctx->ram_size < 4096ULL ||
-                        (pa_page - ctx->ram_base) > ctx->ram_size - 4096ULL)) {
-            return NULL;
+        if (RV_LIKELY(m->ram_size >= 4096ULL &&
+                      (pa_page - m->ram_base) <= m->ram_size - 4096ULL)) {
+            uint64_t ram_off = pa_page - m->ram_base;
+            uint32_t p4k = (uint32_t)(ram_off >> 12);
+            if (RV_UNLIKELY(m->smc_code_page_4k != NULL && p4k < m->smc_code_page_4k_len &&
+                            __atomic_load_n(&m->smc_code_page_4k[p4k], __ATOMIC_ACQUIRE) != 0U)) {
+                ctx->softmmu_w_pa[bank][idx] = pa_page;
+                __atomic_store_n(&ctx->softmmu_w[bank][idx].tag, va_page | RV_SOFTMMU_SLOW_BIT, __ATOMIC_RELEASE);
+                __atomic_store_n(&ctx->softmmu_w_dirty[bank], ctx->softmmu_w_dirty[bank] | (1ULL << (idx >> 6)), __ATOMIC_RELEASE);
+                return NULL;
+            }
+            uint8_t *backing = ram_get_or_alloc_page_m(m, ctx, (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT));
+            if (RV_UNLIKELY(backing == NULL)) {
+                return NULL;
+            }
+            hp = backing + (ram_off & 0xF000ULL);
+        } else {
+            uint64_t vram_off = 0ULL;
+            if (!is_sc && vram_resolve_offset(ctx, pa_page, 4096ULL, &vram_off) && (vram_off & 0xFFFULL) == 0ULL) {
+                uint32_t vpage = (uint32_t)(vram_off >> 12);
+                if (RV_LIKELY(vpage < RV_VRAM_MAX_PAGES)) {
+                    uint32_t pw = vpage >> 6;
+                    uint64_t pbit = 1ULL << (vpage & 63U);
+                    if ((__atomic_load_n(&m->vram_dirty_pages[pw], __ATOMIC_RELAXED) & pbit) == 0ULL) {
+                        uint64_t prev = __atomic_fetch_or(&m->vram_dirty_pages[pw], pbit, __ATOMIC_SEQ_CST);
+                        if ((prev & pbit) == 0ULL) {
+                            __atomic_fetch_add(&m->vram_dirty_page_count, 1U, __ATOMIC_RELAXED);
+                        }
+                    }
+                    vram_mark_page_dirty_tiles_m(m, vpage);
+                    hp = ((uint8_t *)m->vram_pixels) + vram_off;
+                    mapped_vram = true;
+                }
+            }
+            if (hp == NULL) {
+                return NULL;
+            }
         }
-        uint64_t ram_off = pa_page - ctx->ram_base;
-        uint32_t p4k = (uint32_t)(ram_off >> 12);
-        if (RV_UNLIKELY(ctx->jit_code_page_4k != NULL && p4k < ctx->jit_code_page_4k_len &&
-                        ctx->jit_code_page_4k[p4k] != 0U)) {
-            ctx->softmmu_w[bank][idx].tag = va_page | RV_SOFTMMU_SLOW_BIT;
-            ctx->softmmu_w_pa[bank][idx] = pa_page;
-            ctx->softmmu_w_dirty[bank] |= (1ULL << (idx >> 6));
-            return NULL;
-        }
-        uint8_t *backing = ram_get_or_alloc_page(ctx, (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT));
-        if (RV_UNLIKELY(backing == NULL)) {
-            return NULL;
-        }
-        hp = backing + (ram_off & 0xF000ULL);
     }
 
-    ctx->softmmu_w[bank][idx].tag = va_page;
-    ctx->softmmu_w[bank][idx].addend = (intptr_t)((uintptr_t)hp - (uintptr_t)va_page);
+    if (mapped_vram) {
+        /* Set vram_softmmu_mapped_w BEFORE installing softmmu_w with SEQ_CST so concurrent
+         * nativeDrainVramDirtyTiles cannot miss a freshly-mapped VRAM write entry! */
+        ctx->vram_w_seen_gen = __atomic_load_n(&m->vram_w_flush_gen, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&m->vram_softmmu_mapped_w, 1U, __ATOMIC_SEQ_CST);
+    }
     ctx->softmmu_w_pa[bank][idx] = pa_page;
-    ctx->softmmu_w_dirty[bank] |= (1ULL << (idx >> 6));
+    ctx->softmmu_w[bank][idx].addend = (intptr_t)((uintptr_t)hp - (uintptr_t)va_page);
+    __atomic_store_n(&ctx->softmmu_w[bank][idx].tag, va_page, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&ctx->softmmu_w_dirty[bank], ctx->softmmu_w_dirty[bank] | (1ULL << (idx >> 6)), __ATOMIC_SEQ_CST);
+    /* Dekker re-check for SMP cross-hart SMC: if another hart just marked this RAM page as code
+     * while we were installing softmmu_w, immediately mark SLOW_BIT so we never bypass SMC! */
+    if (!mapped_vram && m->num_harts > 1U && m->smc_code_page_4k != NULL &&
+        m->ram_size >= 4096ULL && (pa_page - m->ram_base) <= m->ram_size - 4096ULL) {
+        uint32_t p4k_chk = (uint32_t)((pa_page - m->ram_base) >> 12);
+        if (p4k_chk < m->smc_code_page_4k_len &&
+            __atomic_load_n(&m->smc_code_page_4k[p4k_chk], __ATOMIC_SEQ_CST) != 0U) {
+            __atomic_store_n(&ctx->softmmu_w[bank][idx].tag, va_page | RV_SOFTMMU_SLOW_BIT, __ATOMIC_SEQ_CST);
+            return NULL;
+        }
+    }
     return hp + (va & 0xFFFULL);
 }
 
@@ -1925,7 +2750,7 @@ RV_INLINE int64_t select_highest_priority_irq(uint64_t pending_mask) {
 
 /* Returns: 0 = no irq, 1 = irq handled (continue), 2 = unhandled trap */
 static int check_pending_interrupt(rv64_cpu_t *ctx) {
-    uint64_t pending = ctx->mip & ctx->mie;
+    uint64_t pending = rv64_mip_load_atomic(ctx) & ctx->mie;
     if (RV_LIKELY(pending == 0ULL)) {
         return 0;
     }
@@ -3080,8 +3905,9 @@ RV_INLINE int guest_load(rv64_cpu_t *ctx, uint64_t va, int width, bool is_signed
         } else {
             /* Cross-4KiB-page virtual load */
             uint64_t pas[8];
+            rv64_machine_t *m = ctx->machine;
             bool all_ram = true;
-            bool all_vram = (ctx->vram_pixels != NULL);
+            bool all_vram = (m->vram_pixels != NULL);
             bool all_fast = true;
             for (int i = 0; i < width; i++) {
                 if (RV_UNLIKELY(!mmu_translate(ctx, va + (uint64_t)i, RV_ACC_LOAD, &pas[i], NULL, trap_cause, trap_tval))) {
@@ -3102,7 +3928,7 @@ RV_INLINE int guest_load(rv64_cpu_t *ctx, uint64_t va, int width, bool is_signed
             if (all_ram) {
                 uint64_t raw = 0ULL;
                 for (int i = 0; i < width; i++) {
-                    raw |= ((uint64_t)ram_read_u8_off(ctx, pas[i] - ctx->ram_base)) << (i * 8);
+                    raw |= ((uint64_t)ram_read_u8_off(ctx, pas[i] - m->ram_base)) << (i * 8);
                 }
                 *out_val = raw;
                 return STEP_OK;
@@ -3110,7 +3936,9 @@ RV_INLINE int guest_load(rv64_cpu_t *ctx, uint64_t va, int width, bool is_signed
             if (all_vram) {
                 uint64_t raw = 0ULL;
                 for (int i = 0; i < width; i++) {
-                    raw |= vram_read(ctx, pas[i] - ctx->vram_base, 1) << (i * 8);
+                    uint64_t voff = 0ULL;
+                    (void)vram_resolve_offset(ctx, pas[i], 1ULL, &voff);
+                    raw |= vram_read(ctx, voff, 1) << (i * 8);
                 }
                 *out_val = raw;
                 return STEP_OK;
@@ -3119,10 +3947,11 @@ RV_INLINE int guest_load(rv64_cpu_t *ctx, uint64_t va, int width, bool is_signed
                 uint64_t raw = 0ULL;
                 for (int i = 0; i < width; i++) {
                     uint8_t b;
+                    uint64_t voff = 0ULL;
                     if (ram_in_bounds(ctx, pas[i], 1ULL)) {
-                        b = ram_read_u8_off(ctx, pas[i] - ctx->ram_base);
-                    } else if (vram_in_bounds(ctx, pas[i], 1ULL)) {
-                        b = (uint8_t)vram_read(ctx, pas[i] - ctx->vram_base, 1);
+                        b = ram_read_u8_off(ctx, pas[i] - m->ram_base);
+                    } else if (vram_resolve_offset(ctx, pas[i], 1ULL, &voff)) {
+                        b = (uint8_t)vram_read(ctx, voff, 1);
                     } else {
                         const uint8_t *pf_pg = pflash_resolve_read_page(ctx, pas[i] & ~0xFFFULL);
                         b = pf_pg[pas[i] & 0xFFFULL];
@@ -3151,7 +3980,7 @@ RV_INLINE int guest_load(rv64_cpu_t *ctx, uint64_t va, int width, bool is_signed
     }
 
     if (RV_LIKELY(ram_in_bounds(ctx, pa, (uint64_t)width))) {
-        uint64_t off = pa - ctx->ram_base;
+        uint64_t off = pa - ctx->machine->ram_base;
         switch (width) {
             case 1: *out_val = ram_read_u8_off(ctx, off); break;
             case 2: *out_val = ram_read_u16_off(ctx, off); break;
@@ -3161,9 +3990,12 @@ RV_INLINE int guest_load(rv64_cpu_t *ctx, uint64_t va, int width, bool is_signed
         return STEP_OK;
     }
 
-    if (vram_in_bounds(ctx, pa, (uint64_t)width)) {
-        *out_val = vram_read(ctx, pa - ctx->vram_base, width);
-        return STEP_OK;
+    {
+        uint64_t voff = 0ULL;
+        if (vram_resolve_offset(ctx, pa, (uint64_t)width, &voff)) {
+            *out_val = vram_read(ctx, voff, width);
+            return STEP_OK;
+        }
     }
 
     {
@@ -3212,14 +4044,15 @@ RV_INLINE int guest_store(rv64_cpu_t *ctx, uint64_t va, int width, uint64_t val,
                     case 4: write_le32(hp + page_off, (uint32_t)val); break;
                     default: write_le64(hp + page_off, val); break;
                 }
-                rv64_jit_smc_write_range(ctx, pa - ctx->ram_base, (uint32_t)width);
+                rv64_jit_smc_write_range(ctx, pa - ctx->machine->ram_base, (uint32_t)width);
                 return STEP_OK;
             }
         } else {
             /* Translate all byte addresses first so second-page fault leaves memory unmodified */
             uint64_t pas[8];
+            rv64_machine_t *m = ctx->machine;
             bool all_ram = true;
-            bool all_vram = (ctx->vram_pixels != NULL);
+            bool all_vram = (m->vram_pixels != NULL);
             for (int i = 0; i < width; i++) {
                 if (RV_UNLIKELY(!mmu_translate(ctx, va + (uint64_t)i, RV_ACC_STORE, &pas[i], NULL, trap_cause, trap_tval))) {
                     return STEP_TRAP;
@@ -3234,15 +4067,17 @@ RV_INLINE int guest_store(rv64_cpu_t *ctx, uint64_t va, int width, uint64_t val,
             if (all_ram) {
                 for (int i = 0; i < width; i++) {
                     invalidate_reservation(ctx, pas[i], 1ULL);
-                    ram_write_u8_off(ctx, pas[i] - ctx->ram_base,
+                    ram_write_u8_off(ctx, pas[i] - m->ram_base,
                                      (uint8_t)((val >> (i * 8)) & 0xFFULL));
                 }
                 return STEP_OK;
             }
             if (all_vram) {
                 for (int i = 0; i < width; i++) {
+                    uint64_t voff = 0ULL;
+                    (void)vram_resolve_offset(ctx, pas[i], 1ULL, &voff);
                     invalidate_reservation(ctx, pas[i], 1ULL);
-                    vram_write(ctx, pas[i] - ctx->vram_base, 1, (val >> (i * 8)) & 0xFFULL);
+                    vram_write(ctx, voff, 1, (val >> (i * 8)) & 0xFFULL);
                 }
                 return STEP_OK;
             }
@@ -3265,7 +4100,7 @@ RV_INLINE int guest_store(rv64_cpu_t *ctx, uint64_t va, int width, uint64_t val,
 
     if (RV_LIKELY(ram_in_bounds(ctx, pa, (uint64_t)width))) {
         invalidate_reservation(ctx, pa, (uint64_t)width);
-        uint64_t off = pa - ctx->ram_base;
+        uint64_t off = pa - ctx->machine->ram_base;
         switch (width) {
             case 1: ram_write_u8_off(ctx, off, (uint8_t)val); break;
             case 2: ram_write_u16_off(ctx, off, (uint16_t)val); break;
@@ -3275,10 +4110,13 @@ RV_INLINE int guest_store(rv64_cpu_t *ctx, uint64_t va, int width, uint64_t val,
         return STEP_OK;
     }
 
-    if (vram_in_bounds(ctx, pa, (uint64_t)width)) {
-        invalidate_reservation(ctx, pa, (uint64_t)width);
-        vram_write(ctx, pa - ctx->vram_base, width, val);
-        return STEP_OK;
+    {
+        uint64_t voff = 0ULL;
+        if (vram_resolve_offset(ctx, pa, (uint64_t)width, &voff)) {
+            invalidate_reservation(ctx, pa, (uint64_t)width);
+            vram_write(ctx, voff, width, val);
+            return STEP_OK;
+        }
     }
 
 mmio_handoff:
@@ -3318,6 +4156,8 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
         goto illegal;
     }
 
+    rv64_machine_t *m = ctx->machine;
+    bool smp = (ctx->num_harts > 1U);
     uint64_t addr = ctx->regs[rs1];
     bool xlate = needs_data_translation(ctx);
 
@@ -3337,9 +4177,23 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
                 *trap_tval = pa;
                 return false;
             }
-            uint32_t val = ram_read_u32_off(ctx, pa - ctx->ram_base);
+            uint64_t off = pa - m->ram_base;
+            uint32_t val;
+            if (smp) {
+                uint8_t *page = ram_get_or_alloc_page_m(m, ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
+                if (RV_UNLIKELY(page == NULL)) {
+                    *trap_cause = RV_CAUSE_LOAD_ACCESS_FAULT;
+                    *trap_tval = pa;
+                    return false;
+                }
+                uint32_t *ptr = (uint32_t *)(page + (off & RV_RAM_PAGE_MASK));
+                val = __atomic_load_n(ptr, __ATOMIC_SEQ_CST);
+            } else {
+                val = ram_read_u32_off(ctx, off);
+            }
             ctx->res_valid = 1;
             ctx->res_addr = pa;
+            ctx->lr_res_val = (uint64_t)val;
             if (rd != 0U) ctx->regs[rd] = sext32_to_64(val);
             return true;
         }
@@ -3356,8 +4210,27 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
                     *trap_tval = pa;
                     return false;
                 }
-                ram_write_u32_off(ctx, pa - ctx->ram_base, (uint32_t)ctx->regs[rs2]);
-                if (rd != 0U) ctx->regs[rd] = 0ULL;
+                uint64_t off = pa - m->ram_base;
+                if (smp) {
+                    uint8_t *page = ram_get_or_alloc_page_m(m, ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
+                    if (RV_UNLIKELY(page == NULL)) {
+                        *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
+                        *trap_tval = pa;
+                        return false;
+                    }
+                    uint32_t *ptr = (uint32_t *)(page + (off & RV_RAM_PAGE_MASK));
+                    uint32_t expected = (uint32_t)ctx->lr_res_val;
+                    uint32_t desired = (uint32_t)ctx->regs[rs2];
+                    bool cas_ok = __atomic_compare_exchange_n(ptr, &expected, desired, false,
+                                                              __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+                    if (cas_ok) {
+                        rv64_jit_smc_write_range(ctx, off, 4U);
+                    }
+                    if (rd != 0U) ctx->regs[rd] = cas_ok ? 0ULL : 1ULL;
+                } else {
+                    ram_write_u32_off(ctx, off, (uint32_t)ctx->regs[rs2]);
+                    if (rd != 0U) ctx->regs[rd] = 0ULL;
+                }
             } else {
                 if (rd != 0U) ctx->regs[rd] = 1ULL;
             }
@@ -3372,26 +4245,65 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
             *trap_tval = pa;
             return false;
         }
-        uint64_t off = pa - ctx->ram_base;
-        uint32_t old_u = ram_read_u32_off(ctx, off);
+        uint64_t off = pa - m->ram_base;
         uint32_t src_u = (uint32_t)ctx->regs[rs2];
-        int32_t old_s = (int32_t)old_u;
-        int32_t src_s = (int32_t)src_u;
-        uint32_t new_u;
-        switch (f5) {
-            case 0x01: new_u = src_u; break;
-            case 0x00: new_u = old_u + src_u; break;
-            case 0x04: new_u = old_u ^ src_u; break;
-            case 0x0C: new_u = old_u & src_u; break;
-            case 0x08: new_u = old_u | src_u; break;
-            case 0x10: new_u = (old_s < src_s) ? old_u : src_u; break;
-            case 0x14: new_u = (old_s > src_s) ? old_u : src_u; break;
-            case 0x18: new_u = (old_u < src_u) ? old_u : src_u; break;
-            case 0x1C: new_u = (old_u > src_u) ? old_u : src_u; break;
-            default: goto illegal;
+        uint32_t old_u;
+        if (smp) {
+            uint8_t *page = ram_get_or_alloc_page_m(m, ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
+            if (RV_UNLIKELY(page == NULL)) {
+                *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
+                *trap_tval = pa;
+                return false;
+            }
+            uint32_t *ptr = (uint32_t *)(page + (off & RV_RAM_PAGE_MASK));
+            switch (f5) {
+                case 0x01: old_u = __atomic_exchange_n(ptr, src_u, __ATOMIC_SEQ_CST); break;
+                case 0x00: old_u = __atomic_fetch_add(ptr, src_u, __ATOMIC_SEQ_CST); break;
+                case 0x04: old_u = __atomic_fetch_xor(ptr, src_u, __ATOMIC_SEQ_CST); break;
+                case 0x0C: old_u = __atomic_fetch_and(ptr, src_u, __ATOMIC_SEQ_CST); break;
+                case 0x08: old_u = __atomic_fetch_or(ptr, src_u, __ATOMIC_SEQ_CST); break;
+                case 0x10:
+                case 0x14:
+                case 0x18:
+                case 0x1C: {
+                    old_u = __atomic_load_n(ptr, __ATOMIC_RELAXED);
+                    for (;;) {
+                        uint32_t new_u;
+                        if (f5 == 0x10U)      new_u = ((int32_t)old_u < (int32_t)src_u) ? old_u : src_u;
+                        else if (f5 == 0x14U) new_u = ((int32_t)old_u > (int32_t)src_u) ? old_u : src_u;
+                        else if (f5 == 0x18U) new_u = (old_u < src_u) ? old_u : src_u;
+                        else                  new_u = (old_u > src_u) ? old_u : src_u;
+                        if (__atomic_compare_exchange_n(ptr, &old_u, new_u, true,
+                                                        __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                default: goto illegal;
+            }
+            invalidate_reservation(ctx, pa, 4ULL);
+            rv64_jit_smc_write_range(ctx, off, 4U);
+        } else {
+            old_u = ram_read_u32_off(ctx, off);
+            int32_t old_s = (int32_t)old_u;
+            int32_t src_s = (int32_t)src_u;
+            uint32_t new_u;
+            switch (f5) {
+                case 0x01: new_u = src_u; break;
+                case 0x00: new_u = old_u + src_u; break;
+                case 0x04: new_u = old_u ^ src_u; break;
+                case 0x0C: new_u = old_u & src_u; break;
+                case 0x08: new_u = old_u | src_u; break;
+                case 0x10: new_u = (old_s < src_s) ? old_u : src_u; break;
+                case 0x14: new_u = (old_s > src_s) ? old_u : src_u; break;
+                case 0x18: new_u = (old_u < src_u) ? old_u : src_u; break;
+                case 0x1C: new_u = (old_u > src_u) ? old_u : src_u; break;
+                default: goto illegal;
+            }
+            invalidate_reservation(ctx, pa, 4ULL);
+            ram_write_u32_off(ctx, off, new_u);
         }
-        invalidate_reservation(ctx, pa, 4ULL);
-        ram_write_u32_off(ctx, off, new_u);
         if (rd != 0U) ctx->regs[rd] = sext32_to_64(old_u);
         return true;
     } else { /* 64-bit .D */
@@ -3410,9 +4322,23 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
                 *trap_tval = pa;
                 return false;
             }
-            uint64_t val = ram_read_u64_off(ctx, pa - ctx->ram_base);
+            uint64_t off = pa - m->ram_base;
+            uint64_t val;
+            if (smp) {
+                uint8_t *page = ram_get_or_alloc_page_m(m, ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
+                if (RV_UNLIKELY(page == NULL)) {
+                    *trap_cause = RV_CAUSE_LOAD_ACCESS_FAULT;
+                    *trap_tval = pa;
+                    return false;
+                }
+                uint64_t *ptr = (uint64_t *)(page + (off & RV_RAM_PAGE_MASK));
+                val = __atomic_load_n(ptr, __ATOMIC_SEQ_CST);
+            } else {
+                val = ram_read_u64_off(ctx, off);
+            }
             ctx->res_valid = 1;
             ctx->res_addr = pa;
+            ctx->lr_res_val = val;
             if (rd != 0U) ctx->regs[rd] = val;
             return true;
         }
@@ -3429,8 +4355,27 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
                     *trap_tval = pa;
                     return false;
                 }
-                ram_write_u64_off(ctx, pa - ctx->ram_base, ctx->regs[rs2]);
-                if (rd != 0U) ctx->regs[rd] = 0ULL;
+                uint64_t off = pa - m->ram_base;
+                if (smp) {
+                    uint8_t *page = ram_get_or_alloc_page_m(m, ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
+                    if (RV_UNLIKELY(page == NULL)) {
+                        *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
+                        *trap_tval = pa;
+                        return false;
+                    }
+                    uint64_t *ptr = (uint64_t *)(page + (off & RV_RAM_PAGE_MASK));
+                    uint64_t expected = ctx->lr_res_val;
+                    uint64_t desired = ctx->regs[rs2];
+                    bool cas_ok = __atomic_compare_exchange_n(ptr, &expected, desired, false,
+                                                              __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+                    if (cas_ok) {
+                        rv64_jit_smc_write_range(ctx, off, 8U);
+                    }
+                    if (rd != 0U) ctx->regs[rd] = cas_ok ? 0ULL : 1ULL;
+                } else {
+                    ram_write_u64_off(ctx, off, ctx->regs[rs2]);
+                    if (rd != 0U) ctx->regs[rd] = 0ULL;
+                }
             } else {
                 if (rd != 0U) ctx->regs[rd] = 1ULL;
             }
@@ -3445,26 +4390,65 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
             *trap_tval = pa;
             return false;
         }
-        uint64_t off = pa - ctx->ram_base;
-        uint64_t old_u = ram_read_u64_off(ctx, off);
+        uint64_t off = pa - m->ram_base;
         uint64_t src_u = ctx->regs[rs2];
-        int64_t old_s = (int64_t)old_u;
-        int64_t src_s = (int64_t)src_u;
-        uint64_t new_u;
-        switch (f5) {
-            case 0x01: new_u = src_u; break;
-            case 0x00: new_u = old_u + src_u; break;
-            case 0x04: new_u = old_u ^ src_u; break;
-            case 0x0C: new_u = old_u & src_u; break;
-            case 0x08: new_u = old_u | src_u; break;
-            case 0x10: new_u = (old_s < src_s) ? old_u : src_u; break;
-            case 0x14: new_u = (old_s > src_s) ? old_u : src_u; break;
-            case 0x18: new_u = (old_u < src_u) ? old_u : src_u; break;
-            case 0x1C: new_u = (old_u > src_u) ? old_u : src_u; break;
-            default: goto illegal;
+        uint64_t old_u;
+        if (smp) {
+            uint8_t *page = ram_get_or_alloc_page_m(m, ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
+            if (RV_UNLIKELY(page == NULL)) {
+                *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
+                *trap_tval = pa;
+                return false;
+            }
+            uint64_t *ptr = (uint64_t *)(page + (off & RV_RAM_PAGE_MASK));
+            switch (f5) {
+                case 0x01: old_u = __atomic_exchange_n(ptr, src_u, __ATOMIC_SEQ_CST); break;
+                case 0x00: old_u = __atomic_fetch_add(ptr, src_u, __ATOMIC_SEQ_CST); break;
+                case 0x04: old_u = __atomic_fetch_xor(ptr, src_u, __ATOMIC_SEQ_CST); break;
+                case 0x0C: old_u = __atomic_fetch_and(ptr, src_u, __ATOMIC_SEQ_CST); break;
+                case 0x08: old_u = __atomic_fetch_or(ptr, src_u, __ATOMIC_SEQ_CST); break;
+                case 0x10:
+                case 0x14:
+                case 0x18:
+                case 0x1C: {
+                    old_u = __atomic_load_n(ptr, __ATOMIC_RELAXED);
+                    for (;;) {
+                        uint64_t new_u;
+                        if (f5 == 0x10U)      new_u = ((int64_t)old_u < (int64_t)src_u) ? old_u : src_u;
+                        else if (f5 == 0x14U) new_u = ((int64_t)old_u > (int64_t)src_u) ? old_u : src_u;
+                        else if (f5 == 0x18U) new_u = (old_u < src_u) ? old_u : src_u;
+                        else                  new_u = (old_u > src_u) ? old_u : src_u;
+                        if (__atomic_compare_exchange_n(ptr, &old_u, new_u, true,
+                                                        __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                default: goto illegal;
+            }
+            invalidate_reservation(ctx, pa, 8ULL);
+            rv64_jit_smc_write_range(ctx, off, 8U);
+        } else {
+            old_u = ram_read_u64_off(ctx, off);
+            int64_t old_s = (int64_t)old_u;
+            int64_t src_s = (int64_t)src_u;
+            uint64_t new_u;
+            switch (f5) {
+                case 0x01: new_u = src_u; break;
+                case 0x00: new_u = old_u + src_u; break;
+                case 0x04: new_u = old_u ^ src_u; break;
+                case 0x0C: new_u = old_u & src_u; break;
+                case 0x08: new_u = old_u | src_u; break;
+                case 0x10: new_u = (old_s < src_s) ? old_u : src_u; break;
+                case 0x14: new_u = (old_s > src_s) ? old_u : src_u; break;
+                case 0x18: new_u = (old_u < src_u) ? old_u : src_u; break;
+                case 0x1C: new_u = (old_u > src_u) ? old_u : src_u; break;
+                default: goto illegal;
+            }
+            invalidate_reservation(ctx, pa, 8ULL);
+            ram_write_u64_off(ctx, off, new_u);
         }
-        invalidate_reservation(ctx, pa, 8ULL);
-        ram_write_u64_off(ctx, off, new_u);
         if (rd != 0U) ctx->regs[rd] = old_u;
         return true;
     }
@@ -3724,10 +4708,11 @@ static bool vec_mem_read(rv64_cpu_t *ctx, uint64_t va, uint32_t width, uint64_t 
             uint64_t raw = 0ULL;
             for (uint32_t i = 0U; i < width; i++) {
                 uint8_t b;
+                uint64_t voff = 0ULL;
                 if (ram_in_bounds(ctx, pas[i], 1ULL)) {
-                    b = ram_read_u8_off(ctx, pas[i] - ctx->ram_base);
-                } else if (vram_in_bounds(ctx, pas[i], 1ULL)) {
-                    b = (uint8_t)vram_read(ctx, pas[i] - ctx->vram_base, 1);
+                    b = ram_read_u8_off(ctx, pas[i] - ctx->machine->ram_base);
+                } else if (vram_resolve_offset(ctx, pas[i], 1ULL, &voff)) {
+                    b = (uint8_t)vram_read(ctx, voff, 1);
                 } else {
                     const uint8_t *pf_pg = pflash_resolve_read_page(ctx, pas[i] & ~0xFFFULL);
                     if (pf_pg == NULL) {
@@ -3745,16 +4730,19 @@ static bool vec_mem_read(rv64_cpu_t *ctx, uint64_t va, uint32_t width, uint64_t 
     }
 
     if (RV_LIKELY(ram_in_bounds(ctx, pa, (uint64_t)width))) {
-        uint64_t off = pa - ctx->ram_base;
+        uint64_t off = pa - ctx->machine->ram_base;
         if (width == 1U)      *out_val = ram_read_u8_off(ctx, off);
         else if (width == 2U) *out_val = ram_read_u16_off(ctx, off);
         else if (width == 4U) *out_val = ram_read_u32_off(ctx, off);
         else                  *out_val = ram_read_u64_off(ctx, off);
         return true;
     }
-    if (vram_in_bounds(ctx, pa, (uint64_t)width)) {
-        *out_val = vram_read(ctx, pa - ctx->vram_base, (int)width);
-        return true;
+    {
+        uint64_t voff = 0ULL;
+        if (vram_resolve_offset(ctx, pa, (uint64_t)width, &voff)) {
+            *out_val = vram_read(ctx, voff, (int)width);
+            return true;
+        }
     }
     {
         uint64_t pf_val = 0ULL;
@@ -3786,7 +4774,7 @@ static bool vec_mem_write(rv64_cpu_t *ctx, uint64_t va, uint32_t width, uint64_t
                 else if (width == 2U) write_le16(hp + page_off, (uint16_t)val);
                 else if (width == 4U) write_le32(hp + page_off, (uint32_t)val);
                 else                  write_le64(hp + page_off, val);
-                rv64_jit_smc_write_range(ctx, pa - ctx->ram_base, width);
+                rv64_jit_smc_write_range(ctx, pa - ctx->machine->ram_base, width);
                 return true;
             }
         } else {
@@ -3805,9 +4793,11 @@ static bool vec_mem_write(rv64_cpu_t *ctx, uint64_t va, uint32_t width, uint64_t
                 invalidate_reservation(ctx, pas[i], 1ULL);
                 uint8_t b = (uint8_t)((val >> (i * 8U)) & 0xFFULL);
                 if (ram_in_bounds(ctx, pas[i], 1ULL)) {
-                    ram_write_u8_off(ctx, pas[i] - ctx->ram_base, b);
+                    ram_write_u8_off(ctx, pas[i] - ctx->machine->ram_base, b);
                 } else {
-                    vram_write(ctx, pas[i] - ctx->vram_base, 1, (uint64_t)b);
+                    uint64_t voff = 0ULL;
+                    (void)vram_resolve_offset(ctx, pas[i], 1ULL, &voff);
+                    vram_write(ctx, voff, 1, (uint64_t)b);
                 }
             }
             return true;
@@ -3816,20 +4806,127 @@ static bool vec_mem_write(rv64_cpu_t *ctx, uint64_t va, uint32_t width, uint64_t
 
     if (RV_LIKELY(ram_in_bounds(ctx, pa, (uint64_t)width))) {
         invalidate_reservation(ctx, pa, (uint64_t)width);
-        uint64_t off = pa - ctx->ram_base;
+        uint64_t off = pa - ctx->machine->ram_base;
         if (width == 1U)      ram_write_u8_off(ctx, off, (uint8_t)val);
         else if (width == 2U) ram_write_u16_off(ctx, off, (uint16_t)val);
         else if (width == 4U) ram_write_u32_off(ctx, off, (uint32_t)val);
         else                  ram_write_u64_off(ctx, off, val);
         return true;
     }
-    if (vram_in_bounds(ctx, pa, (uint64_t)width)) {
-        invalidate_reservation(ctx, pa, (uint64_t)width);
-        vram_write(ctx, pa - ctx->vram_base, (int)width, val);
-        return true;
+    {
+        uint64_t voff = 0ULL;
+        if (vram_resolve_offset(ctx, pa, (uint64_t)width, &voff)) {
+            invalidate_reservation(ctx, pa, (uint64_t)width);
+            vram_write(ctx, voff, (int)width, val);
+            return true;
+        }
     }
     *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
     *trap_tval = pa;
+    return false;
+}
+
+static bool vec_try_bulk_read(rv64_cpu_t *ctx, uint64_t va, uint32_t total_bytes, uint8_t *dst) {
+    if (total_bytes == 0U) {
+        return true;
+    }
+    uint32_t page_off = (uint32_t)(va & 0xFFFULL);
+    if (RV_UNLIKELY(page_off + total_bytes > 4096U)) {
+        return false;
+    }
+    uint64_t pa = va;
+    uint8_t *hp = NULL;
+    if (needs_data_translation(ctx)) {
+        uint64_t dtc = 0ULL;
+        uint64_t dtv = 0ULL;
+        if (RV_UNLIKELY(!mmu_translate(ctx, va, RV_ACC_LOAD, &pa, &hp, &dtc, &dtv))) {
+            return false;
+        }
+        if (RV_LIKELY(hp != NULL)) {
+            memcpy(dst, hp + page_off, total_bytes);
+            return true;
+        }
+    }
+    rv64_machine_t *m = ctx->machine;
+    if (RV_LIKELY(ram_in_bounds(ctx, pa, (uint64_t)total_bytes))) {
+        uint64_t ram_off = pa - m->ram_base;
+        if (RV_LIKELY((ram_off & RV_RAM_PAGE_MASK) + (uint64_t)total_bytes <= RV_RAM_PAGE_SIZE)) {
+            const uint8_t *page = __atomic_load_n(&m->pages[(uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT)], __ATOMIC_ACQUIRE);
+            if (RV_LIKELY(page != NULL)) {
+                memcpy(dst, page + (ram_off & RV_RAM_PAGE_MASK), total_bytes);
+            } else {
+                memset(dst, 0, total_bytes);
+            }
+            return true;
+        }
+    }
+    {
+        uint64_t voff = 0ULL;
+        if (vram_resolve_offset(ctx, pa, (uint64_t)total_bytes, &voff)) {
+            memcpy(dst, ((const uint8_t *)m->vram_pixels) + voff, total_bytes);
+            return true;
+        }
+    }
+    {
+        const uint8_t *pf_pg = pflash_resolve_read_page(ctx, pa & ~0xFFFULL);
+        if (pf_pg != NULL) {
+            memcpy(dst, pf_pg + (pa & 0xFFFULL), total_bytes);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool vec_try_bulk_write(rv64_cpu_t *ctx, uint64_t va, uint32_t total_bytes, const uint8_t *src) {
+    if (total_bytes == 0U) {
+        return true;
+    }
+    uint32_t page_off = (uint32_t)(va & 0xFFFULL);
+    if (RV_UNLIKELY(page_off + total_bytes > 4096U)) {
+        return false;
+    }
+    uint64_t pa = va;
+    uint8_t *hp = NULL;
+    rv64_machine_t *m = ctx->machine;
+    if (needs_data_translation(ctx)) {
+        uint64_t dtc = 0ULL;
+        uint64_t dtv = 0ULL;
+        if (RV_UNLIKELY(!mmu_translate(ctx, va, RV_ACC_STORE, &pa, &hp, &dtc, &dtv))) {
+            return false;
+        }
+        if (RV_LIKELY(hp != NULL)) {
+            invalidate_reservation(ctx, pa, (uint64_t)total_bytes);
+            memcpy(hp + page_off, src, total_bytes);
+            rv64_jit_smc_write_range(ctx, pa - m->ram_base, total_bytes);
+            return true;
+        }
+    }
+    if (RV_LIKELY(ram_in_bounds(ctx, pa, (uint64_t)total_bytes))) {
+        uint64_t ram_off = pa - m->ram_base;
+        if (RV_LIKELY((ram_off & RV_RAM_PAGE_MASK) + (uint64_t)total_bytes <= RV_RAM_PAGE_SIZE)) {
+            uint8_t *page = ram_get_or_alloc_page(ctx, (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT));
+            if (RV_LIKELY(page != NULL)) {
+                invalidate_reservation(ctx, pa, (uint64_t)total_bytes);
+                memcpy(page + (ram_off & RV_RAM_PAGE_MASK), src, total_bytes);
+                rv64_jit_smc_write_range(ctx, ram_off, total_bytes);
+                return true;
+            }
+        }
+    }
+    {
+        uint64_t voff = 0ULL;
+        if (vram_resolve_offset(ctx, pa, (uint64_t)total_bytes, &voff)) {
+            invalidate_reservation(ctx, pa, (uint64_t)total_bytes);
+            memcpy(((uint8_t *)m->vram_pixels) + voff, src, total_bytes);
+            uint32_t p0 = (uint32_t)(voff >> 12);
+            uint32_t p1 = (uint32_t)((voff + (uint64_t)total_bytes - 1ULL) >> 12);
+            vram_mark_page_dirty_tiles_m(m, p0);
+            if (p1 != p0) {
+                vram_mark_page_dirty_tiles_m(m, p1);
+            }
+            return true;
+        }
+    }
     return false;
 }
 
@@ -3857,6 +4954,13 @@ static bool execute_vector_load(rv64_cpu_t *ctx, uint32_t insn, uint64_t *trap_c
         }
         uint32_t total_elems = (nreg * RV_VLENB) / eew_bytes;
         uint32_t vstart = (uint32_t)ctx->vstart;
+        if (RV_LIKELY(vstart == 0U)) {
+            if (RV_LIKELY(vec_try_bulk_read(ctx, base_addr, nreg * RV_VLENB, (uint8_t *)&ctx->vregs[vd << 1]))) {
+                ctx->vstart = 0ULL;
+                csr_mark_vector_dirty(ctx);
+                return true;
+            }
+        }
         for (uint32_t i = vstart; i < total_elems; i++) {
             uint64_t val = 0ULL;
             if (!vec_mem_read(ctx, base_addr + (uint64_t)i * (uint64_t)eew_bytes, eew_bytes, &val, trap_cause, trap_tval)) {
@@ -3882,6 +4986,13 @@ static bool execute_vector_load(rv64_cpu_t *ctx, uint32_t insn, uint64_t *trap_c
     if (mop == 0U && rs2 == 0x0BU) {
         if (!vm || nf != 0U || width != 0U) goto illegal;
         uint32_t evl = (vl + 7U) >> 3;
+        if (RV_LIKELY(vstart == 0U)) {
+            if (RV_LIKELY(vec_try_bulk_read(ctx, base_addr, evl, (uint8_t *)&ctx->vregs[vd << 1]))) {
+                ctx->vstart = 0ULL;
+                csr_mark_vector_dirty(ctx);
+                return true;
+            }
+        }
         for (uint32_t i = vstart; i < evl; i++) {
             uint64_t val = 0ULL;
             if (!vec_mem_read(ctx, base_addr + (uint64_t)i, 1U, &val, trap_cause, trap_tval)) {
@@ -3908,6 +5019,14 @@ static bool execute_vector_load(rv64_cpu_t *ctx, uint32_t insn, uint64_t *trap_c
         uint32_t nfields = nf + 1U;
         if (nfields * nreg_f > 8U || !vec_aligned_group(vd, nreg_f) || (vd + nfields * nreg_f) > 32U) goto illegal;
         if (!vm && vd == 0U) goto illegal;
+        if (RV_LIKELY(mop == 0U && vm && nf == 0U && vstart == 0U)) {
+            uint32_t total_bytes = vl * eew_bytes;
+            if (RV_LIKELY(vec_try_bulk_read(ctx, base_addr, total_bytes, (uint8_t *)&ctx->vregs[vd << 1]))) {
+                ctx->vstart = 0ULL;
+                csr_mark_vector_dirty(ctx);
+                return true;
+            }
+        }
         int64_t stride = (mop == 2U) ? (int64_t)ctx->regs[rs2] : (int64_t)(nfields * eew_bytes);
         for (uint32_t i = vstart; i < vl; i++) {
             if (!vm && !vec_get_mask_bit(ctx, 0U, i)) continue;
@@ -3993,6 +5112,13 @@ static bool execute_vector_store(rv64_cpu_t *ctx, uint32_t insn, uint64_t *trap_
         }
         uint32_t total_bytes = nreg * RV_VLENB;
         uint32_t vstart = (uint32_t)ctx->vstart;
+        if (RV_LIKELY(vstart == 0U)) {
+            if (RV_LIKELY(vec_try_bulk_write(ctx, base_addr, total_bytes, (const uint8_t *)&ctx->vregs[vs3 << 1]))) {
+                ctx->vstart = 0ULL;
+                csr_mark_vector_dirty(ctx);
+                return true;
+            }
+        }
         for (uint32_t i = vstart; i < total_bytes; i++) {
             uint8_t b = vec_read_byte(ctx, vs3, i);
             if (!vec_mem_write(ctx, base_addr + (uint64_t)i, 1U, (uint64_t)b, trap_cause, trap_tval)) {
@@ -4016,6 +5142,13 @@ static bool execute_vector_store(rv64_cpu_t *ctx, uint32_t insn, uint64_t *trap_
     if (mop == 0U && rs2 == 0x0BU) {
         if (!vm || nf != 0U || width != 0U) goto illegal;
         uint32_t evl = (vl + 7U) >> 3;
+        if (RV_LIKELY(vstart == 0U)) {
+            if (RV_LIKELY(vec_try_bulk_write(ctx, base_addr, evl, (const uint8_t *)&ctx->vregs[vs3 << 1]))) {
+                ctx->vstart = 0ULL;
+                csr_mark_vector_dirty(ctx);
+                return true;
+            }
+        }
         for (uint32_t i = vstart; i < evl; i++) {
             uint8_t b = vec_read_byte(ctx, vs3, i);
             if (!vec_mem_write(ctx, base_addr + (uint64_t)i, 1U, (uint64_t)b, trap_cause, trap_tval)) {
@@ -4035,6 +5168,14 @@ static bool execute_vector_store(rv64_cpu_t *ctx, uint32_t insn, uint64_t *trap_
         uint32_t nreg_f = (emul_s > 0) ? (1U << (uint32_t)emul_s) : 1U;
         uint32_t nfields = nf + 1U;
         if (nfields * nreg_f > 8U || !vec_aligned_group(vs3, nreg_f) || (vs3 + nfields * nreg_f) > 32U) goto illegal;
+        if (RV_LIKELY(mop == 0U && vm && nf == 0U && vstart == 0U)) {
+            uint32_t total_bytes = vl * eew_bytes;
+            if (RV_LIKELY(vec_try_bulk_write(ctx, base_addr, total_bytes, (const uint8_t *)&ctx->vregs[vs3 << 1]))) {
+                ctx->vstart = 0ULL;
+                csr_mark_vector_dirty(ctx);
+                return true;
+            }
+        }
         int64_t stride = (mop == 2U) ? (int64_t)ctx->regs[rs2] : (int64_t)(nfields * eew_bytes);
         for (uint32_t i = vstart; i < vl; i++) {
             if (!vm && !vec_get_mask_bit(ctx, 0U, i)) continue;
@@ -5171,9 +6312,21 @@ op_imm_32_done:
             if (rd != 0U) ctx->regs[rd] = sext32_to_64(res);
             break;
         }
-        case 0x0F: { /* MISC-MEM (FENCE, FENCE.I — coherent via store-time SMC tracking) */
+        case 0x0F: { /* MISC-MEM (FENCE, FENCE.I — coherent via store-time SMC + SMP barrier) */
             if (f3 != 0U && f3 != 1U) {
                 goto illegal;
+            }
+            if (ctx->num_harts > 1U) {
+                if (f3 == 0U) {
+                    uint32_t pred = (insn >> 24) & 0xFU;
+                    uint32_t succ = (insn >> 20) & 0xFU;
+                    if ((pred & 5U) != 0U && (succ & 10U) != 0U) {
+                        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    }
+                } else {
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                    (void)rv64_process_async_flags(ctx);
+                }
             }
             break;
         }
@@ -5283,7 +6436,7 @@ illegal:
 RV_INLINE bool fetch16_phys(const rv64_cpu_t *ctx, uint64_t pa, uint16_t *out_half,
                             uint64_t *trap_cause, uint64_t *trap_tval) {
     if (RV_LIKELY(ram_in_bounds(ctx, pa, 2ULL))) {
-        *out_half = ram_read_u16_off(ctx, pa - ctx->ram_base);
+        *out_half = ram_read_u16_off(ctx, pa - ctx->machine->ram_base);
         return true;
     }
     if ((pa & 1ULL) == 0ULL) {
@@ -5310,10 +6463,11 @@ RV_INLINE bool fetch_insn(rv64_cpu_t *ctx, uint32_t *out_insn, int *out_len,
     uint16_t low16;
     if (ctx->privilege == RV_PRIV_M || ctx->satp == 0ULL) {
         /* Ultra-fast M-mode / Bare RAM fetch path */
-        uint64_t off = pc - ctx->ram_base;
-        if (RV_LIKELY(ctx->ram_size >= 4ULL && off <= ctx->ram_size - 4ULL &&
+        const rv64_machine_t *m = ctx->machine;
+        uint64_t off = pc - m->ram_base;
+        if (RV_LIKELY(m->ram_size >= 4ULL && off <= m->ram_size - 4ULL &&
                       (off & RV_RAM_PAGE_MASK) <= RV_RAM_PAGE_SIZE - 4U)) {
-            const uint8_t *page = ctx->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)];
+            const uint8_t *page = __atomic_load_n(&m->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)], __ATOMIC_ACQUIRE);
             uint32_t poff = (uint32_t)(off & RV_RAM_PAGE_MASK);
             low16 = page ? read_le16(page + poff) : 0U;
             if ((low16 & 0x3U) != 0x3U) {
@@ -5447,23 +6601,26 @@ RV_INLINE bool fetch_insn(rv64_cpu_t *ctx, uint32_t *out_insn, int *out_len,
 RV_INLINE void clint_sync_to_cpu(rv64_cpu_t *ctx, uint64_t mtime, uint64_t mtimecmp,
                                  uint64_t stimecmp, bool sbi_timer_armed, int msip) {
     ctx->time_value = mtime;
+    uint64_t set_bits = 0ULL;
+    uint64_t clr_bits = 0ULL;
     if (msip != 0) {
-        ctx->mip |= RV_MIP_MSIP;
+        set_bits |= RV_MIP_MSIP;
     } else {
-        ctx->mip &= ~RV_MIP_MSIP;
+        clr_bits |= RV_MIP_MSIP;
     }
     if (mtime >= mtimecmp) {
-        ctx->mip |= RV_MIP_MTIP;
+        set_bits |= RV_MIP_MTIP;
     } else {
-        ctx->mip &= ~RV_MIP_MTIP;
+        clr_bits |= RV_MIP_MTIP;
     }
     if (sbi_timer_armed) {
         if (mtime >= stimecmp) {
-            ctx->mip |= RV_MIP_STIP;
+            set_bits |= RV_MIP_STIP;
         } else {
-            ctx->mip &= ~RV_MIP_STIP;
+            clr_bits |= RV_MIP_STIP;
         }
     }
+    rv64_mip_update_atomic(ctx, set_bits, clr_bits);
 }
 
 /* ============================================================================
@@ -5646,7 +6803,7 @@ int64_t rv64_jit_helper_wfi(rv64_cpu_t *ctx, uint64_t insn_len, uint64_t retired
     ctx->pc = ctx->pc + insn_len;
     int64_t r12_after = (int64_t)r12_tb_start - (int64_t)(retired_before + 1ULL);
     rv64_clint_flush_steps(ctx, r12_after);
-    if ((ctx->mip & ctx->mie) != 0ULL) {
+    if ((rv64_mip_load_atomic(ctx) & ctx->mie) != 0ULL) {
         ctx->jit_check_irq = 1U;
     } else {
         ctx->jit_exit_code = RV_EXIT_WFI;
@@ -5718,64 +6875,216 @@ int64_t rv64_jit_helper_vec(rv64_cpu_t *ctx, uint64_t insn64, uint64_t packed_le
     return (int64_t)(retired_before + 1ULL);
 }
 
+int64_t rv64_jit_helper_vec_slow(rv64_cpu_t *ctx, uint64_t insn64, uint64_t insn_len, uint64_t retired_before) {
+    if (ctx->softmmu_fault_pending != 0U) {
+        ctx->softmmu_fault_pending = 0U;
+        return rv64_jit_helper_trap(ctx, ctx->softmmu_fault_cause, ctx->softmmu_fault_tval, retired_before);
+    }
+    uint32_t insn = (uint32_t)insn64;
+    uint32_t op   = insn & 0x7FU;
+    uint64_t tc = 0ULL;
+    uint64_t tv = 0ULL;
+    bool ok;
+    if (op == 0x07U) {
+        ok = execute_vector_load(ctx, insn, &tc, &tv);
+    } else if (op == 0x27U) {
+        ok = execute_vector_store(ctx, insn, &tc, &tv);
+    } else {
+        ok = execute_op_v(ctx, insn, &tc, &tv);
+    }
+    if (!ok) {
+        return rv64_jit_helper_trap(ctx, tc, tv, retired_before);
+    }
+    ctx->pc = ctx->pc + insn_len;
+    return (int64_t)(retired_before + 1ULL);
+}
+
+int64_t rv64_jit_helper_vec_mid(rv64_cpu_t *ctx, uint64_t insn64) {
+    uint32_t insn = (uint32_t)insn64;
+    uint32_t op   = insn & 0x7FU;
+    uint64_t tc = 0ULL;
+    uint64_t tv = 0ULL;
+    bool ok;
+    if (op == 0x07U) {
+        ok = execute_vector_load(ctx, insn, &tc, &tv);
+    } else if (op == 0x27U) {
+        uint64_t smc_before = (ctx->jit != NULL) ? ctx->jit->smc_gen : 0ULL;
+        ok = execute_vector_store(ctx, insn, &tc, &tv);
+        if (ok && ctx->jit != NULL && ctx->jit->smc_gen != smc_before) {
+            return 2;
+        }
+    } else {
+        ok = execute_op_v(ctx, insn, &tc, &tv);
+    }
+    if (RV_UNLIKELY(!ok)) {
+        ctx->softmmu_fault_pending = 1U;
+        ctx->softmmu_fault_cause = tc;
+        ctx->softmmu_fault_tval = tv;
+        return 1;
+    }
+    return 0;
+}
+
+uint64_t rv64_jit_helper_rdtime(rv64_cpu_t *ctx) {
+    rv64_clint_live_t *clint = ctx->jit_clint_live;
+    uint64_t live = 0ULL;
+    if (RV_LIKELY(clint != NULL && clint->has_clint && rv_read_machine_live_mtime(ctx->machine, &live))) {
+        if (live > clint->mtime) {
+            clint->mtime = live;
+            clint_sync_to_cpu(ctx, clint->mtime, clint->mtimecmp,
+                              clint->stimecmp, clint->sbi_timer_armed, clint->msip);
+        }
+        return clint->mtime;
+    }
+    if (RV_LIKELY(ctx->mtime_live_wallclock != 0U && clint != NULL && clint->has_clint)) {
+        uint64_t now_ns = rv_host_monotonic_ns();
+        uint64_t delta_ns = (now_ns >= ctx->mtime_anchor_ns) ? (now_ns - ctx->mtime_anchor_ns) : 0ULL;
+        live = ctx->mtime_anchor_val + (delta_ns / 100ULL);
+        if (live > clint->mtime) {
+            clint->mtime = live;
+            clint_sync_to_cpu(ctx, clint->mtime, clint->mtimecmp,
+                              clint->stimecmp, clint->sbi_timer_armed, clint->msip);
+        }
+        return clint->mtime;
+    }
+    return ctx->time_value;
+}
+
 /* ============================================================================
  * JNI Bridge Functions (com.ocriscv.cpu.NativeCpuBridge)
  * ========================================================================== */
 
+RV_INLINE rv64_machine_t *handle_to_machine(jlong handle) {
+    return (rv64_machine_t *)(uintptr_t)handle;
+}
+
+RV_INLINE rv64_cpu_t *handle_to_hart(jlong handle, jint hartId) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (RV_UNLIKELY(m == NULL || hartId < 0 || (uint32_t)hartId >= m->num_harts)) {
+        return NULL;
+    }
+    return m->harts[(uint32_t)hartId];
+}
+
 RV_INLINE rv64_cpu_t *handle_to_ctx(jlong handle) {
-    return (rv64_cpu_t *)(uintptr_t)handle;
+    rv64_machine_t *m = handle_to_machine(handle);
+    return (m != NULL && m->num_harts > 0U) ? m->harts[0] : NULL;
+}
+
+static void destroy_machine(rv64_machine_t *m) {
+    if (m == NULL) {
+        return;
+    }
+    for (uint32_t h = 0U; h < m->num_harts; h++) {
+        rv64_cpu_t *hart = m->harts[h];
+        if (hart != NULL) {
+            rv64_jit_destroy(hart);
+            softmmu_destroy(hart);
+            free(hart);
+            m->harts[h] = NULL;
+        }
+    }
+    vram_destroy_m(m);
+    pflash_destroy_all_m(m);
+    ram_clear_m(m);
+    free(m->pages);
+    m->pages = NULL;
+    free(m->smc_code_page_4k);
+    m->smc_code_page_4k = NULL;
+    free(m);
+}
+
+static rv64_machine_t *create_machine(uint64_t ramBase, uint64_t ramSize, uint32_t numHarts) {
+    if (ramSize > RV_MAX_NATIVE_RAM_BYTES) {
+        return NULL;
+    }
+    if (numHarts < 1U) {
+        numHarts = 1U;
+    }
+    if (numHarts > RV_MAX_HARTS) {
+        numHarts = RV_MAX_HARTS;
+    }
+    rv64_machine_t *m = (rv64_machine_t *)calloc(1U, sizeof(rv64_machine_t));
+    if (m == NULL) {
+        return NULL;
+    }
+    m->num_harts = numHarts;
+    m->ram_base = ramBase;
+    m->ram_size = ramSize;
+    m->page_count = ram_page_count_for_size(ramSize);
+    if (m->page_count > 0U) {
+        m->pages = (uint8_t **)calloc(m->page_count, sizeof(uint8_t *));
+        if (m->pages == NULL) {
+            destroy_machine(m);
+            return NULL;
+        }
+    }
+    m->smc_code_page_4k_len = smc_page_count_for_size(ramSize);
+    m->smc_code_page_4k = (uint8_t *)calloc(m->smc_code_page_4k_len, 1U);
+    if (m->smc_code_page_4k == NULL) {
+        destroy_machine(m);
+        return NULL;
+    }
+    for (uint32_t h = 0U; h < numHarts; h++) {
+        m->clint_mtimecmp[h] = UINT64_MAX;
+        m->clint_stimecmp[h] = UINT64_MAX;
+        rv64_cpu_t *hart = (rv64_cpu_t *)calloc(1U, sizeof(rv64_cpu_t));
+        if (hart == NULL) {
+            destroy_machine(m);
+            return NULL;
+        }
+        hart->hart_id = h;
+        hart->num_harts = numHarts;
+        hart->hart_state = (h == 0U) ? RV_HART_STATE_STARTED : RV_HART_STATE_STOPPED;
+        hart->machine = m;
+        if (!softmmu_init(hart)) {
+            softmmu_destroy(hart);
+            free(hart);
+            destroy_machine(m);
+            return NULL;
+        }
+        hart->tlb_epoch = 1U;
+        hart->time_value = 0ULL;
+        hart->jit_enabled = 1;
+        m->harts[h] = hart;
+        cpu_reset(hart, ramBase);
+    }
+    return m;
 }
 
 JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_create(
     JNIEnv *env, jclass cls, jlong ramBase, jlong ramSize) {
     (void)env;
     (void)cls;
-    if (ramSize < 0 || (uint64_t)ramSize > RV_MAX_NATIVE_RAM_BYTES) {
+    if (ramSize < 0) {
         return 0;
     }
-    rv64_cpu_t *ctx = (rv64_cpu_t *)calloc(1U, sizeof(rv64_cpu_t));
-    if (ctx == NULL) {
+    return (jlong)(uintptr_t)create_machine((uint64_t)ramBase, (uint64_t)ramSize, 1U);
+}
+
+JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_createMachine(
+    JNIEnv *env, jclass cls, jlong ramBase, jlong ramSize, jint numHarts) {
+    (void)env;
+    (void)cls;
+    if (ramSize < 0 || numHarts < 1 || numHarts > (jint)RV_MAX_HARTS) {
         return 0;
     }
-    ctx->ram_base = (uint64_t)ramBase;
-    ctx->ram_size = (uint64_t)ramSize;
-    ctx->page_count = ram_page_count_for_size(ctx->ram_size);
-    if (ctx->page_count > 0U) {
-        ctx->pages = (uint8_t **)calloc(ctx->page_count, sizeof(uint8_t *));
-        if (ctx->pages == NULL) {
-            free(ctx);
-            return 0;
-        }
-    }
-    if (!softmmu_init(ctx)) {
-        softmmu_destroy(ctx);
-        free(ctx->pages);
-        free(ctx);
-        return 0;
-    }
-    ctx->tlb_epoch = 1U;
-    ctx->time_value = 0ULL;
-    ctx->jit_enabled = 1;
-    cpu_reset(ctx, ctx->ram_base);
-    return (jlong)(uintptr_t)ctx;
+    return (jlong)(uintptr_t)create_machine((uint64_t)ramBase, (uint64_t)ramSize, (uint32_t)numHarts);
+}
+
+JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getNumHarts(
+    JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    rv64_machine_t *m = handle_to_machine(handle);
+    return (m != NULL) ? (jint)m->num_harts : 0;
 }
 
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_destroy(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL) {
-        return;
-    }
-    rv64_jit_destroy(ctx);
-    vram_destroy(ctx);
-    pflash_destroy_all(ctx);
-    ram_clear(ctx);
-    softmmu_destroy(ctx);
-    free(ctx->pages);
-    ctx->pages = NULL;
-    free(ctx);
+    destroy_machine(handle_to_machine(handle));
 }
 
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_reset(
@@ -5789,39 +7098,50 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_reset(
     cpu_reset(ctx, (uint64_t)entryPc);
 }
 
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_resetHart(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId, jlong entryPc) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_hart(handle, hartId);
+    if (ctx == NULL) {
+        return;
+    }
+    cpu_reset(ctx, (uint64_t)entryPc);
+}
+
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_clearRam(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL) {
         return;
     }
-    ram_clear(ctx);
+    ram_clear_m(m);
 }
 
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_resizeRam(
     JNIEnv *env, jclass cls, jlong handle, jlong newSize) {
     (void)env;
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL || newSize < 0) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL || newSize < 0) {
         return;
     }
-    ram_resize(ctx, (uint64_t)newSize);
+    ram_resize_m(m, (uint64_t)newSize);
 }
 
 JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getAllocatedPageCount(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL || ctx->pages == NULL) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL || m->pages == NULL) {
         return 0;
     }
     jint count = 0;
-    for (uint32_t i = 0; i < ctx->page_count; i++) {
-        if (ctx->pages[i] != NULL) {
+    for (uint32_t i = 0; i < m->page_count; i++) {
+        if (__atomic_load_n(&m->pages[i], __ATOMIC_ACQUIRE) != NULL) {
             count++;
         }
     }
@@ -5840,6 +7160,18 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_flushTlb(
     rv64_jit_invalidate_va_cache(ctx);
 }
 
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_flushHartTlb(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_hart(handle, hartId);
+    if (ctx == NULL) {
+        return;
+    }
+    tlb_flush(ctx);
+    rv64_jit_invalidate_va_cache(ctx);
+}
+
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_flushJitCache(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
@@ -5851,15 +7183,26 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_flushJitCache(
     rv64_jit_flush(ctx);
 }
 
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_flushHartJitCache(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_hart(handle, hartId);
+    if (ctx == NULL) {
+        return;
+    }
+    rv64_jit_flush(ctx);
+}
+
 JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRamByte(
     JNIEnv *env, jclass cls, jlong handle, jlong physAddr) {
     (void)env;
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 1ULL)) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL || !ram_in_bounds_m(m, (uint64_t)physAddr, 1ULL)) {
         return 0;
     }
-    uint8_t v = ram_read_u8_off(ctx, (uint64_t)physAddr - ctx->ram_base);
+    uint8_t v = ram_read_u8_off_m(m, (uint64_t)physAddr - m->ram_base);
     return (jint)(int8_t)v;
 }
 
@@ -5867,11 +7210,11 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRam16(
     JNIEnv *env, jclass cls, jlong handle, jlong physAddr) {
     (void)env;
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 2ULL)) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL || !ram_in_bounds_m(m, (uint64_t)physAddr, 2ULL)) {
         return 0;
     }
-    uint16_t v = ram_read_u16_off(ctx, (uint64_t)physAddr - ctx->ram_base);
+    uint16_t v = ram_read_u16_off_m(m, (uint64_t)physAddr - m->ram_base);
     return (jint)(int16_t)v;
 }
 
@@ -5879,11 +7222,11 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRam32(
     JNIEnv *env, jclass cls, jlong handle, jlong physAddr) {
     (void)env;
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 4ULL)) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL || !ram_in_bounds_m(m, (uint64_t)physAddr, 4ULL)) {
         return 0;
     }
-    uint32_t v = ram_read_u32_off(ctx, (uint64_t)physAddr - ctx->ram_base);
+    uint32_t v = ram_read_u32_off_m(m, (uint64_t)physAddr - m->ram_base);
     return (jint)(int32_t)v;
 }
 
@@ -5891,11 +7234,11 @@ JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRam64(
     JNIEnv *env, jclass cls, jlong handle, jlong physAddr) {
     (void)env;
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 8ULL)) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL || !ram_in_bounds_m(m, (uint64_t)physAddr, 8ULL)) {
         return 0;
     }
-    uint64_t v = ram_read_u64_off(ctx, (uint64_t)physAddr - ctx->ram_base);
+    uint64_t v = ram_read_u64_off_m(m, (uint64_t)physAddr - m->ram_base);
     return (jlong)v;
 }
 
@@ -5903,51 +7246,51 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRam8(
     JNIEnv *env, jclass cls, jlong handle, jlong physAddr, jint val) {
     (void)env;
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 1ULL)) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL || !ram_in_bounds_m(m, (uint64_t)physAddr, 1ULL)) {
         return;
     }
-    ram_write_u8_off(ctx, (uint64_t)physAddr - ctx->ram_base, (uint8_t)val);
+    ram_write_u8_off_m(m, (uint64_t)physAddr - m->ram_base, (uint8_t)val);
 }
 
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRam16(
     JNIEnv *env, jclass cls, jlong handle, jlong physAddr, jint val) {
     (void)env;
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 2ULL)) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL || !ram_in_bounds_m(m, (uint64_t)physAddr, 2ULL)) {
         return;
     }
-    ram_write_u16_off(ctx, (uint64_t)physAddr - ctx->ram_base, (uint16_t)val);
+    ram_write_u16_off_m(m, (uint64_t)physAddr - m->ram_base, (uint16_t)val);
 }
 
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRam32(
     JNIEnv *env, jclass cls, jlong handle, jlong physAddr, jint val) {
     (void)env;
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 4ULL)) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL || !ram_in_bounds_m(m, (uint64_t)physAddr, 4ULL)) {
         return;
     }
-    ram_write_u32_off(ctx, (uint64_t)physAddr - ctx->ram_base, (uint32_t)val);
+    ram_write_u32_off_m(m, (uint64_t)physAddr - m->ram_base, (uint32_t)val);
 }
 
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRam64(
     JNIEnv *env, jclass cls, jlong handle, jlong physAddr, jlong val) {
     (void)env;
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL || !ram_in_bounds(ctx, (uint64_t)physAddr, 8ULL)) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL || !ram_in_bounds_m(m, (uint64_t)physAddr, 8ULL)) {
         return;
     }
-    ram_write_u64_off(ctx, (uint64_t)physAddr - ctx->ram_base, (uint64_t)val);
+    ram_write_u64_off_m(m, (uint64_t)physAddr - m->ram_base, (uint64_t)val);
 }
 
 JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRamBytes(
     JNIEnv *env, jclass cls, jlong handle, jlong physAddr, jbyteArray dst, jint dstOff, jint len) {
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL || dst == NULL || dstOff < 0 || len < 0) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL || dst == NULL || dstOff < 0 || len < 0) {
         return JNI_FALSE;
     }
     jsize dst_len = (*env)->GetArrayLength(env, dst);
@@ -5957,12 +7300,12 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRamBytes(
     if (len == 0) {
         return JNI_TRUE;
     }
-    if (!ram_in_bounds(ctx, (uint64_t)physAddr, (uint64_t)(uint32_t)len)) {
+    if (!ram_in_bounds_m(m, (uint64_t)physAddr, (uint64_t)(uint32_t)len)) {
         return JNI_FALSE;
     }
 
     static const jbyte zero_chunk[4096] = { 0 };
-    uint64_t cur = (uint64_t)physAddr - ctx->ram_base;
+    uint64_t cur = (uint64_t)physAddr - m->ram_base;
     uint32_t remaining = (uint32_t)len;
     jint cur_dst = dstOff;
 
@@ -5972,7 +7315,7 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRamBytes(
         uint32_t chunk = RV_RAM_PAGE_SIZE - page_off;
         if (chunk > remaining) chunk = remaining;
 
-        const uint8_t *page = ctx->pages[page_idx];
+        const uint8_t *page = __atomic_load_n(&m->pages[page_idx], __ATOMIC_ACQUIRE);
         if (page != NULL) {
             (*env)->SetByteArrayRegion(env, dst, cur_dst, (jsize)chunk, (const jbyte *)(page + page_off));
         } else {
@@ -5995,8 +7338,8 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRamBytes(
 JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRamBytes(
     JNIEnv *env, jclass cls, jlong handle, jlong physAddr, jbyteArray src, jint srcOff, jint len) {
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL || src == NULL || srcOff < 0 || len < 0) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL || src == NULL || srcOff < 0 || len < 0) {
         return JNI_FALSE;
     }
     jsize src_len = (*env)->GetArrayLength(env, src);
@@ -6006,13 +7349,14 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRamBytes(
     if (len == 0) {
         return JNI_TRUE;
     }
-    if (!ram_in_bounds(ctx, (uint64_t)physAddr, (uint64_t)(uint32_t)len)) {
+    if (!ram_in_bounds_m(m, (uint64_t)physAddr, (uint64_t)(uint32_t)len)) {
         return JNI_FALSE;
     }
 
-    uint64_t cur = (uint64_t)physAddr - ctx->ram_base;
+    uint64_t cur = (uint64_t)physAddr - m->ram_base;
     uint32_t remaining = (uint32_t)len;
     jint cur_src = srcOff;
+    rv64_cpu_t *single_ctx = (m->num_harts == 1U) ? m->harts[0] : NULL;
 
     while (remaining > 0U) {
         uint32_t page_idx = (uint32_t)(cur >> RV_RAM_PAGE_SHIFT);
@@ -6020,7 +7364,7 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRamBytes(
         uint32_t chunk = RV_RAM_PAGE_SIZE - page_off;
         if (chunk > remaining) chunk = remaining;
 
-        uint8_t *page = ram_get_or_alloc_page(ctx, page_idx);
+        uint8_t *page = ram_get_or_alloc_page_m(m, single_ctx, page_idx);
         if (page == NULL) {
             return JNI_FALSE;
         }
@@ -6029,7 +7373,7 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRamBytes(
         cur_src += (jint)chunk;
         remaining -= chunk;
     }
-    rv64_jit_smc_write_range(ctx, (uint64_t)physAddr - ctx->ram_base, (uint32_t)len);
+    rv64_jit_smc_write_range_machine(m, (uint64_t)physAddr - m->ram_base, (uint32_t)len);
     return JNI_TRUE;
 }
 
@@ -6037,33 +7381,34 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_zeroRamBytes(
     JNIEnv *env, jclass cls, jlong handle, jlong physAddr, jint len) {
     (void)env;
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL || len < 0) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL || len < 0) {
         return JNI_FALSE;
     }
     if (len == 0) {
         return JNI_TRUE;
     }
-    if (!ram_in_bounds(ctx, (uint64_t)physAddr, (uint64_t)(uint32_t)len)) {
+    if (!ram_in_bounds_m(m, (uint64_t)physAddr, (uint64_t)(uint32_t)len)) {
         return JNI_FALSE;
     }
 
-    uint64_t cur = (uint64_t)physAddr - ctx->ram_base;
+    uint64_t cur = (uint64_t)physAddr - m->ram_base;
     uint32_t remaining = (uint32_t)len;
     bool freed_any = false;
+    bool allow_free = (m->num_harts == 1U);
 
     while (remaining > 0U) {
         uint32_t page_idx = (uint32_t)(cur >> RV_RAM_PAGE_SHIFT);
         uint32_t page_off = (uint32_t)(cur & RV_RAM_PAGE_MASK);
-        uint32_t p_len = ram_page_length(ctx, page_idx);
+        uint32_t p_len = ram_page_length_m(m, page_idx);
         uint32_t chunk = p_len - page_off;
         if (chunk > remaining) chunk = remaining;
 
-        uint8_t *page = ctx->pages[page_idx];
+        uint8_t *page = __atomic_load_n(&m->pages[page_idx], __ATOMIC_ACQUIRE);
         if (page != NULL) {
-            if (page_off == 0U && chunk == p_len) {
+            if (allow_free && page_off == 0U && chunk == p_len) {
                 free(page);
-                ctx->pages[page_idx] = NULL;
+                m->pages[page_idx] = NULL;
                 freed_any = true;
             } else {
                 memset(page + page_off, 0, chunk);
@@ -6072,16 +7417,16 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_zeroRamBytes(
         cur += (uint64_t)chunk;
         remaining -= chunk;
     }
-    if (freed_any) {
-        tlb_flush(ctx);
-        rv64_jit_invalidate_va_cache(ctx);
+    if (freed_any && m->harts[0] != NULL) {
+        tlb_flush(m->harts[0]);
+        rv64_jit_invalidate_va_cache(m->harts[0]);
     }
-    rv64_jit_smc_write_range(ctx, (uint64_t)physAddr - ctx->ram_base, (uint32_t)len);
+    rv64_jit_smc_write_range_machine(m, (uint64_t)physAddr - m->ram_base, (uint32_t)len);
     return JNI_TRUE;
 }
 
 static void copy_cpu_regs_from_jni(
-    JNIEnv *env, rv64_cpu_t *ctx, jlongArray regs, jlongArray fregs, jlongArray csrs) {
+    JNIEnv *env, rv64_cpu_t *ctx, jlongArray regs, jlongArray fregs, jlongArray csrs, bool sync_mip) {
     jlong rbuf[32];
     jlong fbuf[32];
     jlong cbuf[RV_CSR_ARRAY_LEN];
@@ -6115,7 +7460,9 @@ static void copy_cpu_regs_from_jni(
     ctx->mepc              = (uint64_t)cbuf[14];
     ctx->mcause            = (uint64_t)cbuf[15];
     ctx->mtval             = (uint64_t)cbuf[16];
-    ctx->mip               = (uint64_t)cbuf[17];
+    if (sync_mip) {
+        __atomic_store_n(&ctx->mip, (uint64_t)cbuf[17], __ATOMIC_RELEASE);
+    }
     ctx->mcycle            = (uint64_t)cbuf[18];
     ctx->minstret          = (uint64_t)cbuf[19];
     ctx->stvec             = (uint64_t)cbuf[20];
@@ -6133,15 +7480,19 @@ static void copy_cpu_regs_from_jni(
     ctx->vtype             = (uint64_t)cbuf[32];
 }
 
-JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncStateToNative(
-    JNIEnv *env, jclass cls, jlong handle, jlongArray regs, jlongArray fregs, jlongArray csrs) {
-    (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
+static void sync_state_to_native_core(
+    JNIEnv *env, rv64_cpu_t *ctx, jlongArray regs, jlongArray fregs, jlongArray csrs) {
     if (ctx == NULL || regs == NULL || fregs == NULL || csrs == NULL) {
         return;
     }
 
-    copy_cpu_regs_from_jni(env, ctx, regs, fregs, csrs);
+    copy_cpu_regs_from_jni(env, ctx, regs, fregs, csrs, true);
+    /* In SMP mode, SC uses host CAS against lr_res_val which is not serialized across snapshots;
+     * clearing res_valid on full state restore prevents false SC matches (RISC-V permits SC fail). */
+    if (ctx->machine != NULL && ctx->machine->num_harts > 1U) {
+        ctx->res_valid = 0;
+        ctx->lr_res_val = 0ULL;
+    }
 
     ctx->mmio_pending = 0;
     ctx->unhandled_trap_pending = 0;
@@ -6155,16 +7506,26 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncStateToNative(
     rv64_jit_flush(ctx);
 }
 
-JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncCpuRegsToNative(
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncStateToNative(
     JNIEnv *env, jclass cls, jlong handle, jlongArray regs, jlongArray fregs, jlongArray csrs) {
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    sync_state_to_native_core(env, handle_to_ctx(handle), regs, fregs, csrs);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncHartStateToNative(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId, jlongArray regs, jlongArray fregs, jlongArray csrs) {
+    (void)cls;
+    sync_state_to_native_core(env, handle_to_hart(handle, hartId), regs, fregs, csrs);
+}
+
+static void sync_cpu_regs_to_native_core(
+    JNIEnv *env, rv64_cpu_t *ctx, jlongArray regs, jlongArray fregs, jlongArray csrs) {
     if (ctx == NULL || regs == NULL || fregs == NULL || csrs == NULL) {
         return;
     }
 
     uint64_t old_satp = ctx->satp;
-    copy_cpu_regs_from_jni(env, ctx, regs, fregs, csrs);
+    copy_cpu_regs_from_jni(env, ctx, regs, fregs, csrs, ctx->num_harts <= 1U);
 
     ctx->mmio_pending = 0;
     ctx->unhandled_trap_pending = 0;
@@ -6174,10 +7535,20 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncCpuRegsToNative(
     }
 }
 
-JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncStateFromNative(
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncCpuRegsToNative(
     JNIEnv *env, jclass cls, jlong handle, jlongArray regs, jlongArray fregs, jlongArray csrs) {
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    sync_cpu_regs_to_native_core(env, handle_to_ctx(handle), regs, fregs, csrs);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncHartCpuRegsToNative(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId, jlongArray regs, jlongArray fregs, jlongArray csrs) {
+    (void)cls;
+    sync_cpu_regs_to_native_core(env, handle_to_hart(handle, hartId), regs, fregs, csrs);
+}
+
+static void sync_state_from_native_core(
+    JNIEnv *env, rv64_cpu_t *ctx, jlongArray regs, jlongArray fregs, jlongArray csrs) {
     if (ctx == NULL || regs == NULL || fregs == NULL || csrs == NULL) {
         return;
     }
@@ -6211,7 +7582,7 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncStateFromNative(
     cbuf[14] = (jlong)ctx->mepc;
     cbuf[15] = (jlong)ctx->mcause;
     cbuf[16] = (jlong)ctx->mtval;
-    cbuf[17] = (jlong)ctx->mip;
+    cbuf[17] = (jlong)rv64_mip_load_atomic(ctx);
     cbuf[18] = (jlong)ctx->mcycle;
     cbuf[19] = (jlong)ctx->minstret;
     cbuf[20] = (jlong)ctx->stvec;
@@ -6233,10 +7604,19 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncStateFromNative(
     (*env)->SetLongArrayRegion(env, csrs, 0, RV_CSR_ARRAY_LEN, cbuf);
 }
 
-JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncVectorRegsToNative(
-    JNIEnv *env, jclass cls, jlong handle, jlongArray vregs) {
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncStateFromNative(
+    JNIEnv *env, jclass cls, jlong handle, jlongArray regs, jlongArray fregs, jlongArray csrs) {
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    sync_state_from_native_core(env, handle_to_ctx(handle), regs, fregs, csrs);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncHartStateFromNative(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId, jlongArray regs, jlongArray fregs, jlongArray csrs) {
+    (void)cls;
+    sync_state_from_native_core(env, handle_to_hart(handle, hartId), regs, fregs, csrs);
+}
+
+static void sync_vregs_to_native_core(JNIEnv *env, rv64_cpu_t *ctx, jlongArray vregs) {
     if (ctx == NULL || vregs == NULL) {
         return;
     }
@@ -6247,10 +7627,19 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncVectorRegsToNati
     }
 }
 
-JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncVectorRegsFromNative(
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncVectorRegsToNative(
     JNIEnv *env, jclass cls, jlong handle, jlongArray vregs) {
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    sync_vregs_to_native_core(env, handle_to_ctx(handle), vregs);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncHartVectorRegsToNative(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId, jlongArray vregs) {
+    (void)cls;
+    sync_vregs_to_native_core(env, handle_to_hart(handle, hartId), vregs);
+}
+
+static void sync_vregs_from_native_core(JNIEnv *env, rv64_cpu_t *ctx, jlongArray vregs) {
     if (ctx == NULL || vregs == NULL) {
         return;
     }
@@ -6261,21 +7650,33 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncVectorRegsFromNa
     (*env)->SetLongArrayRegion(env, vregs, 0, RV_VREG_LONGS, vbuf);
 }
 
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncVectorRegsFromNative(
+    JNIEnv *env, jclass cls, jlong handle, jlongArray vregs) {
+    (void)cls;
+    sync_vregs_from_native_core(env, handle_to_ctx(handle), vregs);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncHartVectorRegsFromNative(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId, jlongArray vregs) {
+    (void)cls;
+    sync_vregs_from_native_core(env, handle_to_hart(handle, hartId), vregs);
+}
+
 JNIEXPORT jbyteArray JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_exportRamSparse(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL) {
         return NULL;
     }
 
     uint32_t non_null = 0U;
     uint64_t total_bytes = 4ULL;
-    if (ctx->pages != NULL) {
-        for (uint32_t i = 0; i < ctx->page_count; i++) {
-            if (ctx->pages[i] != NULL) {
+    if (m->pages != NULL) {
+        for (uint32_t i = 0; i < m->page_count; i++) {
+            if (m->pages[i] != NULL) {
                 non_null++;
-                total_bytes += 8ULL + (uint64_t)ram_page_length(ctx, i);
+                total_bytes += 8ULL + (uint64_t)ram_page_length_m(m, i);
             }
         }
     }
@@ -6294,15 +7695,15 @@ JNIEXPORT jbyteArray JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_exportRamSpars
     (*env)->SetByteArrayRegion(env, out, 0, 4, (const jbyte *)hdr);
 
     jsize pos = 4;
-    if (ctx->pages != NULL) {
-        for (uint32_t i = 0; i < ctx->page_count; i++) {
-            if (ctx->pages[i] != NULL) {
-                uint32_t plen = ram_page_length(ctx, i);
+    if (m->pages != NULL) {
+        for (uint32_t i = 0; i < m->page_count; i++) {
+            if (m->pages[i] != NULL) {
+                uint32_t plen = ram_page_length_m(m, i);
                 write_be32(hdr, i);
                 write_be32(hdr + 4, plen);
                 (*env)->SetByteArrayRegion(env, out, pos, 8, (const jbyte *)hdr);
                 pos += 8;
-                (*env)->SetByteArrayRegion(env, out, pos, (jsize)plen, (const jbyte *)ctx->pages[i]);
+                (*env)->SetByteArrayRegion(env, out, pos, (jsize)plen, (const jbyte *)m->pages[i]);
                 pos += (jsize)plen;
             }
         }
@@ -6314,71 +7715,86 @@ JNIEXPORT jbyteArray JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_exportRamSpars
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_importRamSparse(
     JNIEnv *env, jclass cls, jlong handle, jbyteArray blob) {
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL || blob == NULL) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL || blob == NULL) {
         return;
     }
 
     jsize blob_len = (*env)->GetArrayLength(env, blob);
     if (blob_len < 4) {
-        ram_clear(ctx);
+        ram_clear_m(m);
         return;
     }
 
-    ram_clear(ctx);
+    ram_clear_m(m);
 
     uint8_t hdr[8];
     (*env)->GetByteArrayRegion(env, blob, 0, 4, (jbyte *)hdr);
     int32_t page_count = (int32_t)read_be32(hdr);
-    if (page_count < 0 || (uint32_t)page_count > ctx->page_count) {
+    if (page_count < 0 || (uint32_t)page_count > m->page_count) {
         return;
     }
 
     jsize pos = 4;
+    rv64_cpu_t *single_ctx = (m->num_harts == 1U) ? m->harts[0] : NULL;
     for (int32_t k = 0; k < page_count; k++) {
         if (pos > blob_len - 8) {
-            ram_clear(ctx);
+            ram_clear_m(m);
             return;
         }
         (*env)->GetByteArrayRegion(env, blob, pos, 8, (jbyte *)hdr);
         pos += 8;
         int32_t page_idx = (int32_t)read_be32(hdr);
         int32_t page_len = (int32_t)read_be32(hdr + 4);
-        if (page_idx < 0 || (uint32_t)page_idx >= ctx->page_count ||
+        if (page_idx < 0 || (uint32_t)page_idx >= m->page_count ||
             page_len < 0 || (uint32_t)page_len > RV_RAM_PAGE_SIZE ||
             pos > blob_len - page_len) {
-            ram_clear(ctx);
+            ram_clear_m(m);
             return;
         }
-        uint8_t *page = ram_get_or_alloc_page(ctx, (uint32_t)page_idx);
+        uint8_t *page = ram_get_or_alloc_page_m(m, single_ctx, (uint32_t)page_idx);
         if (page == NULL) {
-            ram_clear(ctx);
+            ram_clear_m(m);
             return;
         }
-        uint32_t expected_len = ram_page_length(ctx, (uint32_t)page_idx);
+        uint32_t expected_len = ram_page_length_m(m, (uint32_t)page_idx);
         uint32_t copy_len = ((uint32_t)page_len < expected_len) ? (uint32_t)page_len : expected_len;
         if (copy_len > 0U) {
             (*env)->GetByteArrayRegion(env, blob, pos, (jsize)copy_len, (jbyte *)page);
         }
         pos += page_len;
     }
-    tlb_flush(ctx);
+    for (uint32_t h = 0U; h < m->num_harts; h++) {
+        if (m->harts[h] != NULL) {
+            tlb_flush(m->harts[h]);
+        }
+    }
 }
 
-JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_runSlice(
-    JNIEnv *env, jclass cls, jlong handle, jint maxSteps, jlongArray clintParams, jlongArray outMeta) {
-    (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    jlong out[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+static void run_slice_write_out_meta(JNIEnv *env, jlongArray outMeta, const jlong out[9]) {
+    if (outMeta == NULL) {
+        return;
+    }
+    jsize len = (*env)->GetArrayLength(env, outMeta);
+    if (len <= 0) {
+        return;
+    }
+    jsize n = (len < 9) ? len : 9;
+    (*env)->SetLongArrayRegion(env, outMeta, 0, n, out);
+}
+
+static jint run_hart_slice_core(
+    JNIEnv *env, rv64_cpu_t *ctx, jint maxSteps, jlongArray clintParams, jlongArray outMeta) {
+    jlong out[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 
     if (ctx == NULL) {
-        if (outMeta != NULL) {
-            (*env)->SetLongArrayRegion(env, outMeta, 0, 8, out);
-        }
+        run_slice_write_out_meta(env, outMeta, out);
         return RV_EXIT_BUDGET;
     }
 
+    rv64_machine_t *m = ctx->machine;
     bool has_clint = (clintParams != NULL);
+    bool live_wallclock = false;
     uint64_t mtime = ctx->time_value;
     uint64_t mtimecmp = UINT64_MAX;
     uint64_t stimecmp = UINT64_MAX;
@@ -6394,25 +7810,62 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_runSlice(
         stimecmp        = (uint64_t)cparams[2];
         sbi_timer_armed = (cparams[3] != 0);
         msip            = (int)(cparams[4] & 1LL);
-        ticks_per_256   = (cparams[5] > 0) ? (uint64_t)cparams[5] : 0ULL;
+        if (cparams[5] == -1LL) {
+            live_wallclock = true;
+            ticks_per_256 = 0ULL;
+            uint64_t live = 0ULL;
+            if (rv_read_machine_live_mtime(m, &live)) {
+                if (live > mtime) {
+                    mtime = live;
+                }
+                /* Keep ctx->mtime_live_wallclock = 1U so JIT CSR_TIME calls rv64_jit_helper_rdtime! */
+                ctx->mtime_anchor_ns = rv_host_monotonic_ns();
+                ctx->mtime_anchor_val = mtime;
+                ctx->mtime_live_wallclock = 1U;
+            } else {
+                ctx->mtime_anchor_ns = rv_host_monotonic_ns();
+                ctx->mtime_anchor_val = mtime;
+                ctx->mtime_live_wallclock = 1U;
+            }
+        } else {
+            ticks_per_256 = (cparams[5] > 0) ? (uint64_t)cparams[5] : 0ULL;
+            ctx->mtime_live_wallclock = 0U;
+        }
         while (RV_UNLIKELY(ctx->clint_insn_accum >= 256U)) {
             ctx->clint_insn_accum -= 256U;
             mtime += ticks_per_256;
         }
         clint_sync_to_cpu(ctx, mtime, mtimecmp, stimecmp, sbi_timer_armed, msip);
+    } else {
+        ctx->mtime_live_wallclock = 0U;
     }
 
     if (RV_UNLIKELY(ctx->unhandled_trap_pending != 0)) {
         ctx->unhandled_trap_pending = 0;
+        ctx->mtime_live_wallclock = 0U;
         out[0] = RV_EXIT_UNHANDLED_TRAP;
         out[1] = 0;
         out[2] = (jlong)ctx->last_trap_cause;
         out[3] = (jlong)ctx->last_trap_tval;
         out[7] = (jlong)mtime;
-        if (outMeta != NULL) {
-            (*env)->SetLongArrayRegion(env, outMeta, 0, 8, out);
-        }
+        out[8] = (jlong)rv64_mip_load_atomic(ctx);
+        run_slice_write_out_meta(env, outMeta, out);
         return RV_EXIT_UNHANDLED_TRAP;
+    }
+
+    __atomic_store_n(&ctx->in_slice, 1U, __ATOMIC_SEQ_CST);
+
+    if (RV_UNLIKELY(__atomic_load_n(&ctx->async_exit_flags, __ATOMIC_ACQUIRE) != 0U)) {
+        if (rv64_process_async_flags(ctx)) {
+            __atomic_store_n(&ctx->in_slice, 0U, __ATOMIC_SEQ_CST);
+            ctx->mtime_live_wallclock = 0U;
+            out[0] = RV_EXIT_BUDGET;
+            out[1] = 0;
+            out[7] = (jlong)(has_clint ? mtime : ctx->time_value);
+            out[8] = (jlong)rv64_mip_load_atomic(ctx);
+            run_slice_write_out_meta(env, outMeta, out);
+            return RV_EXIT_BUDGET;
+        }
     }
 
     int32_t steps = 0;
@@ -6421,8 +7874,25 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_runSlice(
     ctx->jit_clint_ticking = (has_clint && ticks_per_256 > 0ULL) ? 1U : 0U;
 
     while (steps < maxSteps) {
+        if (RV_UNLIKELY(__atomic_load_n(&ctx->async_exit_flags, __ATOMIC_ACQUIRE) != 0U)) {
+            if (rv64_process_async_flags(ctx)) {
+                break;
+            }
+        }
+        if (live_wallclock) {
+            uint64_t live = 0ULL;
+            if (!rv_read_machine_live_mtime(m, &live)) {
+                uint64_t now_ns = rv_host_monotonic_ns();
+                uint64_t delta_ns = (now_ns >= ctx->mtime_anchor_ns) ? (now_ns - ctx->mtime_anchor_ns) : 0ULL;
+                live = ctx->mtime_anchor_val + (delta_ns / 100ULL);
+            }
+            if (live > mtime) {
+                mtime = live;
+                clint_sync_to_cpu(ctx, mtime, mtimecmp, stimecmp, sbi_timer_armed, msip);
+            }
+        }
         /* 1. Pending interrupt check */
-        if (RV_UNLIKELY((ctx->mip & ctx->mie) != 0ULL)) {
+        if (RV_UNLIKELY((rv64_mip_load_atomic(ctx) & ctx->mie) != 0ULL)) {
             int irq_res = check_pending_interrupt(ctx);
             if (irq_res != 0) {
                 if (irq_res == 2) {
@@ -6510,6 +7980,11 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_runSlice(
                     }
                     break;
                 }
+                if (RV_UNLIKELY(__atomic_load_n(&ctx->async_exit_flags, __ATOMIC_ACQUIRE) != 0U)) {
+                    if (rv64_process_async_flags(ctx)) {
+                        break;
+                    }
+                }
                 if (executed > 0) {
                     if (steps >= maxSteps) {
                         break;
@@ -6519,7 +7994,7 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_runSlice(
                     }
                     ctx->jit_need_interp = 0U;
                     /* Re-check pending interrupts in case CLINT timer fired right before slow/complex insn */
-                    if (RV_UNLIKELY((ctx->mip & ctx->mie) != 0ULL)) {
+                    if (RV_UNLIKELY((rv64_mip_load_atomic(ctx) & ctx->mie) != 0ULL)) {
                         int irq_res = check_pending_interrupt(ctx);
                         if (irq_res != 0) {
                             if (irq_res == 2) {
@@ -6540,6 +8015,9 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_runSlice(
                             continue;
                         }
                     }
+                } else if (ctx->jit_need_interp == 0U) {
+                    /* Clean pre-retire JIT exit (e.g. async IRQ/RFENCE/SMC check): re-enter loop for IRQ check. */
+                    continue;
                 } else {
                     ctx->jit_need_interp = 0U;
                 }
@@ -6628,7 +8106,7 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_runSlice(
                     clint_sync_to_cpu(ctx, mtime, mtimecmp, stimecmp, sbi_timer_armed, msip);
                 }
             }
-            if ((ctx->mip & ctx->mie) != 0ULL) {
+            if ((rv64_mip_load_atomic(ctx) & ctx->mie) != 0ULL) {
                 continue;
             }
             exit_code = RV_EXIT_WFI;
@@ -6659,37 +8137,59 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_runSlice(
         }
     }
 
+    __atomic_store_n(&ctx->in_slice, 0U, __ATOMIC_SEQ_CST);
+
+    if (live_wallclock && has_clint) {
+        uint64_t live = 0ULL;
+        if (!rv_read_machine_live_mtime(m, &live)) {
+            uint64_t now_ns = rv_host_monotonic_ns();
+            uint64_t delta_ns = (now_ns >= ctx->mtime_anchor_ns) ? (now_ns - ctx->mtime_anchor_ns) : 0ULL;
+            live = ctx->mtime_anchor_val + (delta_ns / 100ULL);
+        }
+        if (live > mtime) {
+            mtime = live;
+            clint_sync_to_cpu(ctx, mtime, mtimecmp, stimecmp, sbi_timer_armed, msip);
+        }
+    }
+    ctx->mtime_live_wallclock = 0U;
     ctx->clint_insn_accum = clint_accum;
 
     out[0] = (jlong)exit_code;
     out[1] = (jlong)steps;
     out[7] = (jlong)(has_clint ? mtime : ctx->time_value);
+    out[8] = (jlong)rv64_mip_load_atomic(ctx);
 
-    if (outMeta != NULL) {
-        (*env)->SetLongArrayRegion(env, outMeta, 0, 8, out);
-    }
+    run_slice_write_out_meta(env, outMeta, out);
     return (jint)exit_code;
 }
 
-JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_completeMmio(
-    JNIEnv *env, jclass cls, jlong handle, jlong readValue, jboolean fault,
-    jlong faultCause, jlong faultTval) {
-    (void)env;
+JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_runSlice(
+    JNIEnv *env, jclass cls, jlong handle, jint maxSteps, jlongArray clintParams, jlongArray outMeta) {
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    return run_hart_slice_core(env, handle_to_ctx(handle), maxSteps, clintParams, outMeta);
+}
+
+JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_runHartSlice(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId, jint maxSteps, jlongArray clintParams, jlongArray outMeta) {
+    (void)cls;
+    return run_hart_slice_core(env, handle_to_hart(handle, hartId), maxSteps, clintParams, outMeta);
+}
+
+static bool complete_mmio_core(rv64_cpu_t *ctx, jlong readValue, jboolean fault,
+                               jlong faultCause, jlong faultTval, bool clearUnhandledFlag) {
     if (ctx == NULL || ctx->mmio_pending == 0) {
-        return;
+        return false;
     }
     ctx->mmio_pending = 0;
 
     if (fault != JNI_FALSE) {
         int tres = handle_trap(ctx, (uint64_t)faultCause, (uint64_t)faultTval);
         if (tres == RV_EXIT_UNHANDLED_TRAP) {
-            ctx->unhandled_trap_pending = 1;
-        } else {
-            ctx->clint_insn_accum++;
+            ctx->unhandled_trap_pending = clearUnhandledFlag ? 0 : 1;
+            return true;
         }
-        return;
+        ctx->clint_insn_accum++;
+        return false;
     }
 
     if (ctx->mmio_is_write == 0) {
@@ -6725,6 +8225,56 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_completeMmio(
     ctx->mcycle++;
     ctx->minstret++;
     ctx->clint_insn_accum++;
+    return false;
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_completeMmio(
+    JNIEnv *env, jclass cls, jlong handle, jlong readValue, jboolean fault,
+    jlong faultCause, jlong faultTval) {
+    (void)env;
+    (void)cls;
+    (void)complete_mmio_core(handle_to_ctx(handle), readValue, fault, faultCause, faultTval, false);
+}
+
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_completeHartMmio(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId, jlong readValue, jboolean fault,
+    jlong faultCause, jlong faultTval) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_hart(handle, hartId);
+    if (ctx == NULL) {
+        return JNI_FALSE;
+    }
+    bool unhandled = complete_mmio_core(ctx, readValue, fault, faultCause, faultTval, true);
+    return unhandled ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_completeMmioWithMip(
+    JNIEnv *env, jclass cls, jlong handle, jlong mip, jlong readValue, jboolean fault,
+    jlong faultCause, jlong faultTval) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL) {
+        return JNI_FALSE;
+    }
+    __atomic_store_n(&ctx->mip, (uint64_t)mip, __ATOMIC_RELEASE);
+    bool unhandled = complete_mmio_core(ctx, readValue, fault, faultCause, faultTval, true);
+    return unhandled ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_completeHartMmioWithMip(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId, jlong mip, jlong readValue, jboolean fault,
+    jlong faultCause, jlong faultTval) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_hart(handle, hartId);
+    if (ctx == NULL) {
+        return JNI_FALSE;
+    }
+    __atomic_store_n(&ctx->mip, (uint64_t)mip, __ATOMIC_RELEASE);
+    bool unhandled = complete_mmio_core(ctx, readValue, fault, faultCause, faultTval, true);
+    return unhandled ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_advancePcAfterEcall(
@@ -6732,6 +8282,20 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_advancePcAfterEcall(
     (void)env;
     (void)cls;
     rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL) {
+        return;
+    }
+    ctx->pc += (uint64_t)(uint32_t)ctx->pending_ecall_len;
+    ctx->mcycle++;
+    ctx->minstret++;
+    ctx->clint_insn_accum++;
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_advanceHartPcAfterEcall(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_hart(handle, hartId);
     if (ctx == NULL) {
         return;
     }
@@ -6749,14 +8313,207 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_setMip(
     if (ctx == NULL) {
         return;
     }
-    ctx->mip = (uint64_t)mip;
+    __atomic_store_n(&ctx->mip, (uint64_t)mip, __ATOMIC_RELEASE);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_setHartMip(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId, jlong mip) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_hart(handle, hartId);
+    if (ctx == NULL) {
+        return;
+    }
+    __atomic_store_n(&ctx->mip, (uint64_t)mip, __ATOMIC_RELEASE);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_updateHartMipBits(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId, jlong setBits, jlong clearBits) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_hart(handle, hartId);
+    if (ctx == NULL) {
+        return;
+    }
+    rv64_mip_update_atomic(ctx, (uint64_t)setBits, (uint64_t)clearBits);
+    if (setBits != 0 && ctx->num_harts > 1U) {
+        __atomic_fetch_or(&ctx->async_exit_flags, RV_EXIT_FLAG_IRQ, __ATOMIC_SEQ_CST);
+    }
+}
+
+JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getHartMip(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_hart(handle, hartId);
+    if (ctx == NULL) {
+        return 0;
+    }
+    return (jlong)rv64_mip_load_atomic(ctx);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_setHartState(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId, jint state) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_hart(handle, hartId);
+    if (ctx == NULL) {
+        return;
+    }
+    __atomic_store_n(&ctx->hart_state, (uint32_t)state, __ATOMIC_RELEASE);
+}
+
+JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getHartState(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_hart(handle, hartId);
+    if (ctx == NULL) {
+        return RV_HART_STATE_STOPPED;
+    }
+    return (jint)__atomic_load_n(&ctx->hart_state, __ATOMIC_ACQUIRE);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_setHartAsyncFlags(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId, jint flags) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_hart(handle, hartId);
+    if (ctx == NULL || flags == 0) {
+        return;
+    }
+    __atomic_fetch_or(&ctx->async_exit_flags, (uint32_t)flags, __ATOMIC_SEQ_CST);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_clearHartAsyncFlags(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId, jint flags) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_hart(handle, hartId);
+    if (ctx == NULL || flags == 0) {
+        return;
+    }
+    __atomic_fetch_and(&ctx->async_exit_flags, ~(uint32_t)flags, __ATOMIC_SEQ_CST);
+}
+
+JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getHartAsyncFlags(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_hart(handle, hartId);
+    if (ctx == NULL) {
+        return 0;
+    }
+    return (jint)__atomic_load_n(&ctx->async_exit_flags, __ATOMIC_ACQUIRE);
+}
+
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_pollHartAsyncSelf(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_hart(handle, hartId);
+    if (ctx == NULL) {
+        return JNI_FALSE;
+    }
+    return rv64_process_async_flags(ctx) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_hasHartPendingWakeupIrq(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_hart(handle, hartId);
+    if (ctx == NULL) {
+        return JNI_FALSE;
+    }
+    return ((rv64_mip_load_atomic(ctx) & ctx->mie) != 0ULL) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_enqueueHartRfence(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId, jint mask, jlong va, jlong size) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_hart(handle, hartId);
+    if (ctx == NULL) {
+        return 0;
+    }
+    return (jlong)rv64_enqueue_rfence_hart(ctx, (uint32_t)mask, (uint64_t)va, (uint64_t)size);
+}
+
+JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getHartRfenceAckSeq(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_hart(handle, hartId);
+    if (ctx == NULL) {
+        return 0;
+    }
+    return (jlong)__atomic_load_n(&ctx->rfence_ack_seq, __ATOMIC_ACQUIRE);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncMachineClintAnchor(
+    JNIEnv *env, jclass cls, jlong handle, jlong anchorMtime, jboolean liveWallclock) {
+    (void)env;
+    (void)cls;
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL) {
+        return;
+    }
+    if (liveWallclock != JNI_FALSE) {
+        uint32_t seq = __atomic_load_n(&m->mtime_anchor_seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->mtime_anchor_seq, (seq + 1U) | 1U, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        __atomic_store_n(&m->mtime_anchor_ns, rv_host_monotonic_ns(), __ATOMIC_RELAXED);
+        __atomic_store_n(&m->mtime_anchor_val, (uint64_t)anchorMtime, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->mtime_live_wallclock, 1U, __ATOMIC_RELEASE);
+        __atomic_store_n(&m->mtime_anchor_seq, ((seq + 1U) | 1U) + 1U, __ATOMIC_RELEASE);
+    } else {
+        uint32_t seq = __atomic_load_n(&m->mtime_anchor_seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->mtime_anchor_seq, (seq + 1U) | 1U, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        __atomic_store_n(&m->mtime_live_wallclock, 0U, __ATOMIC_RELEASE);
+        __atomic_store_n(&m->mtime_anchor_val, (uint64_t)anchorMtime, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->mtime_anchor_seq, ((seq + 1U) | 1U) + 1U, __ATOMIC_RELEASE);
+    }
+}
+
+JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getMachineLiveMtime(
+    JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    rv64_machine_t *m = handle_to_machine(handle);
+    uint64_t live = 0ULL;
+    if (!rv_read_machine_live_mtime(m, &live)) {
+        return -1;
+    }
+    return (jlong)live;
 }
 
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_setJitEnabled(
     JNIEnv *env, jclass cls, jlong handle, jboolean enabled) {
     (void)env;
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL) {
+        return;
+    }
+    int32_t next = (enabled != JNI_FALSE) ? 1 : 0;
+    for (uint32_t h = 0U; h < m->num_harts; h++) {
+        rv64_cpu_t *ctx = m->harts[h];
+        if (ctx != NULL && ctx->jit_enabled != next) {
+            ctx->jit_enabled = next;
+            if (next == 0) {
+                rv64_jit_flush(ctx);
+            }
+        }
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_setHartJitEnabled(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId, jboolean enabled) {
+    (void)env;
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_hart(handle, hartId);
     if (ctx == NULL) {
         return;
     }
@@ -6773,78 +8530,116 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_isJitActive(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL) {
         return JNI_FALSE;
     }
-    return rv64_jit_is_active(ctx) ? JNI_TRUE : JNI_FALSE;
+    for (uint32_t h = 0U; h < m->num_harts; h++) {
+        if (m->harts[h] != NULL && rv64_jit_is_active(m->harts[h])) {
+            return JNI_TRUE;
+        }
+    }
+    return JNI_FALSE;
 }
 
 JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getJitCompiledBlocks(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL) {
         return 0;
     }
-    return (jint)rv64_jit_compiled_blocks(ctx);
+    uint32_t sum = 0U;
+    for (uint32_t h = 0U; h < m->num_harts; h++) {
+        if (m->harts[h] != NULL) {
+            sum += rv64_jit_compiled_blocks(m->harts[h]);
+        }
+    }
+    return (jint)sum;
 }
 
 JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getJitFlushCount(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL || ctx->jit == NULL || ctx->jit->flush_gen == 0ULL) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL) {
         return 0;
     }
-    return (jlong)(ctx->jit->flush_gen - 1ULL);
+    uint64_t sum = 0ULL;
+    for (uint32_t h = 0U; h < m->num_harts; h++) {
+        rv64_cpu_t *ctx = m->harts[h];
+        if (ctx != NULL && ctx->jit != NULL && ctx->jit->flush_gen > 0ULL) {
+            sum += ctx->jit->flush_gen - 1ULL;
+        }
+    }
+    return (jlong)sum;
 }
 
 JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getJitExecSteps(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL) {
         return 0;
     }
-    return (jlong)ctx->jit_exec_steps;
+    uint64_t sum = 0ULL;
+    for (uint32_t h = 0U; h < m->num_harts; h++) {
+        if (m->harts[h] != NULL) {
+            sum += m->harts[h]->jit_exec_steps;
+        }
+    }
+    return (jlong)sum;
 }
 
 JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getJitFallbackSteps(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL) {
         return 0;
     }
-    return (jlong)ctx->jit_fallback_steps;
+    uint64_t sum = 0ULL;
+    for (uint32_t h = 0U; h < m->num_harts; h++) {
+        if (m->harts[h] != NULL) {
+            sum += m->harts[h]->jit_fallback_steps;
+        }
+    }
+    return (jlong)sum;
 }
 
 JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getJitVmExitSteps(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL) {
         return 0;
     }
-    return (jlong)ctx->jit_vm_exit_steps;
+    uint64_t sum = 0ULL;
+    for (uint32_t h = 0U; h < m->num_harts; h++) {
+        if (m->harts[h] != NULL) {
+            sum += m->harts[h]->jit_vm_exit_steps;
+        }
+    }
+    return (jlong)sum;
 }
 
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeConfigureVram(
     JNIEnv *env, jclass cls, jlong handle, jlong base, jint width, jint height, jint apertureBytes, jboolean clearMemory) {
     (void)env;
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL) {
         return;
     }
     if (base == 0 || width <= 0 || height <= 0) {
-        vram_destroy(ctx);
+        machine_config_lock(m);
+        vram_destroy_m(m);
+        machine_config_unlock(m);
         return;
     }
     uint32_t w = (uint32_t)width;
@@ -6862,74 +8657,128 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeConfigureVram(
     if (alloc_bytes > RV_VRAM_MAX_BYTES) {
         alloc_bytes = RV_VRAM_MAX_BYTES;
     }
-    if (ctx->vram_pixels != NULL && ctx->vram_size == alloc_bytes) {
-        bool geom_changed = (ctx->vram_w != w || ctx->vram_h != h);
-        ctx->vram_base = (uint64_t)base;
-        ctx->vram_w = w;
-        ctx->vram_h = h;
-        ctx->vram_scanout_pixels = w * h;
-        ctx->vram_tiles_x = tx;
-        ctx->vram_tiles_y = ty;
-        if (clearMemory != JNI_FALSE) {
-            memset(ctx->vram_pixels, 0, (size_t)alloc_bytes);
-            memset(ctx->vram_dirty_tiles, 0, sizeof(ctx->vram_dirty_tiles));
-            __atomic_store_n(&ctx->vram_has_writes, 0U, __ATOMIC_RELEASE);
-        } else if (geom_changed) {
-            memset(ctx->vram_dirty_tiles, 0, sizeof(ctx->vram_dirty_tiles));
+    machine_config_lock(m);
+    if (m->vram_pixels != NULL && m->vram_size == alloc_bytes) {
+        bool geom_changed = (m->vram_w != w || m->vram_h != h);
+        bool base_changed = (m->vram_base != (uint64_t)base);
+        m->vram_base = (uint64_t)base;
+        m->vram_w = w;
+        m->vram_h = h;
+        m->vram_scanout_pixels = w * h;
+        m->vram_tiles_x = tx;
+        m->vram_tiles_y = ty;
+        m->vram_w_recip_mul = vram_compute_recip(w);
+        if (base_changed) {
+            machine_flush_softmmu_all_harts(m);
         }
+        if (clearMemory != JNI_FALSE) {
+            if (__atomic_exchange_n(&m->vram_softmmu_mapped_w, 0U, __ATOMIC_SEQ_CST) != 0U) {
+                machine_invalidate_vram_w_all_harts(m);
+            }
+            memset(m->vram_pixels, 0, (size_t)alloc_bytes);
+            memset(m->vram_dirty_tiles, 0, sizeof(m->vram_dirty_tiles));
+            memset(m->vram_dirty_pages, 0, sizeof(m->vram_dirty_pages));
+            __atomic_store_n(&m->vram_dirty_page_count, 0U, __ATOMIC_RELEASE);
+            __atomic_store_n(&m->vram_has_writes, 0U, __ATOMIC_RELEASE);
+        } else if (geom_changed) {
+            if (__atomic_exchange_n(&m->vram_softmmu_mapped_w, 0U, __ATOMIC_SEQ_CST) != 0U) {
+                machine_invalidate_vram_w_all_harts(m);
+            }
+            memset(m->vram_dirty_tiles, 0, sizeof(m->vram_dirty_tiles));
+            memset(m->vram_dirty_pages, 0, sizeof(m->vram_dirty_pages));
+            __atomic_store_n(&m->vram_dirty_page_count, 0U, __ATOMIC_RELEASE);
+        }
+        machine_config_unlock(m);
         return;
     }
     uint32_t *new_buf = (uint32_t *)calloc((size_t)(alloc_bytes >> 2), sizeof(uint32_t));
     if (new_buf == NULL) {
+        machine_config_unlock(m);
         return;
     }
-    if (clearMemory == JNI_FALSE && ctx->vram_pixels != NULL && ctx->vram_size > 0ULL) {
-        uint64_t copy_bytes = (ctx->vram_size < alloc_bytes) ? ctx->vram_size : alloc_bytes;
-        memcpy(new_buf, ctx->vram_pixels, (size_t)copy_bytes);
+    uint32_t *old_buf = m->vram_pixels;
+    uint64_t old_size = m->vram_size;
+    /* Quiesce all harts from VRAM before swapping buffer pointers and freeing old_buf! */
+    __atomic_store_n(&m->vram_size, 0ULL, __ATOMIC_SEQ_CST);
+    machine_flush_softmmu_all_harts(m);
+    if (clearMemory == JNI_FALSE && old_buf != NULL && old_size > 0ULL) {
+        uint64_t copy_bytes = (old_size < alloc_bytes) ? old_size : alloc_bytes;
+        memcpy(new_buf, old_buf, (size_t)copy_bytes);
     }
-    free(ctx->vram_pixels);
-    ctx->vram_pixels = new_buf;
-    ctx->vram_base = (uint64_t)base;
-    ctx->vram_size = alloc_bytes;
-    ctx->vram_w = w;
-    ctx->vram_h = h;
-    ctx->vram_scanout_pixels = w * h;
-    ctx->vram_tiles_x = tx;
-    ctx->vram_tiles_y = ty;
-    memset(ctx->vram_dirty_tiles, 0, sizeof(ctx->vram_dirty_tiles));
-    __atomic_store_n(&ctx->vram_has_writes, 0U, __ATOMIC_RELEASE);
+    m->vram_pixels = new_buf;
+    m->vram_base = (uint64_t)base;
+    m->vram_w = w;
+    m->vram_h = h;
+    m->vram_scanout_pixels = w * h;
+    m->vram_tiles_x = tx;
+    m->vram_tiles_y = ty;
+    m->vram_w_recip_mul = vram_compute_recip(w);
+    memset(m->vram_dirty_tiles, 0, sizeof(m->vram_dirty_tiles));
+    memset(m->vram_dirty_pages, 0, sizeof(m->vram_dirty_pages));
+    __atomic_store_n(&m->vram_dirty_page_count, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->vram_has_writes, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->vram_softmmu_mapped_w, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->vram_size, alloc_bytes, __ATOMIC_RELEASE);
+    machine_config_unlock(m);
+    free(old_buf);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeConfigureVramAlias(
+    JNIEnv *env, jclass cls, jlong handle, jlong aliasBase) {
+    (void)env;
+    (void)cls;
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL) {
+        return;
+    }
+    machine_config_lock(m);
+    uint64_t next_alias = (uint64_t)aliasBase;
+    if (next_alias == m->vram_base) {
+        next_alias = 0ULL;
+    }
+    if (m->vram_alias_base != next_alias) {
+        m->vram_alias_base = next_alias;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        machine_flush_softmmu_all_harts(m);
+    }
+    machine_config_unlock(m);
 }
 
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeWriteVramPixels(
     JNIEnv *env, jclass cls, jlong handle, jintArray srcPixels, jboolean markDirty, jboolean hasWrites) {
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL || ctx->vram_pixels == NULL || ctx->vram_w == 0U || ctx->vram_h == 0U) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL || m->vram_pixels == NULL || m->vram_w == 0U || m->vram_h == 0U) {
         return;
     }
-    uint32_t total_pixels = ctx->vram_w * ctx->vram_h;
-    uint32_t total_words = (uint32_t)(ctx->vram_size >> 2);
+    if (__atomic_exchange_n(&m->vram_softmmu_mapped_w, 0U, __ATOMIC_SEQ_CST) != 0U) {
+        machine_invalidate_vram_w_all_harts(m);
+    }
+    memset(m->vram_dirty_pages, 0, sizeof(m->vram_dirty_pages));
+    __atomic_store_n(&m->vram_dirty_page_count, 0U, __ATOMIC_RELEASE);
+    uint32_t total_pixels = m->vram_w * m->vram_h;
+    uint32_t total_words = (uint32_t)(m->vram_size >> 2);
     if (total_words < total_pixels) {
         total_words = total_pixels;
     }
     if (srcPixels == NULL) {
-        memset(ctx->vram_pixels, 0, (size_t)ctx->vram_size);
+        memset(m->vram_pixels, 0, (size_t)m->vram_size);
     } else {
         jsize arr_len = (*env)->GetArrayLength(env, srcPixels);
         if (arr_len > 0) {
             uint32_t copy_count = ((uint32_t)arr_len < total_words) ? (uint32_t)arr_len : total_words;
             jint *src = (jint *)(*env)->GetPrimitiveArrayCritical(env, srcPixels, NULL);
             if (src != NULL) {
-                memcpy(ctx->vram_pixels, src, (size_t)copy_count * sizeof(uint32_t));
+                memcpy(m->vram_pixels, src, (size_t)copy_count * sizeof(uint32_t));
                 (*env)->ReleasePrimitiveArrayCritical(env, srcPixels, src, JNI_ABORT);
             }
             if (copy_count < total_pixels) {
-                memset(ctx->vram_pixels + copy_count, 0, (size_t)(total_pixels - copy_count) * sizeof(uint32_t));
+                memset(m->vram_pixels + copy_count, 0, (size_t)(total_pixels - copy_count) * sizeof(uint32_t));
             }
         }
     }
 
-    uint32_t total_tiles = ctx->vram_tiles_x * ctx->vram_tiles_y;
+    uint32_t total_tiles = m->vram_tiles_x * m->vram_tiles_y;
     uint32_t words = (total_tiles + 63U) >> 6;
     if (words > 64U) {
         words = 64U;
@@ -6940,28 +8789,28 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeWriteVramPixel
             full_words = 64U;
         }
         for (uint32_t wi = 0U; wi < full_words; wi++) {
-            __atomic_store_n(&ctx->vram_dirty_tiles[wi], ~0ULL, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&m->vram_dirty_tiles[wi], ~0ULL, __ATOMIC_SEQ_CST);
         }
         uint32_t rem = total_tiles & 63U;
         if (rem > 0U && full_words < 64U) {
-            __atomic_store_n(&ctx->vram_dirty_tiles[full_words], (1ULL << rem) - 1ULL, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&m->vram_dirty_tiles[full_words], (1ULL << rem) - 1ULL, __ATOMIC_SEQ_CST);
         }
     } else {
         for (uint32_t wi = 0U; wi < words; wi++) {
-            __atomic_store_n(&ctx->vram_dirty_tiles[wi], 0ULL, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&m->vram_dirty_tiles[wi], 0ULL, __ATOMIC_SEQ_CST);
         }
     }
-    __atomic_store_n(&ctx->vram_has_writes, (hasWrites != JNI_FALSE) ? 1U : 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->vram_has_writes, (hasWrites != JNI_FALSE) ? 1U : 0U, __ATOMIC_RELEASE);
 }
 
 JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeReadVramWords(
     JNIEnv *env, jclass cls, jlong handle, jint wordOffset, jintArray dst, jint count) {
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL || ctx->vram_pixels == NULL || dst == NULL || wordOffset < 0 || count <= 0) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL || m->vram_pixels == NULL || dst == NULL || wordOffset < 0 || count <= 0) {
         return 0;
     }
-    uint64_t total_words = ctx->vram_size >> 2;
+    uint64_t total_words = m->vram_size >> 2;
     uint64_t start = (uint64_t)(uint32_t)wordOffset;
     if (start >= total_words) {
         return 0;
@@ -6977,7 +8826,7 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeReadVramWords(
     if (out == NULL) {
         return 0;
     }
-    memcpy(out, ctx->vram_pixels + start, (size_t)n * sizeof(uint32_t));
+    memcpy(out, m->vram_pixels + start, (size_t)n * sizeof(uint32_t));
     (*env)->ReleasePrimitiveArrayCritical(env, dst, out, 0);
     return (jint)n;
 }
@@ -6985,30 +8834,53 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeReadVramWords(
 JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeDrainVramDirtyTiles(
     JNIEnv *env, jclass cls, jlong handle, jintArray dstPixels, jlongArray outDirtyBits) {
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL || ctx->vram_pixels == NULL || ctx->vram_w == 0U || ctx->vram_h == 0U) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL || m->vram_pixels == NULL || m->vram_w == 0U || m->vram_h == 0U) {
         return JNI_FALSE;
     }
-    uint32_t w = ctx->vram_w;
-    uint32_t h = ctx->vram_h;
-    uint32_t tx = ctx->vram_tiles_x;
-    uint32_t ty = ctx->vram_tiles_y;
+    uint32_t w = m->vram_w;
+    uint32_t h = m->vram_h;
+    uint32_t tx = m->vram_tiles_x;
+    uint32_t ty = m->vram_tiles_y;
     uint32_t total_tiles = tx * ty;
     uint32_t words = (total_tiles + 63U) >> 6;
     if (words > 64U) {
         words = 64U;
     }
 
+    /* 1. QEMU VGA dirty-page tracking: invalidate cached softmmu_w VRAM entries across ALL harts first so
+     * any subsequent frame's JIT stores re-trigger dirty page capture, then fold any dirty
+     * pages into vram_dirty_tiles[]. */
+    if (__atomic_exchange_n(&m->vram_softmmu_mapped_w, 0U, __ATOMIC_SEQ_CST) != 0U) {
+        machine_invalidate_vram_w_all_harts(m);
+    }
+    if (__atomic_load_n(&m->vram_dirty_page_count, __ATOMIC_ACQUIRE) != 0U) {
+        __atomic_store_n(&m->vram_dirty_page_count, 0U, __ATOMIC_SEQ_CST);
+        for (uint32_t pw = 0U; pw < 64U; pw++) {
+            if (__atomic_load_n(&m->vram_dirty_pages[pw], __ATOMIC_ACQUIRE) != 0ULL) {
+                uint64_t pbits = __atomic_exchange_n(&m->vram_dirty_pages[pw], 0ULL, __ATOMIC_SEQ_CST);
+                while (pbits != 0ULL) {
+                    uint32_t b = (uint32_t)__builtin_ctzll(pbits);
+                    pbits &= pbits - 1ULL;
+                    vram_mark_page_dirty_tiles_m(m, (pw << 6) + b);
+                }
+            }
+        }
+    }
+
     uint64_t drained[64];
     bool any_dirty = false;
     for (uint32_t wi = 0U; wi < words; wi++) {
-        uint64_t bits = __atomic_exchange_n(&ctx->vram_dirty_tiles[wi], 0ULL, __ATOMIC_SEQ_CST);
+        uint64_t bits = 0ULL;
+        if (__atomic_load_n(&m->vram_dirty_tiles[wi], __ATOMIC_ACQUIRE) != 0ULL) {
+            bits = __atomic_exchange_n(&m->vram_dirty_tiles[wi], 0ULL, __ATOMIC_SEQ_CST);
+        }
         drained[wi] = bits;
         if (bits != 0ULL) {
             any_dirty = true;
         }
     }
-    uint8_t has_writes = __atomic_load_n(&ctx->vram_has_writes, __ATOMIC_ACQUIRE);
+    uint8_t has_writes = __atomic_load_n(&m->vram_has_writes, __ATOMIC_ACQUIRE);
 
     if (outDirtyBits != NULL) {
         jsize out_len = (*env)->GetArrayLength(env, outDirtyBits);
@@ -7028,7 +8900,7 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeDrainVramD
         if (dst_len > 0 && (uint64_t)(uint32_t)dst_len >= needed) {
             jint *dst = (jint *)(*env)->GetPrimitiveArrayCritical(env, dstPixels, NULL);
             if (dst != NULL) {
-                const uint32_t *src = ctx->vram_pixels;
+                const uint32_t *src = m->vram_pixels;
                 for (uint32_t wi = 0U; wi < words; wi++) {
                     uint64_t bits = drained[wi];
                     while (bits != 0ULL) {
@@ -7059,15 +8931,207 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeDrainVramD
     return (has_writes != 0U || any_dirty) ? JNI_TRUE : JNI_FALSE;
 }
 
+/* Single-JNI VirtIO-GPU 2D scatter-gather rectangle read + fast BGRA/BGRX/RGBA/RGBX/ARGB/XRGB/ABGR/XBGR swizzle! */
+static bool sg_read_ram_bytes_m(const rv64_machine_t *m, uint64_t phys_addr, uint8_t *dst, uint32_t len) {
+    if (RV_UNLIKELY(!ram_in_bounds_m(m, phys_addr, (uint64_t)len))) {
+        return false;
+    }
+    uint64_t cur = phys_addr - m->ram_base;
+    uint32_t rem = len;
+    uint32_t pos = 0U;
+    while (rem > 0U) {
+        uint32_t page_idx = (uint32_t)(cur >> RV_RAM_PAGE_SHIFT);
+        uint32_t page_off = (uint32_t)(cur & RV_RAM_PAGE_MASK);
+        uint32_t chunk = RV_RAM_PAGE_SIZE - page_off;
+        if (chunk > rem) {
+            chunk = rem;
+        }
+        const uint8_t *page = __atomic_load_n(&m->pages[page_idx], __ATOMIC_ACQUIRE);
+        if (RV_LIKELY(page != NULL)) {
+            memcpy(dst + pos, page + page_off, chunk);
+        } else {
+            memset(dst + pos, 0, chunk);
+        }
+        cur += (uint64_t)chunk;
+        pos += chunk;
+        rem -= chunk;
+    }
+    return true;
+}
+
+static void sg_swizzle_row(const uint8_t *src, uint32_t *dst, uint32_t count, jint format) {
+    const uint32_t *s32 = (const uint32_t *)src;
+    switch (format) {
+        case 1: /* VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM: LE [B,G,R,A] == 0xAARRGGBB */
+            memcpy(dst, s32, (size_t)count * sizeof(uint32_t));
+            return;
+        case 2: /* VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM: LE [B,G,R,X] -> 0xFFRRGGBB */
+            for (uint32_t i = 0U; i < count; i++) {
+                dst[i] = s32[i] | 0xFF000000U;
+            }
+            return;
+        case 3: /* VIRTIO_GPU_FORMAT_A8R8G8B8_UNORM: [A,R,G,B] -> bswap32 */
+            for (uint32_t i = 0U; i < count; i++) {
+                dst[i] = __builtin_bswap32(s32[i]);
+            }
+            return;
+        case 4: /* VIRTIO_GPU_FORMAT_X8R8G8B8_UNORM: [X,R,G,B] -> bswap32 | 0xFF000000 */
+            for (uint32_t i = 0U; i < count; i++) {
+                dst[i] = __builtin_bswap32(s32[i]) | 0xFF000000U;
+            }
+            return;
+        case 67: /* VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM: [R,G,B,A] -> 0xAARRGGBB */
+            for (uint32_t i = 0U; i < count; i++) {
+                uint32_t p = s32[i];
+                dst[i] = (p & 0xFF00FF00U) | ((p & 0x000000FFU) << 16) | ((p >> 16) & 0x000000FFU);
+            }
+            return;
+        case 134: /* VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM: [R,G,B,X] -> 0xFFRRGGBB */
+            for (uint32_t i = 0U; i < count; i++) {
+                uint32_t p = s32[i];
+                dst[i] = 0xFF000000U | (p & 0x0000FF00U) | ((p & 0x000000FFU) << 16) | ((p >> 16) & 0x000000FFU);
+            }
+            return;
+        case 68: /* VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM: [X,B,G,R] -> 0xFFRRGGBB */
+            for (uint32_t i = 0U; i < count; i++) {
+                dst[i] = 0xFF000000U | (s32[i] >> 8);
+            }
+            return;
+        case 121: /* VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM: [A,B,G,R] -> 0xAARRGGBB */
+            for (uint32_t i = 0U; i < count; i++) {
+                uint32_t p = s32[i];
+                dst[i] = (p << 24) | (p >> 8);
+            }
+            return;
+        default: /* Fallback matches Java: BGRX */
+            for (uint32_t i = 0U; i < count; i++) {
+                dst[i] = s32[i] | 0xFF000000U;
+            }
+            return;
+    }
+}
+
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeReadScatterGatherRect(
+    JNIEnv *env, jclass cls, jlong handle, jlongArray segAddrs, jintArray segLens, jint segCount,
+    jint srcOffsetBytes, jint rowStrideBytes, jint widthPx, jint heightPx, jint format,
+    jintArray dstPixels, jint dstOffset, jint dstStride) {
+    (void)cls;
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL || segAddrs == NULL || segLens == NULL || dstPixels == NULL ||
+        segCount <= 0 || segCount > 8192 || srcOffsetBytes < 0 || rowStrideBytes < 0 ||
+        widthPx <= 0 || widthPx > 4096 || heightPx <= 0 || heightPx > 4096 ||
+        dstOffset < 0 || dstStride < widthPx) {
+        return JNI_FALSE;
+    }
+    jsize addrs_len = (*env)->GetArrayLength(env, segAddrs);
+    jsize lens_len = (*env)->GetArrayLength(env, segLens);
+    jsize dst_len = (*env)->GetArrayLength(env, dstPixels);
+    if (segCount > addrs_len || segCount > lens_len || dst_len <= 0) {
+        return JNI_FALSE;
+    }
+    uint64_t max_dst_idx = (uint64_t)(uint32_t)dstOffset +
+                           (uint64_t)(uint32_t)(heightPx - 1) * (uint64_t)(uint32_t)dstStride +
+                           (uint64_t)(uint32_t)widthPx;
+    if (max_dst_idx > (uint64_t)(uint32_t)dst_len) {
+        return JNI_FALSE;
+    }
+
+    jlong stack_addrs[1024];
+    jint stack_lens[1024];
+    jlong *addrs = stack_addrs;
+    jint *lens = stack_lens;
+    bool heap_segs = (segCount > 1024);
+    if (heap_segs) {
+        addrs = (jlong *)malloc((size_t)segCount * sizeof(jlong));
+        lens = (jint *)malloc((size_t)segCount * sizeof(jint));
+        if (addrs == NULL || lens == NULL) {
+            free(addrs);
+            free(lens);
+            return JNI_FALSE;
+        }
+    }
+    (*env)->GetLongArrayRegion(env, segAddrs, 0, segCount, addrs);
+    (*env)->GetIntArrayRegion(env, segLens, 0, segCount, lens);
+
+    uint32_t row_bytes = (uint32_t)widthPx * 4U;
+    uint32_t row_buf_u32[4096]; /* 16 KiB, 4-byte aligned, fits max 4096 px/row on stack! */
+    uint8_t *row_buf = (uint8_t *)row_buf_u32;
+
+    jint *dst = (jint *)(*env)->GetPrimitiveArrayCritical(env, dstPixels, NULL);
+    if (dst == NULL) {
+        if (heap_segs) {
+            free(addrs);
+            free(lens);
+        }
+        return JNI_FALSE;
+    }
+
+    int32_t seg_idx = 0;
+    uint64_t seg_start = 0ULL;
+    for (int32_t row = 0; row < heightPx; row++) {
+        uint64_t row_off = (uint64_t)(uint32_t)srcOffsetBytes +
+                           (uint64_t)(uint32_t)row * (uint64_t)(uint32_t)rowStrideBytes;
+        while (seg_idx < segCount) {
+            uint32_t slen = (lens[seg_idx] > 0) ? (uint32_t)lens[seg_idx] : 0U;
+            if (seg_start + (uint64_t)slen > row_off) {
+                break;
+            }
+            seg_start += (uint64_t)slen;
+            seg_idx++;
+        }
+        if (seg_idx >= segCount) {
+            break;
+        }
+
+        int32_t cur_idx = seg_idx;
+        uint64_t cur_start = seg_start;
+        uint32_t dst_pos = 0U;
+        bool row_ok = true;
+        while (dst_pos < row_bytes && cur_idx < segCount) {
+            uint32_t elen = (lens[cur_idx] > 0) ? (uint32_t)lens[cur_idx] : 0U;
+            uint64_t local_off = (row_off + (uint64_t)dst_pos) - cur_start;
+            if (local_off < (uint64_t)elen) {
+                uint64_t avail64 = (uint64_t)elen - local_off;
+                uint32_t need = row_bytes - dst_pos;
+                uint32_t take = (avail64 < (uint64_t)need) ? (uint32_t)avail64 : need;
+                uint64_t base_pa = (uint64_t)addrs[cur_idx];
+                uint64_t pa = base_pa + local_off;
+                if (RV_UNLIKELY(pa < base_pa || !sg_read_ram_bytes_m(m, pa, row_buf + dst_pos, take))) {
+                    row_ok = false;
+                    break;
+                }
+                dst_pos += take;
+            }
+            cur_start += (uint64_t)elen;
+            cur_idx++;
+        }
+        if (!row_ok || dst_pos == 0U) {
+            continue;
+        }
+        if (RV_UNLIKELY(dst_pos < row_bytes)) {
+            memset(row_buf + dst_pos, 0, row_bytes - dst_pos);
+        }
+        uint32_t *dst_row = (uint32_t *)(dst + (size_t)(uint32_t)dstOffset + (size_t)(uint32_t)row * (size_t)(uint32_t)dstStride);
+        sg_swizzle_row(row_buf, dst_row, (uint32_t)widthPx, format);
+    }
+
+    (*env)->ReleasePrimitiveArrayCritical(env, dstPixels, dst, 0);
+    if (heap_segs) {
+        free(addrs);
+        free(lens);
+    }
+    return JNI_TRUE;
+}
+
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeConfigurePFlash(
     JNIEnv *env, jclass cls, jlong handle, jint slot, jlong base, jlong size, jbyteArray defaultFillPer64k) {
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL || slot < 0 || slot >= (jint)RV_MAX_PFLASH_SLOTS) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL || slot < 0 || slot >= (jint)RV_MAX_PFLASH_SLOTS) {
         return;
     }
     uint32_t s = (uint32_t)slot;
-    pflash_destroy_slot(ctx, s);
+    pflash_destroy_slot_m(m, s);
 
     if (size <= 0) {
         return;
@@ -7120,7 +9184,7 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeConfigurePFlas
         }
     }
 
-    rv64_pflash_slot_t *pf = &ctx->pflash[s];
+    rv64_pflash_slot_t *pf = &m->pflash[s];
     pf->base = ubase;
     pf->size = usize;
     pf->chunks_64k = chunks;
@@ -7128,41 +9192,39 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeConfigurePFlas
     pf->num_chunks = num_chunks;
     pf->array_mode = 1U;
     pf->has_jit_tb = 0U;
-    rv64_softmmu_flush_all(ctx);
+    machine_flush_softmmu_all_harts(m);
 }
 
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeSetPFlashArrayMode(
     JNIEnv *env, jclass cls, jlong handle, jint slot, jboolean arrayMode) {
     (void)env;
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL || slot < 0 || slot >= (jint)RV_MAX_PFLASH_SLOTS) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL || slot < 0 || slot >= (jint)RV_MAX_PFLASH_SLOTS) {
         return;
     }
-    rv64_pflash_slot_t *pf = &ctx->pflash[(uint32_t)slot];
+    rv64_pflash_slot_t *pf = &m->pflash[(uint32_t)slot];
     if (pf->size == 0ULL) {
         return;
     }
     uint8_t old_mode = pf->array_mode;
     uint8_t new_mode = (arrayMode != JNI_FALSE) ? 1U : 0U;
-    pf->array_mode = new_mode;
+    __atomic_store_n(&pf->array_mode, new_mode, __ATOMIC_RELEASE);
     if (old_mode != 0U && new_mode == 0U) {
-        rv64_softmmu_flush_all(ctx);
-        if (pf->has_jit_tb != 0U) {
-            rv64_jit_flush(ctx);
-        }
+        bool need_jit = (__atomic_load_n(&pf->has_jit_tb, __ATOMIC_ACQUIRE) != 0U);
+        machine_sync_flush_all_harts(m, need_jit);
     }
 }
 
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativePatchPFlash(
     JNIEnv *env, jclass cls, jlong handle, jint slot, jint offset, jbyteArray data, jint dataOff, jint len) {
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL || slot < 0 || slot >= (jint)RV_MAX_PFLASH_SLOTS ||
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL || slot < 0 || slot >= (jint)RV_MAX_PFLASH_SLOTS ||
         data == NULL || offset < 0 || dataOff < 0 || len <= 0) {
         return;
     }
-    rv64_pflash_slot_t *pf = &ctx->pflash[(uint32_t)slot];
+    rv64_pflash_slot_t *pf = &m->pflash[(uint32_t)slot];
     if (pf->size == 0ULL || pf->chunks_64k == NULL || pf->default_fill == NULL) {
         return;
     }
@@ -7188,14 +9250,14 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativePatchPFlash(
         if ((uint64_t)step > rem) {
             step = (uint32_t)rem;
         }
-        uint8_t *ch = pf->chunks_64k[c];
+        uint8_t *ch = __atomic_load_n(&pf->chunks_64k[c], __ATOMIC_ACQUIRE);
         if (ch == NULL) {
             ch = (uint8_t *)malloc(RV_PFLASH_CHUNK_SIZE);
             if (ch == NULL) {
                 break;
             }
             memset(ch, pf->default_fill[c], RV_PFLASH_CHUNK_SIZE);
-            pf->chunks_64k[c] = ch;
+            __atomic_store_n(&pf->chunks_64k[c], ch, __ATOMIC_RELEASE);
             allocated_new_chunk = true;
         }
         (*env)->GetByteArrayRegion(env, data, src_pos, (jsize)step, (jbyte *)(ch + in_chunk));
@@ -7204,11 +9266,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativePatchPFlash(
         src_pos += (jsize)step;
     }
 
-    if (allocated_new_chunk) {
-        rv64_softmmu_flush_all(ctx);
-    }
-    if (pf->has_jit_tb != 0U) {
-        rv64_jit_flush(ctx);
+    bool need_jit = (__atomic_load_n(&pf->has_jit_tb, __ATOMIC_ACQUIRE) != 0U);
+    if (allocated_new_chunk || need_jit) {
+        machine_sync_flush_all_harts(m, need_jit);
     }
 }
 
@@ -7216,11 +9276,11 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeFillPFlash(
     JNIEnv *env, jclass cls, jlong handle, jint slot, jint offset, jint len, jbyte fillByte) {
     (void)env;
     (void)cls;
-    rv64_cpu_t *ctx = handle_to_ctx(handle);
-    if (ctx == NULL || slot < 0 || slot >= (jint)RV_MAX_PFLASH_SLOTS || offset < 0 || len <= 0) {
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL || slot < 0 || slot >= (jint)RV_MAX_PFLASH_SLOTS || offset < 0 || len <= 0) {
         return;
     }
-    rv64_pflash_slot_t *pf = &ctx->pflash[(uint32_t)slot];
+    rv64_pflash_slot_t *pf = &m->pflash[(uint32_t)slot];
     if (pf->size == 0ULL || pf->chunks_64k == NULL || pf->default_fill == NULL) {
         return;
     }
@@ -7234,6 +9294,7 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeFillPFlash(
     bool ptr_changed = false;
     uint64_t cur = uoff;
     uint64_t rem = ulen;
+    bool allow_free = (m->num_harts == 1U);
 
     while (rem > 0ULL) {
         uint32_t c = (uint32_t)(cur >> RV_PFLASH_CHUNK_SHIFT);
@@ -7242,7 +9303,7 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeFillPFlash(
         if ((uint64_t)step > rem) {
             step = (uint32_t)rem;
         }
-        if (in_chunk == 0U && step == RV_PFLASH_CHUNK_SIZE && (fb == 0x00U || fb == 0xFFU)) {
+        if (allow_free && in_chunk == 0U && step == RV_PFLASH_CHUNK_SIZE && (fb == 0x00U || fb == 0xFFU)) {
             if (pf->chunks_64k[c] != NULL) {
                 free(pf->chunks_64k[c]);
                 pf->chunks_64k[c] = NULL;
@@ -7253,7 +9314,7 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeFillPFlash(
                 ptr_changed = true;
             }
         } else {
-            uint8_t *ch = pf->chunks_64k[c];
+            uint8_t *ch = __atomic_load_n(&pf->chunks_64k[c], __ATOMIC_ACQUIRE);
             if (ch == NULL) {
                 if (pf->default_fill[c] != fb) {
                     ch = (uint8_t *)malloc(RV_PFLASH_CHUNK_SIZE);
@@ -7262,7 +9323,7 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeFillPFlash(
                     }
                     memset(ch, pf->default_fill[c], RV_PFLASH_CHUNK_SIZE);
                     memset(ch + in_chunk, fb, step);
-                    pf->chunks_64k[c] = ch;
+                    __atomic_store_n(&pf->chunks_64k[c], ch, __ATOMIC_RELEASE);
                     ptr_changed = true;
                 }
             } else {
@@ -7273,10 +9334,8 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeFillPFlash(
         rem -= (uint64_t)step;
     }
 
-    if (ptr_changed) {
-        rv64_softmmu_flush_all(ctx);
-    }
-    if (pf->has_jit_tb != 0U) {
-        rv64_jit_flush(ctx);
+    bool need_jit = (__atomic_load_n(&pf->has_jit_tb, __ATOMIC_ACQUIRE) != 0U);
+    if (ptr_changed || need_jit) {
+        machine_sync_flush_all_harts(m, need_jit);
     }
 }

@@ -2044,6 +2044,7 @@ int32_t rv64_jit_compiled_blocks(const rv64_cpu_t *ctx) {
 #define TB_FLAG_TW            (1U << 16)
 #define TB_FLAG_CLINT_TICK    (1U << 17)
 #define TB_FLAG_SINGLE_STEP   (1U << 18)
+#define TB_FLAG_VS_ON         (1U << 19)
 
 static inline uint32_t jit_compute_flags(const rv64_cpu_t *ctx) {
     int priv = ctx->privilege & 3;
@@ -2061,6 +2062,9 @@ static inline uint32_t jit_compute_flags(const rv64_cpu_t *ctx) {
     }
     if ((ms & RV_MSTATUS_FS_MASK) != RV_MSTATUS_FS_OFF) {
         f |= TB_FLAG_FP_ON;
+    }
+    if ((ms & RV_MSTATUS_VS_MASK) != RV_MSTATUS_VS_OFF) {
+        f |= TB_FLAG_VS_ON;
     }
     f |= (((ctx->fcsr >> 5) & 0x7U) << TB_FLAG_FRM_SHIFT);
     if (ctx->jit_clint_ticking != 0U) {
@@ -2184,6 +2188,7 @@ typedef struct {
     bool sum;
     bool mxr;
     bool fp_on;
+    bool vs_on;
     bool is_self_loop;
 
     /* Dynamic GPR allocator state (7 slots) */
@@ -3337,21 +3342,23 @@ static uint8_t jit_classify_system(uint32_t insn, uint32_t flags,
 
     uint32_t csr = (insn >> 20) & 0xFFFU;
     if (csr == RV_CSR_MSTATUS || csr == RV_CSR_SSTATUS ||
-        csr == RV_CSR_FFLAGS || csr == RV_CSR_FRM || csr == RV_CSR_FCSR) {
+        csr == RV_CSR_FFLAGS || csr == RV_CSR_FRM || csr == RV_CSR_FCSR ||
+        csr == RV_CSR_VSTART || csr == RV_CSR_VXSAT || csr == RV_CSR_VXRM ||
+        csr == RV_CSR_VCSR || csr == RV_CSR_VL || csr == RV_CSR_VTYPE || csr == RV_CSR_VLENB) {
         *out_is_status_csr = true;
     }
 
     int req_priv = (int)((csr >> 8) & 0x3U);
     if (priv < req_priv) {
         *out_is_term = true;
-        return IKIND_SYS_HELPER; /* execute_csr sets exact tval = csr! */
+        return IKIND_SYS_HELPER; /* execute_csr sets exact tval = insn! */
     }
 
     bool is_pure_read = (f3 == 2U || f3 == 3U || f3 == 6U || f3 == 7U) && (rs1 == 0U);
     bool is_read_only = (((csr >> 10) & 0x3U) == 0x3U);
     if (!is_pure_read && is_read_only) {
         *out_is_term = true;
-        return IKIND_SYS_HELPER; /* execute_csr sets exact tval = csr! */
+        return IKIND_SYS_HELPER; /* execute_csr sets exact tval = insn! */
     }
 
     switch (csr) {
@@ -3546,6 +3553,7 @@ static uint8_t jit_classify_insn(const rv64_jit_state_t *jit, uint32_t insn, uin
     uint32_t rs2 = (insn >> 20) & 0x1FU;
     uint32_t f7  = (insn >> 25) & 0x7FU;
     bool fp_on   = (flags & TB_FLAG_FP_ON) != 0U;
+    bool vs_on   = (flags & TB_FLAG_VS_ON) != 0U;
 
     *out_is_term = false;
     *out_uses_slow = false;
@@ -3635,24 +3643,38 @@ static uint8_t jit_classify_insn(const rv64_jit_state_t *jit, uint32_t insn, uin
             *out_is_term = true;
             return IKIND_ILLEGAL;
 
-        case 0x07U: /* LOAD-FP (FLW, FLD) */
-            if (!fp_on || (f3 != 2U && f3 != 3U)) {
-                *out_is_term = true;
+        case 0x07U: /* LOAD-FP (FLW, FLD) + Vector Load (RVV 1.0) */
+            if (f3 == 2U || f3 == 3U) {
+                if (!fp_on) {
+                    *out_is_term = true;
+                    return IKIND_ILLEGAL;
+                }
+                *out_uses_slow = true;
+                *out_writes_fp = true;
+                *out_is_fp_op = true;
+                return IKIND_INLINE;
+            }
+            *out_is_term = true;
+            if (!vs_on || (f3 != 0U && f3 != 5U && f3 != 6U && f3 != 7U)) {
                 return IKIND_ILLEGAL;
             }
-            *out_uses_slow = true;
-            *out_writes_fp = true;
-            *out_is_fp_op = true;
-            return IKIND_INLINE;
+            return IKIND_SYS_HELPER;
 
-        case 0x27U: /* STORE-FP (FSW, FSD) */
-            if (!fp_on || (f3 != 2U && f3 != 3U)) {
-                *out_is_term = true;
+        case 0x27U: /* STORE-FP (FSW, FSD) + Vector Store (RVV 1.0) */
+            if (f3 == 2U || f3 == 3U) {
+                if (!fp_on) {
+                    *out_is_term = true;
+                    return IKIND_ILLEGAL;
+                }
+                *out_uses_slow = true;
+                *out_is_fp_op = true;
+                return IKIND_INLINE;
+            }
+            *out_is_term = true;
+            if (!vs_on || (f3 != 0U && f3 != 5U && f3 != 6U && f3 != 7U)) {
                 return IKIND_ILLEGAL;
             }
-            *out_uses_slow = true;
-            *out_is_fp_op = true;
-            return IKIND_INLINE;
+            return IKIND_SYS_HELPER;
 
         case 0x2FU: { /* RV64A Atomics */
             if (f3 != 2U && f3 != 3U) {
@@ -3776,6 +3798,13 @@ static uint8_t jit_classify_insn(const rv64_jit_state_t *jit, uint32_t insn, uin
                     return IKIND_ILLEGAL;
             }
         }
+
+        case 0x57U: /* OP-V (RVV 1.0) */
+            *out_is_term = true;
+            if (!vs_on) {
+                return IKIND_ILLEGAL;
+            }
+            return IKIND_SYS_HELPER;
 
         case 0x63U: /* BRANCH */
             *out_is_term = true;
@@ -4400,6 +4429,7 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
     jc.sum = (flags & TB_FLAG_SUM) != 0U;
     jc.mxr = (flags & TB_FLAG_MXR) != 0U;
     jc.fp_on = (flags & TB_FLAG_FP_ON) != 0U;
+    jc.vs_on = (flags & TB_FLAG_VS_ON) != 0U;
     jc.is_self_loop = is_self_loop;
     jc.tb_uses_fp_flags = tb_uses_fp_flags;
     jc.tb_writes_fp = tb_writes_fp;
@@ -4532,7 +4562,15 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
             }
             emit_mov_m64_r64(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
 
-            if (f3 == 0U && insn == 0x00000073U) { /* Non-delegated ECALL */
+            if (op == 0x57U || op == 0x07U || op == 0x27U) { /* RVV 1.0 vector instruction */
+                emit_mov_r32_imm32(b, X64_RAX, insn);
+                emit_mov_r32_imm32(b, X64_RCX, (((uint32_t)i) << 8) | (uint32_t)in->len);
+                emit_mov_r64_r64(b, X64_RDX, X64_R12);
+                uint64_t fn_vec = 0ULL;
+                int64_t (*p_vec)(rv64_cpu_t *, uint64_t, uint64_t, uint64_t) = rv64_jit_helper_vec;
+                memcpy(&fn_vec, &p_vec, sizeof(fn_vec));
+                jit_emit_call_c_helper(&jc, fn_vec);
+            } else if (f3 == 0U && insn == 0x00000073U) { /* Non-delegated ECALL */
                 emit_mov_r32_imm32(b, X64_RAX, (uint32_t)in->len);
                 emit_mov_r32_imm32(b, X64_RCX, (uint32_t)i);
                 emit_xor_r32_r32(b, X64_RDX, X64_RDX);
@@ -6243,11 +6281,18 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
                     emit_mov_r64_imm64(b, X64_RCX, ~(RV_SSTATUS_WRITE_MASK | RV_MSTATUS_SD));
                     emit_alu_r64_r64(b, 0x23U, X64_RAX, X64_RCX);
                     emit_alu_r64_r64(b, 0x0BU, X64_RAX, X64_R8);
-                    /* Exact SD parity: set SD iff FS == DIRTY (0x6000) */
+                    /* Exact SD parity: set SD iff FS == DIRTY (0x6000) || VS == DIRTY (0x600) */
                     emit_mov_r32_r32(b, X64_RCX, X64_RAX);
                     emit_alu_r32_imm(b, ALU_EXT_AND, X64_RCX, (int32_t)RV_MSTATUS_FS_MASK);
                     emit_alu_r32_imm(b, ALU_EXT_CMP, X64_RCX, (int32_t)RV_MSTATUS_FS_DIRTY);
+                    uint32_t je_set_sd = emit_jcc_rel32_placeholder(b, X64_CC_E);
+                    emit_mov_r32_r32(b, X64_RCX, X64_RAX);
+                    emit_alu_r32_imm(b, ALU_EXT_AND, X64_RCX, (int32_t)RV_MSTATUS_VS_MASK);
+                    emit_alu_r32_imm(b, ALU_EXT_CMP, X64_RCX, (int32_t)RV_MSTATUS_VS_DIRTY);
                     uint32_t jne_no_sd = emit_jcc_rel32_placeholder(b, X64_CC_NE);
+                    if (JIT_LIKELY(!b->overflow)) {
+                        patch_rel32(b->buf, je_set_sd, b->pos);
+                    }
                     emit_mov_r64_imm64(b, X64_RCX, RV_MSTATUS_SD);
                     emit_alu_r64_r64(b, 0x0BU, X64_RAX, X64_RCX);
                     if (JIT_LIKELY(!b->overflow)) {
@@ -6257,7 +6302,7 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
                     if (rd != 0U) {
                         emit_mov_m64_r64(b, X64_RBX, rv_reg_off(rd), X64_RDX);
                     }
-                    /* Fast path: if SUM/MXR/FP_ON unchanged and no pending IRQ, stay inside x86_64! */
+                    /* Fast path: if SUM/MXR/FP_ON/VS_ON unchanged and no pending IRQ, stay inside x86_64! */
                     uint32_t exp_sum_mxr = (jc.sum ? (uint32_t)RV_MSTATUS_SUM : 0U) |
                                            (jc.mxr ? (uint32_t)RV_MSTATUS_MXR : 0U);
                     emit_mov_r32_r32(b, X64_RCX, X64_RAX);
@@ -6266,6 +6311,8 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
                     uint32_t ss_slow1 = emit_jcc_rel32_placeholder(b, X64_CC_NE);
                     emit_test_r32_imm32(b, X64_RAX, (uint32_t)RV_MSTATUS_FS_MASK);
                     uint32_t ss_slow2 = emit_jcc_rel32_placeholder(b, jc.fp_on ? X64_CC_E : X64_CC_NE);
+                    emit_test_r32_imm32(b, X64_RAX, (uint32_t)RV_MSTATUS_VS_MASK);
+                    uint32_t ss_slow2b = emit_jcc_rel32_placeholder(b, jc.vs_on ? X64_CC_E : X64_CC_NE);
                     emit_mov_r64_m64(b, X64_RCX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, mip));
                     emit_alu_r64_m64(b, 0x85U, X64_RCX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, mie));
                     uint32_t ss_slow3 = emit_jcc_rel32_placeholder(b, X64_CC_NE);
@@ -6275,6 +6322,7 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
                     if (JIT_LIKELY(!b->overflow)) {
                         patch_rel32(b->buf, ss_slow1, b->pos);
                         patch_rel32(b->buf, ss_slow2, b->pos);
+                        patch_rel32(b->buf, ss_slow2b, b->pos);
                         patch_rel32(b->buf, ss_slow3, b->pos);
                     }
                     emit_alu_r64_imm(b, ALU_EXT_SUB, X64_R12, (int32_t)count);

@@ -468,6 +468,9 @@ RV_INLINE bool vram_in_bounds(const rv64_cpu_t *ctx, uint64_t phys_addr, uint64_
 }
 
 RV_INLINE void vram_mark_pixel_dirty(rv64_cpu_t *ctx, uint32_t pixel_idx) {
+    if (pixel_idx >= ctx->vram_scanout_pixels) {
+        return;
+    }
     uint32_t w = ctx->vram_w;
     uint32_t py = pixel_idx / w;
     uint32_t px = pixel_idx - py * w;
@@ -494,12 +497,13 @@ RV_INLINE uint64_t vram_read(const rv64_cpu_t *ctx, uint64_t off, int width) {
 
 RV_INLINE void vram_write(rv64_cpu_t *ctx, uint64_t off, int width, uint64_t val) {
     uint8_t first_write = (__atomic_load_n(&ctx->vram_has_writes, __ATOMIC_RELAXED) == 0U) ? 1U : 0U;
+    uint32_t scanout = ctx->vram_scanout_pixels;
     if (width == 4 && (off & 3ULL) == 0ULL) {
         uint32_t idx = (uint32_t)(off >> 2);
         uint32_t nv = (uint32_t)val;
         uint32_t ov = ctx->vram_pixels[idx];
         ctx->vram_pixels[idx] = nv;
-        if (nv != ov || first_write != 0U) {
+        if (idx < scanout && (nv != ov || first_write != 0U)) {
             vram_mark_pixel_dirty(ctx, idx);
         }
         return;
@@ -512,8 +516,8 @@ RV_INLINE void vram_write(rv64_cpu_t *ctx, uint64_t off, int width, uint64_t val
         uint32_t o1 = ctx->vram_pixels[idx0 + 1U];
         ctx->vram_pixels[idx0] = lo;
         ctx->vram_pixels[idx0 + 1U] = hi;
-        bool d0 = (lo != o0 || first_write != 0U);
-        bool d1 = (hi != o1 || first_write != 0U);
+        bool d0 = (idx0 < scanout) && (lo != o0 || first_write != 0U);
+        bool d1 = (idx0 + 1U < scanout) && (hi != o1 || first_write != 0U);
         if (d0 || d1) {
             uint32_t w = ctx->vram_w;
             uint32_t py0 = idx0 / w;
@@ -560,8 +564,9 @@ RV_INLINE void vram_write(rv64_cpu_t *ctx, uint64_t off, int width, uint64_t val
         dst[i] = (uint8_t)((val >> (i * 8)) & 0xFFULL);
     }
     for (uint32_t i = 0U; i < p_count; i++) {
-        if (ctx->vram_pixels[p_first + i] != saved[i] || first_write != 0U) {
-            vram_mark_pixel_dirty(ctx, p_first + i);
+        uint32_t pi = p_first + i;
+        if (pi < scanout && (ctx->vram_pixels[pi] != saved[i] || first_write != 0U)) {
+            vram_mark_pixel_dirty(ctx, pi);
             first_write = 0U;
         }
     }
@@ -577,6 +582,7 @@ static void vram_destroy(rv64_cpu_t *ctx) {
     ctx->vram_size = 0ULL;
     ctx->vram_w = 0U;
     ctx->vram_h = 0U;
+    ctx->vram_scanout_pixels = 0U;
     ctx->vram_tiles_x = 0U;
     ctx->vram_tiles_y = 0U;
     memset(ctx->vram_dirty_tiles, 0, sizeof(ctx->vram_dirty_tiles));
@@ -898,11 +904,16 @@ static void csr_reset(rv64_cpu_t *ctx) {
     ctx->stval = 0ULL;
     ctx->satp = 0ULL;
     ctx->fcsr = 0U;
+    ctx->vstart = 0ULL;
+    ctx->vcsr = 0U;
+    ctx->vl = 0ULL;
+    ctx->vtype = RV_VTYPE_VILL;
 }
 
 static void cpu_reset(rv64_cpu_t *ctx, uint64_t entry_pc) {
     memset(ctx->regs, 0, sizeof(ctx->regs));
     memset(ctx->fregs, 0, sizeof(ctx->fregs));
+    memset(ctx->vregs, 0, sizeof(ctx->vregs));
     csr_reset(ctx);
     ctx->pc = entry_pc;
     ctx->privilege = RV_PRIV_M;
@@ -932,6 +943,14 @@ RV_INLINE void csr_mark_fp_dirty(rv64_cpu_t *ctx) {
     ctx->mstatus = (ctx->mstatus & ~RV_MSTATUS_FS_MASK) | RV_MSTATUS_FS_DIRTY | RV_MSTATUS_SD;
 }
 
+RV_INLINE bool csr_is_vector_enabled(const rv64_cpu_t *ctx) {
+    return (ctx->mstatus & RV_MSTATUS_VS_MASK) != RV_MSTATUS_VS_OFF;
+}
+
+RV_INLINE void csr_mark_vector_dirty(rv64_cpu_t *ctx) {
+    ctx->mstatus = (ctx->mstatus & ~RV_MSTATUS_VS_MASK) | RV_MSTATUS_VS_DIRTY | RV_MSTATUS_SD;
+}
+
 RV_INLINE void csr_accrue_fflags(rv64_cpu_t *ctx, uint32_t flags) {
     uint32_t masked = flags & 0x1FU;
     if (masked != 0U) {
@@ -946,7 +965,8 @@ static void csr_set_mstatus(rv64_cpu_t *ctx, uint64_t value) {
     if (((next & RV_MSTATUS_MPP_MASK) >> RV_MSTATUS_MPP_SHIFT) == 2ULL) {
         next = (next & ~RV_MSTATUS_MPP_MASK) | prev_mpp;
     }
-    if ((next & RV_MSTATUS_FS_MASK) == RV_MSTATUS_FS_DIRTY) {
+    if ((next & RV_MSTATUS_FS_MASK) == RV_MSTATUS_FS_DIRTY ||
+        (next & RV_MSTATUS_VS_MASK) == RV_MSTATUS_VS_DIRTY) {
         next |= RV_MSTATUS_SD;
     }
     ctx->mstatus = next;
@@ -1016,6 +1036,63 @@ static bool csr_read(const rv64_cpu_t *ctx, int csr, int priv,
                 return false;
             }
             *out_val = ctx->fcsr & 0xFFULL;
+            return true;
+
+        case RV_CSR_VSTART:
+            if (!csr_is_vector_enabled(ctx)) {
+                *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                *trap_tval = (uint64_t)(uint32_t)csr;
+                return false;
+            }
+            *out_val = ctx->vstart;
+            return true;
+        case RV_CSR_VXSAT:
+            if (!csr_is_vector_enabled(ctx)) {
+                *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                *trap_tval = (uint64_t)(uint32_t)csr;
+                return false;
+            }
+            *out_val = ctx->vcsr & 0x1ULL;
+            return true;
+        case RV_CSR_VXRM:
+            if (!csr_is_vector_enabled(ctx)) {
+                *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                *trap_tval = (uint64_t)(uint32_t)csr;
+                return false;
+            }
+            *out_val = (ctx->vcsr >> 1) & 0x3ULL;
+            return true;
+        case RV_CSR_VCSR:
+            if (!csr_is_vector_enabled(ctx)) {
+                *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                *trap_tval = (uint64_t)(uint32_t)csr;
+                return false;
+            }
+            *out_val = ctx->vcsr & 0x7ULL;
+            return true;
+        case RV_CSR_VL:
+            if (!csr_is_vector_enabled(ctx)) {
+                *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                *trap_tval = (uint64_t)(uint32_t)csr;
+                return false;
+            }
+            *out_val = ctx->vl;
+            return true;
+        case RV_CSR_VTYPE:
+            if (!csr_is_vector_enabled(ctx)) {
+                *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                *trap_tval = (uint64_t)(uint32_t)csr;
+                return false;
+            }
+            *out_val = ctx->vtype;
+            return true;
+        case RV_CSR_VLENB:
+            if (!csr_is_vector_enabled(ctx)) {
+                *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                *trap_tval = (uint64_t)(uint32_t)csr;
+                return false;
+            }
+            *out_val = (uint64_t)RV_VLENB;
             return true;
 
         case RV_CSR_SSTATUS:
@@ -1182,6 +1259,43 @@ static bool csr_write(rv64_cpu_t *ctx, int csr, uint64_t value, int priv,
             }
             ctx->fcsr = (uint32_t)value & 0xFFU;
             csr_mark_fp_dirty(ctx);
+            return true;
+
+        case RV_CSR_VSTART:
+            if (!csr_is_vector_enabled(ctx)) {
+                *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                *trap_tval = (uint64_t)(uint32_t)csr;
+                return false;
+            }
+            ctx->vstart = value & 0xFFFFULL;
+            csr_mark_vector_dirty(ctx);
+            return true;
+        case RV_CSR_VXSAT:
+            if (!csr_is_vector_enabled(ctx)) {
+                *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                *trap_tval = (uint64_t)(uint32_t)csr;
+                return false;
+            }
+            ctx->vcsr = (ctx->vcsr & ~0x1U) | ((uint32_t)value & 0x1U);
+            csr_mark_vector_dirty(ctx);
+            return true;
+        case RV_CSR_VXRM:
+            if (!csr_is_vector_enabled(ctx)) {
+                *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                *trap_tval = (uint64_t)(uint32_t)csr;
+                return false;
+            }
+            ctx->vcsr = (ctx->vcsr & 0x1U) | (((uint32_t)value & 0x3U) << 1);
+            csr_mark_vector_dirty(ctx);
+            return true;
+        case RV_CSR_VCSR:
+            if (!csr_is_vector_enabled(ctx)) {
+                *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                *trap_tval = (uint64_t)(uint32_t)csr;
+                return false;
+            }
+            ctx->vcsr = (uint32_t)value & 0x7U;
+            csr_mark_vector_dirty(ctx);
             return true;
 
         case RV_CSR_SSTATUS:
@@ -3371,18 +3485,18 @@ static bool execute_csr(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t f3
         case 1: { /* CSRRW */
             uint64_t src = ctx->regs[rs1];
             if (rd != 0U) {
-                if (!csr_read(ctx, csr, ctx->privilege, &old_val, trap_cause, trap_tval)) return false;
+                if (!csr_read(ctx, csr, ctx->privilege, &old_val, trap_cause, trap_tval)) goto illegal;
             }
-            if (!csr_write(ctx, csr, src, ctx->privilege, trap_cause, trap_tval)) return false;
+            if (!csr_write(ctx, csr, src, ctx->privilege, trap_cause, trap_tval)) goto illegal;
             wrote = true;
             if (rd != 0U) ctx->regs[rd] = old_val;
             break;
         }
         case 2: { /* CSRRS */
             uint64_t src = ctx->regs[rs1];
-            if (!csr_read(ctx, csr, ctx->privilege, &old_val, trap_cause, trap_tval)) return false;
+            if (!csr_read(ctx, csr, ctx->privilege, &old_val, trap_cause, trap_tval)) goto illegal;
             if (rs1 != 0U) {
-                if (!csr_write(ctx, csr, old_val | src, ctx->privilege, trap_cause, trap_tval)) return false;
+                if (!csr_write(ctx, csr, old_val | src, ctx->privilege, trap_cause, trap_tval)) goto illegal;
                 wrote = true;
             }
             if (rd != 0U) ctx->regs[rd] = old_val;
@@ -3390,9 +3504,9 @@ static bool execute_csr(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t f3
         }
         case 3: { /* CSRRC */
             uint64_t src = ctx->regs[rs1];
-            if (!csr_read(ctx, csr, ctx->privilege, &old_val, trap_cause, trap_tval)) return false;
+            if (!csr_read(ctx, csr, ctx->privilege, &old_val, trap_cause, trap_tval)) goto illegal;
             if (rs1 != 0U) {
-                if (!csr_write(ctx, csr, old_val & ~src, ctx->privilege, trap_cause, trap_tval)) return false;
+                if (!csr_write(ctx, csr, old_val & ~src, ctx->privilege, trap_cause, trap_tval)) goto illegal;
                 wrote = true;
             }
             if (rd != 0U) ctx->regs[rd] = old_val;
@@ -3401,18 +3515,18 @@ static bool execute_csr(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t f3
         case 5: { /* CSRRWI */
             uint64_t zimm = (uint64_t)(rs1 & 0x1FU);
             if (rd != 0U) {
-                if (!csr_read(ctx, csr, ctx->privilege, &old_val, trap_cause, trap_tval)) return false;
+                if (!csr_read(ctx, csr, ctx->privilege, &old_val, trap_cause, trap_tval)) goto illegal;
             }
-            if (!csr_write(ctx, csr, zimm, ctx->privilege, trap_cause, trap_tval)) return false;
+            if (!csr_write(ctx, csr, zimm, ctx->privilege, trap_cause, trap_tval)) goto illegal;
             wrote = true;
             if (rd != 0U) ctx->regs[rd] = old_val;
             break;
         }
         case 6: { /* CSRRSI */
             uint64_t zimm = (uint64_t)(rs1 & 0x1FU);
-            if (!csr_read(ctx, csr, ctx->privilege, &old_val, trap_cause, trap_tval)) return false;
+            if (!csr_read(ctx, csr, ctx->privilege, &old_val, trap_cause, trap_tval)) goto illegal;
             if (zimm != 0ULL) {
-                if (!csr_write(ctx, csr, old_val | zimm, ctx->privilege, trap_cause, trap_tval)) return false;
+                if (!csr_write(ctx, csr, old_val | zimm, ctx->privilege, trap_cause, trap_tval)) goto illegal;
                 wrote = true;
             }
             if (rd != 0U) ctx->regs[rd] = old_val;
@@ -3420,9 +3534,9 @@ static bool execute_csr(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t f3
         }
         case 7: { /* CSRRCI */
             uint64_t zimm = (uint64_t)(rs1 & 0x1FU);
-            if (!csr_read(ctx, csr, ctx->privilege, &old_val, trap_cause, trap_tval)) return false;
+            if (!csr_read(ctx, csr, ctx->privilege, &old_val, trap_cause, trap_tval)) goto illegal;
             if (zimm != 0ULL) {
-                if (!csr_write(ctx, csr, old_val & ~zimm, ctx->privilege, trap_cause, trap_tval)) return false;
+                if (!csr_write(ctx, csr, old_val & ~zimm, ctx->privilege, trap_cause, trap_tval)) goto illegal;
                 wrote = true;
             }
             if (rd != 0U) ctx->regs[rd] = old_val;
@@ -3430,8 +3544,7 @@ static bool execute_csr(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t f3
         }
         default:
             *trap_cause = RV_CAUSE_ILLEGAL_INSN;
-            *trap_tval = (uint64_t)insn;
-            return false;
+            goto illegal;
     }
 
     if (wrote && csr == RV_CSR_SATP) {
@@ -3439,6 +3552,1221 @@ static bool execute_csr(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t f3
         rv64_jit_on_satp_change(ctx);
     }
     return true;
+
+illegal:
+    /* Privileged spec §3.1.16 / §4.1.9: mtval/stval holds the faulting instruction encoding
+     * (required by Linux riscv_v_first_use_handler() on lazy VS=Off CSR accesses such as vlenb). */
+    if (*trap_cause == RV_CAUSE_ILLEGAL_INSN) {
+        *trap_tval = (uint64_t)insn;
+    }
+    return false;
+}
+
+/* ============================================================================
+ * RVV 1.0 Vector Execution Unit (VLEN = 128, ELEN = 64 — Exact VectorUnit.java Parity)
+ * ========================================================================== */
+
+RV_INLINE uint8_t vec_read_byte(const rv64_cpu_t *ctx, uint32_t base_reg, uint32_t byte_off) {
+    uint32_t reg = base_reg + (byte_off >> 4);
+    uint32_t off = byte_off & 15U;
+    uint64_t w = ctx->vregs[(reg << 1) + (off >> 3)];
+    return (uint8_t)((w >> ((off & 7U) << 3)) & 0xFFULL);
+}
+
+RV_INLINE void vec_write_byte(rv64_cpu_t *ctx, uint32_t base_reg, uint32_t byte_off, uint8_t val) {
+    uint32_t reg = base_reg + (byte_off >> 4);
+    uint32_t off = byte_off & 15U;
+    uint32_t idx = (reg << 1) + (off >> 3);
+    uint32_t sh = (off & 7U) << 3;
+    ctx->vregs[idx] = (ctx->vregs[idx] & ~(0xFFULL << sh)) | ((uint64_t)val << sh);
+}
+
+RV_INLINE uint64_t vec_get_elem_u(const rv64_cpu_t *ctx, uint32_t base_reg, uint32_t elem_idx, uint32_t sew_bytes) {
+    uint32_t byte_off = elem_idx * sew_bytes;
+    uint32_t reg = base_reg + (byte_off >> 4);
+    uint32_t off = byte_off & 15U;
+    uint64_t w = ctx->vregs[(reg << 1) + (off >> 3)];
+    uint32_t sh = (off & 7U) << 3;
+    if (sew_bytes == 1U) return (w >> sh) & 0xFFULL;
+    if (sew_bytes == 2U) return (w >> sh) & 0xFFFFULL;
+    if (sew_bytes == 4U) return (w >> sh) & 0xFFFFFFFFULL;
+    return w;
+}
+
+RV_INLINE int64_t vec_sign_extend(uint64_t val, uint32_t sew_bytes) {
+    if (sew_bytes == 1U) return (int64_t)(int8_t)val;
+    if (sew_bytes == 2U) return (int64_t)(int16_t)val;
+    if (sew_bytes == 4U) return (int64_t)(int32_t)val;
+    return (int64_t)val;
+}
+
+RV_INLINE uint64_t vec_mask_sew(uint64_t val, uint32_t sew_bytes) {
+    if (sew_bytes == 1U) return val & 0xFFULL;
+    if (sew_bytes == 2U) return val & 0xFFFFULL;
+    if (sew_bytes == 4U) return val & 0xFFFFFFFFULL;
+    return val;
+}
+
+RV_INLINE int64_t vec_get_elem_s(const rv64_cpu_t *ctx, uint32_t base_reg, uint32_t elem_idx, uint32_t sew_bytes) {
+    return vec_sign_extend(vec_get_elem_u(ctx, base_reg, elem_idx, sew_bytes), sew_bytes);
+}
+
+RV_INLINE void vec_set_elem(rv64_cpu_t *ctx, uint32_t base_reg, uint32_t elem_idx, uint32_t sew_bytes, uint64_t val) {
+    uint32_t byte_off = elem_idx * sew_bytes;
+    uint32_t reg = base_reg + (byte_off >> 4);
+    uint32_t off = byte_off & 15U;
+    uint32_t idx = (reg << 1) + (off >> 3);
+    uint32_t sh = (off & 7U) << 3;
+    if (sew_bytes == 1U) {
+        ctx->vregs[idx] = (ctx->vregs[idx] & ~(0xFFULL << sh)) | ((val & 0xFFULL) << sh);
+    } else if (sew_bytes == 2U) {
+        ctx->vregs[idx] = (ctx->vregs[idx] & ~(0xFFFFULL << sh)) | ((val & 0xFFFFULL) << sh);
+    } else if (sew_bytes == 4U) {
+        ctx->vregs[idx] = (ctx->vregs[idx] & ~(0xFFFFFFFFULL << sh)) | ((val & 0xFFFFFFFFULL) << sh);
+    } else {
+        ctx->vregs[idx] = val;
+    }
+}
+
+RV_INLINE void vec_buf_set_elem(uint64_t *buf, uint32_t elem_idx, uint32_t sew_bytes, uint64_t val) {
+    uint32_t byte_off = elem_idx * sew_bytes;
+    uint32_t idx = byte_off >> 3;
+    uint32_t sh = (byte_off & 7U) << 3;
+    if (sew_bytes == 1U) {
+        buf[idx] = (buf[idx] & ~(0xFFULL << sh)) | ((val & 0xFFULL) << sh);
+    } else if (sew_bytes == 2U) {
+        buf[idx] = (buf[idx] & ~(0xFFFFULL << sh)) | ((val & 0xFFFFULL) << sh);
+    } else if (sew_bytes == 4U) {
+        buf[idx] = (buf[idx] & ~(0xFFFFFFFFULL << sh)) | ((val & 0xFFFFFFFFULL) << sh);
+    } else {
+        buf[idx] = val;
+    }
+}
+
+RV_INLINE bool vec_get_mask_bit(const rv64_cpu_t *ctx, uint32_t mask_reg, uint32_t elem_idx) {
+    uint64_t w = ctx->vregs[(mask_reg << 1) + (elem_idx >> 6)];
+    return ((w >> (elem_idx & 63U)) & 1ULL) != 0ULL;
+}
+
+RV_INLINE void vec_set_mask_bit(uint64_t mask_buf[2], uint32_t elem_idx, bool bit) {
+    uint32_t wi = elem_idx >> 6;
+    uint64_t m = 1ULL << (elem_idx & 63U);
+    if (bit) {
+        mask_buf[wi] |= m;
+    } else {
+        mask_buf[wi] &= ~m;
+    }
+}
+
+static bool vec_decode_vtype(uint64_t vtype, uint32_t *out_sew_shift, int32_t *out_lmul_s,
+                             uint32_t *out_vlmax, uint32_t *out_nreg) {
+    if ((vtype & ~0xFFULL) != 0ULL) {
+        return false;
+    }
+    uint32_t vlmul = (uint32_t)(vtype & 0x7ULL);
+    uint32_t vsew = (uint32_t)((vtype >> 3) & 0x7ULL);
+    if (vlmul == 4U || vsew > 3U) {
+        return false;
+    }
+    int32_t lmul_s = ((vlmul & 4U) != 0U) ? ((int32_t)vlmul - 8) : (int32_t)vlmul;
+    if (lmul_s < (int32_t)vsew - 3) {
+        return false;
+    }
+    *out_sew_shift = vsew;
+    *out_lmul_s = lmul_s;
+    *out_vlmax = 1U << (uint32_t)(4 + lmul_s - (int32_t)vsew);
+    *out_nreg = (lmul_s > 0) ? (1U << (uint32_t)lmul_s) : 1U;
+    return true;
+}
+
+RV_INLINE int vec_width_to_eew_shift(uint32_t width) {
+    if (width == 0U) return 0;
+    if (width == 5U) return 1;
+    if (width == 6U) return 2;
+    if (width == 7U) return 3;
+    return -1;
+}
+
+RV_INLINE bool vec_aligned_group(uint32_t reg, uint32_t nreg) {
+    return (reg & (nreg - 1U)) == 0U && (reg + nreg) <= 32U;
+}
+
+RV_INLINE bool vec_ranges_overlap(uint32_t a_start, uint32_t a_len, uint32_t b_start, uint32_t b_len) {
+    return a_start < (b_start + b_len) && b_start < (a_start + a_len);
+}
+
+static bool vec_mem_read(rv64_cpu_t *ctx, uint64_t va, uint32_t width, uint64_t *out_val,
+                         uint64_t *trap_cause, uint64_t *trap_tval) {
+    bool xlate = needs_data_translation(ctx);
+    uint64_t pa = va;
+    uint8_t *hp = NULL;
+
+    if (xlate) {
+        uint32_t page_off = (uint32_t)(va & 0xFFFULL);
+        if (RV_LIKELY(page_off <= (4096U - width))) {
+            if (RV_UNLIKELY(!mmu_translate(ctx, va, RV_ACC_LOAD, &pa, &hp, trap_cause, trap_tval))) {
+                return false;
+            }
+            if (RV_LIKELY(hp != NULL)) {
+                if (width == 1U)      *out_val = hp[page_off];
+                else if (width == 2U) *out_val = read_le16(hp + page_off);
+                else if (width == 4U) *out_val = read_le32(hp + page_off);
+                else                  *out_val = read_le64(hp + page_off);
+                return true;
+            }
+        } else {
+            uint64_t pas[8];
+            for (uint32_t i = 0U; i < width; i++) {
+                if (RV_UNLIKELY(!mmu_translate(ctx, va + (uint64_t)i, RV_ACC_LOAD, &pas[i], NULL, trap_cause, trap_tval))) {
+                    return false;
+                }
+            }
+            uint64_t raw = 0ULL;
+            for (uint32_t i = 0U; i < width; i++) {
+                uint8_t b;
+                if (ram_in_bounds(ctx, pas[i], 1ULL)) {
+                    b = ram_read_u8_off(ctx, pas[i] - ctx->ram_base);
+                } else if (vram_in_bounds(ctx, pas[i], 1ULL)) {
+                    b = (uint8_t)vram_read(ctx, pas[i] - ctx->vram_base, 1);
+                } else {
+                    const uint8_t *pf_pg = pflash_resolve_read_page(ctx, pas[i] & ~0xFFFULL);
+                    if (pf_pg == NULL) {
+                        *trap_cause = RV_CAUSE_LOAD_ACCESS_FAULT;
+                        *trap_tval = pas[i];
+                        return false;
+                    }
+                    b = pf_pg[pas[i] & 0xFFFULL];
+                }
+                raw |= ((uint64_t)b) << (i * 8U);
+            }
+            *out_val = raw;
+            return true;
+        }
+    }
+
+    if (RV_LIKELY(ram_in_bounds(ctx, pa, (uint64_t)width))) {
+        uint64_t off = pa - ctx->ram_base;
+        if (width == 1U)      *out_val = ram_read_u8_off(ctx, off);
+        else if (width == 2U) *out_val = ram_read_u16_off(ctx, off);
+        else if (width == 4U) *out_val = ram_read_u32_off(ctx, off);
+        else                  *out_val = ram_read_u64_off(ctx, off);
+        return true;
+    }
+    if (vram_in_bounds(ctx, pa, (uint64_t)width)) {
+        *out_val = vram_read(ctx, pa - ctx->vram_base, (int)width);
+        return true;
+    }
+    {
+        uint64_t pf_val = 0ULL;
+        if (pflash_read_phys(ctx, pa, (int)width, &pf_val)) {
+            *out_val = pf_val;
+            return true;
+        }
+    }
+    *trap_cause = RV_CAUSE_LOAD_ACCESS_FAULT;
+    *trap_tval = pa;
+    return false;
+}
+
+static bool vec_mem_write(rv64_cpu_t *ctx, uint64_t va, uint32_t width, uint64_t val,
+                          uint64_t *trap_cause, uint64_t *trap_tval) {
+    bool xlate = needs_data_translation(ctx);
+    uint64_t pa = va;
+    uint8_t *hp = NULL;
+
+    if (xlate) {
+        uint32_t page_off = (uint32_t)(va & 0xFFFULL);
+        if (RV_LIKELY(page_off <= (4096U - width))) {
+            if (RV_UNLIKELY(!mmu_translate(ctx, va, RV_ACC_STORE, &pa, &hp, trap_cause, trap_tval))) {
+                return false;
+            }
+            if (RV_LIKELY(hp != NULL)) {
+                invalidate_reservation(ctx, pa, (uint64_t)width);
+                if (width == 1U)      hp[page_off] = (uint8_t)val;
+                else if (width == 2U) write_le16(hp + page_off, (uint16_t)val);
+                else if (width == 4U) write_le32(hp + page_off, (uint32_t)val);
+                else                  write_le64(hp + page_off, val);
+                rv64_jit_smc_write_range(ctx, pa - ctx->ram_base, width);
+                return true;
+            }
+        } else {
+            uint64_t pas[8];
+            for (uint32_t i = 0U; i < width; i++) {
+                if (RV_UNLIKELY(!mmu_translate(ctx, va + (uint64_t)i, RV_ACC_STORE, &pas[i], NULL, trap_cause, trap_tval))) {
+                    return false;
+                }
+                if (!ram_in_bounds(ctx, pas[i], 1ULL) && !vram_in_bounds(ctx, pas[i], 1ULL)) {
+                    *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
+                    *trap_tval = pas[i];
+                    return false;
+                }
+            }
+            for (uint32_t i = 0U; i < width; i++) {
+                invalidate_reservation(ctx, pas[i], 1ULL);
+                uint8_t b = (uint8_t)((val >> (i * 8U)) & 0xFFULL);
+                if (ram_in_bounds(ctx, pas[i], 1ULL)) {
+                    ram_write_u8_off(ctx, pas[i] - ctx->ram_base, b);
+                } else {
+                    vram_write(ctx, pas[i] - ctx->vram_base, 1, (uint64_t)b);
+                }
+            }
+            return true;
+        }
+    }
+
+    if (RV_LIKELY(ram_in_bounds(ctx, pa, (uint64_t)width))) {
+        invalidate_reservation(ctx, pa, (uint64_t)width);
+        uint64_t off = pa - ctx->ram_base;
+        if (width == 1U)      ram_write_u8_off(ctx, off, (uint8_t)val);
+        else if (width == 2U) ram_write_u16_off(ctx, off, (uint16_t)val);
+        else if (width == 4U) ram_write_u32_off(ctx, off, (uint32_t)val);
+        else                  ram_write_u64_off(ctx, off, val);
+        return true;
+    }
+    if (vram_in_bounds(ctx, pa, (uint64_t)width)) {
+        invalidate_reservation(ctx, pa, (uint64_t)width);
+        vram_write(ctx, pa - ctx->vram_base, (int)width, val);
+        return true;
+    }
+    *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
+    *trap_tval = pa;
+    return false;
+}
+
+static bool execute_vector_load(rv64_cpu_t *ctx, uint32_t insn, uint64_t *trap_cause, uint64_t *trap_tval) {
+    if (!csr_is_vector_enabled(ctx)) goto illegal;
+    uint32_t width = (insn >> 12) & 0x7U;
+    int eew_shift_i = vec_width_to_eew_shift(width);
+    uint32_t mew = (insn >> 28) & 0x1U;
+    if (eew_shift_i < 0 || mew != 0U) goto illegal;
+    uint32_t eew_shift = (uint32_t)eew_shift_i;
+    uint32_t eew_bytes = 1U << eew_shift;
+    uint32_t vd = (insn >> 7) & 0x1FU;
+    uint32_t rs1 = (insn >> 15) & 0x1FU;
+    uint32_t rs2 = (insn >> 20) & 0x1FU;
+    bool vm = ((insn >> 25) & 0x1U) != 0U;
+    uint32_t mop = (insn >> 26) & 0x3U;
+    uint32_t nf = (insn >> 29) & 0x7U;
+    uint64_t base_addr = ctx->regs[rs1];
+
+    /* Whole-register load (vl1r/vl2r/vl4r/vl8r) — ignores vill & vl! */
+    if (mop == 0U && rs2 == 0x08U) {
+        uint32_t nreg = nf + 1U;
+        if (!vm || (nreg != 1U && nreg != 2U && nreg != 4U && nreg != 8U) || !vec_aligned_group(vd, nreg)) {
+            goto illegal;
+        }
+        uint32_t total_elems = (nreg * RV_VLENB) / eew_bytes;
+        uint32_t vstart = (uint32_t)ctx->vstart;
+        for (uint32_t i = vstart; i < total_elems; i++) {
+            uint64_t val = 0ULL;
+            if (!vec_mem_read(ctx, base_addr + (uint64_t)i * (uint64_t)eew_bytes, eew_bytes, &val, trap_cause, trap_tval)) {
+                ctx->vstart = (uint64_t)i;
+                if (i > vstart) csr_mark_vector_dirty(ctx);
+                return false;
+            }
+            vec_set_elem(ctx, vd, i, eew_bytes, val);
+        }
+        ctx->vstart = 0ULL;
+        csr_mark_vector_dirty(ctx);
+        return true;
+    }
+
+    uint32_t sew_shift = 0U, vlmax = 0U, data_nreg = 0U;
+    int32_t lmul_s = 0;
+    if (!vec_decode_vtype(ctx->vtype, &sew_shift, &lmul_s, &vlmax, &data_nreg)) goto illegal;
+    uint32_t sew_bytes = 1U << sew_shift;
+    uint32_t vl = (ctx->vl > (uint64_t)vlmax) ? vlmax : (uint32_t)ctx->vl;
+    uint32_t vstart = (uint32_t)ctx->vstart;
+
+    /* Mask load (vlm.v) */
+    if (mop == 0U && rs2 == 0x0BU) {
+        if (!vm || nf != 0U || width != 0U) goto illegal;
+        uint32_t evl = (vl + 7U) >> 3;
+        for (uint32_t i = vstart; i < evl; i++) {
+            uint64_t val = 0ULL;
+            if (!vec_mem_read(ctx, base_addr + (uint64_t)i, 1U, &val, trap_cause, trap_tval)) {
+                ctx->vstart = (uint64_t)i;
+                if (i > vstart) csr_mark_vector_dirty(ctx);
+                return false;
+            }
+            vec_write_byte(ctx, vd, i, (uint8_t)val);
+        }
+        ctx->vstart = 0ULL;
+        csr_mark_vector_dirty(ctx);
+        return true;
+    }
+
+    if (mop == 0U || mop == 2U) {
+        bool is_ff = false;
+        if (mop == 0U) {
+            if (rs2 == 0x10U) is_ff = true;
+            else if (rs2 != 0x00U) goto illegal;
+        }
+        int32_t emul_s = lmul_s + (int32_t)eew_shift - (int32_t)sew_shift;
+        if (emul_s < -3 || emul_s > 3) goto illegal;
+        uint32_t nreg_f = (emul_s > 0) ? (1U << (uint32_t)emul_s) : 1U;
+        uint32_t nfields = nf + 1U;
+        if (nfields * nreg_f > 8U || !vec_aligned_group(vd, nreg_f) || (vd + nfields * nreg_f) > 32U) goto illegal;
+        if (!vm && vd == 0U) goto illegal;
+        int64_t stride = (mop == 2U) ? (int64_t)ctx->regs[rs2] : (int64_t)(nfields * eew_bytes);
+        for (uint32_t i = vstart; i < vl; i++) {
+            if (!vm && !vec_get_mask_bit(ctx, 0U, i)) continue;
+            uint64_t elem_base = base_addr + ((uint64_t)i * (uint64_t)stride);
+            for (uint32_t f = 0U; f < nfields; f++) {
+                uint64_t val = 0ULL;
+                if (!vec_mem_read(ctx, elem_base + (uint64_t)(f * eew_bytes), eew_bytes, &val, trap_cause, trap_tval)) {
+                    if (is_ff && i > vstart) {
+                        ctx->vl = (uint64_t)i;
+                        ctx->vstart = 0ULL;
+                        csr_mark_vector_dirty(ctx);
+                        return true;
+                    }
+                    ctx->vstart = (uint64_t)i;
+                    if (i > vstart) csr_mark_vector_dirty(ctx);
+                    return false;
+                }
+                vec_set_elem(ctx, vd + f * nreg_f, i, eew_bytes, val);
+            }
+        }
+        ctx->vstart = 0ULL;
+        csr_mark_vector_dirty(ctx);
+        return true;
+    }
+
+    /* Indexed load (mop == 1 or 3) */
+    int32_t idx_emul_s = lmul_s + (int32_t)eew_shift - (int32_t)sew_shift;
+    if (idx_emul_s < -3 || idx_emul_s > 3) goto illegal;
+    uint32_t idx_nreg = (idx_emul_s > 0) ? (1U << (uint32_t)idx_emul_s) : 1U;
+    uint32_t nfields = nf + 1U;
+    if (nfields * data_nreg > 8U || !vec_aligned_group(vd, data_nreg) ||
+        (vd + nfields * data_nreg) > 32U || !vec_aligned_group(rs2, idx_nreg)) goto illegal;
+    if (!vm && vd == 0U) goto illegal;
+    uint64_t indices[128];
+    for (uint32_t i = vstart; i < vl; i++) {
+        indices[i] = vec_get_elem_u(ctx, rs2, i, eew_bytes);
+    }
+    for (uint32_t i = vstart; i < vl; i++) {
+        if (!vm && !vec_get_mask_bit(ctx, 0U, i)) continue;
+        uint64_t elem_base = base_addr + indices[i];
+        for (uint32_t f = 0U; f < nfields; f++) {
+            uint64_t val = 0ULL;
+            if (!vec_mem_read(ctx, elem_base + (uint64_t)(f * sew_bytes), sew_bytes, &val, trap_cause, trap_tval)) {
+                ctx->vstart = (uint64_t)i;
+                if (i > vstart) csr_mark_vector_dirty(ctx);
+                return false;
+            }
+            vec_set_elem(ctx, vd + f * data_nreg, i, sew_bytes, val);
+        }
+    }
+    ctx->vstart = 0ULL;
+    csr_mark_vector_dirty(ctx);
+    return true;
+
+illegal:
+    *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+    *trap_tval = (uint64_t)insn;
+    return false;
+}
+
+static bool execute_vector_store(rv64_cpu_t *ctx, uint32_t insn, uint64_t *trap_cause, uint64_t *trap_tval) {
+    if (!csr_is_vector_enabled(ctx)) goto illegal;
+    uint32_t width = (insn >> 12) & 0x7U;
+    int eew_shift_i = vec_width_to_eew_shift(width);
+    uint32_t mew = (insn >> 28) & 0x1U;
+    if (eew_shift_i < 0 || mew != 0U) goto illegal;
+    uint32_t eew_shift = (uint32_t)eew_shift_i;
+    uint32_t eew_bytes = 1U << eew_shift;
+    uint32_t vs3 = (insn >> 7) & 0x1FU;
+    uint32_t rs1 = (insn >> 15) & 0x1FU;
+    uint32_t rs2 = (insn >> 20) & 0x1FU;
+    bool vm = ((insn >> 25) & 0x1U) != 0U;
+    uint32_t mop = (insn >> 26) & 0x3U;
+    uint32_t nf = (insn >> 29) & 0x7U;
+    uint64_t base_addr = ctx->regs[rs1];
+
+    /* Whole-register store (vs1r/vs2r/vs4r/vs8r) — ignores vill & vl! */
+    if (mop == 0U && rs2 == 0x08U) {
+        uint32_t nreg = nf + 1U;
+        if (!vm || width != 0U || (nreg != 1U && nreg != 2U && nreg != 4U && nreg != 8U) ||
+            !vec_aligned_group(vs3, nreg)) {
+            goto illegal;
+        }
+        uint32_t total_bytes = nreg * RV_VLENB;
+        uint32_t vstart = (uint32_t)ctx->vstart;
+        for (uint32_t i = vstart; i < total_bytes; i++) {
+            uint8_t b = vec_read_byte(ctx, vs3, i);
+            if (!vec_mem_write(ctx, base_addr + (uint64_t)i, 1U, (uint64_t)b, trap_cause, trap_tval)) {
+                ctx->vstart = (uint64_t)i;
+                return false;
+            }
+        }
+        ctx->vstart = 0ULL;
+        csr_mark_vector_dirty(ctx);
+        return true;
+    }
+
+    uint32_t sew_shift = 0U, vlmax = 0U, data_nreg = 0U;
+    int32_t lmul_s = 0;
+    if (!vec_decode_vtype(ctx->vtype, &sew_shift, &lmul_s, &vlmax, &data_nreg)) goto illegal;
+    uint32_t sew_bytes = 1U << sew_shift;
+    uint32_t vl = (ctx->vl > (uint64_t)vlmax) ? vlmax : (uint32_t)ctx->vl;
+    uint32_t vstart = (uint32_t)ctx->vstart;
+
+    /* Mask store (vsm.v) */
+    if (mop == 0U && rs2 == 0x0BU) {
+        if (!vm || nf != 0U || width != 0U) goto illegal;
+        uint32_t evl = (vl + 7U) >> 3;
+        for (uint32_t i = vstart; i < evl; i++) {
+            uint8_t b = vec_read_byte(ctx, vs3, i);
+            if (!vec_mem_write(ctx, base_addr + (uint64_t)i, 1U, (uint64_t)b, trap_cause, trap_tval)) {
+                ctx->vstart = (uint64_t)i;
+                return false;
+            }
+        }
+        ctx->vstart = 0ULL;
+        csr_mark_vector_dirty(ctx);
+        return true;
+    }
+
+    if (mop == 0U || mop == 2U) {
+        if (mop == 0U && rs2 != 0x00U) goto illegal;
+        int32_t emul_s = lmul_s + (int32_t)eew_shift - (int32_t)sew_shift;
+        if (emul_s < -3 || emul_s > 3) goto illegal;
+        uint32_t nreg_f = (emul_s > 0) ? (1U << (uint32_t)emul_s) : 1U;
+        uint32_t nfields = nf + 1U;
+        if (nfields * nreg_f > 8U || !vec_aligned_group(vs3, nreg_f) || (vs3 + nfields * nreg_f) > 32U) goto illegal;
+        int64_t stride = (mop == 2U) ? (int64_t)ctx->regs[rs2] : (int64_t)(nfields * eew_bytes);
+        for (uint32_t i = vstart; i < vl; i++) {
+            if (!vm && !vec_get_mask_bit(ctx, 0U, i)) continue;
+            uint64_t elem_base = base_addr + ((uint64_t)i * (uint64_t)stride);
+            for (uint32_t f = 0U; f < nfields; f++) {
+                uint64_t val = vec_get_elem_u(ctx, vs3 + f * nreg_f, i, eew_bytes);
+                if (!vec_mem_write(ctx, elem_base + (uint64_t)(f * eew_bytes), eew_bytes, val, trap_cause, trap_tval)) {
+                    ctx->vstart = (uint64_t)i;
+                    return false;
+                }
+            }
+        }
+        ctx->vstart = 0ULL;
+        csr_mark_vector_dirty(ctx);
+        return true;
+    }
+
+    /* Indexed store (mop == 1 or 3) */
+    int32_t idx_emul_s = lmul_s + (int32_t)eew_shift - (int32_t)sew_shift;
+    if (idx_emul_s < -3 || idx_emul_s > 3) goto illegal;
+    uint32_t idx_nreg = (idx_emul_s > 0) ? (1U << (uint32_t)idx_emul_s) : 1U;
+    uint32_t nfields = nf + 1U;
+    if (nfields * data_nreg > 8U || !vec_aligned_group(vs3, data_nreg) ||
+        (vs3 + nfields * data_nreg) > 32U || !vec_aligned_group(rs2, idx_nreg)) goto illegal;
+    for (uint32_t i = vstart; i < vl; i++) {
+        if (!vm && !vec_get_mask_bit(ctx, 0U, i)) continue;
+        uint64_t elem_base = base_addr + vec_get_elem_u(ctx, rs2, i, eew_bytes);
+        for (uint32_t f = 0U; f < nfields; f++) {
+            uint64_t val = vec_get_elem_u(ctx, vs3 + f * data_nreg, i, sew_bytes);
+            if (!vec_mem_write(ctx, elem_base + (uint64_t)(f * sew_bytes), sew_bytes, val, trap_cause, trap_tval)) {
+                ctx->vstart = (uint64_t)i;
+                return false;
+            }
+        }
+    }
+    ctx->vstart = 0ULL;
+    csr_mark_vector_dirty(ctx);
+    return true;
+
+illegal:
+    *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+    *trap_tval = (uint64_t)insn;
+    return false;
+}
+
+static bool vec_add_carry(uint64_t a_u, uint64_t b_u, uint64_t carry, uint32_t sew_bytes) {
+    if (sew_bytes < 8U) {
+        return ((a_u + b_u + carry) >> (sew_bytes << 3)) != 0ULL;
+    }
+    uint64_t s1 = a_u + b_u;
+    bool c1 = s1 < a_u;
+    uint64_t s2 = s1 + carry;
+    bool c2 = s2 < s1;
+    return c1 || c2;
+}
+
+static bool vec_sub_borrow(uint64_t a_u, uint64_t b_u, uint64_t borrow) {
+    bool b1 = a_u < b_u;
+    uint64_t d = a_u - b_u;
+    bool b2 = d < borrow;
+    return b1 || b2;
+}
+
+static bool execute_vec_muldiv_macc(rv64_cpu_t *ctx, uint32_t insn, bool is_vx, uint32_t f6, bool vm,
+                                    uint32_t vd, uint32_t rs1, uint32_t vs2, uint32_t sew_bytes,
+                                    uint32_t sew_bits, uint32_t nreg, uint32_t vl, uint32_t vstart,
+                                    uint64_t *trap_cause, uint64_t *trap_tval) {
+    if (!vec_aligned_group(vd, nreg) || !vec_aligned_group(vs2, nreg) ||
+        (!is_vx && !vec_aligned_group(rs1, nreg)) || (!vm && vd == 0U)) {
+        goto illegal;
+    }
+    if (f6 != 0x20U && f6 != 0x21U && f6 != 0x22U && f6 != 0x23U && f6 != 0x24U && f6 != 0x25U &&
+        f6 != 0x26U && f6 != 0x27U && f6 != 0x29U && f6 != 0x2BU && f6 != 0x2DU && f6 != 0x2FU) {
+        goto illegal;
+    }
+    uint64_t x_val = is_vx ? ctx->regs[rs1] : 0ULL;
+    uint64_t min_signed = 0x8000000000000000ULL >> (64U - sew_bits);
+    uint64_t out[16];
+    memcpy(out, &ctx->vregs[vd << 1], (size_t)nreg * 16U);
+    for (uint32_t i = vstart; i < vl; i++) {
+        if (!vm && !vec_get_mask_bit(ctx, 0U, i)) continue;
+        uint64_t vs2_u = vec_get_elem_u(ctx, vs2, i, sew_bytes);
+        int64_t vs2_s = vec_sign_extend(vs2_u, sew_bytes);
+        uint64_t op1_u = vec_mask_sew(is_vx ? x_val : vec_get_elem_u(ctx, rs1, i, sew_bytes), sew_bytes);
+        int64_t op1_s = vec_sign_extend(op1_u, sew_bytes);
+        uint64_t vd_u = vec_get_elem_u(ctx, vd, i, sew_bytes);
+        uint64_t res = 0ULL;
+        switch (f6) {
+            case 0x20U: res = (op1_u == 0ULL) ? ~0ULL : (vs2_u / op1_u); break;
+            case 0x21U:
+                if (op1_s == 0) res = ~0ULL;
+                else if (vs2_u == min_signed && op1_s == -1) res = min_signed;
+                else res = (uint64_t)(vs2_s / op1_s);
+                break;
+            case 0x22U: res = (op1_u == 0ULL) ? vs2_u : (vs2_u % op1_u); break;
+            case 0x23U:
+                if (op1_s == 0) res = (uint64_t)vs2_s;
+                else if (vs2_u == min_signed && op1_s == -1) res = 0ULL;
+                else res = (uint64_t)(vs2_s % op1_s);
+                break;
+            case 0x24U:
+                res = (sew_bytes == 8U)
+                    ? (uint64_t)(((unsigned __int128)vs2_u * (unsigned __int128)op1_u) >> 64)
+                    : ((vs2_u * op1_u) >> sew_bits);
+                break;
+            case 0x25U: res = vs2_u * op1_u; break;
+            case 0x26U:
+                res = (sew_bytes == 8U)
+                    ? (uint64_t)((unsigned __int128)((__int128)vs2_s * (__int128)(uint64_t)op1_u) >> 64)
+                    : ((uint64_t)((int64_t)((uint64_t)vs2_s * op1_u)) >> sew_bits);
+                break;
+            case 0x27U:
+                res = (sew_bytes == 8U)
+                    ? (uint64_t)((unsigned __int128)((__int128)vs2_s * (__int128)op1_s) >> 64)
+                    : ((uint64_t)(vs2_s * op1_s) >> sew_bits);
+                break;
+            case 0x29U: res = (op1_u * vd_u) + vs2_u; break;
+            case 0x2BU: res = vs2_u - (op1_u * vd_u); break;
+            case 0x2DU: res = (op1_u * vs2_u) + vd_u; break;
+            case 0x2FU: res = vd_u - (op1_u * vs2_u); break;
+            default: goto illegal;
+        }
+        vec_buf_set_elem(out, i, sew_bytes, res);
+    }
+    memcpy(&ctx->vregs[vd << 1], out, (size_t)nreg * 16U);
+    ctx->vstart = 0ULL;
+    csr_mark_vector_dirty(ctx);
+    return true;
+illegal:
+    *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+    *trap_tval = (uint64_t)insn;
+    return false;
+}
+
+static bool execute_vec_widening(rv64_cpu_t *ctx, uint32_t insn, bool is_vx, uint32_t f6, bool vm,
+                                 uint32_t vd, uint32_t rs1, uint32_t vs2, uint32_t sew_shift,
+                                 uint32_t sew_bytes, int32_t lmul_s, uint32_t nreg, uint32_t vl,
+                                 uint32_t vstart, uint64_t *trap_cause, uint64_t *trap_tval) {
+    uint32_t wide_shift = sew_shift + 1U;
+    int32_t wide_lmul = lmul_s + 1;
+    if (wide_shift > 3U || wide_lmul > 3) goto illegal;
+    uint32_t wide_bytes = 1U << wide_shift;
+    uint32_t wide_nreg = (wide_lmul > 0) ? (1U << (uint32_t)wide_lmul) : 1U;
+    bool vs2_wide = (f6 >= 0x34U && f6 <= 0x37U);
+    uint32_t vs2_nreg = vs2_wide ? wide_nreg : nreg;
+    if (!vec_aligned_group(vd, wide_nreg) || !vec_aligned_group(vs2, vs2_nreg) ||
+        (!is_vx && !vec_aligned_group(rs1, nreg)) || (!vm && vd == 0U)) {
+        goto illegal;
+    }
+    if ((f6 == 0x3EU && !is_vx) || f6 == 0x39U) goto illegal;
+    uint64_t x_val = is_vx ? ctx->regs[rs1] : 0ULL;
+    uint64_t out[16];
+    memcpy(out, &ctx->vregs[vd << 1], (size_t)wide_nreg * 16U);
+    for (uint32_t i = vstart; i < vl; i++) {
+        if (!vm && !vec_get_mask_bit(ctx, 0U, i)) continue;
+        uint32_t s2b = vs2_wide ? wide_bytes : sew_bytes;
+        uint64_t vs2_u = vec_get_elem_u(ctx, vs2, i, s2b);
+        int64_t vs2_s = vec_sign_extend(vs2_u, s2b);
+        uint64_t op1_u = vec_mask_sew(is_vx ? x_val : vec_get_elem_u(ctx, rs1, i, sew_bytes), sew_bytes);
+        int64_t op1_s = vec_sign_extend(op1_u, sew_bytes);
+        uint64_t vd_u = vec_get_elem_u(ctx, vd, i, wide_bytes);
+        uint64_t res = 0ULL;
+        switch (f6) {
+            case 0x30U: case 0x34U: res = vs2_u + op1_u; break;
+            case 0x31U: case 0x35U: res = (uint64_t)vs2_s + (uint64_t)op1_s; break;
+            case 0x32U: case 0x36U: res = vs2_u - op1_u; break;
+            case 0x33U: case 0x37U: res = (uint64_t)vs2_s - (uint64_t)op1_s; break;
+            case 0x38U: res = vs2_u * op1_u; break;
+            case 0x3AU: res = (uint64_t)((int64_t)((uint64_t)vs2_s * op1_u)); break;
+            case 0x3BU: res = (uint64_t)(vs2_s * op1_s); break;
+            case 0x3CU: res = vd_u + (op1_u * vs2_u); break;
+            case 0x3DU: res = vd_u + (uint64_t)(op1_s * vs2_s); break;
+            case 0x3EU: res = vd_u + (op1_u * (uint64_t)vs2_s); break;
+            case 0x3FU: res = vd_u + ((uint64_t)op1_s * vs2_u); break;
+            default: goto illegal;
+        }
+        vec_buf_set_elem(out, i, wide_bytes, res);
+    }
+    memcpy(&ctx->vregs[vd << 1], out, (size_t)wide_nreg * 16U);
+    ctx->vstart = 0ULL;
+    csr_mark_vector_dirty(ctx);
+    return true;
+illegal:
+    *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+    *trap_tval = (uint64_t)insn;
+    return false;
+}
+
+static bool execute_op_v(rv64_cpu_t *ctx, uint32_t insn, uint64_t *trap_cause, uint64_t *trap_tval) {
+    if (!csr_is_vector_enabled(ctx)) goto illegal;
+    uint32_t f3 = (insn >> 12) & 0x7U;
+    uint32_t vd = (insn >> 7) & 0x1FU;
+    uint32_t rs1 = (insn >> 15) & 0x1FU;
+    uint32_t vs2 = (insn >> 20) & 0x1FU;
+
+    /* Configuration: vsetvli / vsetivli / vsetvl */
+    if (f3 == 7U) {
+        bool is_imm_avl = false;
+        uint64_t new_vtype = 0ULL;
+        if ((insn & 0x80000000U) == 0U) {
+            new_vtype = (uint64_t)((insn >> 20) & 0x7FFU);
+        } else if ((insn & 0xC0000000U) == 0xC0000000U) {
+            is_imm_avl = true;
+            new_vtype = (uint64_t)((insn >> 20) & 0x3FFU);
+        } else if ((insn >> 25) == 0x40U) {
+            new_vtype = ctx->regs[vs2];
+        } else {
+            goto illegal;
+        }
+        uint32_t sew_s = 0U, vlmax = 0U, nreg = 0U;
+        int32_t lmul_s = 0;
+        if (!vec_decode_vtype(new_vtype, &sew_s, &lmul_s, &vlmax, &nreg)) {
+            ctx->vtype = RV_VTYPE_VILL;
+            ctx->vl = 0ULL;
+            ctx->vstart = 0ULL;
+            if (vd != 0U) ctx->regs[vd] = 0ULL;
+            csr_mark_vector_dirty(ctx);
+            return true;
+        }
+        uint64_t new_vl;
+        if (is_imm_avl) {
+            uint64_t avl = (uint64_t)rs1;
+            new_vl = (avl <= (uint64_t)vlmax) ? avl : (uint64_t)vlmax;
+        } else if (rs1 != 0U) {
+            uint64_t avl = ctx->regs[rs1];
+            new_vl = (avl <= (uint64_t)vlmax) ? avl : (uint64_t)vlmax;
+        } else if (vd != 0U) {
+            new_vl = (uint64_t)vlmax;
+        } else {
+            uint32_t old_sew = 0U, old_vlmax = 0U, old_nreg = 0U;
+            int32_t old_lmul = 0;
+            if (!vec_decode_vtype(ctx->vtype, &old_sew, &old_lmul, &old_vlmax, &old_nreg) || old_vlmax != vlmax) {
+                ctx->vtype = RV_VTYPE_VILL;
+                ctx->vl = 0ULL;
+                ctx->vstart = 0ULL;
+                csr_mark_vector_dirty(ctx);
+                return true;
+            }
+            new_vl = (ctx->vl > (uint64_t)vlmax) ? (uint64_t)vlmax : ctx->vl;
+        }
+        ctx->vtype = new_vtype & 0xFFULL;
+        ctx->vl = new_vl;
+        ctx->vstart = 0ULL;
+        if (vd != 0U) ctx->regs[vd] = new_vl;
+        csr_mark_vector_dirty(ctx);
+        return true;
+    }
+
+    bool vm = ((insn >> 25) & 0x1U) != 0U;
+    uint32_t f6 = (insn >> 26) & 0x3FU;
+
+    /* Whole-register move (vmv1r/2r/4r/8r.v) — ignores vill & vl! */
+    if (f3 == 3U && f6 == 0x27U && vm) {
+        uint32_t nreg = rs1 + 1U;
+        if ((nreg != 1U && nreg != 2U && nreg != 4U && nreg != 8U) ||
+            !vec_aligned_group(vd, nreg) || !vec_aligned_group(vs2, nreg)) {
+            goto illegal;
+        }
+        if (vd != vs2) {
+            memmove(&ctx->vregs[vd << 1], &ctx->vregs[vs2 << 1], (size_t)nreg * 16U);
+        }
+        ctx->vstart = 0ULL;
+        csr_mark_vector_dirty(ctx);
+        return true;
+    }
+
+    uint32_t sew_shift = 0U, vlmax = 0U, nreg = 0U;
+    int32_t lmul_s = 0;
+    if (!vec_decode_vtype(ctx->vtype, &sew_shift, &lmul_s, &vlmax, &nreg)) goto illegal;
+    uint32_t sew_bytes = 1U << sew_shift;
+    uint32_t sew_bits = sew_bytes << 3;
+    uint32_t vl = (ctx->vl > (uint64_t)vlmax) ? vlmax : (uint32_t)ctx->vl;
+    uint32_t vstart = (uint32_t)ctx->vstart;
+
+    /* OPIVV (0), OPIVI (3), OPIVX (4) */
+    if (f3 == 0U || f3 == 3U || f3 == 4U) {
+        bool is_vv = (f3 == 0U);
+        bool is_vi = (f3 == 3U);
+        bool is_vx = (f3 == 4U);
+        uint64_t simm5 = (uint64_t)(int64_t)sign_extend32(rs1, 5);
+        uint64_t uimm5 = (uint64_t)rs1;
+        uint64_t scalar = is_vx ? ctx->regs[rs1] : simm5;
+        uint64_t sh_scalar = is_vx ? ctx->regs[rs1] : uimm5;
+
+        if (f6 == 0x2CU || f6 == 0x2DU) { /* vnsrl / vnsra */
+            uint32_t wide_shift = sew_shift + 1U;
+            int32_t wide_lmul = lmul_s + 1;
+            if (wide_shift > 3U || wide_lmul > 3) goto illegal;
+            uint32_t wide_nreg = (wide_lmul > 0) ? (1U << (uint32_t)wide_lmul) : 1U;
+            uint32_t wide_bytes = 1U << wide_shift;
+            uint32_t wide_mask = (wide_bytes << 3) - 1U;
+            if (!vec_aligned_group(vd, nreg) || !vec_aligned_group(vs2, wide_nreg) ||
+                (is_vv && !vec_aligned_group(rs1, nreg)) || (!vm && vd == 0U)) goto illegal;
+            uint64_t out[16];
+            memcpy(out, &ctx->vregs[vd << 1], (size_t)nreg * 16U);
+            for (uint32_t i = vstart; i < vl; i++) {
+                if (!vm && !vec_get_mask_bit(ctx, 0U, i)) continue;
+                uint32_t sh = (uint32_t)((is_vv ? vec_get_elem_u(ctx, rs1, i, sew_bytes) : sh_scalar) & wide_mask);
+                uint64_t res = (f6 == 0x2CU)
+                    ? (vec_get_elem_u(ctx, vs2, i, wide_bytes) >> sh)
+                    : (uint64_t)(vec_get_elem_s(ctx, vs2, i, wide_bytes) >> sh);
+                vec_buf_set_elem(out, i, sew_bytes, res);
+            }
+            memcpy(&ctx->vregs[vd << 1], out, (size_t)nreg * 16U);
+            ctx->vstart = 0ULL;
+            csr_mark_vector_dirty(ctx);
+            return true;
+        }
+
+        if ((f6 >= 0x18U && f6 <= 0x1FU) || f6 == 0x11U || f6 == 0x13U) {
+            if ((f6 == 0x1AU || f6 == 0x1BU || f6 == 0x13U) && is_vi) goto illegal;
+            if ((f6 == 0x1EU || f6 == 0x1FU) && is_vv) goto illegal;
+            if (!vec_aligned_group(vs2, nreg) || (is_vv && !vec_aligned_group(rs1, nreg))) goto illegal;
+            uint64_t dst_mask[2] = { ctx->vregs[vd << 1], ctx->vregs[(vd << 1) + 1] };
+            for (uint32_t i = vstart; i < vl; i++) {
+                if (f6 != 0x11U && f6 != 0x13U && !vm && !vec_get_mask_bit(ctx, 0U, i)) continue;
+                uint64_t a_u = vec_get_elem_u(ctx, vs2, i, sew_bytes);
+                int64_t a_s = vec_sign_extend(a_u, sew_bytes);
+                uint64_t b_u = vec_mask_sew(is_vv ? vec_get_elem_u(ctx, rs1, i, sew_bytes) : scalar, sew_bytes);
+                int64_t b_s = vec_sign_extend(b_u, sew_bytes);
+                bool bit = false;
+                switch (f6) {
+                    case 0x11U: bit = vec_add_carry(a_u, b_u, vm ? 0ULL : (vec_get_mask_bit(ctx, 0U, i) ? 1ULL : 0ULL), sew_bytes); break;
+                    case 0x13U: bit = vec_sub_borrow(a_u, b_u, vm ? 0ULL : (vec_get_mask_bit(ctx, 0U, i) ? 1ULL : 0ULL)); break;
+                    case 0x18U: bit = (a_u == b_u); break;
+                    case 0x19U: bit = (a_u != b_u); break;
+                    case 0x1AU: bit = (a_u < b_u); break;
+                    case 0x1BU: bit = (a_s < b_s); break;
+                    case 0x1CU: bit = (a_u <= b_u); break;
+                    case 0x1DU: bit = (a_s <= b_s); break;
+                    case 0x1EU: bit = (a_u > b_u); break;
+                    case 0x1FU: bit = (a_s > b_s); break;
+                    default: goto illegal;
+                }
+                vec_set_mask_bit(dst_mask, i, bit);
+            }
+            ctx->vregs[vd << 1] = dst_mask[0];
+            ctx->vregs[(vd << 1) + 1] = dst_mask[1];
+            ctx->vstart = 0ULL;
+            csr_mark_vector_dirty(ctx);
+            return true;
+        }
+
+        if (!vec_aligned_group(vd, nreg) || (!vm && vd == 0U)) goto illegal;
+
+        if (f6 == 0x17U) { /* vmv.v.* / vmerge.* */
+            uint64_t out[16];
+            if (vm) {
+                if (vs2 != 0U || (is_vv && !vec_aligned_group(rs1, nreg))) goto illegal;
+                memcpy(out, &ctx->vregs[vd << 1], (size_t)nreg * 16U);
+                for (uint32_t i = vstart; i < vl; i++) {
+                    uint64_t val = is_vv ? vec_get_elem_u(ctx, rs1, i, sew_bytes) : scalar;
+                    vec_buf_set_elem(out, i, sew_bytes, val);
+                }
+            } else {
+                if (!vec_aligned_group(vs2, nreg) || (is_vv && !vec_aligned_group(rs1, nreg))) goto illegal;
+                memcpy(out, &ctx->vregs[vd << 1], (size_t)nreg * 16U);
+                for (uint32_t i = vstart; i < vl; i++) {
+                    uint64_t val = vec_get_mask_bit(ctx, 0U, i)
+                        ? (is_vv ? vec_get_elem_u(ctx, rs1, i, sew_bytes) : scalar)
+                        : vec_get_elem_u(ctx, vs2, i, sew_bytes);
+                    vec_buf_set_elem(out, i, sew_bytes, val);
+                }
+            }
+            memcpy(&ctx->vregs[vd << 1], out, (size_t)nreg * 16U);
+            ctx->vstart = 0ULL;
+            csr_mark_vector_dirty(ctx);
+            return true;
+        }
+
+        if (f6 == 0x10U || f6 == 0x12U) { /* vadc / vsbc */
+            if (vm || (f6 == 0x12U && is_vi) || !vec_aligned_group(vs2, nreg) ||
+                (is_vv && !vec_aligned_group(rs1, nreg))) goto illegal;
+            uint64_t out[16];
+            memcpy(out, &ctx->vregs[vd << 1], (size_t)nreg * 16U);
+            for (uint32_t i = vstart; i < vl; i++) {
+                uint64_t a = vec_get_elem_u(ctx, vs2, i, sew_bytes);
+                uint64_t b = is_vv ? vec_get_elem_u(ctx, rs1, i, sew_bytes) : scalar;
+                uint64_t c = vec_get_mask_bit(ctx, 0U, i) ? 1ULL : 0ULL;
+                vec_buf_set_elem(out, i, sew_bytes, (f6 == 0x10U) ? (a + b + c) : (a - b - c));
+            }
+            memcpy(&ctx->vregs[vd << 1], out, (size_t)nreg * 16U);
+            ctx->vstart = 0ULL;
+            csr_mark_vector_dirty(ctx);
+            return true;
+        }
+
+        if (f6 == 0x0CU || f6 == 0x0EU || f6 == 0x0FU) { /* vrgather / vslideup / vslidedown */
+            if (!vec_aligned_group(vs2, nreg)) goto illegal;
+            uint64_t out[16];
+            if (f6 == 0x0CU) {
+                if (is_vv && !vec_aligned_group(rs1, nreg)) goto illegal;
+                memcpy(out, &ctx->vregs[vd << 1], (size_t)nreg * 16U);
+                for (uint32_t i = vstart; i < vl; i++) {
+                    if (!vm && !vec_get_mask_bit(ctx, 0U, i)) continue;
+                    uint64_t idx = is_vv ? vec_get_elem_u(ctx, rs1, i, sew_bytes) : sh_scalar;
+                    uint64_t val = (idx < (uint64_t)vlmax) ? vec_get_elem_u(ctx, vs2, (uint32_t)idx, sew_bytes) : 0ULL;
+                    vec_buf_set_elem(out, i, sew_bytes, val);
+                }
+            } else if (f6 == 0x0EU && is_vv) {
+                int32_t idx_emul = lmul_s + 1 - (int32_t)sew_shift;
+                if (idx_emul < -3 || idx_emul > 3) goto illegal;
+                uint32_t idx_nreg = (idx_emul > 0) ? (1U << (uint32_t)idx_emul) : 1U;
+                if (!vec_aligned_group(rs1, idx_nreg)) goto illegal;
+                memcpy(out, &ctx->vregs[vd << 1], (size_t)nreg * 16U);
+                for (uint32_t i = vstart; i < vl; i++) {
+                    if (!vm && !vec_get_mask_bit(ctx, 0U, i)) continue;
+                    uint64_t idx = vec_get_elem_u(ctx, rs1, i, 2U);
+                    uint64_t val = (idx < (uint64_t)vlmax) ? vec_get_elem_u(ctx, vs2, (uint32_t)idx, sew_bytes) : 0ULL;
+                    vec_buf_set_elem(out, i, sew_bytes, val);
+                }
+            } else if (f6 == 0x0EU) { /* vslideup */
+                uint64_t off = sh_scalar;
+                memcpy(out, &ctx->vregs[vd << 1], (size_t)nreg * 16U);
+                uint32_t start = (off > (uint64_t)vstart) ? ((off < (uint64_t)vl) ? (uint32_t)off : vl) : vstart;
+                for (uint32_t i = start; i < vl; i++) {
+                    if (!vm && !vec_get_mask_bit(ctx, 0U, i)) continue;
+                    vec_buf_set_elem(out, i, sew_bytes, vec_get_elem_u(ctx, vs2, i - (uint32_t)off, sew_bytes));
+                }
+            } else { /* vslidedown */
+                if (is_vv) goto illegal;
+                uint64_t off = sh_scalar;
+                memcpy(out, &ctx->vregs[vd << 1], (size_t)nreg * 16U);
+                for (uint32_t i = vstart; i < vl; i++) {
+                    if (!vm && !vec_get_mask_bit(ctx, 0U, i)) continue;
+                    uint64_t sidx = (uint64_t)i + off;
+                    uint64_t val = (sidx < (uint64_t)vlmax && sidx >= (uint64_t)i)
+                        ? vec_get_elem_u(ctx, vs2, (uint32_t)sidx, sew_bytes) : 0ULL;
+                    vec_buf_set_elem(out, i, sew_bytes, val);
+                }
+            }
+            memcpy(&ctx->vregs[vd << 1], out, (size_t)nreg * 16U);
+            ctx->vstart = 0ULL;
+            csr_mark_vector_dirty(ctx);
+            return true;
+        }
+
+        if (!vec_aligned_group(vs2, nreg) || (is_vv && !vec_aligned_group(rs1, nreg))) goto illegal;
+        if ((f6 == 0x02U || f6 == 0x04U || f6 == 0x05U || f6 == 0x06U || f6 == 0x07U) && is_vi) goto illegal;
+        if (f6 == 0x03U && is_vv) goto illegal;
+        if (f6 != 0x00U && f6 != 0x02U && f6 != 0x03U && f6 != 0x04U && f6 != 0x05U && f6 != 0x06U &&
+            f6 != 0x07U && f6 != 0x09U && f6 != 0x0AU && f6 != 0x0BU && f6 != 0x25U && f6 != 0x28U && f6 != 0x29U) {
+            goto illegal;
+        }
+        uint64_t out[16];
+        memcpy(out, &ctx->vregs[vd << 1], (size_t)nreg * 16U);
+        uint32_t sh_mask = sew_bits - 1U;
+        for (uint32_t i = vstart; i < vl; i++) {
+            if (!vm && !vec_get_mask_bit(ctx, 0U, i)) continue;
+            uint64_t a_u = vec_get_elem_u(ctx, vs2, i, sew_bytes);
+            int64_t a_s = vec_sign_extend(a_u, sew_bytes);
+            uint64_t b_u = vec_mask_sew(is_vv ? vec_get_elem_u(ctx, rs1, i, sew_bytes) : scalar, sew_bytes);
+            int64_t b_s = vec_sign_extend(b_u, sew_bytes);
+            uint64_t res = 0ULL;
+            switch (f6) {
+                case 0x00U: res = a_u + b_u; break;
+                case 0x02U: res = a_u - b_u; break;
+                case 0x03U: res = b_u - a_u; break;
+                case 0x04U: res = (a_u < b_u) ? a_u : b_u; break;
+                case 0x05U: res = (a_s < b_s) ? (uint64_t)a_s : (uint64_t)b_s; break;
+                case 0x06U: res = (a_u > b_u) ? a_u : b_u; break;
+                case 0x07U: res = (a_s > b_s) ? (uint64_t)a_s : (uint64_t)b_s; break;
+                case 0x09U: res = a_u & b_u; break;
+                case 0x0AU: res = a_u | b_u; break;
+                case 0x0BU: res = a_u ^ b_u; break;
+                case 0x25U: {
+                    uint32_t sh = (uint32_t)((is_vv ? vec_get_elem_u(ctx, rs1, i, sew_bytes) : sh_scalar) & sh_mask);
+                    res = a_u << sh;
+                    break;
+                }
+                case 0x28U: {
+                    uint32_t sh = (uint32_t)((is_vv ? vec_get_elem_u(ctx, rs1, i, sew_bytes) : sh_scalar) & sh_mask);
+                    res = a_u >> sh;
+                    break;
+                }
+                case 0x29U: {
+                    uint32_t sh = (uint32_t)((is_vv ? vec_get_elem_u(ctx, rs1, i, sew_bytes) : sh_scalar) & sh_mask);
+                    res = (uint64_t)(a_s >> sh);
+                    break;
+                }
+                default: goto illegal;
+            }
+            vec_buf_set_elem(out, i, sew_bytes, res);
+        }
+        memcpy(&ctx->vregs[vd << 1], out, (size_t)nreg * 16U);
+        ctx->vstart = 0ULL;
+        csr_mark_vector_dirty(ctx);
+        return true;
+    }
+
+    /* OPMVV (2) */
+    if (f3 == 2U) {
+        if (f6 >= 0x18U && f6 <= 0x1FU) { /* Mask logical */
+            if (!vm) goto illegal;
+            uint64_t dst_mask[2] = { ctx->vregs[vd << 1], ctx->vregs[(vd << 1) + 1] };
+            for (uint32_t i = vstart; i < vl; i++) {
+                bool a = vec_get_mask_bit(ctx, vs2, i);
+                bool b = vec_get_mask_bit(ctx, rs1, i);
+                bool r = false;
+                switch (f6) {
+                    case 0x18U: r = a && !b; break;
+                    case 0x19U: r = a && b; break;
+                    case 0x1AU: r = a || b; break;
+                    case 0x1BU: r = a ^ b; break;
+                    case 0x1CU: r = a || !b; break;
+                    case 0x1DU: r = !(a && b); break;
+                    case 0x1EU: r = !(a || b); break;
+                    default:    r = !(a ^ b); break;
+                }
+                vec_set_mask_bit(dst_mask, i, r);
+            }
+            ctx->vregs[vd << 1] = dst_mask[0];
+            ctx->vregs[(vd << 1) + 1] = dst_mask[1];
+            ctx->vstart = 0ULL;
+            csr_mark_vector_dirty(ctx);
+            return true;
+        }
+
+        if (f6 == 0x10U) { /* vmv.x.s, vcpop.m, vfirst.m */
+            if (rs1 == 0x00U) {
+                if (!vm) goto illegal;
+                if (vd != 0U) ctx->regs[vd] = (uint64_t)vec_get_elem_s(ctx, vs2, 0U, sew_bytes);
+                ctx->vstart = 0ULL;
+                csr_mark_vector_dirty(ctx);
+                return true;
+            }
+            if (rs1 == 0x10U) {
+                if (vstart != 0U) goto illegal;
+                uint64_t cnt = 0ULL;
+                for (uint32_t i = 0U; i < vl; i++) {
+                    if ((vm || vec_get_mask_bit(ctx, 0U, i)) && vec_get_mask_bit(ctx, vs2, i)) cnt++;
+                }
+                if (vd != 0U) ctx->regs[vd] = cnt;
+                ctx->vstart = 0ULL;
+                csr_mark_vector_dirty(ctx);
+                return true;
+            }
+            if (rs1 == 0x11U) {
+                if (vstart != 0U) goto illegal;
+                uint64_t first = ~0ULL;
+                for (uint32_t i = 0U; i < vl; i++) {
+                    if ((vm || vec_get_mask_bit(ctx, 0U, i)) && vec_get_mask_bit(ctx, vs2, i)) {
+                        first = (uint64_t)i;
+                        break;
+                    }
+                }
+                if (vd != 0U) ctx->regs[vd] = first;
+                ctx->vstart = 0ULL;
+                csr_mark_vector_dirty(ctx);
+                return true;
+            }
+            goto illegal;
+        }
+
+        if (f6 == 0x14U) { /* vmsbf.m, vmsof.m, vmsif.m, viota.m, vid.v */
+            if (rs1 == 0x01U || rs1 == 0x02U || rs1 == 0x03U) {
+                if (vstart != 0U || vd == vs2 || (!vm && vd == 0U)) goto illegal;
+                uint64_t dst_mask[2] = { ctx->vregs[vd << 1], ctx->vregs[(vd << 1) + 1] };
+                bool seen = false;
+                for (uint32_t i = 0U; i < vl; i++) {
+                    if (!vm && !vec_get_mask_bit(ctx, 0U, i)) continue;
+                    bool sb = vec_get_mask_bit(ctx, vs2, i);
+                    bool ob = false;
+                    if (!seen) {
+                        if (sb) {
+                            seen = true;
+                            ob = (rs1 == 0x02U || rs1 == 0x03U);
+                        } else {
+                            ob = (rs1 == 0x01U || rs1 == 0x03U);
+                        }
+                    }
+                    vec_set_mask_bit(dst_mask, i, ob);
+                }
+                ctx->vregs[vd << 1] = dst_mask[0];
+                ctx->vregs[(vd << 1) + 1] = dst_mask[1];
+                ctx->vstart = 0ULL;
+                csr_mark_vector_dirty(ctx);
+                return true;
+            }
+            if (rs1 == 0x10U) { /* viota.m */
+                if (vstart != 0U || !vec_aligned_group(vd, nreg) || (!vm && vd == 0U) ||
+                    vec_ranges_overlap(vd, nreg, vs2, 1U)) goto illegal;
+                uint64_t out[16];
+                memcpy(out, &ctx->vregs[vd << 1], (size_t)nreg * 16U);
+                uint64_t acc = 0ULL;
+                for (uint32_t i = 0U; i < vl; i++) {
+                    if (!vm && !vec_get_mask_bit(ctx, 0U, i)) continue;
+                    vec_buf_set_elem(out, i, sew_bytes, acc);
+                    if (vec_get_mask_bit(ctx, vs2, i)) acc++;
+                }
+                memcpy(&ctx->vregs[vd << 1], out, (size_t)nreg * 16U);
+                ctx->vstart = 0ULL;
+                csr_mark_vector_dirty(ctx);
+                return true;
+            }
+            if (rs1 == 0x11U) { /* vid.v */
+                if (vs2 != 0U || !vec_aligned_group(vd, nreg) || (!vm && vd == 0U)) goto illegal;
+                uint64_t out[16];
+                memcpy(out, &ctx->vregs[vd << 1], (size_t)nreg * 16U);
+                for (uint32_t i = vstart; i < vl; i++) {
+                    if (!vm && !vec_get_mask_bit(ctx, 0U, i)) continue;
+                    vec_buf_set_elem(out, i, sew_bytes, (uint64_t)i);
+                }
+                memcpy(&ctx->vregs[vd << 1], out, (size_t)nreg * 16U);
+                ctx->vstart = 0ULL;
+                csr_mark_vector_dirty(ctx);
+                return true;
+            }
+            goto illegal;
+        }
+
+        if (f6 == 0x12U) { /* vzext / vsext */
+            uint32_t delta = 0U;
+            bool is_signed = false;
+            if (rs1 == 0x02U)      { delta = 3U; is_signed = false; }
+            else if (rs1 == 0x03U) { delta = 3U; is_signed = true; }
+            else if (rs1 == 0x04U) { delta = 2U; is_signed = false; }
+            else if (rs1 == 0x05U) { delta = 2U; is_signed = true; }
+            else if (rs1 == 0x06U) { delta = 1U; is_signed = false; }
+            else if (rs1 == 0x07U) { delta = 1U; is_signed = true; }
+            else goto illegal;
+            if (sew_shift < delta || (lmul_s - (int32_t)delta) < -3) goto illegal;
+            uint32_t src_bytes = 1U << (sew_shift - delta);
+            int32_t src_lmul = lmul_s - (int32_t)delta;
+            uint32_t src_nreg = (src_lmul > 0) ? (1U << (uint32_t)src_lmul) : 1U;
+            if (!vec_aligned_group(vd, nreg) || !vec_aligned_group(vs2, src_nreg) || (!vm && vd == 0U)) goto illegal;
+            uint64_t out[16];
+            memcpy(out, &ctx->vregs[vd << 1], (size_t)nreg * 16U);
+            for (uint32_t i = vstart; i < vl; i++) {
+                if (!vm && !vec_get_mask_bit(ctx, 0U, i)) continue;
+                uint64_t v = is_signed ? (uint64_t)vec_get_elem_s(ctx, vs2, i, src_bytes)
+                                       : vec_get_elem_u(ctx, vs2, i, src_bytes);
+                vec_buf_set_elem(out, i, sew_bytes, v);
+            }
+            memcpy(&ctx->vregs[vd << 1], out, (size_t)nreg * 16U);
+            ctx->vstart = 0ULL;
+            csr_mark_vector_dirty(ctx);
+            return true;
+        }
+
+        if (f6 == 0x17U) { /* vcompress.vm */
+            if (!vm || vstart != 0U || !vec_aligned_group(vd, nreg) || !vec_aligned_group(vs2, nreg)) goto illegal;
+            uint64_t out[16];
+            memcpy(out, &ctx->vregs[vd << 1], (size_t)nreg * 16U);
+            uint32_t di = 0U;
+            for (uint32_t i = 0U; i < vl; i++) {
+                if (vec_get_mask_bit(ctx, rs1, i)) {
+                    vec_buf_set_elem(out, di++, sew_bytes, vec_get_elem_u(ctx, vs2, i, sew_bytes));
+                }
+            }
+            memcpy(&ctx->vregs[vd << 1], out, (size_t)nreg * 16U);
+            ctx->vstart = 0ULL;
+            csr_mark_vector_dirty(ctx);
+            return true;
+        }
+
+        if (f6 <= 0x07U) { /* Single-width integer reductions */
+            if (vstart != 0U || !vec_aligned_group(vs2, nreg)) goto illegal;
+            if (vl > 0U) {
+                uint64_t acc = vec_get_elem_u(ctx, rs1, 0U, sew_bytes);
+                for (uint32_t i = 0U; i < vl; i++) {
+                    if (!vm && !vec_get_mask_bit(ctx, 0U, i)) continue;
+                    uint64_t elem = vec_get_elem_u(ctx, vs2, i, sew_bytes);
+                    switch (f6) {
+                        case 0x00U: acc = vec_mask_sew(acc + elem, sew_bytes); break;
+                        case 0x01U: acc &= elem; break;
+                        case 0x02U: acc |= elem; break;
+                        case 0x03U: acc ^= elem; break;
+                        case 0x04U: if (elem < acc) acc = elem; break;
+                        case 0x05U: if (vec_sign_extend(elem, sew_bytes) < vec_sign_extend(acc, sew_bytes)) acc = elem; break;
+                        case 0x06U: if (elem > acc) acc = elem; break;
+                        case 0x07U: if (vec_sign_extend(elem, sew_bytes) > vec_sign_extend(acc, sew_bytes)) acc = elem; break;
+                        default: goto illegal;
+                    }
+                }
+                vec_set_elem(ctx, vd, 0U, sew_bytes, acc);
+            }
+            ctx->vstart = 0ULL;
+            csr_mark_vector_dirty(ctx);
+            return true;
+        }
+
+        if (f6 >= 0x20U && f6 <= 0x2FU) {
+            return execute_vec_muldiv_macc(ctx, insn, false, f6, vm, vd, rs1, vs2, sew_bytes, sew_bits, nreg, vl, vstart, trap_cause, trap_tval);
+        }
+        if (f6 >= 0x30U && f6 <= 0x3FU) {
+            return execute_vec_widening(ctx, insn, false, f6, vm, vd, rs1, vs2, sew_shift, sew_bytes, lmul_s, nreg, vl, vstart, trap_cause, trap_tval);
+        }
+        goto illegal;
+    }
+
+    /* OPMVX (6) */
+    if (f3 == 6U) {
+        if (f6 == 0x10U) { /* vmv.s.x */
+            if (!vm || vs2 != 0U) goto illegal;
+            if (vl > 0U && vstart == 0U) {
+                vec_set_elem(ctx, vd, 0U, sew_bytes, ctx->regs[rs1]);
+            }
+            ctx->vstart = 0ULL;
+            csr_mark_vector_dirty(ctx);
+            return true;
+        }
+        if (f6 == 0x0EU || f6 == 0x0FU) { /* vslide1up / vslide1down */
+            if (!vec_aligned_group(vd, nreg) || !vec_aligned_group(vs2, nreg) || (!vm && vd == 0U)) goto illegal;
+            uint64_t x_val = ctx->regs[rs1];
+            uint64_t out[16];
+            memcpy(out, &ctx->vregs[vd << 1], (size_t)nreg * 16U);
+            for (uint32_t i = vstart; i < vl; i++) {
+                if (!vm && !vec_get_mask_bit(ctx, 0U, i)) continue;
+                uint64_t v = (f6 == 0x0EU)
+                    ? ((i == 0U) ? x_val : vec_get_elem_u(ctx, vs2, i - 1U, sew_bytes))
+                    : ((i == vl - 1U) ? x_val : vec_get_elem_u(ctx, vs2, i + 1U, sew_bytes));
+                vec_buf_set_elem(out, i, sew_bytes, v);
+            }
+            memcpy(&ctx->vregs[vd << 1], out, (size_t)nreg * 16U);
+            ctx->vstart = 0ULL;
+            csr_mark_vector_dirty(ctx);
+            return true;
+        }
+        if (f6 >= 0x20U && f6 <= 0x2FU) {
+            return execute_vec_muldiv_macc(ctx, insn, true, f6, vm, vd, rs1, vs2, sew_bytes, sew_bits, nreg, vl, vstart, trap_cause, trap_tval);
+        }
+        if (f6 >= 0x30U && f6 <= 0x3FU) {
+            return execute_vec_widening(ctx, insn, true, f6, vm, vd, rs1, vs2, sew_shift, sew_bytes, lmul_s, nreg, vl, vstart, trap_cause, trap_tval);
+        }
+        goto illegal;
+    }
+
+illegal:
+    *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+    *trap_tval = (uint64_t)insn;
+    return false;
 }
 
 RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
@@ -3524,16 +4852,19 @@ RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
             }
             break;
         }
-        case 0x07: { /* LOAD-FP (FLW, FLD) */
-            if (!csr_is_fp_enabled(ctx)) goto illegal;
-            if (f3 != 2U && f3 != 3U) goto illegal;
-            uint64_t addr = ctx->regs[rs1] + imm_i(insn);
-            int width = (f3 == 2U) ? 4 : 8;
-            uint64_t raw = 0ULL;
-            int st = guest_load(ctx, addr, width, false, true, rd, next_pc, &raw, trap_cause, trap_tval);
-            if (RV_UNLIKELY(st != STEP_OK)) return st;
-            ctx->fregs[rd] = (width == 4) ? fp_box_f32_bits((uint32_t)raw) : raw;
-            csr_mark_fp_dirty(ctx);
+        case 0x07: { /* LOAD-FP (FLW, FLD) + Vector Load (RVV 1.0) */
+            if (f3 == 2U || f3 == 3U) {
+                if (!csr_is_fp_enabled(ctx)) goto illegal;
+                uint64_t addr = ctx->regs[rs1] + imm_i(insn);
+                int width = (f3 == 2U) ? 4 : 8;
+                uint64_t raw = 0ULL;
+                int st = guest_load(ctx, addr, width, false, true, rd, next_pc, &raw, trap_cause, trap_tval);
+                if (RV_UNLIKELY(st != STEP_OK)) return st;
+                ctx->fregs[rd] = (width == 4) ? fp_box_f32_bits((uint32_t)raw) : raw;
+                csr_mark_fp_dirty(ctx);
+            } else {
+                if (!execute_vector_load(ctx, insn, trap_cause, trap_tval)) return STEP_TRAP;
+            }
             break;
         }
         case 0x23: { /* STORE */
@@ -3551,14 +4882,17 @@ RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
             if (RV_UNLIKELY(st != STEP_OK)) return st;
             break;
         }
-        case 0x27: { /* STORE-FP (FSW, FSD) */
-            if (!csr_is_fp_enabled(ctx)) goto illegal;
-            if (f3 != 2U && f3 != 3U) goto illegal;
-            uint64_t addr = ctx->regs[rs1] + imm_s(insn);
-            int width = (f3 == 2U) ? 4 : 8;
-            uint64_t val = ctx->fregs[rs2];
-            int st = guest_store(ctx, addr, width, val, next_pc, trap_cause, trap_tval);
-            if (RV_UNLIKELY(st != STEP_OK)) return st;
+        case 0x27: { /* STORE-FP (FSW, FSD) + Vector Store (RVV 1.0) */
+            if (f3 == 2U || f3 == 3U) {
+                if (!csr_is_fp_enabled(ctx)) goto illegal;
+                uint64_t addr = ctx->regs[rs1] + imm_s(insn);
+                int width = (f3 == 2U) ? 4 : 8;
+                uint64_t val = ctx->fregs[rs2];
+                int st = guest_store(ctx, addr, width, val, next_pc, trap_cause, trap_tval);
+                if (RV_UNLIKELY(st != STEP_OK)) return st;
+            } else {
+                if (!execute_vector_store(ctx, insn, trap_cause, trap_tval)) return STEP_TRAP;
+            }
             break;
         }
         case 0x43:
@@ -3570,6 +4904,10 @@ RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
         }
         case 0x53: { /* OP-FP */
             if (!execute_op_fp(ctx, insn, trap_cause, trap_tval)) return STEP_TRAP;
+            break;
+        }
+        case 0x57: { /* OP-V (RVV 1.0) */
+            if (!execute_op_v(ctx, insn, trap_cause, trap_tval)) return STEP_TRAP;
             break;
         }
         case 0x13: { /* OP-IMM (64-bit) */
@@ -4357,6 +5695,29 @@ int64_t rv64_jit_helper_fp_mid(rv64_cpu_t *ctx, uint64_t insn64) {
     return 0;
 }
 
+int64_t rv64_jit_helper_vec(rv64_cpu_t *ctx, uint64_t insn64, uint64_t packed_len_ret, uint64_t r12_tb_start) {
+    (void)r12_tb_start;
+    uint32_t insn = (uint32_t)insn64;
+    uint32_t op   = insn & 0x7FU;
+    uint32_t insn_len = (uint32_t)(packed_len_ret & 0xFFULL);
+    uint64_t retired_before = packed_len_ret >> 8;
+    uint64_t tc = 0ULL;
+    uint64_t tv = 0ULL;
+    bool ok;
+    if (op == 0x07U) {
+        ok = execute_vector_load(ctx, insn, &tc, &tv);
+    } else if (op == 0x27U) {
+        ok = execute_vector_store(ctx, insn, &tc, &tv);
+    } else {
+        ok = execute_op_v(ctx, insn, &tc, &tv);
+    }
+    if (!ok) {
+        return rv64_jit_helper_trap(ctx, tc, tv, retired_before);
+    }
+    ctx->pc = ctx->pc + (uint64_t)insn_len;
+    return (int64_t)(retired_before + 1ULL);
+}
+
 /* ============================================================================
  * JNI Bridge Functions (com.ocriscv.cpu.NativeCpuBridge)
  * ========================================================================== */
@@ -4766,6 +6127,10 @@ static void copy_cpu_regs_from_jni(
     ctx->satp              = (uint64_t)cbuf[26];
     ctx->fcsr              = (uint32_t)(cbuf[27] & 0xFFLL);
     ctx->time_value        = (uint64_t)cbuf[28];
+    ctx->vstart            = (uint64_t)cbuf[29] & 0xFFFFULL;
+    ctx->vcsr              = (uint32_t)(cbuf[30] & 0x7LL);
+    ctx->vl                = ((uint64_t)cbuf[31] > (uint64_t)RV_VLEN) ? (uint64_t)RV_VLEN : (uint64_t)cbuf[31];
+    ctx->vtype             = (uint64_t)cbuf[32];
 }
 
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncStateToNative(
@@ -4858,10 +6223,42 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncStateFromNative(
     cbuf[26] = (jlong)ctx->satp;
     cbuf[27] = (jlong)(ctx->fcsr & 0xFFU);
     cbuf[28] = (jlong)ctx->time_value;
+    cbuf[29] = (jlong)ctx->vstart;
+    cbuf[30] = (jlong)(ctx->vcsr & 0x7U);
+    cbuf[31] = (jlong)ctx->vl;
+    cbuf[32] = (jlong)ctx->vtype;
 
     (*env)->SetLongArrayRegion(env, regs, 0, 32, rbuf);
     (*env)->SetLongArrayRegion(env, fregs, 0, 32, fbuf);
     (*env)->SetLongArrayRegion(env, csrs, 0, RV_CSR_ARRAY_LEN, cbuf);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncVectorRegsToNative(
+    JNIEnv *env, jclass cls, jlong handle, jlongArray vregs) {
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || vregs == NULL) {
+        return;
+    }
+    jlong vbuf[RV_VREG_LONGS];
+    (*env)->GetLongArrayRegion(env, vregs, 0, RV_VREG_LONGS, vbuf);
+    for (uint32_t i = 0U; i < RV_VREG_LONGS; i++) {
+        ctx->vregs[i] = (uint64_t)vbuf[i];
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncVectorRegsFromNative(
+    JNIEnv *env, jclass cls, jlong handle, jlongArray vregs) {
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || vregs == NULL) {
+        return;
+    }
+    jlong vbuf[RV_VREG_LONGS];
+    for (uint32_t i = 0U; i < RV_VREG_LONGS; i++) {
+        vbuf[i] = (jlong)ctx->vregs[i];
+    }
+    (*env)->SetLongArrayRegion(env, vregs, 0, RV_VREG_LONGS, vbuf);
 }
 
 JNIEXPORT jbyteArray JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_exportRamSparse(
@@ -5439,7 +6836,7 @@ JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getJitVmExitSteps(
 }
 
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeConfigureVram(
-    JNIEnv *env, jclass cls, jlong handle, jlong base, jint width, jint height) {
+    JNIEnv *env, jclass cls, jlong handle, jlong base, jint width, jint height, jint apertureBytes, jboolean clearMemory) {
     (void)env;
     (void)cls;
     rv64_cpu_t *ctx = handle_to_ctx(handle);
@@ -5452,30 +6849,51 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeConfigureVram(
     }
     uint32_t w = (uint32_t)width;
     uint32_t h = (uint32_t)height;
-    uint64_t byte_size = (uint64_t)w * (uint64_t)h * 4ULL;
+    uint64_t scanout_bytes = (uint64_t)w * (uint64_t)h * 4ULL;
     uint32_t tx = (w + 31U) >> 5;
     uint32_t ty = (h + 31U) >> 5;
-    if (byte_size == 0ULL || byte_size > RV_VRAM_MAX_BYTES || (uint64_t)tx * (uint64_t)ty > RV_VRAM_MAX_TILES) {
+    if (scanout_bytes == 0ULL || scanout_bytes > RV_VRAM_MAX_BYTES || (uint64_t)tx * (uint64_t)ty > RV_VRAM_MAX_TILES) {
         return;
     }
-    if (ctx->vram_pixels != NULL && ctx->vram_w == w && ctx->vram_h == h) {
+    uint64_t alloc_bytes = (apertureBytes > 0) ? ((uint64_t)(uint32_t)apertureBytes & ~3ULL) : scanout_bytes;
+    if (alloc_bytes < scanout_bytes) {
+        alloc_bytes = scanout_bytes;
+    }
+    if (alloc_bytes > RV_VRAM_MAX_BYTES) {
+        alloc_bytes = RV_VRAM_MAX_BYTES;
+    }
+    if (ctx->vram_pixels != NULL && ctx->vram_size == alloc_bytes) {
+        bool geom_changed = (ctx->vram_w != w || ctx->vram_h != h);
         ctx->vram_base = (uint64_t)base;
-        ctx->vram_size = byte_size;
-        memset(ctx->vram_pixels, 0, (size_t)w * (size_t)h * sizeof(uint32_t));
-        memset(ctx->vram_dirty_tiles, 0, sizeof(ctx->vram_dirty_tiles));
-        __atomic_store_n(&ctx->vram_has_writes, 0U, __ATOMIC_RELEASE);
+        ctx->vram_w = w;
+        ctx->vram_h = h;
+        ctx->vram_scanout_pixels = w * h;
+        ctx->vram_tiles_x = tx;
+        ctx->vram_tiles_y = ty;
+        if (clearMemory != JNI_FALSE) {
+            memset(ctx->vram_pixels, 0, (size_t)alloc_bytes);
+            memset(ctx->vram_dirty_tiles, 0, sizeof(ctx->vram_dirty_tiles));
+            __atomic_store_n(&ctx->vram_has_writes, 0U, __ATOMIC_RELEASE);
+        } else if (geom_changed) {
+            memset(ctx->vram_dirty_tiles, 0, sizeof(ctx->vram_dirty_tiles));
+        }
         return;
     }
-    uint32_t *new_buf = (uint32_t *)calloc((size_t)w * (size_t)h, sizeof(uint32_t));
+    uint32_t *new_buf = (uint32_t *)calloc((size_t)(alloc_bytes >> 2), sizeof(uint32_t));
     if (new_buf == NULL) {
         return;
+    }
+    if (clearMemory == JNI_FALSE && ctx->vram_pixels != NULL && ctx->vram_size > 0ULL) {
+        uint64_t copy_bytes = (ctx->vram_size < alloc_bytes) ? ctx->vram_size : alloc_bytes;
+        memcpy(new_buf, ctx->vram_pixels, (size_t)copy_bytes);
     }
     free(ctx->vram_pixels);
     ctx->vram_pixels = new_buf;
     ctx->vram_base = (uint64_t)base;
-    ctx->vram_size = byte_size;
+    ctx->vram_size = alloc_bytes;
     ctx->vram_w = w;
     ctx->vram_h = h;
+    ctx->vram_scanout_pixels = w * h;
     ctx->vram_tiles_x = tx;
     ctx->vram_tiles_y = ty;
     memset(ctx->vram_dirty_tiles, 0, sizeof(ctx->vram_dirty_tiles));
@@ -5490,12 +6908,16 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeWriteVramPixel
         return;
     }
     uint32_t total_pixels = ctx->vram_w * ctx->vram_h;
+    uint32_t total_words = (uint32_t)(ctx->vram_size >> 2);
+    if (total_words < total_pixels) {
+        total_words = total_pixels;
+    }
     if (srcPixels == NULL) {
-        memset(ctx->vram_pixels, 0, (size_t)total_pixels * sizeof(uint32_t));
+        memset(ctx->vram_pixels, 0, (size_t)ctx->vram_size);
     } else {
         jsize arr_len = (*env)->GetArrayLength(env, srcPixels);
         if (arr_len > 0) {
-            uint32_t copy_count = ((uint32_t)arr_len < total_pixels) ? (uint32_t)arr_len : total_pixels;
+            uint32_t copy_count = ((uint32_t)arr_len < total_words) ? (uint32_t)arr_len : total_words;
             jint *src = (jint *)(*env)->GetPrimitiveArrayCritical(env, srcPixels, NULL);
             if (src != NULL) {
                 memcpy(ctx->vram_pixels, src, (size_t)copy_count * sizeof(uint32_t));
@@ -5530,6 +6952,34 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeWriteVramPixel
         }
     }
     __atomic_store_n(&ctx->vram_has_writes, (hasWrites != JNI_FALSE) ? 1U : 0U, __ATOMIC_RELEASE);
+}
+
+JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeReadVramWords(
+    JNIEnv *env, jclass cls, jlong handle, jint wordOffset, jintArray dst, jint count) {
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_ctx(handle);
+    if (ctx == NULL || ctx->vram_pixels == NULL || dst == NULL || wordOffset < 0 || count <= 0) {
+        return 0;
+    }
+    uint64_t total_words = ctx->vram_size >> 2;
+    uint64_t start = (uint64_t)(uint32_t)wordOffset;
+    if (start >= total_words) {
+        return 0;
+    }
+    jsize dst_len = (*env)->GetArrayLength(env, dst);
+    uint64_t avail = total_words - start;
+    uint64_t n = (uint64_t)(uint32_t)count;
+    if (n > avail) n = avail;
+    if (dst_len < 0) return 0;
+    if (n > (uint64_t)(uint32_t)dst_len) n = (uint64_t)(uint32_t)dst_len;
+    if (n == 0ULL) return 0;
+    jint *out = (jint *)(*env)->GetPrimitiveArrayCritical(env, dst, NULL);
+    if (out == NULL) {
+        return 0;
+    }
+    memcpy(out, ctx->vram_pixels + start, (size_t)n * sizeof(uint32_t));
+    (*env)->ReleasePrimitiveArrayCritical(env, dst, out, 0);
+    return (jint)n;
 }
 
 JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeDrainVramDirtyTiles(

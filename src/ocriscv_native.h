@@ -24,7 +24,13 @@ extern "C" {
 #define RV_EXIT_MMIO_WRITE     6
 
 /* CSR sync array length */
-#define RV_CSR_ARRAY_LEN 29
+#define RV_CSR_ARRAY_LEN 33
+
+/* RVV 1.0 Vector Extension geometry (VLEN = 128 bits, ELEN = 64 bits) */
+#define RV_VLEN        128U
+#define RV_VLENB       16U
+#define RV_VREG_LONGS  64U
+#define RV_VTYPE_VILL  0x8000000000000000ULL
 
 /* Sparse RAM geometry (64 KiB backing pages) */
 #define RV_RAM_PAGE_SHIFT 16
@@ -79,6 +85,10 @@ extern "C" {
 #define RV_CSR_FFLAGS        0x001
 #define RV_CSR_FRM           0x002
 #define RV_CSR_FCSR          0x003
+#define RV_CSR_VSTART        0x008
+#define RV_CSR_VXSAT         0x009
+#define RV_CSR_VXRM          0x00A
+#define RV_CSR_VCSR          0x00F
 
 #define RV_CSR_SSTATUS       0x100
 #define RV_CSR_SIE           0x104
@@ -118,6 +128,9 @@ extern "C" {
 #define RV_CSR_CYCLE         0xC00
 #define RV_CSR_TIME          0xC01
 #define RV_CSR_INSTRET       0xC02
+#define RV_CSR_VL            0xC20
+#define RV_CSR_VTYPE         0xC21
+#define RV_CSR_VLENB         0xC22
 
 #define RV_CSR_MVENDORID     0xF11
 #define RV_CSR_MARCHID       0xF12
@@ -129,6 +142,7 @@ extern "C" {
 #define RV_MISA_RV64IMAC ((2ULL << 62) | (1ULL << 0) | (1ULL << 2) | (1ULL << 8) | (1ULL << 12))
 #define RV_MISA_RV64GC   ((2ULL << 62) | (1ULL << 0) | (1ULL << 2) | (1ULL << 3) | (1ULL << 5) | \
                           (1ULL << 8) | (1ULL << 12) | (1ULL << 18) | (1ULL << 20))
+#define RV_MISA_RV64GCV  (RV_MISA_RV64GC | (1ULL << 21))
 
 /* mstatus / sstatus bits */
 #define RV_MSTATUS_SIE         (1ULL << 1)
@@ -136,6 +150,12 @@ extern "C" {
 #define RV_MSTATUS_SPIE        (1ULL << 5)
 #define RV_MSTATUS_MPIE        (1ULL << 7)
 #define RV_MSTATUS_SPP         (1ULL << 8)
+#define RV_MSTATUS_VS_SHIFT    9
+#define RV_MSTATUS_VS_MASK     (3ULL << 9)
+#define RV_MSTATUS_VS_OFF      0ULL
+#define RV_MSTATUS_VS_INITIAL  (1ULL << 9)
+#define RV_MSTATUS_VS_CLEAN    (2ULL << 9)
+#define RV_MSTATUS_VS_DIRTY    (3ULL << 9)
 #define RV_MSTATUS_MPP_SHIFT   11
 #define RV_MSTATUS_MPP_MASK    (3ULL << 11)
 #define RV_MSTATUS_MPP_MACHINE (3ULL << 11)
@@ -157,11 +177,11 @@ extern "C" {
 
 #define RV_MSTATUS_WRITE_MASK \
     (RV_MSTATUS_SIE | RV_MSTATUS_MIE | RV_MSTATUS_SPIE | RV_MSTATUS_MPIE | \
-     RV_MSTATUS_SPP | RV_MSTATUS_MPP_MASK | RV_MSTATUS_FS_MASK | RV_MSTATUS_MPRV | \
+     RV_MSTATUS_SPP | RV_MSTATUS_VS_MASK | RV_MSTATUS_MPP_MASK | RV_MSTATUS_FS_MASK | RV_MSTATUS_MPRV | \
      RV_MSTATUS_SUM | RV_MSTATUS_MXR | RV_MSTATUS_TVM | RV_MSTATUS_TW | RV_MSTATUS_TSR)
 
 #define RV_SSTATUS_WRITE_MASK \
-    (RV_MSTATUS_SIE | RV_MSTATUS_SPIE | RV_MSTATUS_SPP | RV_MSTATUS_FS_MASK | \
+    (RV_MSTATUS_SIE | RV_MSTATUS_SPIE | RV_MSTATUS_SPP | RV_MSTATUS_VS_MASK | RV_MSTATUS_FS_MASK | \
      RV_MSTATUS_SUM | RV_MSTATUS_MXR)
 
 #define RV_SSTATUS_READ_MASK \
@@ -336,18 +356,30 @@ typedef struct rv64_cpu {
     uint64_t last_trap_cause;
     uint64_t last_trap_tval;
 
+    /* RVV 1.0 vector register file & vector CSRs (VLEN = 128, 32 x 16 bytes = 64 x u64) */
+    uint64_t vregs[RV_VREG_LONGS];
+    uint64_t vstart;
+    uint64_t vl;
+    uint64_t vtype;
+    uint32_t vcsr;
+    uint32_t _vcsr_pad;
+
     /* Sparse 64 KiB paged physical RAM */
     uint64_t ram_base;
     uint64_t ram_size;
     uint32_t page_count;
     uint8_t **pages;
 
-    /* Optional linear 32bpp VRAM aperture (x8r8g8b8, 32x32 dirty tiles, zero VM-exit) */
+    /* Optional linear 32bpp VRAM aperture (x8r8g8b8, 32x32 dirty tiles, zero VM-exit).
+     * vram_size may exceed vram_w * vram_h * 4 (up to 16 MiB) when a PCI display device
+     * exposes offscreen VidMm VRAM beyond the active scanout; dirty tiles track only the
+     * first vram_scanout_pixels = vram_w * vram_h pixels. */
     uint64_t vram_base;
     uint64_t vram_size;
     uint32_t *vram_pixels;
     uint32_t vram_w;
     uint32_t vram_h;
+    uint32_t vram_scanout_pixels;
     uint32_t vram_tiles_x;
     uint32_t vram_tiles_y;
     uint64_t vram_dirty_tiles[64];
@@ -414,6 +446,7 @@ int64_t rv64_jit_helper_ecall(rv64_cpu_t *ctx, uint64_t insn_len, uint64_t retir
 int64_t rv64_jit_helper_wfi(rv64_cpu_t *ctx, uint64_t insn_len, uint64_t retired_before, uint64_t r12_tb_start);
 int64_t rv64_jit_helper_csr(rv64_cpu_t *ctx, uint64_t insn, uint64_t packed_len_ret, uint64_t r12_tb_start);
 int64_t rv64_jit_helper_fp_mid(rv64_cpu_t *ctx, uint64_t insn);
+int64_t rv64_jit_helper_vec(rv64_cpu_t *ctx, uint64_t insn, uint64_t packed_len_ret, uint64_t r12_tb_start);
 
 #ifdef __cplusplus
 }

@@ -3788,6 +3788,19 @@ static void jit_emit_vec_mid(jit_ctx_t *jc, const jit_insn_t *in, uint16_t i) {
         }
     }
 
+    bool writes_fpr = (op == 0x57U) &&
+                      (f3 == 1U && ((insn >> 26) & 0x3FU) == 0x10U);
+    if (writes_fpr) {
+        int fs = jc->fpr_to_slot[rd];
+        if (fs >= 0) {
+            emit_movq_xmm_m64(b, k_fpr_slot_xmms[fs], X64_RBX, rv_freg_off(rd));
+            jc->fpr_loaded[fs] = true;
+            if (!jc->is_self_loop) {
+                jc->fpr_dirty[fs] = false;
+            }
+        }
+    }
+
     jc->known_vtype_valid = false;
     jc->known_vl_is_vlmax = false;
     jc->known_vstart_zero = true;
@@ -4732,6 +4745,13 @@ static uint8_t jit_classify_insn(const rv64_jit_state_t *jit, uint32_t insn, uin
                 *out_is_term = true;
                 return IKIND_ILLEGAL;
             }
+            if (f3 == 1U || f3 == 5U) {
+                if (!fp_on) {
+                    *out_is_term = true;
+                    return IKIND_ILLEGAL;
+                }
+                *out_is_fp_op = true;
+            }
             *out_is_vec_op = true;
             if (f3 == 7U) {
                 bool is_vsetvli  = (insn & 0x80000000U) == 0U;
@@ -5355,6 +5375,10 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
                     if (in->rs1) gpr_score[in->rs1] += 2U;
                 } else if (in->f3 == 2U && ((in->insn >> 26) & 0x3FU) == 0x10U) {
                     if (in->rd) { gpr_score[in->rd] += 2U; gpr_written[in->rd] = true; }
+                } else if (in->f3 == 1U && ((in->insn >> 26) & 0x3FU) == 0x10U) {
+                    fpr_used_s[in->rd] = true;
+                } else if (in->f3 == 5U) {
+                    fpr_used_s[in->rs1] = true;
                 }
                 break;
             case 0x43U: case 0x47U: case 0x4BU: case 0x4FU: {

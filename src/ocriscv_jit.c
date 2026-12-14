@@ -2976,17 +2976,13 @@ static void jit_emit_jcc_refill(jit_ctx_t *jc, uint8_t cc, uint16_t refill_idx) 
 static void jit_emit_self_loop_backedge(jit_ctx_t *jc) {
     jit_buf_t *b = &jc->b;
     jit_flush_const_pending(jc);
-    /* Single-instruction budget decrement & check: sub r12, count; jge tb_body_off */
+    /* Budget decrement & unconditional async exit check (1-hart & SMP) so STOP/PAUSE/IRQ exit in <10 us! */
     emit_alu_r64_imm(b, ALU_EXT_SUB, X64_R12, (int32_t)jc->tb_count);
-    if (jc->is_smp) {
-        uint32_t jl_exit = emit_jcc_rel32_placeholder(b, X64_CC_L);
-        emit_cmp_m32_imm(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, async_exit_flags), 0);
-        emit_jcc_to(b, X64_CC_E, jc->tb_body_off);
-        if (JIT_LIKELY(!b->overflow)) {
-            patch_rel32(b->buf, jl_exit, b->pos);
-        }
-    } else {
-        emit_jcc_to(b, X64_CC_GE, jc->tb_body_off);
+    uint32_t jl_exit = emit_jcc_rel32_placeholder(b, X64_CC_L);
+    emit_cmp_m32_imm(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, async_exit_flags), 0);
+    emit_jcc_to(b, X64_CC_E, jc->tb_body_off);
+    if (JIT_LIKELY(!b->overflow)) {
+        patch_rel32(b->buf, jl_exit, b->pos);
     }
 
     /* Budget exhausted or async exit pending: restore exact remaining r12 & commit */
@@ -5549,11 +5545,9 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
     /* Entry budget check: cmp r12, count; jl entry_budget_exit */
     emit_alu_r64_imm(&jc.b, ALU_EXT_CMP, X64_R12, (int32_t)count);
     jc.entry_budget_jl_off = emit_jcc_rel32_placeholder(&jc.b, X64_CC_L);
-    if (jc.is_smp) {
-        /* Low-overhead async cross-hart exit check (0 bytes emitted on 1-hart!) */
-        emit_cmp_m32_imm(&jc.b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, async_exit_flags), 0);
-        jc.entry_async_jne_off = emit_jcc_rel32_placeholder(&jc.b, X64_CC_NE);
-    }
+    /* Low-overhead unconditional async exit check (STOP/PAUSE/IRQ/RFENCE/SMC on both 1-hart and SMP) */
+    emit_cmp_m32_imm(&jc.b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, async_exit_flags), 0);
+    jc.entry_async_jne_off = emit_jcc_rel32_placeholder(&jc.b, X64_CC_NE);
 
     if (tb_uses_fp_flags) {
         /* Clear MXCSR sticky bits once in pre-header (ZERO times inside self-loop!) */

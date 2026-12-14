@@ -3061,7 +3061,21 @@ int ocriscv_opus_encoder_encode(
         ? (1 << CELT_BITRES) : 0;
     bits_avail -= anti_collapse_rsv;
 
-    int intensity = end; /* Full stereo across all 21 bands (M/S itheta) */
+    /* Adaptive high-band intensity stereo cutoff by bitrate so lower/mid-bitrate wide-stereo
+     * music does not starve Side to sbits==0 noise-fill in bands 17..20. */
+    int intensity = end;
+    if (C == 2) {
+        if (enc->bitrate_bps <= 64000) {
+            intensity = 17;
+        } else if (enc->bitrate_bps <= 112000) {
+            intensity = 19;
+        } else {
+            intensity = end;
+        }
+        if (intensity > end) {
+            intensity = end;
+        }
+    }
     int dual_stereo = 0;
     int balance = 0;
     int pulses[CELT_NB_EBANDS];

@@ -1,4 +1,4 @@
-# OC-RISC-V Native RV64GC JNI Engine Makefile
+# OC-RISC-V Native RV64GCV JNI Engine Makefile
 # Builds portable x86_64 shared libraries for Linux (.so) and Windows (.dll).
 
 SRC := src/ocriscv_native.c src/ocriscv_jit.c src/ocriscv_h264.c src/ocriscv_opus.c
@@ -7,12 +7,12 @@ HDR := src/ocriscv_native.h src/ocriscv_jit.h src/ocriscv_h264.h src/ocriscv_opu
 LINUX_OUT := ../src/main/resources/assets/ocriscv/natives/linux-x86_64/libocriscv_native.so
 WIN_OUT   := ../src/main/resources/assets/ocriscv/natives/windows-x86_64/ocriscv_native.dll
 
-JAVA_HOME_LINUX ?= /usr/lib/jvm/java-25-openjdk
+JAVA_HOME_LINUX ?= $(if $(JAVA_HOME),$(JAVA_HOME),/usr/lib/jvm/java-25-openjdk)
 CC_LINUX        ?= gcc
 CFLAGS_COMMON   := -O3 -fomit-frame-pointer -fno-math-errno -march=x86-64 -std=c11 -Wall -Wextra
 
-WIN_GCC         ?= /mnt/c/Users/Lecoo/scoop/apps/gcc/current/bin/gcc.exe
-JAVA_HOME_WIN   ?= D:/Program Files/Eclipse Adoptium/jdk-25.0.4.101-hotspot
+WIN_GCC         ?= x86_64-w64-mingw32-gcc
+JAVA_HOME_WIN   ?= $(JAVA_HOME)
 
 .PHONY: all linux windows verify clean
 
@@ -38,7 +38,19 @@ $(WIN_OUT): $(SRC) $(HDR)
 
 verify: $(LINUX_OUT) $(WIN_OUT)
 	file $(LINUX_OUT) $(WIN_OUT)
-	nm -D --defined-only $(LINUX_OUT) | grep Java_com_ocriscv_cpu_NativeCpuBridge_
+	@so_syms=$$(mktemp) && dll_syms=$$(mktemp) && \
+	trap 'rm -f "$$so_syms" "$$dll_syms"' EXIT && \
+	nm -D --defined-only $(LINUX_OUT) | awk '$$2 == "T" && $$3 ~ /^Java_/ {print $$3}' | LC_ALL=C sort > "$$so_syms" && \
+	objdump -p $(WIN_OUT) | awk '/Java_/ {for (i=1; i<=NF; i++) if ($$i ~ /^Java_/) print $$i}' | tr -d '\r' | LC_ALL=C sort > "$$dll_syms" && \
+	so_count=$$(wc -l < "$$so_syms") && dll_count=$$(wc -l < "$$dll_syms") && \
+	echo "JNI exports: Linux .so=$$so_count, Windows .dll=$$dll_count" && \
+	diff_out=$$(comm -3 "$$so_syms" "$$dll_syms") && \
+	if [ -n "$$diff_out" ]; then \
+		echo "ERROR: JNI symbol mismatch between $(LINUX_OUT) and $(WIN_OUT):" >&2; \
+		echo "$$diff_out" >&2; \
+		exit 1; \
+	fi && \
+	echo "JNI symbol parity OK ($$so_count symbols)"
 
 clean:
 	rm -f $(LINUX_OUT) $(WIN_OUT)

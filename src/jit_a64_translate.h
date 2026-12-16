@@ -226,6 +226,15 @@ static void exit_call(a64_t *b, uintptr_t fn) {
     rrr(b, 0xcb000000, BUD, BUD, 0);
     leave(b);
 }
+static void slow_body(a64_t *b, uint64_t pc, uint32_t insn, uint8_t len,
+                      uint16_t idx, uintptr_t fn) {
+    sync_regs(b);
+    save_pc(b, pc);
+    imm(b, 1, insn);
+    imm(b, 2, len);
+    imm(b, 3, idx);
+    exit_call(b, fn);
+}
 static void slow(a64_t *b, const jit_insn_t *in, unsigned i, uintptr_t fn) {
     /* Emit only a branch in the hot path; the register spill, pc save and
      * helper call are appended in the TB's cold section at the end. */
@@ -240,12 +249,7 @@ static void slow(a64_t *b, const jit_insn_t *in, unsigned i, uintptr_t fn) {
         word(b, 0x14000000u); /* placeholder B -> cold stub */
         return;
     }
-    sync_regs(b);
-    save_pc(b, in->pc);
-    imm(b, 1, in->insn);
-    imm(b, 2, in->len);
-    imm(b, 3, i);
-    exit_call(b, fn);
+    slow_body(b, in->pc, in->insn, in->len, (uint16_t)i, fn);
 }
 static void system_exit(a64_t *b, const jit_insn_t *in, unsigned i) {
     sync_regs(b);
@@ -289,16 +293,18 @@ static void fp_dirty(a64_t *b) {
 
 #include "jit_a64_fast.h"
 
+static void a64_patch_branch19(rv64_jit_state_t *jit, uint32_t off, uint32_t target) {
+    uint32_t w = 0;
+    memcpy(&w, jit->writable + off, 4);
+    w |= ((uint32_t)((target - off) >> 2) & 0x7ffffu) << 5;
+    memcpy(jit->writable + off, &w, 4);
+}
 /* x1 = VA, x2 = expected tag including the last byte. Refill preserves
- * cached guest registers. A null refill exits via the precise helper. */
+ * cached guest registers. A null refill exits via the precise helper.
+ * Hot path falls through on TLB hit; miss/refill and slow exit are emitted
+ * in the TB cold section at the end. */
 static void translate_mem(a64_t *b, const jit_insn_t *in, unsigned i, bool store,
                           int disp, unsigned width, uintptr_t fn) {
-    uint32_t reserved = 0;
-    if (store) {
-        memop(b, true, 5, CTX, CPU_OFF(res_valid), 2);
-        reserved = b->pos;
-        word(b, 0x35000000u | 5u); /* cbnz w5 */
-    }
     int base = read_gpr(b, in->rs1, 1);
     addi(b, 1, base, disp);
     addi(b, 2, 1, width-1);
@@ -306,28 +312,41 @@ static void translate_mem(a64_t *b, const jit_insn_t *in, unsigned i, bool store
     rr(b, 0xd34c5c00, 4, 1);
     ld(b, 3, store ? CPU_OFF(softmmu_w_active) : CPU_OFF(softmmu_r_active));
     rrr(b, 0x8b001000, 3, 3, 4);
-    uint32_t hit;
+    uint32_t reserved_br = 0;
+    if (store) {
+        memop(b, true, 5, CTX, CPU_OFF(res_valid), 2);
+        reserved_br = b->pos;
+        word(b, 0x35000005u); /* cbnz w5 -> cold miss/slow */
+    }
     if (!b->jit->is_smp) {
         word(b, 0xa9400065u); /* ldp x5, x0, [x3] (tag, addend) */
         cmp(b, 5, 2);
-        hit = label(b, EQ);
     } else {
         ld_tag(b, 5, 3);
         cmp(b, 5, 2);
-        hit = label(b, EQ);
     }
-    spill_vpins(b);
-    mov(b, 0, CTX);
-    call(b, store ? (uintptr_t)rv64_softmmu_fill_w : (uintptr_t)rv64_softmmu_fill_r);
-    reload_vpins(b);
-    cmp(b, 0, ZR);
-    uint32_t refill = label(b, NE);
-    if (store) bind(b, reserved);
-    slow(b, in, i, fn);
-    bind(b, hit);
-    if (b->jit->is_smp) memop(b, true, 0, 3, 8, 3);
-    rrr(b, 0x8b000000, 0, 0, 1);
-    bind(b, refill);
+    uint32_t miss_br = b->pos;
+    word(b, 0x54000001u); /* b.ne cold miss */
+    if (!b->jit->is_smp) {
+        rrr(b, 0x8b000000, 0, 0, 1); /* add x0, x0, x1 */
+    } else {
+        memop(b, true, 0, 3, 8, 3);
+        rrr(b, 0x8b000000, 0, 0, 1);
+    }
+    if (b->mem_n >= A64_MAX_MEM_JOBS) {
+        b->overflow = true;
+        return;
+    }
+    a64_mem_job_t *j = &b->mem_jobs[b->mem_n++];
+    j->miss_br = miss_br;
+    j->reserved_br = reserved_br;
+    j->resume_off = b->pos;
+    j->pc = in->pc;
+    j->insn = in->insn;
+    j->idx = (uint16_t)i;
+    j->len = in->len;
+    j->is_store = store ? 1U : 0U;
+    j->fn = fn;
 }
 
 #include "jit_a64_vector.h"
@@ -801,12 +820,25 @@ done:
         uint32_t target = b->pos;
         uint32_t insn_word = 0x14000000u | (((target - j->branch_off) >> 2) & 0x03ffffffu);
         memcpy(jit->writable + j->branch_off, &insn_word, 4);
-        sync_regs(b);
-        save_pc(b, j->pc);
-        imm(b, 1, j->insn);
-        imm(b, 2, j->len);
-        imm(b, 3, j->idx);
-        exit_call(b, j->fn);
+        slow_body(b, j->pc, j->insn, j->len, j->idx, j->fn);
+    }
+    if (b->overflow) return 0;
+    for (uint16_t mj = 0; mj < b->mem_n; ++mj) {
+        a64_mem_job_t *j = &b->mem_jobs[mj];
+        uint32_t target = b->pos;
+        a64_patch_branch19(jit, j->miss_br, target);
+        if (j->reserved_br) a64_patch_branch19(jit, j->reserved_br, target);
+        spill_vpins(b);
+        mov(b, 0, CTX);
+        call(b, j->is_store ? (uintptr_t)rv64_softmmu_fill_w : (uintptr_t)rv64_softmmu_fill_r);
+        reload_vpins(b);
+        cmp(b, 0, ZR);
+        uint32_t ok_br = b->pos;
+        word(b, 0xb5000000u); /* cbnz x0 -> refill ok */
+        slow_body(b, j->pc, j->insn, j->len, j->idx, j->fn);
+        a64_patch_branch19(jit, ok_br, b->pos);
+        uint32_t back = b->pos;
+        word(b, 0x14000000u | (((j->resume_off - back) >> 2) & 0x03ffffffu));
     }
     if (b->overflow) return 0;
     if (b->has_cold) {

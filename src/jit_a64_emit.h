@@ -93,7 +93,19 @@ typedef struct {
     uint8_t len;
     uintptr_t fn;
 } a64_slow_job_t;
+typedef struct {
+    uint32_t miss_br;
+    uint32_t reserved_br;
+    uint32_t resume_off;
+    uint64_t pc;
+    uint32_t insn;
+    uint16_t idx;
+    uint8_t len;
+    uint8_t is_store;
+    uintptr_t fn;
+} a64_mem_job_t;
 #define A64_MAX_SLOW_JOBS 256
+#define A64_MAX_MEM_JOBS  256
 typedef struct {
     rv64_jit_state_t *jit;
     uint32_t pos, cap;
@@ -110,6 +122,8 @@ typedef struct {
     bool omit_sxtw;
     a64_slow_job_t slow_jobs[A64_MAX_SLOW_JOBS];
     uint16_t slow_n;
+    a64_mem_job_t mem_jobs[A64_MAX_MEM_JOBS];
+    uint16_t mem_n;
 } a64_t;
 
 static void word(a64_t *b, uint32_t w) {

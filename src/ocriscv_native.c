@@ -7931,6 +7931,27 @@ int64_t rv64_jit_helper_ecall(rv64_cpu_t *ctx, uint64_t insn_len, uint64_t retir
     }
     if (ctx->privilege == RV_PRIV_S) {
         if (ctx->host_sbi_enabled != 0) {
+            /* C-level bypass for high-frequency SBI v2 BASE queries. */
+            uint64_t eid = ctx->regs[17];
+            uint64_t fid = ctx->regs[16];
+            if (eid == 0x10ULL && fid <= 3ULL) {
+                uint64_t value = 0ULL;
+                if (fid == 0ULL) value = 0x02000000ULL;      /* SBI_SPEC_VERSION 2.0 */
+                else if (fid == 1ULL) value = 0x4F435256ULL; /* "OCRV" */
+                else if (fid == 2ULL) value = 0x00010000ULL; /* 1.0 */
+                else {
+                    uint64_t a0 = ctx->regs[10];
+                    bool ok = (a0 <= 0x08ULL) ||
+                              a0 == 0x10ULL || a0 == 0x54494D45ULL || a0 == 0x00735049ULL ||
+                              a0 == 0x52464E43ULL || a0 == 0x0048534DULL ||
+                              a0 == 0x53525354ULL || a0 == 0x4442434EULL;
+                    value = ok ? 1ULL : 0ULL;
+                }
+                ctx->regs[10] = 0ULL; /* SBI_SUCCESS */
+                ctx->regs[11] = value;
+                ctx->pc += insn_len;
+                return (int64_t)(retired_before + 1ULL);
+            }
             ctx->pending_ecall_len = (int32_t)insn_len;
             ctx->jit_exit_code = RV_EXIT_SBI_ECALL;
             ctx->jit_vm_exit_steps++;

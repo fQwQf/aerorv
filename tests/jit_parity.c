@@ -269,6 +269,17 @@ static void directed_tests(rv64_machine_t *m) {
         enc_b(0x63, 0, 0, 0, (uint32_t)-12),
     };
     check_control_program(m, "ic_jalr", ic_jalr, sizeof(ic_jalr)/4, 101);
+    /* Cold TLB miss/refill store+load path (including SMP branch variant). */
+    const uint32_t mem_cold[] = {
+        enc_u(0x17, 20, 0),
+        enc_i(0x13, 20, 0, 20, 0x100),
+        enc_i(0x13, 5, 0, 0, 0x5a5),
+        enc_s(0x23, 2, 20, 5, 0),
+        enc_i(0x03, 6, 2, 20, 0),
+        enc_r(0x33, 7, 0, 6, 5, 0),
+        enc_b(0x63, 0, 0, 0, 0),
+    };
+    check_control_program(m, "mem_cold", mem_cold, sizeof(mem_cold)/4, 101);
 }
 
 int main(void) {

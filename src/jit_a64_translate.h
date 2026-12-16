@@ -36,7 +36,7 @@ static void sync_regs(a64_t *b) {
 }
 /* Caller-saved host registers used as extra self-loop guest GPR pins.
  * C helper calls may clobber them: spill before the call, reload after. */
-static bool a64_is_vpin(int reg) { return reg >= 10 && reg <= 15; }
+static bool a64_is_vpin(int reg) { return (reg >= 10 && reg <= 15) || reg == 18; }
 static void spill_vpins(a64_t *b) {
     for (unsigned g = 1; g < 32; ++g)
         if (a64_is_vpin(b->slot[g])) st(b, b->slot[g], rv_reg_off(g));
@@ -307,8 +307,12 @@ static void translate_mem(a64_t *b, const jit_insn_t *in, unsigned i, bool store
                           int disp, unsigned width, uintptr_t fn) {
     int base = read_gpr(b, in->rs1, 1);
     addi(b, 1, base, disp);
-    addi(b, 2, 1, width-1);
-    rr(b, 0x9274cc00, 2, 2);
+    if (width == 1) {
+        rr(b, 0x9274cc00, 2, 1);
+    } else {
+        addi(b, 2, 1, width-1);
+        rr(b, 0x9274cc00, 2, 2);
+    }
     rr(b, 0xd34c5c00, 4, 1);
     ld(b, 3, store ? CPU_OFF(softmmu_w_active) : CPU_OFF(softmmu_r_active));
     rrr(b, 0x8b001000, 3, 3, 4);
@@ -327,11 +331,8 @@ static void translate_mem(a64_t *b, const jit_insn_t *in, unsigned i, bool store
     }
     uint32_t miss_br = b->pos;
     word(b, 0x54000001u); /* b.ne cold miss */
-    if (!b->jit->is_smp) {
-        rrr(b, 0x8b000000, 0, 0, 1); /* add x0, x0, x1 */
-    } else {
+    if (b->jit->is_smp) {
         memop(b, true, 0, 3, 8, 3);
-        rrr(b, 0x8b000000, 0, 0, 1);
     }
     if (b->mem_n >= A64_MAX_MEM_JOBS) {
         b->overflow = true;
@@ -361,10 +362,10 @@ static void memory(a64_t *b, const jit_insn_t *in, unsigned i) {
         int v;
         if (fp) { ld(b, 2, rv_freg_off(in->rs2)); v = 2; }
         else v = read_gpr(b, in->rs2, 2);
-        memop(b, false, v, 0, 0, size);
+        rrr(b, 0x38206800u | (size << 30), v, 0, 1); /* str [x0 addend + x1 va] */
     } else {
-        if (!fp && in->f3 < 3) rr(b, 0x39800000 | (size << 30), 1, 0);
-        else memop(b, true, 1, 0, 0, size);
+        if (!fp && in->f3 < 3) rrr(b, 0x38a06800u | (size << 30), 1, 0, 1);
+        else rrr(b, 0x38606800u | (size << 30), 1, 0, 1);
         if (fp) {
             if (size == 2) rr(b, 0xb2607c00, 1, 1);
             st(b, 1, rv_freg_off(in->rd));
@@ -631,11 +632,11 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, const jit_insn_t *insns, unsi
     a64_t *b = &code;
     word(b, 0xd503249f); /* bti j */
     if (!loop) guard(b, count, false);
-    static const int pinned_slots[] = {22, 23, 24, 25, 26, 27, 28, 29, 10, 11, 12, 13, 14, 15};
-    unsigned npins = loop ? (sizeof(pinned_slots) / sizeof(pinned_slots[0])) : 7u;
-    unsigned min_score = loop ? 1U : 3U;
+    static const int pinned_slots[] = {22, 23, 24, 25, 26, 27, 28, 29, 10, 11, 12, 13, 14, 15, 18};
     uint8_t sel_g[16], sel_r[16];
     unsigned nsel = 0;
+    unsigned npins = loop ? (sizeof(pinned_slots) / sizeof(pinned_slots[0])) : 7U;
+    unsigned min_score = loop ? 1U : 3U;
     for (unsigned ps = 0; ps < npins; ++ps) {
         int reg = pinned_slots[ps];
         unsigned best = 0;
@@ -829,14 +830,17 @@ done:
         a64_patch_branch19(jit, j->miss_br, target);
         if (j->reserved_br) a64_patch_branch19(jit, j->reserved_br, target);
         spill_vpins(b);
+        st(b, 1, CPU_OFF(jit_mem_va));
         mov(b, 0, CTX);
         call(b, j->is_store ? (uintptr_t)rv64_softmmu_fill_w : (uintptr_t)rv64_softmmu_fill_r);
         reload_vpins(b);
+        ld(b, 1, CPU_OFF(jit_mem_va));
         cmp(b, 0, ZR);
         uint32_t ok_br = b->pos;
         word(b, 0xb5000000u); /* cbnz x0 -> refill ok */
         slow_body(b, j->pc, j->insn, j->len, j->idx, j->fn);
         a64_patch_branch19(jit, ok_br, b->pos);
+        rrr(b, 0xcb000000, 0, 0, 1); /* addend = host_ptr - va */
         uint32_t back = b->pos;
         word(b, 0x14000000u | (((j->resume_off - back) >> 2) & 0x03ffffffu));
     }

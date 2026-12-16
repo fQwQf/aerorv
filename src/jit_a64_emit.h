@@ -79,7 +79,8 @@ static void jit_set_chain(rv64_jit_state_t *jit, uint32_t off, uint32_t target) 
     a64_publish(jit, off, off + 4);
 }
 
-/* x19..x21 survive helpers, x22..x28 cache guest registers. Never touch x18.
+/* x19..x21 survive helpers, x22..x29 cache guest registers; x10..x15 and x18
+ * are volatile extra pins spilled around C helper calls.
  * x0..x17 and v0..v7 are volatile. The dispatcher owns the frame. */
 enum { CTX = 19, BUD = 20, PC = 21, ZR = 31 };
 enum { EQ = 0, NE = 1, HS = 2, LO = 3, GE = 10, LT = 11 };
@@ -212,16 +213,18 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     a64_t code = {.jit = jit, .cap = jit->code_cap};
     a64_t *b = &code;
     word(b, 0xd503245f); /* bti c */
-    for (int i = 19; i <= 29; i += 2)
-        rr(b, 0xa9bf0000 | ((i+1) << 10), i, 31); /* stp [sp,#-16]! */
+    for (int i = 18; i <= 28; i += 2)
+        rr(b, 0xa9bf0000 | ((i+1) << 10), i, 31); /* stp x18..x29 [sp,#-16]! */
+    rr(b, 0xa9bf0000 | (31u << 10), 30, 31);      /* stp x30, xzr [sp,#-16]! */
     mov(b, CTX, 0);
     mov(b, BUD, 1);
     ld(b, PC, CPU_OFF(pc));
     word(b, 0xd61f0040); /* br x2 */
     jit->exit_epilogue_off = b->pos;
     mov(b, 0, BUD);
-    for (int i = 29; i >= 19; i -= 2)
-        rr(b, 0xa8c10000 | ((i+1) << 10), i, 31); /* ldp [sp],#16 */
+    rr(b, 0xa8c10000 | (31u << 10), 30, 31);      /* ldp x30, xzr [sp],#16 */
+    for (int i = 28; i >= 18; i -= 2)
+        rr(b, 0xa8c10000 | ((i+1) << 10), i, 31); /* ldp x18..x29 [sp],#16 */
     word(b, 0xd65f03c0);
     jit->trampoline_end = jit->code_used = b->pos;
     a64_publish(jit, 0, b->pos);

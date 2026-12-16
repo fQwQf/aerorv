@@ -2406,6 +2406,115 @@ bool rv64_mmu_translate_fetch_ex(rv64_cpu_t *ctx, uint64_t va, uint64_t *out_pa,
     return true;
 }
 
+/* Bounded 2 MiB superpage fast refill: when an S-mode level-1 leaf is walked,
+ * install all 16 4 KiB SoftMMU entries backed by the active 64 KiB host RAM
+ * slot. This avoids 15 subsequent Sv39 walks/C refills per sequential slot
+ * without touching the 512-entry superpage prefill that thrashes the 4K table.
+ * Write prefill is single-hart and marks executable pages SLOW_BIT. */
+static void softmmu_sp_prefill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t va_page,
+                                 uint64_t pa_page, int bank, intptr_t addend) {
+    rv64_machine_t *m = ctx->machine;
+    if (RV_UNLIKELY(m == NULL || m->ram_size < (1ULL << 16) ||
+                    (m->ram_base & 0xFFFFULL) != 0ULL || pa_page < m->ram_base ||
+                    pa_page - m->ram_base >= m->ram_size ||
+                    ctx->privilege != RV_PRIV_S)) {
+        return;
+    }
+    uint32_t satp_mode = (uint32_t)((ctx->satp >> 60) & 0xFULL);
+    if (satp_mode != RV_SATP_MODE_SV39) {
+        return;
+    }
+    uint64_t vpn = va >> 12;
+    rv64_tlb_entry_t *ent = &ctx->tlb[vpn & RV_TLB_MASK];
+    if (ent->epoch != ctx->tlb_epoch || ent->vpn != vpn || ent->satp != ctx->satp ||
+        ent->level != 1U) {
+        return;
+    }
+    uint64_t ram_off = pa_page - m->ram_base;
+    if (ram_off > m->ram_size || m->ram_size - ram_off < (1ULL << 16)) {
+        return;
+    }
+    uint32_t slot_idx = (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT);
+    if (slot_idx >= m->page_count) {
+        return;
+    }
+    uint8_t *backing = __atomic_load_n(&m->pages[slot_idx], __ATOMIC_ACQUIRE);
+    if (backing == NULL) {
+        return;
+    }
+    uint64_t va_slot = va_page & ~0xFFFFULL;
+    if ((intptr_t)((uintptr_t)backing - (uintptr_t)va_slot) != addend) {
+        return;
+    }
+    uint64_t pa_slot = pa_page - (va_page - va_slot);
+    uint64_t dirty = ctx->softmmu_r_dirty[bank];
+    for (uint32_t i = 0U; i < 16U; i++) {
+        uint64_t vs = va_slot + ((uint64_t)i << 12);
+        uint64_t ps = pa_slot + ((uint64_t)i << 12);
+        uint32_t idx_i = (uint32_t)((vs >> 12) & RV_SOFTMMU_MASK);
+        ctx->softmmu_r_pa[bank][idx_i] = ps;
+        ctx->softmmu_r[bank][idx_i].addend = addend;
+        __atomic_store_n(&ctx->softmmu_r[bank][idx_i].tag, vs, __ATOMIC_RELEASE);
+        dirty |= 1ULL << (idx_i >> 6);
+    }
+    __atomic_store_n(&ctx->softmmu_r_dirty[bank], dirty, __ATOMIC_RELEASE);
+}
+
+static void softmmu_sp_prefill_w(rv64_cpu_t *ctx, uint64_t va, uint64_t va_page,
+                                 uint64_t pa_page, int bank, intptr_t addend) {
+    rv64_machine_t *m = ctx->machine;
+    if (RV_UNLIKELY(m == NULL || m->num_harts > 1U || ctx->res_valid != 0 ||
+                    m->ram_size < (1ULL << 16) || (m->ram_base & 0xFFFFULL) != 0ULL ||
+                    pa_page < m->ram_base || pa_page - m->ram_base >= m->ram_size ||
+                    ctx->privilege != RV_PRIV_S)) {
+        return;
+    }
+    uint32_t satp_mode = (uint32_t)((ctx->satp >> 60) & 0xFULL);
+    if (satp_mode != RV_SATP_MODE_SV39) {
+        return;
+    }
+    uint64_t vpn = va >> 12;
+    rv64_tlb_entry_t *ent = &ctx->tlb[vpn & RV_TLB_MASK];
+    if (ent->epoch != ctx->tlb_epoch || ent->vpn != vpn || ent->satp != ctx->satp ||
+        ent->level != 1U) {
+        return;
+    }
+    uint64_t ram_off = pa_page - m->ram_base;
+    if (ram_off > m->ram_size || m->ram_size - ram_off < (1ULL << 16)) {
+        return;
+    }
+    uint32_t slot_idx = (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT);
+    if (slot_idx >= m->page_count) {
+        return;
+    }
+    uint8_t *backing = __atomic_load_n(&m->pages[slot_idx], __ATOMIC_ACQUIRE);
+    if (backing == NULL) {
+        return;
+    }
+    uint64_t va_slot = va_page & ~0xFFFFULL;
+    if ((intptr_t)((uintptr_t)backing - (uintptr_t)va_slot) != addend) {
+        return;
+    }
+    uint64_t pa_slot = pa_page - (va_page - va_slot);
+    uint8_t *smc = m->smc_code_page_4k;
+    uint32_t smc_len = m->smc_code_page_4k_len;
+    uint64_t dirty = ctx->softmmu_w_dirty[bank];
+    for (uint32_t i = 0U; i < 16U; i++) {
+        uint64_t vs = va_slot + ((uint64_t)i << 12);
+        uint64_t ps = pa_slot + ((uint64_t)i << 12);
+        uint32_t idx_i = (uint32_t)((vs >> 12) & RV_SOFTMMU_MASK);
+        uint32_t pa4k = (uint32_t)((ps - m->ram_base) >> 12);
+        bool code = (smc != NULL && pa4k < smc_len &&
+                     __atomic_load_n(&smc[pa4k], __ATOMIC_ACQUIRE) != 0U);
+        ctx->softmmu_w_pa[bank][idx_i] = ps;
+        ctx->softmmu_w[bank][idx_i].addend = code ? 0 : addend;
+        __atomic_store_n(&ctx->softmmu_w[bank][idx_i].tag,
+                         code ? (vs | RV_SOFTMMU_SLOW_BIT) : vs, __ATOMIC_RELEASE);
+        dirty |= 1ULL << (idx_i >> 6);
+    }
+    __atomic_store_n(&ctx->softmmu_w_dirty[bank], dirty, __ATOMIC_RELEASE);
+}
+
 uint8_t *rv64_softmmu_fill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag) {
     ctx->softmmu_fault_pending = 0U;
     uint64_t va_page = va & ~0xFFFULL;
@@ -2423,6 +2532,7 @@ uint8_t *rv64_softmmu_fill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
     }
 
     int bank = softmmu_bank_index(ctx);
+    uint32_t idx = (uint32_t)((va_page >> 12) & RV_SOFTMMU_MASK);
     uint64_t pa_page = va_page;
     uint8_t *hp = NULL;
 
@@ -2497,11 +2607,14 @@ uint8_t *rv64_softmmu_fill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
         }
     }
 
-    uint32_t idx = (uint32_t)((va_page >> 12) & RV_SOFTMMU_MASK);
+    intptr_t addend = (intptr_t)((uintptr_t)hp - (uintptr_t)va_page);
     ctx->softmmu_r_pa[bank][idx] = pa_page;
-    ctx->softmmu_r[bank][idx].addend = (intptr_t)((uintptr_t)hp - (uintptr_t)va_page);
+    ctx->softmmu_r[bank][idx].addend = addend;
     __atomic_store_n(&ctx->softmmu_r[bank][idx].tag, va_page, __ATOMIC_RELEASE);
     __atomic_store_n(&ctx->softmmu_r_dirty[bank], ctx->softmmu_r_dirty[bank] | (1ULL << (idx >> 6)), __ATOMIC_RELEASE);
+    if (RV_UNLIKELY(ctx->privilege == RV_PRIV_S)) {
+        softmmu_sp_prefill_r(ctx, va, va_page, pa_page, bank, addend);
+    }
     return hp + (va & 0xFFFULL);
 }
 
@@ -2622,8 +2735,9 @@ uint8_t *rv64_softmmu_fill_w(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
         ctx->vram_w_seen_gen = __atomic_load_n(&m->vram_w_flush_gen, __ATOMIC_ACQUIRE);
         __atomic_store_n(&m->vram_softmmu_mapped_w, 1U, __ATOMIC_SEQ_CST);
     }
+    intptr_t addend = (intptr_t)((uintptr_t)hp - (uintptr_t)va_page);
     ctx->softmmu_w_pa[bank][idx] = pa_page;
-    ctx->softmmu_w[bank][idx].addend = (intptr_t)((uintptr_t)hp - (uintptr_t)va_page);
+    ctx->softmmu_w[bank][idx].addend = addend;
     __atomic_store_n(&ctx->softmmu_w[bank][idx].tag, va_page, __ATOMIC_SEQ_CST);
     __atomic_store_n(&ctx->softmmu_w_dirty[bank], ctx->softmmu_w_dirty[bank] | (1ULL << (idx >> 6)), __ATOMIC_SEQ_CST);
     /* Dekker re-check for SMP cross-hart SMC: if another hart just marked this RAM page as code
@@ -2635,6 +2749,11 @@ uint8_t *rv64_softmmu_fill_w(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
             __atomic_load_n(&m->smc_code_page_4k[p4k_chk], __ATOMIC_SEQ_CST) != 0U) {
             __atomic_store_n(&ctx->softmmu_w[bank][idx].tag, va_page | RV_SOFTMMU_SLOW_BIT, __ATOMIC_SEQ_CST);
             return NULL;
+        }
+    }
+    if (RV_UNLIKELY(ctx->privilege == RV_PRIV_S)) {
+        if (!is_sc) {
+            softmmu_sp_prefill_w(ctx, va, va_page, pa_page, bank, addend);
         }
     }
     return hp + (va & 0xFFFULL);

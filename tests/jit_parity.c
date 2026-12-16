@@ -282,6 +282,167 @@ static void directed_tests(rv64_machine_t *m) {
     check_control_program(m, "mem_cold", mem_cold, sizeof(mem_cold)/4, 101);
 }
 
+static void setup_sv39_superpage(rv64_cpu_t *ctx) {
+    /* Map VA 0x40000000..0x401fffff (2 MiB leaf at level 1) linearly to
+     * PA 0x80000000..0x801fffff; code lives at VA 0x40000000. */
+    const uint64_t root_pa = 0x80200000ULL;
+    const uint64_t l1_pa = 0x80201000ULL;
+    const uint64_t leaf_pa = 0x80000000ULL;
+    uint64_t pte_leaf = ((leaf_pa >> 12) << 10) | 0xcfULL; /* V R W X A D */
+    uint64_t pte_ptr = ((l1_pa >> 12) << 10) | 0x1ULL;    /* V */
+    ram_write_u64_off(ctx, (root_pa - ctx->machine->ram_base) + 1ULL * 8ULL, pte_ptr);
+    ram_write_u64_off(ctx, (l1_pa - ctx->machine->ram_base) + 0ULL * 8ULL, pte_leaf);
+    ctx->satp = (8ULL << 60) | (root_pa >> 12);
+    ctx->privilege = RV_PRIV_S;
+    ctx->pc = 0x40000000ULL;
+}
+
+static void check_superpage_refill(uint32_t num_harts) {
+    const uint64_t base = 0x80000000ULL;
+    const uint64_t size = 4ULL << 20;
+    rv64_machine_t *rm = create_machine(base, size, 1U);
+    rv64_machine_t *jm = create_machine(base, size, num_harts);
+    assert(rm && jm);
+    rv64_cpu_t *ref = rm->harts[0];
+    rv64_cpu_t *jit = jm->harts[num_harts - 1U];
+    /* Write/read 4 KiB pages inside one 2 MiB superpage, crossing two
+     * independent 64 KiB host slots. The later pages must use the
+     * superpage cold-refill cache rather than falling back for each page. */
+    const uint32_t prog[] = {
+        enc_u(0x37, 5, 0x40001000U),            /* slot 0, page +0x1000 */
+        enc_i(0x13, 6, 0, 0, 0x111),
+        enc_s(0x23, 2, 5, 6, 0),                /* sw x6,0(x5) */
+        enc_u(0x37, 5, 0x40002000U),            /* slot 0, page +0x2000 */
+        enc_i(0x13, 6, 0, 0, 0x222),
+        enc_s(0x23, 2, 5, 6, 0),                /* sw fast write refill */
+        enc_i(0x03, 7, 2, 5, 0),                /* lw x7 (first read fill) */
+        enc_u(0x37, 5, 0x40010000U),            /* slot 1, page +0x10000 */
+        enc_i(0x13, 6, 0, 0, 0x333),
+        enc_s(0x23, 2, 5, 6, 0),                /* sw allocate slot 1 */
+        enc_u(0x37, 5, 0x40011000U),            /* slot 1, page +0x11000 */
+        enc_i(0x13, 6, 0, 0, 0x444),
+        enc_s(0x23, 2, 5, 6, 0),                /* sw fast write refill */
+        enc_i(0x03, 8, 2, 5, 0),                /* lw x8 fast read refill */
+        enc_u(0x37, 5, 0x40012000U),            /* slot 1, page +0x12000 (zero) */
+        enc_i(0x03, 9, 2, 5, 0),                /* lw x9 fast read refill */
+        enc_i(0x6f, 0, 0, 0, 0),                /* jal x0,0 */
+    };
+    const unsigned n = sizeof(prog) / sizeof(prog[0]);
+    for (unsigned i = 0; i < n; ++i) {
+        ram_write_u32_off(ref, i * 4, prog[i]);
+        ram_write_u32_off(jit, i * 4, prog[i]);
+    }
+    setup_sv39_superpage(ref);
+    setup_sv39_superpage(jit);
+    for (unsigned g = 1; g < 32; ++g) ref->regs[g] = jit->regs[g] = 0;
+    for (unsigned i = 0; i + 1 < n; ++i) {
+        ref->pc = 0x40000000ULL + (uint64_t)i * 4ULL;
+        uint64_t npc = 0, tc = 0, tv = 0;
+        int rc = execute_insn32(ref, prog[i], 4, &npc, &tc, &tv);
+        if (rc != STEP_OK) {
+            fprintf(stderr, "superpage ref harts=%u i=%u insn=%08x rc=%d tc=%" PRIx64 " tv=%" PRIx64 " pc=%" PRIx64 "\n",
+                    num_harts, i, prog[i], rc, tc, tv, ref->pc);
+            exit(1);
+        }
+    }
+    rv64_clint_live_t clint = {.jit_budget_base = 256};
+    int64_t left = rv64_jit_run(jit, 256, &clint);
+    if (left || memcmp(ref->regs, jit->regs, sizeof(ref->regs))) {
+        fprintf(stderr, "superpage prefill harts=%u FAIL left=%" PRId64 "\n", num_harts, left);
+        for (unsigned g = 0; g < 32; ++g)
+            if (ref->regs[g] != jit->regs[g])
+                fprintf(stderr, "x%u=%#" PRIx64 "/%#" PRIx64 "\n", g, ref->regs[g], jit->regs[g]);
+        exit(1);
+    }
+    if (jit->regs[7] != 0x222 || jit->regs[8] != 0x444 || jit->regs[9] != 0) {
+        fprintf(stderr, "superpage prefill harts=%u bad values x7=%#" PRIx64
+                        " x8=%#" PRIx64 " x9=%#" PRIx64 "\n",
+                num_harts, jit->regs[7], jit->regs[8], jit->regs[9]);
+        exit(1);
+    }
+    /* The S-mode level-1 fill must have prefilled all 16 4 KiB entries of
+     * the active 64 KiB host slots, including pages the guest never touched. */
+    uint32_t idx0 = (uint32_t)((0x40003000ULL >> 12) & RV_SOFTMMU_MASK);
+    uint32_t idx1 = (uint32_t)((0x40013000ULL >> 12) & RV_SOFTMMU_MASK);
+    if ((num_harts == 1U &&
+         (jit->softmmu_w[1][idx0].tag != 0x40003000ULL ||
+          jit->softmmu_w[1][idx1].tag != 0x40013000ULL)) ||
+        jit->softmmu_r[1][idx0].tag != 0x40003000ULL ||
+        jit->softmmu_r[1][idx1].tag != 0x40013000ULL) {
+        fprintf(stderr, "superpage prefill harts=%u table not prefilled w=%" PRIx64
+                        " r=%" PRIx64 "\n", num_harts,
+                jit->softmmu_w[1][idx0].tag, jit->softmmu_r[1][idx0].tag);
+        exit(1);
+    }
+    uint32_t v2000 = ram_read_u32_off(jit, 0x2000 >> 0);
+    uint32_t v10000 = ram_read_u32_off(jit, 0x10000);
+    uint32_t v11000 = ram_read_u32_off(jit, 0x11000);
+    if (v2000 != 0x222 || v10000 != 0x333 || v11000 != 0x444) {
+        fprintf(stderr, "superpage prefill harts=%u bad RAM %x %x %x\n",
+                num_harts, v2000, v10000, v11000);
+        exit(1);
+    }
+    destroy_machine(jm);
+    destroy_machine(rm);
+}
+
+static void check_mem_widths(void) {
+    const uint64_t base = 0x80000000ULL;
+    const uint64_t size = 1ULL << 20;
+    rv64_machine_t *rm = create_machine(base, size, 1U);
+    rv64_machine_t *jm = create_machine(base, size, 1U);
+    assert(rm && jm);
+    rv64_cpu_t *ref = rm->harts[0];
+    rv64_cpu_t *jit = jm->harts[0];
+    const uint32_t prog[] = {
+        enc_u(0x17, 5, 0),                      /* auipc x5,0 */
+        enc_i(0x13, 5, 0, 5, 0x100),            /* data = base + 0x100 */
+        enc_i(0x13, 6, 0, 0, 0x80),
+        enc_s(0x23, 0, 5, 6, 0),                /* sb 0x80 */
+        enc_i(0x03, 7, 0, 5, 0),                /* lb */
+        enc_i(0x03, 8, 4, 5, 0),                /* lbu */
+        enc_u(0x37, 6, 0x8000U),                /* lui x6,0x8 */
+        enc_s(0x23, 1, 5, 6, 8),                /* sh */
+        enc_i(0x03, 9, 1, 5, 8),                /* lh */
+        enc_i(0x03, 10, 5, 5, 8),               /* lhu */
+        enc_u(0x37, 6, 0x80000000U),            /* lui x6,0x80000 */
+        enc_s(0x23, 2, 5, 6, 16),               /* sw */
+        enc_i(0x03, 11, 2, 5, 16),              /* lw */
+        enc_i(0x03, 12, 6, 5, 16),              /* lwu */
+        enc_i(0x13, 6, 0, 0, -1),
+        enc_s(0x23, 3, 5, 6, 24),               /* sd -1 */
+        enc_i(0x03, 13, 3, 5, 24),              /* ld */
+        enc_i(0x6f, 0, 0, 0, 0),                /* jal x0,0 */
+    };
+    const unsigned n = sizeof(prog) / sizeof(prog[0]);
+    for (unsigned i = 0; i < n; ++i) {
+        ram_write_u32_off(ref, i * 4, prog[i]);
+        ram_write_u32_off(jit, i * 4, prog[i]);
+    }
+    for (unsigned g = 1; g < 32; ++g) ref->regs[g] = jit->regs[g] = 0;
+    for (unsigned i = 0; i + 1 < n; ++i) {
+        ref->pc = base + (uint64_t)i * 4ULL;
+        uint64_t npc = 0, tc = 0, tv = 0;
+        int rc = execute_insn32(ref, prog[i], 4, &npc, &tc, &tv);
+        assert(rc == STEP_OK);
+    }
+    rv64_clint_live_t clint = {.jit_budget_base = 256};
+    int64_t left = rv64_jit_run(jit, 256, &clint);
+    if (left || memcmp(ref->regs, jit->regs, sizeof(ref->regs)) ||
+        jit->regs[7] != (uint64_t)-128LL || jit->regs[8] != 0x80ULL ||
+        jit->regs[9] != (uint64_t)-32768LL || jit->regs[10] != 0x8000ULL ||
+        jit->regs[11] != 0xffffffff80000000ULL || jit->regs[12] != 0x80000000ULL ||
+        jit->regs[13] != UINT64_MAX) {
+        fprintf(stderr, "mem_widths FAIL left=%" PRId64 "\n", left);
+        for (unsigned g = 0; g < 32; ++g)
+            if (ref->regs[g] != jit->regs[g])
+                fprintf(stderr, "x%u=%#" PRIx64 "/%#" PRIx64 "\n", g, ref->regs[g], jit->regs[g]);
+        exit(1);
+    }
+    destroy_machine(jm);
+    destroy_machine(rm);
+}
+
 int main(void) {
     const uint64_t base = 0x80000000;
     rv64_machine_t *m = create_machine(base, 1u << 20, 2);
@@ -332,7 +493,10 @@ int main(void) {
     assert(jit->jit_exec_steps == 2048u * 96 && !jit->jit_fallback_steps);
     printf("JIT differential parity OK (%" PRIu64 " instructions)\n", jit->jit_exec_steps);
     directed_tests(m);
-    printf("JIT directed fusion/SXTW OK\n");
+    check_mem_widths();
+    check_superpage_refill(1U);
+    check_superpage_refill(2U);
+    printf("JIT directed fusion/SXTW/mem-widths + superpage prefill OK\n");
     destroy_machine(m);
     return 0;
 }

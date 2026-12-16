@@ -60,6 +60,7 @@ static bool vec_fast(a64_t *b, const jit_insn_t *in, unsigned i, uint64_t *hint)
     }
     if (mem) {
         translate_mem(b, in, i, store, 0, nr * RV_VLENB, (uintptr_t)rv64_jit_helper_vec_slow);
+        rrr(b, 0x8b000000, 0, 0, 1); /* host_ptr = addend + va for qmem */
         addi(b, 4, CTX, CPU_OFF(vregs));
         for (unsigned k = 0; k < nr; k++) {
             qmem(b, true, 0, store ? 4 : 0, store ? in->rd + k : k);

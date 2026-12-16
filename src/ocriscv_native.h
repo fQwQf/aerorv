@@ -413,6 +413,7 @@ typedef struct rv64_cpu {
     uint64_t *softmmu_w_pa_active;
     uint64_t jit_l1_tag;
     struct rv64_l1_entry *jit_l1_cache;
+    struct rv64_l1_entry *jit_icache;
     uint32_t jit_last_patch_off;
     uint32_t jit_last_patch_flags;
     uint32_t jit_last_patch_pa_page;

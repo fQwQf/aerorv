@@ -35,6 +35,9 @@ extern "C" {
 #define RV_JIT_SS_SIZE         1024U
 #define RV_JIT_SS_MASK         (RV_JIT_SS_SIZE - 1U)
 
+/* Per-call-site monomorphic indirect-jump caches (AArch64 jalr inline cache) */
+#define RV_JIT_IC_SIZE  16384U
+
 /* Physical-PC Translation Block pool & chained hash table (131,072 TBs) */
 #define RV_JIT_MAX_TBS       131072U
 #define RV_JIT_PHYS_HT_SIZE  131072U
@@ -135,6 +138,10 @@ typedef struct rv64_jit_state {
     uint8_t *code_buf;
 #if RV_JIT_A64
     uint8_t *writable;
+    uint32_t flush_lo[64];
+    uint32_t flush_hi[64];
+    uint32_t flush_cnt;
+    bool flush_pending;
 #endif
     uint32_t code_alloc_size;
     uint32_t code_cap;
@@ -165,6 +172,8 @@ typedef struct rv64_jit_state {
 
     /* O(1) SATP-tagged L1 Virtual-PC Jump Cache & active VA-page filter */
     rv64_l1_entry_t *l1_cache;
+    rv64_l1_entry_t *icache;
+    uint32_t ic_used;
     uint8_t l1_va_page_filter[RV_JIT_L1_FILTER_SIZE];
     uint32_t l1_super_cnt;
     uint64_t l1_super_base[RV_TLB_MAX_SUPER];

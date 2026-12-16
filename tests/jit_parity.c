@@ -88,6 +88,35 @@ static void check_directed(rv64_machine_t *m, const char *name, const uint32_t *
         }
     }
 }
+static void check_control_program(rv64_machine_t *m, const char *name,
+                                  const uint32_t *prog, unsigned n, unsigned steps) {
+    rv64_cpu_t *ref = m->harts[0], *jit = m->harts[1];
+    for (unsigned g = 0; g < 32; ++g) {
+        if (g) ref->regs[g] = jit->regs[g] = random64();
+        ref->fregs[g] = jit->fregs[g] = random64();
+    }
+    ref->pc = jit->pc = 0x80000000ULL;
+    ref->fcsr = jit->fcsr = 0;
+    for (unsigned i = 0; i < 16; ++i) ram_write_u32_off(jit, i * 4, i < n ? prog[i] : 0x00000013u);
+    for (unsigned i = 0; i < steps; ++i) {
+        uint64_t insn_off = (ref->pc - 0x80000000ULL) / 4ULL;
+        uint32_t insn = insn_off < 16 ? (insn_off < n ? prog[insn_off] : 0x00000013u) : 0x00000013u;
+        uint64_t npc = 0, tc = 0, tv = 0;
+        int rc = execute_insn32(ref, insn, 4, &npc, &tc, &tv);
+        assert(rc == STEP_OK);
+        ref->pc = npc;
+    }
+    rv64_clint_live_t clint = {.jit_budget_base = (int64_t)steps};
+    int64_t left = rv64_jit_run(jit, (int64_t)steps, &clint);
+    if (left || jit->pc != ref->pc || memcmp(ref->regs, jit->regs, sizeof(ref->regs))) {
+        fprintf(stderr, "control %s FAIL left=%" PRId64 " pc=%#" PRIx64 "/%#" PRIx64 "\n",
+                name, left, jit->pc, ref->pc);
+        for (unsigned g = 0; g < 32; ++g)
+            if (ref->regs[g] != jit->regs[g])
+                fprintf(stderr, "x%u=%#" PRIx64 "/%#" PRIx64 "\n", g, ref->regs[g], jit->regs[g]);
+        exit(1);
+    }
+}
 static void directed_tests(rv64_machine_t *m) {
     /* LUI + ADDI / ADDIW constant pairs (including 32-bit sign-wrap). */
     const uint32_t luipairs[] = {
@@ -201,6 +230,45 @@ static void directed_tests(rv64_machine_t *m) {
         t_enc_r(0x33, 14, 0, 12, 13, 0),
     };
     check_directed(m, "split", split, sizeof(split)/4);
+    /* Logical immediates: encodable bitmasks, MVN, fallback constants. */
+    const uint32_t logimm[] = {
+        t_enc_i(0x13, 5, 0, 0, -559038737),
+        t_enc_i(0x13, 6, 7, 5, 0),
+        t_enc_i(0x13, 7, 7, 5, 0xff),
+        t_enc_i(0x13, 8, 7, 5, -3),
+        t_enc_i(0x13, 9, 7, 5, 0x7ff),
+        t_enc_i(0x13, 10, 6, 5, 0xff),
+        t_enc_i(0x13, 11, 6, 5, 1),
+        t_enc_i(0x13, 12, 6, 5, -2048),
+        t_enc_i(0x13, 13, 4, 5, 0xff),
+        t_enc_i(0x13, 14, 4, 5, -1),
+        t_enc_i(0x13, 15, 4, 5, 0x555),
+        t_enc_i(0x13, 5, 4, 5, -1),
+        t_enc_i(0x13, 16, 7, 5, 0x555),
+        t_enc_r(0x33, 17, 0, 7, 8, 0),
+    };
+    check_directed(m, "logimm", logimm, sizeof(logimm)/4);
+    /* AUIPC + JALR direct call/return idiom and chained loops. */
+    const uint32_t auipc_jalr[] = {
+        enc_u(0x17, 5, 0),
+        enc_i(0x67, 1, 0, 5, 16),
+        enc_i(0x13, 12, 0, 12, 1),
+        enc_b(0x63, 0, 0, 0, (uint32_t)-8),
+        enc_i(0x13, 1, 0, 1, 100),
+        enc_b(0x63, 0, 0, 0, (uint32_t)-12),
+    };
+    check_control_program(m, "auipc_jalr", auipc_jalr, sizeof(auipc_jalr)/4, 101);
+    /* Non-adjacent AUIPC+ADDI+JALR exercises the per-site inline cache. */
+    const uint32_t ic_jalr[] = {
+        enc_u(0x17, 5, 0),
+        enc_i(0x13, 5, 0, 5, 20),
+        enc_i(0x67, 1, 0, 5, 0),
+        enc_i(0x13, 12, 0, 12, 1),
+        enc_b(0x63, 0, 0, 0, (uint32_t)-8),
+        enc_i(0x13, 1, 0, 1, 100),
+        enc_b(0x63, 0, 0, 0, (uint32_t)-12),
+    };
+    check_control_program(m, "ic_jalr", ic_jalr, sizeof(ic_jalr)/4, 101);
 }
 
 int main(void) {

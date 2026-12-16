@@ -21,9 +21,17 @@ static void sync_doubles(a64_t *b, bool load) {
 }
 static void sync_regs(a64_t *b) {
     sync_doubles(b, false);
-    for (unsigned mask = b->dirty; mask; mask &= mask-1) {
+    uint32_t mask = b->dirty;
+    while (mask) {
         unsigned g = __builtin_ctz(mask);
-        st(b, b->slot[g], rv_reg_off(g));
+        if (g < 31u && (mask & (1u << (g + 1u))) &&
+            b->slot[g] && b->slot[g + 1u]) {
+            stp_ctx(b, b->slot[g], b->slot[g + 1u], g * 8u);
+            mask &= ~(3u << g);
+        } else {
+            st(b, b->slot[g], rv_reg_off(g));
+            mask &= mask - 1u;
+        }
     }
 }
 /* Caller-saved host registers used as extra self-loop guest GPR pins.
@@ -87,6 +95,40 @@ static void a64_emit_shift_imm(a64_t *b, int d, int n, bool left, bool arith, bo
     }
     word(b, base | (immr << 16) | (imms << 10) | ((uint32_t)n << 5) | (uint32_t)d);
 }
+/* Encode a 64-bit value as an AArch64 logical bitmask immediate. */
+static bool a64_encode_logical_imm(uint64_t val, uint32_t *out_N,
+                                   uint32_t *out_immr, uint32_t *out_imms) {
+    for (unsigned esize = 2; esize <= 64; esize <<= 1) {
+        uint64_t mask = (esize == 64) ? ~0ULL : ((1ULL << esize) - 1ULL);
+        uint64_t pat = val & mask;
+        bool repeat = true;
+        for (unsigned off = esize; off < 64; off += esize) {
+            if (((val >> off) & mask) != pat) { repeat = false; break; }
+        }
+        if (!repeat) continue;
+        if (pat == 0ULL || pat == mask) continue;
+        unsigned ones = (unsigned)__builtin_popcountll(pat);
+        if (ones == 0U || ones >= esize) continue;
+        uint64_t omask = (ones == 64U) ? ~0ULL : ((1ULL << ones) - 1ULL);
+        for (unsigned r = 0; r < esize; ++r) {
+            uint64_t rot;
+            if (r == 0) rot = omask & mask;
+            else if (esize == 64) rot = (omask >> r) | (omask << (64 - r));
+            else rot = ((omask >> r) | (omask << (esize - r))) & mask;
+            if (rot == pat) {
+                if (esize == 64) {
+                    *out_N = 1U; *out_immr = r; *out_imms = ones - 1U;
+                } else {
+                    uint32_t upper = ((~(uint32_t)(esize - 1U) & 0x3FU) << 1) & 0x3FU;
+                    *out_N = 0U; *out_immr = r;
+                    *out_imms = upper | (ones - 1U);
+                }
+                return true;
+            }
+        }
+    }
+    return false;
+}
 static void alu(a64_t *b, const jit_insn_t *in) {
     if (!in->rd) return;
     int d = b->slot[in->rd] ? b->slot[in->rd] : 0;
@@ -118,6 +160,22 @@ static void alu(a64_t *b, const jit_insn_t *in) {
                 (f == 5 && ((in->insn >> 26) == 0 || (in->insn >> 26) == 0x10)))) {
         unsigned shamt = (in->insn >> 20) & (w ? 31u : 63u);
         a64_emit_shift_imm(b, d, x, f == 1, (in->insn >> 26) == 0x10, w, shamt);
+    } else if (immediate && !w && (f == 4 || f == 6 || f == 7)) {
+        int64_t immv = jit_imm_i(in->insn);
+        if (f == 4 && immv == -1) {
+            word(b, 0xaa200000u | ((uint32_t)x << 16) | ((uint32_t)ZR << 5) | (uint32_t)d);
+        } else {
+            uint32_t N = 0, immr = 0, imms = 0;
+            if (a64_encode_logical_imm((uint64_t)immv, &N, &immr, &imms)) {
+                uint32_t base = (f == 7) ? 0x92000000u : (f == 6) ? 0xb2000000u : 0xd2000000u;
+                word(b, base | (N << 22) | (immr << 16) | (imms << 10) |
+                         ((uint32_t)x << 5) | (uint32_t)d);
+            } else {
+                int y = 2; imm(b, y, (uint64_t)immv);
+                rrr(b, (f == 7) ? 0x8a000000u : (f == 6) ? 0xaa000000u : 0xca000000u,
+                    d, x, y);
+            }
+        }
     } else {
         int y;
         if (immediate) {
@@ -169,6 +227,19 @@ static void exit_call(a64_t *b, uintptr_t fn) {
     leave(b);
 }
 static void slow(a64_t *b, const jit_insn_t *in, unsigned i, uintptr_t fn) {
+    /* Emit only a branch in the hot path; the register spill, pc save and
+     * helper call are appended in the TB's cold section at the end. */
+    if (b->slow_n < A64_MAX_SLOW_JOBS) {
+        a64_slow_job_t *j = &b->slow_jobs[b->slow_n++];
+        j->branch_off = b->pos;
+        j->pc = in->pc;
+        j->insn = in->insn;
+        j->idx = (uint16_t)i;
+        j->len = in->len;
+        j->fn = fn;
+        word(b, 0x14000000u); /* placeholder B -> cold stub */
+        return;
+    }
     sync_regs(b);
     save_pc(b, in->pc);
     imm(b, 1, in->insn);
@@ -544,6 +615,8 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, const jit_insn_t *insns, unsi
     static const int pinned_slots[] = {22, 23, 24, 25, 26, 27, 28, 29, 10, 11, 12, 13, 14, 15};
     unsigned npins = loop ? (sizeof(pinned_slots) / sizeof(pinned_slots[0])) : 7u;
     unsigned min_score = loop ? 1U : 3U;
+    uint8_t sel_g[16], sel_r[16];
+    unsigned nsel = 0;
     for (unsigned ps = 0; ps < npins; ++ps) {
         int reg = pinned_slots[ps];
         unsigned best = 0;
@@ -552,8 +625,28 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, const jit_insn_t *insns, unsi
         if (!best) break;
         b->slot[best] = reg;
         score[best] = 0;
-        ld(b, reg, rv_reg_off(best));
         if (loop) b->dirty |= 1u << best;
+        sel_g[nsel] = (uint8_t)best;
+        sel_r[nsel] = (uint8_t)reg;
+        ++nsel;
+    }
+    /* Load pinned guest regs, pairing consecutive slots with LDP. */
+    for (unsigned a = 1; a < nsel; ++a) {
+        uint8_t g = sel_g[a], r = sel_r[a];
+        unsigned j = a;
+        while (j > 0 && sel_g[j - 1] > g) {
+            sel_g[j] = sel_g[j - 1]; sel_r[j] = sel_r[j - 1]; --j;
+        }
+        sel_g[j] = g; sel_r[j] = r;
+    }
+    for (unsigned k = 0; k < nsel;) {
+        if (k + 1 < nsel && sel_g[k + 1] == sel_g[k] + 1u) {
+            ldp_ctx(b, sel_r[k], sel_r[k + 1], (unsigned)sel_g[k] * 8u);
+            k += 2;
+        } else {
+            ld(b, sel_r[k], rv_reg_off(sel_g[k]));
+            ++k;
+        }
     }
     if (loop) {
         pin_doubles(b, insns, count);
@@ -584,6 +677,22 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, const jit_insn_t *insns, unsi
         /* Both instructions retire together. Single-step TBs contain only
          * one instruction, so folding cannot obscure a budget exit. */
         const jit_insn_t *next_in = i+1 < count ? in+1 : NULL;
+        /* PC-relative AUIPC + JALR (PIE call/return idiom) -> direct chainable branch. */
+        if (next_in && in->opcode == 0x17 && in->rd && next_in->opcode == 0x67 &&
+            next_in->rs1 == in->rd && next_in->ikind == IKIND_INLINE) {
+            int64_t hi = (int64_t)(int32_t)(in->insn & ~4095u);
+            uint64_t target = ((in->pc + hi + (int64_t)jit_imm_i(next_in->insn)) & ~1ULL);
+            if (in->rd != next_in->rd) {
+                addi(b, 0, PC, (int64_t)(in->pc - b->start) + hi);
+                write_gpr(b, in->rd, 0);
+            }
+            if (next_in->rd) {
+                addi(b, 0, PC, (int64_t)(next_in->pc + next_in->len - b->start));
+                write_gpr(b, next_in->rd, 0);
+            }
+            direct(b, target, (unsigned)i + 2U);
+            goto done;
+        }
         if (next_in && in->rd && (in->opcode == 0x37 || in->opcode == 0x17) &&
             ((next_in->opcode == 0x13 && !next_in->f3) ||
              (in->opcode == 0x37 && next_in->opcode == 0x1b && !next_in->f3)) &&
@@ -639,7 +748,13 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, const jit_insn_t *insns, unsi
             sync_regs(b);
             addi(b, BUD, BUD, -(int)(i+1));
             if (unlinked) { st(b, 1, CPU_OFF(pc)); leave(b); }
-            else indirect(b);
+            else {
+                bool is_ret = (in->rd == 0U && in->rs1 == 1U && jit_imm_i(in->insn) == 0);
+                int slot = -1;
+                if (!is_ret && b->jit->ic_used < RV_JIT_IC_SIZE)
+                    slot = (int)b->jit->ic_used++;
+                indirect(b, slot);
+            }
             goto done;
         case 0x73:
             if (csr_fast(b, in)) break;
@@ -681,6 +796,19 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, const jit_insn_t *insns, unsi
     }
 done:
     if (b->overflow) return 0;
+    for (uint16_t sj = 0; sj < b->slow_n; ++sj) {
+        a64_slow_job_t *j = &b->slow_jobs[sj];
+        uint32_t target = b->pos;
+        uint32_t insn_word = 0x14000000u | (((target - j->branch_off) >> 2) & 0x03ffffffu);
+        memcpy(jit->writable + j->branch_off, &insn_word, 4);
+        sync_regs(b);
+        save_pc(b, j->pc);
+        imm(b, 1, j->insn);
+        imm(b, 2, j->len);
+        imm(b, 3, j->idx);
+        exit_call(b, j->fn);
+    }
+    if (b->overflow) return 0;
     if (b->has_cold) {
         bind(b, b->cold_lbl0);
         bind(b, b->cold_lbl1);
@@ -688,6 +816,7 @@ done:
         if (b->cold_sync) sync_regs(b);
         leave(b);
     }
+    if (b->overflow) return 0;
     a64_publish(jit, start, b->pos);
     return b->pos;
 }

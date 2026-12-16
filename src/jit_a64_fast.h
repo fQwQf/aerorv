@@ -1,8 +1,37 @@
 /* JALR lookup mirrors the dispatcher. The target's prologue enforces
  * budget and polls interrupts even on a hit. */
-static void indirect(a64_t *b) {
+static void indirect(a64_t *b, int ic_slot) {
     _Static_assert(RV_JIT_L1_MASK == 0x7fff, "A64 L1 index");
-    ld(b, 2, CPU_OFF(jit_l1_tag));
+    uint32_t ic_miss[3];
+    unsigned ic_n = 0;
+    if (ic_slot >= 0) {
+        /* Monomorphic inline cache for call-like JALR sites. */
+        uint32_t off = (uint32_t)ic_slot * (uint32_t)sizeof(rv64_l1_entry_t);
+        ld(b, 6, CPU_OFF(jit_icache));
+        if (off <= 4095u) {
+            if (off) addi(b, 6, 6, off);
+        } else {
+            imm(b, 5, off);
+            rrr(b, 0x8b000000, 6, 6, 5);
+        }
+        ld(b, 2, CPU_OFF(jit_l1_tag));
+        memop(b, true, 3, 6, 0, 3);
+        cmp(b, 3, 1);
+        ic_miss[ic_n++] = label(b, NE);
+        memop(b, true, 3, 6, 16, 3);
+        cmp(b, 3, 2);
+        ic_miss[ic_n++] = label(b, NE);
+        memop(b, true, 3, 6, 24, 2);
+        imm(b, 5, b->flags);
+        rrr(b, 0x6b00001f, ZR, 3, 5); /* cmp w3, w5 */
+        ic_miss[ic_n++] = label(b, NE);
+        memop(b, true, 3, 6, 8, 3);
+        mov(b, PC, 1);
+        word(b, 0xd61f0060); /* br x3 */
+        for (unsigned k = 0; k < ic_n; ++k) bind(b, ic_miss[k]);
+    } else {
+        ld(b, 2, CPU_OFF(jit_l1_tag));
+    }
     ld(b, 4, CPU_OFF(jit_l1_cache));
     rrr(b, 0xca400000 | (1 << 10), 5, 2, 1);
     rrr(b, 0xca400000 | (15 << 10), 5, 5, 1);
@@ -20,6 +49,12 @@ static void indirect(a64_t *b) {
     cmp(b, 3, 5);
     uint32_t flags = label(b, NE);
     memop(b, true, 3, 4, 8, 3);
+    if (ic_slot >= 0) {
+        memop(b, false, 1, 6, 0, 3);
+        memop(b, false, 3, 6, 8, 3);
+        memop(b, false, 2, 6, 16, 3);
+        memop(b, false, 5, 6, 24, 2);
+    }
     mov(b, PC, 1);
     word(b, 0xd61f0060); /* br x3 */
     bind(b, pc);

@@ -2049,15 +2049,18 @@ bool rv64_jit_ensure_init(rv64_cpu_t *ctx) {
     jit->tb_pool = (rv64_tb_t *)calloc(RV_JIT_MAX_TBS, sizeof(rv64_tb_t));
     jit->phys_ht_head = (int32_t *)malloc(RV_JIT_PHYS_HT_SIZE * sizeof(int32_t));
     jit->l1_cache = (rv64_l1_entry_t *)calloc(RV_JIT_L1_SIZE, sizeof(rv64_l1_entry_t));
+    jit->icache = (rv64_l1_entry_t *)calloc(RV_JIT_IC_SIZE, sizeof(rv64_l1_entry_t));
     jit->cross_chains = (rv64_cross_chain_t *)malloc(RV_JIT_MAX_CROSS_CHAINS * sizeof(rv64_cross_chain_t));
     jit->ss_table = (rv64_ss_tb_t *)calloc(RV_JIT_SS_SIZE, sizeof(rv64_ss_tb_t));
     uint32_t pages_4k = (m->smc_code_page_4k_len > 0U) ? m->smc_code_page_4k_len : calc_code_page_4k_len(m->ram_size);
     jit->page_tb_head = (int32_t *)malloc(pages_4k * sizeof(int32_t));
     if (jit->tb_pool == NULL || jit->phys_ht_head == NULL || jit->l1_cache == NULL ||
+        jit->icache == NULL ||
         jit->cross_chains == NULL || jit->ss_table == NULL || jit->page_tb_head == NULL) {
         free(jit->tb_pool);
         free(jit->phys_ht_head);
         free(jit->l1_cache);
+        free(jit->icache);
         free(jit->cross_chains);
         free(jit->ss_table);
         free(jit->page_tb_head);
@@ -2098,12 +2101,17 @@ bool rv64_jit_ensure_init(rv64_cpu_t *ctx) {
     jit->flush_gen = 1ULL;
     jit->smc_gen = 1ULL;
     jit->is_smp = (ctx->num_harts > 1U);
+#if RV_JIT_A64
+    jit->flush_cnt = 0U;
+    jit->flush_pending = false;
+#endif
 
     jit_detect_cpu_features(jit);
     jit_emit_trampoline(jit);
 
     ctx->jit = jit;
     ctx->jit_l1_cache = jit->l1_cache;
+    ctx->jit_icache = jit->icache;
     jit_update_l1_tag(ctx);
     return true;
 }
@@ -2137,12 +2145,14 @@ void rv64_jit_destroy(rv64_cpu_t *ctx) {
     free(jit->tb_pool);
     free(jit->phys_ht_head);
     free(jit->l1_cache);
+    free(jit->icache);
     free(jit->cross_chains);
     free(jit->ss_table);
     free(jit->page_tb_head);
     free(jit);
     ctx->jit = NULL;
     ctx->jit_l1_cache = NULL;
+    ctx->jit_icache = NULL;
     ctx->jit_l1_tag = 0ULL;
 }
 
@@ -2310,6 +2320,7 @@ void rv64_jit_flush(rv64_cpu_t *ctx) {
         memset(jit->ss_table, 0, RV_JIT_SS_SIZE * sizeof(rv64_ss_tb_t));
     }
     jit->compiled_blocks = 0;
+    jit->ic_used = 0U;
     jit->flush_gen++;
     jit->smc_gen++;
     rv64_jit_invalidate_va_cache(ctx);
@@ -8662,6 +8673,9 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_l
         ctx->jit_need_interp = 0U;
         pending_flush_gen = jit->flush_gen;
         pending_smc_gen = jit->smc_gen;
+#if RV_JIT_A64
+        a64_flush_pending(jit);
+#endif
 
         int64_t next_budget = jit->enter_fn(ctx, budget, entry_code);
         int64_t executed = budget - next_budget;

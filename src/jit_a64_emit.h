@@ -19,10 +19,54 @@ static void *a64_map(rv64_jit_state_t *jit, uint32_t size) {
     return rx;
 }
 
+static void a64_flush_pending(rv64_jit_state_t *jit);
 static void a64_publish(rv64_jit_state_t *jit, uint32_t from, uint32_t to) {
-    /* Clean via the writing alias, then invalidate via the executing alias. */
-    __builtin___clear_cache((char *)jit->writable + from, (char *)jit->writable + to);
-    __builtin___clear_cache((char *)jit->code_buf + from, (char *)jit->code_buf + to);
+    /* Coalesce code publication and branch-patch ranges; flush once right
+     * before entering translated code. Keep a bounded interval list instead
+     * of one min/max span (bulk unlink can scatter 4-byte patches widely). */
+    if (from >= to) return;
+    for (uint32_t i = 0; i < jit->flush_cnt; ++i) {
+        if (from <= jit->flush_hi[i] + 256u && to + 256u >= jit->flush_lo[i]) {
+            if (from < jit->flush_lo[i]) jit->flush_lo[i] = from;
+            if (to > jit->flush_hi[i]) jit->flush_hi[i] = to;
+            jit->flush_pending = true;
+            return;
+        }
+    }
+    if (jit->flush_cnt >= 64u) a64_flush_pending(jit);
+    jit->flush_lo[jit->flush_cnt] = from;
+    jit->flush_hi[jit->flush_cnt] = to;
+    jit->flush_cnt++;
+    jit->flush_pending = true;
+}
+static void a64_flush_pending(rv64_jit_state_t *jit) {
+    if (!jit->flush_pending) return;
+    uint32_t cnt = jit->flush_cnt;
+    jit->flush_cnt = 0u;
+    jit->flush_pending = false;
+    if (cnt == 0u) return;
+    uint64_t ctr = 0;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    uint32_t dline = 4u << ((uint32_t)(ctr >> 16) & 0xFu);
+    uint32_t iline = 4u << ((uint32_t)ctr & 0xFu);
+    if (dline < 16u || dline > 256u) dline = 64u;
+    if (iline < 16u || iline > 256u) iline = 64u;
+    for (uint32_t i = 0; i < cnt; ++i) {
+        uintptr_t wp = ((uintptr_t)jit->writable + jit->flush_lo[i]) &
+                       ~(uintptr_t)(dline - 1u);
+        uintptr_t we = (uintptr_t)jit->writable + jit->flush_hi[i];
+        for (; wp < we; wp += dline)
+            __asm__ volatile("dc cvau, %0" :: "r"(wp) : "memory");
+    }
+    __asm__ volatile("dsb ish" ::: "memory");
+    for (uint32_t i = 0; i < cnt; ++i) {
+        uintptr_t cp = ((uintptr_t)jit->code_buf + jit->flush_lo[i]) &
+                       ~(uintptr_t)(iline - 1u);
+        uintptr_t ce = (uintptr_t)jit->code_buf + jit->flush_hi[i];
+        for (; cp < ce; cp += iline)
+            __asm__ volatile("ic ivau, %0" :: "r"(cp) : "memory");
+    }
+    __asm__ volatile("dsb ish\n\tisb" ::: "memory");
 }
 
 #define A64_NOP 0xd503201fu
@@ -42,6 +86,15 @@ enum { EQ = 0, NE = 1, HS = 2, LO = 3, GE = 10, LT = 11 };
 #define CPU_OFF(field) ((uint32_t)offsetof(rv64_cpu_t, field))
 
 typedef struct {
+    uint32_t branch_off;
+    uint64_t pc;
+    uint32_t insn;
+    uint16_t idx;
+    uint8_t len;
+    uintptr_t fn;
+} a64_slow_job_t;
+#define A64_MAX_SLOW_JOBS 256
+typedef struct {
     rv64_jit_state_t *jit;
     uint32_t pos, cap;
     bool overflow;
@@ -55,6 +108,8 @@ typedef struct {
     uint32_t cold_lbl0, cold_lbl1;
     bool has_cold, cold_sync;
     bool omit_sxtw;
+    a64_slow_job_t slow_jobs[A64_MAX_SLOW_JOBS];
+    uint16_t slow_n;
 } a64_t;
 
 static void word(a64_t *b, uint32_t w) {
@@ -109,6 +164,16 @@ static void ld_tag(a64_t *b, int d, int base) {
     else word(b, 0xf9400000u | ((uint32_t)base << 5) | (uint32_t)d);
 }
 static void st(a64_t *b, int s, unsigned off) { memop(b, false, s, CTX, off, 3); }
+static void ldp_ctx(a64_t *b, int r1, int r2, unsigned off) {
+    assert((off & 7u) == 0u && (off >> 3) < 128u);
+    word(b, 0xa9400000u | ((off >> 3) << 15) | ((uint32_t)r2 << 10) |
+             ((uint32_t)CTX << 5) | (uint32_t)r1);
+}
+static void stp_ctx(a64_t *b, int r1, int r2, unsigned off) {
+    assert((off & 7u) == 0u && (off >> 3) < 128u);
+    word(b, 0xa9000000u | ((off >> 3) << 15) | ((uint32_t)r2 << 10) |
+             ((uint32_t)CTX << 5) | (uint32_t)r1);
+}
 static void jump(a64_t *b, uint32_t to) { word(b, a64_jump(b->pos, to)); }
 static uint32_t label(a64_t *b, unsigned cond) {
     uint32_t at = b->pos;

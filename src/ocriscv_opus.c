@@ -2,6 +2,12 @@
 
 #include <limits.h>
 #include <math.h>
+
+/* glibc 2.43 introduced a new default atan2f symbol. Keep bundled
+ * Linux arm64 binaries loadable with the original AArch64 ABI. */
+#if defined(__aarch64__) && defined(__GLIBC__)
+__asm__(".symver atan2f,atan2f@GLIBC_2.17");
+#endif
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>

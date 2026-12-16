@@ -1,5 +1,5 @@
 # OC-RISC-V Native RV64GCV JNI Engine Makefile
-# Builds x86_64 and Linux AArch64 shared libraries for Linux (.so) and Windows (.dll).
+# Linux x86-64 / AArch64 (.so) and Windows x86-64 (.dll).
 
 SRC := src/ocriscv_native.c src/ocriscv_jit.c src/ocriscv_h264.c src/ocriscv_opus.c
 HDR := src/ocriscv_native.h src/ocriscv_jit.h src/ocriscv_h264.h src/ocriscv_opus.h
@@ -15,12 +15,12 @@ CFLAGS_COMMON   := -O3 -fomit-frame-pointer -fno-math-errno -std=c11 -Wall -Wext
 WIN_GCC         ?= x86_64-w64-mingw32-gcc
 JAVA_HOME_WIN   ?= $(JAVA_HOME)
 
+HOST_ARCH := $(shell uname -m)
 .PHONY: all linux windows verify clean
 
-all: linux windows
+all: linux $(if $(filter aarch64 arm64,$(HOST_ARCH)),,windows)
 
 # Never write AArch64 ELF files to the x86-64 resource directory.
-HOST_ARCH := $(shell uname -m)
 CC_AARCH64 ?= $(if $(filter aarch64 arm64,$(HOST_ARCH)),$(CC_LINUX),aarch64-linux-gnu-gcc)
 .PHONY: linux-aarch64
 linux: $(if $(filter aarch64 arm64,$(HOST_ARCH)),$(ARM_OUT),$(LINUX_OUT))
@@ -30,7 +30,6 @@ $(ARM_OUT): src/h264_neon.h $(wildcard src/jit_a64_*.h) $(SRC) $(HDR) Makefile
 	$(CC_AARCH64) $(CFLAGS_COMMON) -march=armv8-a -fPIC -shared -Wl,-z,defs \
 		-I"$(JAVA_HOME_LINUX)/include" -I"$(JAVA_HOME_LINUX)/include/linux" \
 		$(SRC) -lm -o $@
-
 
 $(LINUX_OUT): $(SRC) $(HDR)
 	@mkdir -p $(dir $(LINUX_OUT))
@@ -48,6 +47,21 @@ $(WIN_OUT): $(SRC) $(HDR)
 		-I"$(JAVA_HOME_WIN)/include/win32" \
 		$(SRC) -lm -o $(WIN_OUT) </dev/null
 
+# Compare the packaged Linux libraries without requiring a Windows toolchain.
+.PHONY: verify-aarch64
+verify-aarch64: $(ARM_OUT)
+	@set -eu; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	readelf -h $(ARM_OUT) | grep -q AArch64; \
+	for arch in x86_64 aarch64; do \
+		nm -D --defined-only ../src/main/resources/assets/ocriscv/natives/linux-$$arch/libocriscv_native.so | \
+		awk '$$2 == "T" && $$3 ~ /^Java_/ {print $$3}' | LC_ALL=C sort > "$$dir/$$arch"; \
+	done; \
+	test -s "$$dir/aarch64"; diff -u "$$dir/x86_64" "$$dir/aarch64"; \
+	echo "Linux JNI symbol parity OK ($$(wc -l < "$$dir/aarch64") symbols)"
+
+ifneq ($(filter aarch64 arm64,$(HOST_ARCH)),)
+verify: verify-aarch64
+else
 verify: $(LINUX_OUT) $(WIN_OUT)
 	file $(LINUX_OUT) $(WIN_OUT)
 	@so_syms=$$(mktemp) && dll_syms=$$(mktemp) && \
@@ -63,6 +77,8 @@ verify: $(LINUX_OUT) $(WIN_OUT)
 		exit 1; \
 	fi && \
 	echo "JNI symbol parity OK ($$so_count symbols)"
+
+endif
 
 clean:
 	rm -f $(LINUX_OUT) $(WIN_OUT) $(ARM_OUT)

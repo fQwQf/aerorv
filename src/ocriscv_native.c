@@ -7035,6 +7035,65 @@ illegal:
     return false;
 }
 
+/* Shared by the interpreter and translated privileged-instruction exits. */
+static bool execute_privileged(rv64_cpu_t *ctx, uint32_t insn, uint64_t *next_pc) {
+    uint32_t f7 = insn >> 25, rd = (insn >> 7) & 31, rs1 = (insn >> 15) & 31;
+    if (insn == 0x10200073U) { /* SRET */
+        if (ctx->privilege < RV_PRIV_S) return false;
+        uint64_t mstatus = ctx->mstatus;
+        if (ctx->privilege == RV_PRIV_S && (mstatus & RV_MSTATUS_TSR) != 0ULL) return false;
+        ctx->res_valid = 0;
+        int spp = ((mstatus & RV_MSTATUS_SPP) != 0ULL) ? RV_PRIV_S : RV_PRIV_U;
+        bool spie = (mstatus & RV_MSTATUS_SPIE) != 0ULL;
+        uint64_t next_mstatus = (mstatus & ~(RV_MSTATUS_SIE | RV_MSTATUS_SPP | RV_MSTATUS_MPRV)) |
+                                RV_MSTATUS_SPIE;
+        if (spie) next_mstatus |= RV_MSTATUS_SIE;
+        csr_set_mstatus(ctx, next_mstatus);
+        ctx->privilege = spp;
+        *next_pc = ctx->sepc;
+    } else if (insn == 0x30200073U) { /* MRET */
+        if (ctx->privilege != RV_PRIV_M) return false;
+        ctx->res_valid = 0;
+        uint64_t mstatus = ctx->mstatus;
+        int mpp = (int)((mstatus & RV_MSTATUS_MPP_MASK) >> RV_MSTATUS_MPP_SHIFT);
+        bool mpie = (mstatus & RV_MSTATUS_MPIE) != 0ULL;
+        uint64_t next_mstatus = (mstatus & ~(RV_MSTATUS_MIE | RV_MSTATUS_MPP_MASK)) |
+                                RV_MSTATUS_MPIE;
+        if (mpie) next_mstatus |= RV_MSTATUS_MIE;
+        if (mpp != RV_PRIV_M) next_mstatus &= ~RV_MSTATUS_MPRV;
+        csr_set_mstatus(ctx, next_mstatus);
+        ctx->privilege = mpp;
+        *next_pc = ctx->mepc;
+    } else if (f7 == 0x09U && rd == 0U) { /* SFENCE.VMA */
+        if (ctx->privilege < RV_PRIV_S) return false;
+        if (ctx->privilege == RV_PRIV_S && (ctx->mstatus & RV_MSTATUS_TVM) != 0ULL) return false;
+        if (rs1 == 0U) {
+            tlb_flush(ctx);
+            rv64_jit_invalidate_va_cache(ctx);
+        } else {
+            uint64_t sf_va = ctx->regs[rs1];
+            if (rv64_tlb_flush_va(ctx, sf_va)) {
+                rv64_jit_invalidate_va_cache(ctx);
+            } else {
+                rv64_jit_invalidate_va_page(ctx, sf_va);
+            }
+        }
+    } else return false;
+    return true;
+}
+#if RV_JIT_A64
+int64_t rv64_jit_helper_priv(rv64_cpu_t *ctx, uint64_t insn, uint64_t len, uint64_t retired) {
+    uint64_t pc = ctx->pc + len;
+    if (!execute_privileged(ctx, (uint32_t)insn, &pc))
+        return rv64_jit_helper_trap(ctx, RV_CAUSE_ILLEGAL_INSN, insn, retired);
+    ctx->pc = pc;
+    ctx->jit_flags_dirty = 1;
+    ctx->jit_check_irq = 2;
+    return retired + 1;
+}
+#endif
+
+
 RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
                              uint64_t *out_next_pc, uint64_t *trap_cause, uint64_t *trap_tval) {
     uint32_t opcode = insn & 0x7FU;
@@ -7445,7 +7504,12 @@ op_imm_32_done:
                 if (f3 == 0U) {
                     uint32_t pred = (insn >> 24) & 0xFU;
                     uint32_t succ = (insn >> 20) & 0xFU;
+                    /* Weakly ordered hosts also need load/load and store/store barriers. */
+#if defined(__aarch64__)
+                    if (pred && succ) {
+#else
                     if ((pred & 5U) != 0U && (succ & 10U) != 0U) {
+#endif
                         __atomic_thread_fence(__ATOMIC_SEQ_CST);
                     }
                 } else {
@@ -7484,32 +7548,6 @@ op_imm_32_done:
                     *trap_cause = RV_CAUSE_BREAKPOINT;
                     *trap_tval = ctx->pc;
                     return STEP_TRAP;
-                } else if (insn == 0x10200073U) { /* SRET */
-                    if (ctx->privilege < RV_PRIV_S) goto illegal;
-                    uint64_t mstatus = ctx->mstatus;
-                    if (ctx->privilege == RV_PRIV_S && (mstatus & RV_MSTATUS_TSR) != 0ULL) goto illegal;
-                    ctx->res_valid = 0;
-                    int spp = ((mstatus & RV_MSTATUS_SPP) != 0ULL) ? RV_PRIV_S : RV_PRIV_U;
-                    bool spie = (mstatus & RV_MSTATUS_SPIE) != 0ULL;
-                    uint64_t next_mstatus = (mstatus & ~(RV_MSTATUS_SIE | RV_MSTATUS_SPP | RV_MSTATUS_MPRV)) |
-                                            RV_MSTATUS_SPIE;
-                    if (spie) next_mstatus |= RV_MSTATUS_SIE;
-                    csr_set_mstatus(ctx, next_mstatus);
-                    ctx->privilege = spp;
-                    next_pc = ctx->sepc;
-                } else if (insn == 0x30200073U) { /* MRET */
-                    if (ctx->privilege != RV_PRIV_M) goto illegal;
-                    ctx->res_valid = 0;
-                    uint64_t mstatus = ctx->mstatus;
-                    int mpp = (int)((mstatus & RV_MSTATUS_MPP_MASK) >> RV_MSTATUS_MPP_SHIFT);
-                    bool mpie = (mstatus & RV_MSTATUS_MPIE) != 0ULL;
-                    uint64_t next_mstatus = (mstatus & ~(RV_MSTATUS_MIE | RV_MSTATUS_MPP_MASK)) |
-                                            RV_MSTATUS_MPIE;
-                    if (mpie) next_mstatus |= RV_MSTATUS_MIE;
-                    if (mpp != RV_PRIV_M) next_mstatus &= ~RV_MSTATUS_MPRV;
-                    csr_set_mstatus(ctx, next_mstatus);
-                    ctx->privilege = mpp;
-                    next_pc = ctx->mepc;
                 } else if (insn == 0x10500073U) { /* WFI */
                     if (ctx->privilege == RV_PRIV_U ||
                         (ctx->privilege == RV_PRIV_S && (ctx->mstatus & RV_MSTATUS_TW) != 0ULL)) {
@@ -7517,21 +7555,7 @@ op_imm_32_done:
                     }
                     *out_next_pc = next_pc;
                     return STEP_WFI;
-                } else if (f7 == 0x09U && rd == 0U) { /* SFENCE.VMA */
-                    if (ctx->privilege < RV_PRIV_S) goto illegal;
-                    if (ctx->privilege == RV_PRIV_S && (ctx->mstatus & RV_MSTATUS_TVM) != 0ULL) goto illegal;
-                    if (rs1 == 0U) {
-                        tlb_flush(ctx);
-                        rv64_jit_invalidate_va_cache(ctx);
-                    } else {
-                        uint64_t sf_va = ctx->regs[rs1];
-                        if (rv64_tlb_flush_va(ctx, sf_va)) {
-                            rv64_jit_invalidate_va_cache(ctx);
-                        } else {
-                            rv64_jit_invalidate_va_page(ctx, sf_va);
-                        }
-                    }
-                } else {
+                } else if (!execute_privileged(ctx, insn, &next_pc)) {
                     goto illegal;
                 }
             } else {

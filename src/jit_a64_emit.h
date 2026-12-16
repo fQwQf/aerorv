@@ -1,0 +1,140 @@
+/* Linux AAPCS64 emitter. Offsets are bytes from the beginning of either
+ * alias. No mapping is simultaneously writable and executable. */
+#include <unistd.h>
+#include <assert.h>
+
+_Static_assert(RV_JIT_CODE_CAP <= (1u << 27), "A64 B range");
+static void *a64_map(rv64_jit_state_t *jit, uint32_t size) {
+    int fd = memfd_create("ocriscv-jit", MFD_CLOEXEC);
+    if (fd < 0) return MAP_FAILED;
+    void *rx = MAP_FAILED;
+    if (ftruncate(fd, size) == 0) {
+        jit->writable = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (jit->writable != MAP_FAILED) {
+            rx = mmap(NULL, size, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+            if (rx == MAP_FAILED) munmap(jit->writable, size);
+        }
+    }
+    close(fd);
+    return rx;
+}
+
+static void a64_publish(rv64_jit_state_t *jit, uint32_t from, uint32_t to) {
+    /* Clean via the writing alias, then invalidate via the executing alias. */
+    __builtin___clear_cache((char *)jit->writable + from, (char *)jit->writable + to);
+    __builtin___clear_cache((char *)jit->code_buf + from, (char *)jit->code_buf + to);
+}
+
+#define A64_NOP 0xd503201fu
+static uint32_t a64_jump(uint32_t from, uint32_t to) {
+    return 0x14000000u | (((to - from) >> 2) & 0x03ffffffu);
+}
+static void jit_set_chain(rv64_jit_state_t *jit, uint32_t off, uint32_t target) {
+    uint32_t word = target ? a64_jump(off, target) : A64_NOP;
+    __atomic_store_n((uint32_t *)(jit->writable + off), word, __ATOMIC_RELEASE);
+    a64_publish(jit, off, off + 4);
+}
+
+/* x19..x21 survive helpers, x22..x28 cache guest registers. Never touch x18.
+ * x0..x17 and v0..v7 are volatile. The dispatcher owns the frame. */
+enum { CTX = 19, BUD = 20, PC = 21, ZR = 31 };
+enum { EQ = 0, NE = 1, HS = 2, LO = 3, GE = 10, LT = 11 };
+#define CPU_OFF(field) ((uint32_t)offsetof(rv64_cpu_t, field))
+
+typedef struct {
+    rv64_jit_state_t *jit;
+    uint32_t pos, cap;
+    bool overflow;
+    uint8_t slot[32];
+    uint32_t dirty;
+    uint8_t fp_slot[32];
+    bool fp_marked;
+    uint32_t flags, page, loop;
+    uint64_t start;
+    bool unlinked;
+} a64_t;
+
+static void word(a64_t *b, uint32_t w) {
+    if (b->pos + 4 > b->cap) {
+        b->overflow = true;
+        return;
+    }
+    memcpy(b->jit->writable + b->pos, &w, 4);
+    b->pos += 4;
+}
+static void rr(a64_t *b, uint32_t w, int d, int a) {
+    word(b, w | (a << 5) | d);
+}
+static void rrr(a64_t *b, uint32_t w, int d, int a, int c) {
+    rr(b, w | (c << 16), d, a);
+}
+static void mov(a64_t *b, int d, int a) {
+    if (d != a) rrr(b, 0xaa000000, d, ZR, a);
+}
+static void imm(a64_t *b, int d, uint64_t val) {
+    bool neg = (val >> 48) == 0xffff;
+    uint64_t rest = neg ? ~val : val;
+    bool first = true;
+    for (int i = 0; i < 4; ++i, rest >>= 16) {
+        if (!(rest & 65535) && (rest || !first)) continue;
+        uint32_t part = (first ? rest : (val >> (16*i))) & 65535;
+        word(b, (first ? (neg ? 0x92800000 : 0xd2800000) : 0xf2800000) |
+                (i << 21) | (part << 5) | d);
+        first = false;
+        if (!rest) break;
+    }
+}
+static void addi(a64_t *b, int d, int a, int64_t v) {
+    if (a == ZR) imm(b, d, v);
+    else if (!v) mov(b, d, a);
+    else if (v > -4096 && v < 4096)
+        rr(b, (v < 0 ? 0xd1000000 : 0x91000000) | ((uint32_t)llabs(v) << 10), d, a);
+    else {
+        imm(b, 17, v);
+        rrr(b, 0x8b000000, d, a, 17);
+    }
+}
+static void memop(a64_t *b, bool load, int reg, int base, unsigned off, unsigned scale) {
+    assert((off >> scale) < 4096 && (off & ((1u << scale)-1)) == 0);
+    rr(b, 0x39000000u | (scale << 30) | (load << 22) | ((off >> scale) << 10), reg, base);
+}
+static void ld(a64_t *b, int d, unsigned off) { memop(b, true, d, CTX, off, 3); }
+static void st(a64_t *b, int s, unsigned off) { memop(b, false, s, CTX, off, 3); }
+static void jump(a64_t *b, uint32_t to) { word(b, a64_jump(b->pos, to)); }
+static uint32_t label(a64_t *b, unsigned cond) {
+    uint32_t at = b->pos;
+    word(b, 0x54000000 | cond);
+    return at;
+}
+static void bind(a64_t *b, uint32_t at) {
+    if (b->overflow) return;
+    assert(b->pos - at < (1u << 20));
+    uint32_t *w = (uint32_t *)(b->jit->writable + at);
+    *w |= ((b->pos - at) >> 2) << 5;
+}
+static void call(a64_t *b, uintptr_t fn) {
+    imm(b, 16, fn);
+    word(b, 0xd63f0200); /* blr x16 */
+}
+static void leave(a64_t *b) { jump(b, b->jit->exit_epilogue_off); }
+static void jit_detect_cpu_features(rv64_jit_state_t *jit) {
+    jit->has_fma3 = true; /* fused multiply-add is baseline on arm64 Linux */
+}
+static void jit_emit_trampoline(rv64_jit_state_t *jit) {
+    a64_t code = {.jit = jit, .cap = jit->code_cap};
+    a64_t *b = &code;
+    word(b, 0xd503245f); /* bti c */
+    for (int i = 19; i <= 29; i += 2)
+        rr(b, 0xa9bf0000 | ((i+1) << 10), i, 31); /* stp [sp,#-16]! */
+    mov(b, CTX, 0);
+    mov(b, BUD, 1);
+    word(b, 0xd61f0040); /* br x2 */
+    jit->exit_epilogue_off = b->pos;
+    mov(b, 0, BUD);
+    for (int i = 29; i >= 19; i -= 2)
+        rr(b, 0xa8c10000 | ((i+1) << 10), i, 31); /* ldp [sp],#16 */
+    word(b, 0xd65f03c0);
+    jit->trampoline_end = jit->code_used = b->pos;
+    a64_publish(jit, 0, b->pos);
+    memcpy(&jit->enter_fn, &jit->code_buf, sizeof(jit->enter_fn));
+}

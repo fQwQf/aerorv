@@ -1,6 +1,10 @@
 #include "ocriscv_h264.h"
 
+#if defined(__aarch64__)
+#include "h264_neon.h"
+#else
 #include <emmintrin.h>
+#endif
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>

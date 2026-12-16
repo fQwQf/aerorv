@@ -1,7 +1,8 @@
 /*
- * OC-RISC-V QEMU TCG-Style x86_64 Optimizing Dynamic Binary Translator (JIT v2).
+ * OC-RISC-V QEMU TCG-Style x86_64 / AArch64 Optimizing Dynamic Binary Translator (JIT v2).
  *
- * Portable C11 targeting both Linux x86_64 (System V AMD64 ABI, mmap)
+ * AArch64 Linux uses AAPCS64 and separate RW/RX mappings (jit_a64_*.h).
+ * x86 targets Linux x86_64 (System V AMD64 ABI, mmap)
  * and Windows x86_64 (Microsoft x64 ABI, VirtualAlloc).
  *
  * Cutting-edge optimizing JIT techniques while maintaining 100% bit-for-bit
@@ -23,6 +24,9 @@
  *      16384-entry TB cache + Inline non-trapping hot CSR reads/swaps.
  */
 
+#if defined(__aarch64__) && defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #if defined(__linux__) && !defined(_DEFAULT_SOURCE)
 #define _DEFAULT_SOURCE
 #endif
@@ -66,6 +70,9 @@ _Static_assert(offsetof(rv64_softmmu_entry_t, addend) == 8, "rv64_softmmu_entry_
 _Static_assert(RV_JIT_MAX_TB_INSNS <= 127U, "RV_JIT_MAX_TB_INSNS must fit in signed int8");
 
 #if RV_JIT_SUPPORTED
+#if RV_JIT_A64
+#include "jit_a64_emit.h"
+#else
 
 /* ============================================================================
  * x86_64 Register Numbers, Condition Codes & Host Register Assignments
@@ -1378,6 +1385,7 @@ static void emit_sse2_splat_rax(jit_buf_t *b, int dst_xmm, uint32_t sew_shift) {
     }
 }
 
+#endif
 static bool jit_vec_decode_vtype(uint64_t vtype, uint32_t *out_sew_shift, int32_t *out_lmul_s,
                                  uint32_t *out_vlmax, uint32_t *out_nreg) {
     if ((vtype & ~0xFFULL) != 0ULL) {
@@ -1449,6 +1457,7 @@ static inline int32_t rv_freg_off(uint32_t freg) {
     return (int32_t)(offsetof(rv64_cpu_t, fregs) + freg * 8U);
 }
 
+#if !RV_JIT_A64
 /* ============================================================================
  * Trampoline Generation (Both Linux SysV AMD64 & Windows Win64 ABI)
  * ========================================================================== */
@@ -1896,6 +1905,12 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     memcpy(&jit->enter_fn, &jit->code_buf, sizeof(jit->enter_fn));
 }
 
+static void jit_set_chain(rv64_jit_state_t *jit, uint32_t off, uint32_t target) {
+    if (target) patch_rel32(jit->code_buf, off, target);
+    else memset(jit->code_buf + off, 0, 4);
+}
+#endif
+
 /* ============================================================================
  * Lifecycle, Allocation, SATP-Tagging, Cross-Chain Unlinking & Flush
  * ========================================================================== */
@@ -1915,9 +1930,8 @@ static void jit_unlink_cross_chains(rv64_jit_state_t *jit) {
     if (jit == NULL || jit->cross_chain_cnt == 0U) {
         return;
     }
-    const int32_t zero_rel = 0;
     for (uint32_t i = 0U; i < jit->cross_chain_cnt; i++) {
-        memcpy(jit->code_buf + jit->cross_chains[i].patch_off, &zero_rel, 4U);
+        jit_set_chain(jit, jit->cross_chains[i].patch_off, 0U);
     }
     jit->cross_chain_cnt = 0U;
 }
@@ -1926,12 +1940,11 @@ static void jit_unlink_cross_chains_va_page(rv64_jit_state_t *jit, uint64_t va_p
     if (jit == NULL || jit->cross_chain_cnt == 0U) {
         return;
     }
-    const int32_t zero_rel = 0;
     uint32_t out = 0U;
     for (uint32_t i = 0U; i < jit->cross_chain_cnt; i++) {
         if (jit->cross_chains[i].target_va_page == va_page ||
             jit->cross_chains[i].source_va_page == va_page) {
-            memcpy(jit->code_buf + jit->cross_chains[i].patch_off, &zero_rel, 4U);
+            jit_set_chain(jit, jit->cross_chains[i].patch_off, 0U);
         } else {
             if (out != i) {
                 jit->cross_chains[out] = jit->cross_chains[i];
@@ -2012,6 +2025,13 @@ bool rv64_jit_ensure_init(rv64_cpu_t *ctx) {
         ctx->jit_failed = 1;
         return false;
     }
+#elif RV_JIT_A64
+    void *mem = a64_map(jit, code_alloc);
+    if (mem == MAP_FAILED) {
+        free(jit);
+        ctx->jit_failed = 1;
+        return false;
+    }
 #elif defined(__linux__)
     void *mem = mmap(NULL, code_alloc, PROT_READ | PROT_WRITE | PROT_EXEC,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -2045,6 +2065,9 @@ bool rv64_jit_ensure_init(rv64_cpu_t *ctx) {
         VirtualFree(mem, 0, MEM_RELEASE);
 #elif defined(__linux__)
         munmap(mem, code_alloc);
+#if RV_JIT_A64
+        munmap(jit->writable, code_alloc);
+#endif
 #endif
         free(jit);
         ctx->jit_failed = 1;
@@ -2106,6 +2129,9 @@ void rv64_jit_destroy(rv64_cpu_t *ctx) {
         VirtualFree(jit->code_buf, 0, MEM_RELEASE);
 #elif defined(__linux__)
         munmap(jit->code_buf, jit->code_alloc_size);
+#if RV_JIT_A64
+        munmap(jit->writable, jit->code_alloc_size);
+#endif
 #endif
     }
     free(jit->tb_pool);
@@ -2451,6 +2477,7 @@ typedef struct {
     bool     is_inlined_jal;
 } jit_insn_t;
 
+#if !RV_JIT_A64
 typedef struct {
     uint32_t insn;
     uint16_t insn_off; /* offset from cur_va_page (0..0x1002) */
@@ -4127,6 +4154,7 @@ static void jit_emit_op_v(jit_ctx_t *jc, const jit_insn_t *in, uint16_t i) {
     jc->known_vstart_zero = true;
     jc->known_vl_is_vlmax = true;
 }
+#endif
 
 /* ============================================================================
  * Pass 1: Instruction Classification, Decode, Trace-Inlining & Usage Analysis
@@ -4310,6 +4338,7 @@ static uint8_t jit_classify_system(uint32_t insn, uint32_t flags,
     }
 }
 
+#if !RV_JIT_A64
 static void jit_emit_clz64(const rv64_jit_state_t *jit, jit_buf_t *b) {
     if (jit->has_lzcnt) {
         emit_lzcnt_r64_r64(b, X64_RAX, X64_RAX);
@@ -4430,6 +4459,7 @@ static void jit_emit_orc_b(jit_buf_t *b) {
     emit_alu_r64_r64(b, 0x0BU, X64_RAX, X64_RDX);
 }
 
+#endif
 static uint8_t jit_classify_insn(const rv64_jit_state_t *jit, uint32_t insn, uint32_t flags,
                                  bool *out_is_term, bool *out_uses_slow,
                                  bool *out_uses_fp_flags, bool *out_writes_fp,
@@ -4820,6 +4850,9 @@ static uint8_t jit_classify_insn(const rv64_jit_state_t *jit, uint32_t insn, uin
     }
 }
 
+#if RV_JIT_A64
+#include "jit_a64_translate.h"
+#else
 /* Check if guest GPR `g` is dead (redefined before any read, slow-path, or TB exit) after `start_idx`. */
 static bool jit_gpr_is_dead_after(const jit_insn_t *insns, uint16_t count, uint16_t start_idx, uint32_t g) {
     if (g == 0U) return true;
@@ -4901,6 +4934,7 @@ static bool next_insn_is_bz_on_reg(const jit_insn_t *insns, uint16_t count, uint
     return (nxt->rs1 == reg && nxt->rs2 == 0U) || (nxt->rs2 == reg && nxt->rs1 == 0U);
 }
 
+#endif
 static inline uint32_t jit_phys_hash(uint64_t pa_pc, uint32_t flags) {
     uint64_t x = (pa_pc >> 1) ^ (pa_pc >> 17) ^ ((uint64_t)flags * 2654435761ULL);
     return (uint32_t)(x & RV_JIT_PHYS_HT_MASK);
@@ -5469,6 +5503,15 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
         tb_buf_cap = jit->code_cap;
     }
 
+#if RV_JIT_A64
+    (void)ended_with_term;
+    (void)tb_uses_fp_flags;
+    (void)has_slow_before_first_fp_write;
+    uint32_t tb_end_off = a64_compile(jit, insns, count, flags, ram_page_4k, gpr_score,
+                                      is_self_loop, is_single_step || is_cross_page_tb,
+                                      tb_start_off, tb_buf_cap, ctx->vtype);
+    if (!tb_end_off) return false;
+#else
     jit_ctx_t jc;
     memset(&jc, 0, sizeof(jc));
     jc.b.buf = jit->code_buf;
@@ -8033,6 +8076,8 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
         return false;
     }
 
+    uint32_t tb_end_off = jc.b.pos;
+#endif
     /* Mark shared physical code page hart-bitmask for cross-hart SMC invalidation! */
     rv64_machine_t *m = ctx->machine;
     uint8_t my_hart_bit = (uint8_t)(1U << ctx->hart_id);
@@ -8072,7 +8117,7 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
     }
 
     if (is_single_step) {
-        jit->ss_code_used = jc.b.pos - jit->ss_code_base;
+        jit->ss_code_used = tb_end_off - jit->ss_code_base;
         uint32_t ss_idx = (uint32_t)(((start_pa >> 1) ^ (start_pa >> 13) ^ ((uint64_t)flags * 2654435761ULL)) & RV_JIT_SS_MASK);
         rv64_ss_tb_t *ss = &jit->ss_table[ss_idx];
         ss->pa_pc = start_pa;
@@ -8089,7 +8134,7 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
     }
 
     /* Commit compiled VA-independent TB into Physical-PC pool, hash table & per-page lists */
-    jit->code_used = jc.b.pos;
+    jit->code_used = tb_end_off;
     int32_t tid = (int32_t)(jit->tb_alloc_used++);
     rv64_tb_t *tb = &jit->tb_pool[tid];
     tb->pa_pc = start_pa;
@@ -8408,7 +8453,7 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_l
                     if (pending_patch_is_cross == 0U) {
                         if (tb->pa_page1 == pending_patch_pa_page) {
                             uint32_t target_off = (uint32_t)(tb->code - jit->code_buf);
-                            patch_rel32(jit->code_buf, pending_patch_off, target_off);
+                            jit_set_chain(jit, pending_patch_off, target_off);
                         }
                     } else {
                         bool can_cross = true;
@@ -8444,7 +8489,7 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_l
                             }
                             if (jit->cross_chain_cnt < jit->cross_chain_cap) {
                                 uint32_t target_off = (uint32_t)(tb->code - jit->code_buf);
-                                patch_rel32(jit->code_buf, pending_patch_off, target_off);
+                                jit_set_chain(jit, pending_patch_off, target_off);
                                 jit->cross_chains[jit->cross_chain_cnt].patch_off = pending_patch_off;
                                 jit->cross_chains[jit->cross_chain_cnt].source_va_page = src_vp;
                                 jit->cross_chains[jit->cross_chain_cnt].target_va_page = pc & ~0xFFFULL;
@@ -8562,7 +8607,7 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_l
     return budget;
 }
 
-#else /* !RV_JIT_SUPPORTED (non-x86_64 fallback) */
+#else /* !RV_JIT_SUPPORTED */
 
 bool rv64_jit_ensure_init(rv64_cpu_t *ctx) {
     if (ctx != NULL) {

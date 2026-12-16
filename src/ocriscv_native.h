@@ -486,7 +486,7 @@ typedef struct rv64_cpu {
     uint8_t softmmu_r_has_zero[RV_SOFTMMU_BANKS];
     uint8_t softmmu_initialized;
 
-    /* Private QEMU TCG-style x86_64 JIT v4 state (lazily initialized on first execution!) */
+    /* Private QEMU TCG-style JIT state (lazily initialized on first execution!) */
     int32_t jit_enabled;
     int32_t jit_failed;
     struct rv64_jit_state *jit;
@@ -533,6 +533,9 @@ int64_t rv64_jit_helper_amo_slow(rv64_cpu_t *ctx, uint64_t insn, uint64_t insn_l
 int64_t rv64_jit_helper_trap(rv64_cpu_t *ctx, uint64_t cause, uint64_t tval, uint64_t retired_before);
 int64_t rv64_jit_helper_ecall(rv64_cpu_t *ctx, uint64_t insn_len, uint64_t retired_before);
 int64_t rv64_jit_helper_wfi(rv64_cpu_t *ctx, uint64_t insn_len, uint64_t retired_before, uint64_t r12_tb_start);
+#if defined(__aarch64__)
+int64_t rv64_jit_helper_priv(rv64_cpu_t *ctx, uint64_t insn, uint64_t len, uint64_t retired);
+#endif
 int64_t rv64_jit_helper_csr(rv64_cpu_t *ctx, uint64_t insn, uint64_t packed_len_ret, uint64_t r12_tb_start);
 int64_t rv64_jit_helper_fp_mid(rv64_cpu_t *ctx, uint64_t insn);
 int64_t rv64_jit_helper_vec(rv64_cpu_t *ctx, uint64_t insn, uint64_t packed_len_ret, uint64_t r12_tb_start);

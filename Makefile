@@ -1,15 +1,16 @@
 # OC-RISC-V Native RV64GCV JNI Engine Makefile
-# Builds portable x86_64 shared libraries for Linux (.so) and Windows (.dll).
+# Builds x86_64 and Linux AArch64 shared libraries for Linux (.so) and Windows (.dll).
 
 SRC := src/ocriscv_native.c src/ocriscv_jit.c src/ocriscv_h264.c src/ocriscv_opus.c
 HDR := src/ocriscv_native.h src/ocriscv_jit.h src/ocriscv_h264.h src/ocriscv_opus.h
 
 LINUX_OUT := ../src/main/resources/assets/ocriscv/natives/linux-x86_64/libocriscv_native.so
+ARM_OUT   := ../src/main/resources/assets/ocriscv/natives/linux-aarch64/libocriscv_native.so
 WIN_OUT   := ../src/main/resources/assets/ocriscv/natives/windows-x86_64/ocriscv_native.dll
 
 JAVA_HOME_LINUX ?= $(if $(JAVA_HOME),$(JAVA_HOME),/usr/lib/jvm/java-25-openjdk)
 CC_LINUX        ?= gcc
-CFLAGS_COMMON   := -O3 -fomit-frame-pointer -fno-math-errno -march=x86-64 -std=c11 -Wall -Wextra
+CFLAGS_COMMON   := -O3 -fomit-frame-pointer -fno-math-errno -std=c11 -Wall -Wextra
 
 WIN_GCC         ?= x86_64-w64-mingw32-gcc
 JAVA_HOME_WIN   ?= $(JAVA_HOME)
@@ -18,11 +19,22 @@ JAVA_HOME_WIN   ?= $(JAVA_HOME)
 
 all: linux windows
 
-linux: $(LINUX_OUT)
+# Never write AArch64 ELF files to the x86-64 resource directory.
+HOST_ARCH := $(shell uname -m)
+CC_AARCH64 ?= $(if $(filter aarch64 arm64,$(HOST_ARCH)),$(CC_LINUX),aarch64-linux-gnu-gcc)
+.PHONY: linux-aarch64
+linux: $(if $(filter aarch64 arm64,$(HOST_ARCH)),$(ARM_OUT),$(LINUX_OUT))
+linux-aarch64: $(ARM_OUT)
+$(ARM_OUT): src/h264_neon.h $(wildcard src/jit_a64_*.h) $(SRC) $(HDR) Makefile
+	@mkdir -p $(dir $@)
+	$(CC_AARCH64) $(CFLAGS_COMMON) -march=armv8-a -fPIC -shared -Wl,-z,defs \
+		-I"$(JAVA_HOME_LINUX)/include" -I"$(JAVA_HOME_LINUX)/include/linux" \
+		$(SRC) -lm -o $@
+
 
 $(LINUX_OUT): $(SRC) $(HDR)
 	@mkdir -p $(dir $(LINUX_OUT))
-	$(CC_LINUX) $(CFLAGS_COMMON) -fPIC -shared \
+	$(CC_LINUX) $(CFLAGS_COMMON) -march=x86-64 -fPIC -shared \
 		-I"$(JAVA_HOME_LINUX)/include" \
 		-I"$(JAVA_HOME_LINUX)/include/linux" \
 		$(SRC) -lm -o $(LINUX_OUT)
@@ -31,7 +43,7 @@ windows: $(WIN_OUT)
 
 $(WIN_OUT): $(SRC) $(HDR)
 	@mkdir -p $(dir $(WIN_OUT))
-	"$(WIN_GCC)" $(CFLAGS_COMMON) -shared -static -static-libgcc -Wl,--kill-at \
+	"$(WIN_GCC)" $(CFLAGS_COMMON) -march=x86-64 -shared -static -static-libgcc -Wl,--kill-at \
 		-I"$(JAVA_HOME_WIN)/include" \
 		-I"$(JAVA_HOME_WIN)/include/win32" \
 		$(SRC) -lm -o $(WIN_OUT) </dev/null
@@ -53,4 +65,11 @@ verify: $(LINUX_OUT) $(WIN_OUT)
 	echo "JNI symbol parity OK ($$so_count symbols)"
 
 clean:
-	rm -f $(LINUX_OUT) $(WIN_OUT)
+	rm -f $(LINUX_OUT) $(WIN_OUT) $(ARM_OUT)
+
+# Linux host-side differential test. No Forge/Gradle installation required.
+.PHONY: test-jit
+test-jit:
+	@set -e; runner=$$(mktemp); trap 'rm -f "$$runner"' EXIT; \
+	$(CC_LINUX) $(CFLAGS_COMMON) -I"$(JAVA_HOME_LINUX)/include" -I"$(JAVA_HOME_LINUX)/include/linux" \
+		tests/jit_parity.c src/ocriscv_jit.c -lm -o "$$runner"; "$$runner"

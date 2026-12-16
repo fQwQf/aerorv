@@ -4898,6 +4898,114 @@ static bool jit_gpr_is_dead_after(const jit_insn_t *insns, uint16_t count, uint1
     return false;
 }
 
+/* Backward 32-bit upper-half requirement analysis (x86_64 backend).
+ * RV64 *W ops sign-extend bit 31; x86 32-bit ALU ops zero-extend. A MOVSXD
+ * is only needed when a later consumer can read the upper 32 bits before the
+ * register is overwritten or observed. */
+static void x64_analyze_upper32(const jit_insn_t *insns, unsigned count, uint8_t *omit_ext) {
+    uint32_t need_full = 0xFFFFFFFFu;
+    for (int i = (int)count - 1; i >= 0; --i) {
+        const jit_insn_t *in = &insns[i];
+        uint32_t rd = in->rd, rs1 = in->rs1, rs2 = in->rs2;
+        switch (in->opcode) {
+        case 0x03: case 0x23: case 0x2f: case 0x07: case 0x27:
+        case 0x53: case 0x57: case 0x43: case 0x47: case 0x4b: case 0x4f:
+        case 0x73:
+            need_full = 0xFFFFFFFFu;
+            break;
+        case 0x13: case 0x33: {
+            uint32_t src = 0U;
+            if (rs1) src |= 1u << rs1;
+            if (in->opcode == 0x33 && rs2) src |= 1u << rs2;
+            if (rd) need_full &= ~(1u << rd);
+            need_full |= src;
+            break;
+        }
+        case 0x1b: case 0x3b:
+            if (rd != 0 && !(need_full & (1u << rd))) omit_ext[i] = 1U;
+            if (rd) need_full &= ~(1u << rd);
+            break;
+        case 0x37: case 0x17: case 0x6f:
+            if (rd) need_full &= ~(1u << rd);
+            break;
+        case 0x67:
+            if (rd) need_full &= ~(1u << rd);
+            if (rs1) need_full |= 1u << rs1;
+            break;
+        case 0x63:
+            if (rs1) need_full |= 1u << rs1;
+            if (rs2) need_full |= 1u << rs2;
+            break;
+        case 0x0f:
+            break;
+        default:
+            need_full = 0xFFFFFFFFu;
+            break;
+        }
+    }
+}
+
+typedef struct { bool w, left; unsigned sh; } x64_shift_t;
+static bool x64_decode_shift(const jit_insn_t *in, x64_shift_t *out) {
+    if (in->ikind != IKIND_INLINE) return false;
+    if (in->opcode != 0x13 && in->opcode != 0x1b) return false;
+    if (in->f3 != 1 && in->f3 != 5) return false;
+    bool w = in->opcode == 0x1b;
+    unsigned f6 = (in->insn >> 26) & 0x3fu;
+    if (w && ((in->insn >> 25) & 1u)) return false;
+    if (in->f3 == 1) {
+        if (f6 != 0) return false;
+        out->left = true;
+    } else {
+        if (f6 != 0) return false; /* logical right shift only */
+        out->left = false;
+    }
+    out->w = w;
+    out->sh = (in->insn >> 20) & (w ? 31u : 63u);
+    return true;
+}
+/* Fuse (SLLI/SRLI + complementary shift + ADD/OR/XOR) into one ROR when the
+ * intermediate temp is dead after the triple. Returns true if consumed. */
+static bool x64_try_fuse_rotate(jit_ctx_t *jc, const jit_insn_t *insns, uint16_t i,
+                                uint16_t count, const uint8_t *omit_ext) {
+    if ((unsigned)i + 2U >= count) return false;
+    const jit_insn_t *s1 = &insns[i], *s2 = &insns[i + 1], *cb = &insns[i + 2];
+    x64_shift_t d1, d2;
+    if (!x64_decode_shift(s1, &d1) || !x64_decode_shift(s2, &d2)) return false;
+    if (cb->ikind != IKIND_INLINE) return false;
+    if (cb->opcode != 0x33 && cb->opcode != 0x3b) return false;
+    bool cw = cb->opcode == 0x3b;
+    if (d1.w != d2.w || d1.w != cw) return false;
+    if (d1.left == d2.left) return false;
+    if (!d1.sh || !d2.sh || d1.sh + d2.sh != (d1.w ? 32u : 64u)) return false;
+    if (s1->rs1 != s2->rs1 || s1->rs1 == 0) return false;
+    if (!s1->rd || !s2->rd || !cb->rd) return false;
+    if (s1->rd == s2->rd || s1->rd == s1->rs1) return false;
+    if (cb->f7 != 0 || !(cb->f3 == 0 || (!cw && (cb->f3 == 4 || cb->f3 == 6)))) return false;
+    bool ops_ok = (cb->rs1 == s1->rd && cb->rs2 == s2->rd) ||
+                  (cb->rs1 == s2->rd && cb->rs2 == s1->rd);
+    bool rd_ok = cb->rd == s1->rd || cb->rd == s2->rd;
+    if (!ops_ok || !rd_ok) return false;
+    uint32_t temp = (cb->rd == s1->rd) ? s2->rd : s1->rd;
+    if (temp == 0 || temp == cb->rd) return false;
+    if (!jit_gpr_is_dead_after(insns, count, (uint16_t)(i + 3U), temp)) return false;
+    unsigned rot = d1.left ? d2.sh : d1.sh;
+    jit_inval_zf(jc);
+    if (d1.w) {
+        jit_load_gpr32(jc, X64_RAX, s1->rs1);
+        emit_shift_r32_imm(&jc->b, SH_EXT_ROR, X64_RAX, (uint8_t)rot);
+        if (!omit_ext[i + 2U]) emit_movsxd_r64_r32(&jc->b, X64_RAX, X64_RAX);
+    } else {
+        jit_load_gpr64(jc, X64_RAX, s1->rs1);
+        emit_shift_r64_imm(&jc->b, SH_EXT_ROR, X64_RAX, (uint8_t)rot);
+    }
+    if (jc->zf_reg == (int)temp) jc->zf_reg = -1;
+    jc->const_kind[temp] = CONST_NONE;
+    jc->const_pending[temp] = false;
+    jit_store_gpr64(jc, cb->rd, X64_RAX);
+    return true;
+}
+
 /* ============================================================================
  * Pass 2: Optimizing Codegen
  * ========================================================================== */
@@ -5621,10 +5729,18 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
 
     jc.tb_body_off = jc.b.pos;
 
+    uint8_t omit_ext[RV_JIT_MAX_TB_INSNS];
+    memset(omit_ext, 0, count);
+    x64_analyze_upper32(insns, count, omit_ext);
+
     /* ========================================================================
      * PASS 2: Emit Optimized x86_64 Machine Code
      * ====================================================================== */
     for (uint16_t i = 0U; i < count; i++) {
+        if (x64_try_fuse_rotate(&jc, insns, i, count, omit_ext)) {
+            i += 2U;
+            continue;
+        }
         const jit_insn_t *in = &insns[i];
         uint32_t insn = in->insn;
         uint32_t op   = in->opcode;
@@ -6044,7 +6160,7 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
                         jit_inval_zf(&jc);
                         jit_load_gpr32(&jc, X64_RAX, rs1);
                         if (shamt != 0U) emit_shift_r32_imm(b, SH_EXT_ROR, X64_RAX, shamt);
-                        emit_movsxd_r64_r32(b, X64_RAX, X64_RAX);
+                        if (!omit_ext[i]) emit_movsxd_r64_r32(b, X64_RAX, X64_RAX);
                         jit_store_gpr64(&jc, rd, X64_RAX);
                         break;
                     }
@@ -6071,9 +6187,10 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
                 }
                 int hd = jit_get_gpr_hreg_write(&jc, rd);
                 if (hd >= 0) {
-                    emit_movsxd_r64_r32(b, hd, X64_RAX);
+                    if (omit_ext[i]) emit_mov_r64_r64(b, hd, X64_RAX);
+                    else emit_movsxd_r64_r32(b, hd, X64_RAX);
                 } else {
-                    emit_movsxd_r64_r32(b, X64_RAX, X64_RAX);
+                    if (!omit_ext[i]) emit_movsxd_r64_r32(b, X64_RAX, X64_RAX);
                     emit_mov_m64_r64(b, X64_RBX, rv_reg_off(rd), X64_RAX);
                 }
                 break;
@@ -6463,7 +6580,7 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
                                 jit_load_gpr32(&jc, X64_RCX, rs2);
                                 emit_imul_r32_r32(b, X64_RAX, X64_RCX);
                             }
-                            emit_movsxd_r64_r32(b, X64_RAX, X64_RAX);
+                            if (!omit_ext[i]) emit_movsxd_r64_r32(b, X64_RAX, X64_RAX);
                             jit_store_gpr64(&jc, rd, X64_RAX);
                             break;
                         }
@@ -6527,7 +6644,7 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
                     jit_load_gpr32(&jc, X64_RAX, rs1);
                     jit_load_gpr32(&jc, X64_RCX, rs2);
                     emit_shift_r32_cl(b, (f3 == 1U) ? SH_EXT_ROL : SH_EXT_ROR, X64_RAX);
-                    emit_movsxd_r64_r32(b, X64_RAX, X64_RAX);
+                    if (!omit_ext[i]) emit_movsxd_r64_r32(b, X64_RAX, X64_RAX);
                     jit_store_gpr64(&jc, rd, X64_RAX);
                     break;
                 }
@@ -6557,7 +6674,7 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
                         emit_alu_r32_imm(b, (f7 == 0x00U) ? ALU_EXT_ADD : ALU_EXT_SUB,
                                          X64_RAX, (int32_t)(uint32_t)jc.const_val[rs2]);
                     }
-                    emit_movsxd_r64_r32(b, X64_RAX, X64_RAX);
+                    if (!omit_ext[i]) emit_movsxd_r64_r32(b, X64_RAX, X64_RAX);
                     jit_store_gpr64(&jc, rd, X64_RAX);
                 } else {
                     int sh_ext = (f3 == 1U) ? SH_EXT_SHL : (f7 == 0x00U ? SH_EXT_SHR : SH_EXT_SAR);
@@ -6572,7 +6689,7 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
                         jit_load_gpr32(&jc, X64_RCX, rs2);
                         emit_shift_r32_cl(b, sh_ext, X64_RAX);
                     }
-                    emit_movsxd_r64_r32(b, X64_RAX, X64_RAX);
+                    if (!omit_ext[i]) emit_movsxd_r64_r32(b, X64_RAX, X64_RAX);
                     jit_store_gpr64(&jc, rd, X64_RAX);
                 }
                 break;

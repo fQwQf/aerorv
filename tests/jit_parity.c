@@ -34,6 +34,175 @@ static uint32_t instruction(void) {
     }
 }
 
+
+static uint32_t t_enc_i(uint32_t op, uint32_t rd, uint32_t f3, uint32_t rs1, int32_t imm) {
+    return (((uint32_t)imm & 0xfffu) << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op;
+}
+static uint32_t t_enc_r(uint32_t op, uint32_t rd, uint32_t f3, uint32_t rs1, uint32_t rs2, uint32_t f7) {
+    return (f7 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op;
+}
+static uint32_t t_enc_shift(bool w, uint32_t rd, uint32_t f3, uint32_t rs1, uint32_t sh, bool arith) {
+    return ((arith ? 0x10u : 0u) << 26) | ((sh & (w ? 31u : 63u)) << 20) |
+           (rs1 << 15) | (f3 << 12) | (rd << 7) | (w ? 0x1bu : 0x13u);
+}
+static void check_directed(rv64_machine_t *m, const char *name, const uint32_t *body, unsigned n) {
+    rv64_cpu_t *ref = m->harts[0], *jit = m->harts[1];
+    uint32_t prog[96];
+    for (unsigned i = 0; i < 96; ++i) prog[i] = i < n ? body[i] : 0x00000013u; /* NOP */
+    static const unsigned budgets[] = {1, 2, 3, 5, 7, 11, 97};
+    for (unsigned trial = 0; trial < 16; ++trial) {
+        for (unsigned g = 0; g < 32; ++g) {
+            if (g) ref->regs[g] = jit->regs[g] = random64();
+            ref->fregs[g] = jit->fregs[g] = random64();
+        }
+        ref->pc = jit->pc = 0x80000000ULL;
+        ref->fcsr = jit->fcsr = 0;
+        for (unsigned i = 0; i < 96; ++i) ram_write_u32_off(jit, i * 4, prog[i]);
+        unsigned pc = 0, bi = trial % (sizeof(budgets)/sizeof(budgets[0]));
+        while (pc < 96) {
+            unsigned budget = budgets[bi++ % (sizeof(budgets)/sizeof(budgets[0]))];
+            if (budget > 96 - pc) budget = 96 - pc;
+            for (unsigned j = 0; j < budget; ++j) {
+                uint64_t npc, tc, tv;
+                int rc = execute_insn32(ref, prog[pc + j], 4, &npc, &tc, &tv);
+                if (rc != STEP_OK) {
+                    fprintf(stderr, "directed %s bad insn pc=%u j=%u word=%08x rc=%d\n",
+                            name, pc, j, prog[pc + j], rc);
+                    abort();
+                }
+                ref->pc = npc;
+            }
+            rv64_clint_live_t clint = {.jit_budget_base = budget};
+            int64_t left = rv64_jit_run(jit, budget, &clint);
+            if (left || jit->pc != ref->pc || ref->fcsr != jit->fcsr || ref->mstatus != jit->mstatus ||
+                memcmp(ref->regs, jit->regs, sizeof(ref->regs)) ||
+                memcmp(ref->fregs, jit->fregs, sizeof(ref->fregs))) {
+                fprintf(stderr, "directed %s trial %u pc %u budget %u jitpc %#" PRIx64 "\n",
+                        name, trial, pc, budget, jit->pc);
+                for (unsigned g = 0; g < 32; ++g)
+                    if (ref->regs[g] != jit->regs[g])
+                        fprintf(stderr, "x%u=%#" PRIx64 "/%#" PRIx64 "\n", g, ref->regs[g], jit->regs[g]);
+                exit(1);
+            }
+            pc += budget;
+        }
+    }
+}
+static void directed_tests(rv64_machine_t *m) {
+    /* LUI + ADDI / ADDIW constant pairs (including 32-bit sign-wrap). */
+    const uint32_t luipairs[] = {
+        t_enc_i(0x37, 5, 0, 0, 0x24207),
+        t_enc_i(0x1b, 5, 0, 5, 219),
+        t_enc_i(0x37, 6, 0, 0, (int32_t)0xd76aa000),
+        t_enc_i(0x1b, 6, 0, 6, 1144),
+        t_enc_i(0x37, 7, 0, 0, 0x12345),
+        t_enc_i(0x13, 7, 0, 7, -7),
+        enc_r(0x33, 8, 0, 5, 6, 0),
+        enc_r(0x33, 9, 0, 7, 8, 0),
+    };
+    check_directed(m, "luipairs", luipairs, sizeof(luipairs)/4);
+    /* 32-bit rotate chain, temp overwritten, full-64 consumers force SXTW. */
+    const uint32_t rot32[] = {
+        t_enc_i(0x1b, 5, 0, 0, -123),
+        t_enc_shift(true, 6, 5, 5, 20, false),
+        t_enc_shift(true, 5, 1, 5, 12, false),
+        t_enc_r(0x3b, 5, 0, 5, 6, 0),
+        t_enc_i(0x1b, 6, 0, 0, 7),
+        t_enc_r(0x3b, 7, 0, 5, 0, 0),
+        t_enc_r(0x33, 8, 0, 7, 0, 0),
+        t_enc_shift(true, 9, 5, 5, 7, false),
+        t_enc_shift(true, 5, 1, 5, 25, false),
+        t_enc_r(0x3b, 5, 0, 5, 9, 0),
+        t_enc_i(0x1b, 9, 0, 0, 1),
+        t_enc_r(0x33, 10, 0, 5, 0, 0),
+        t_enc_r(0x3b, 11, 0, 7, 6, 0),
+        t_enc_r(0x33, 12, 0, 11, 8, 0),
+    };
+    check_directed(m, "rot32", rot32, sizeof(rot32)/4);
+    /* Rotate where the shift temp stays live: must preserve temp sign-extension. */
+    const uint32_t rotlive[] = {
+        t_enc_i(0x1b, 5, 0, 0, -999),
+        t_enc_shift(true, 6, 5, 5, 12, false),
+        t_enc_shift(true, 5, 1, 5, 20, false),
+        t_enc_r(0x3b, 5, 0, 5, 6, 0),
+        t_enc_r(0x3b, 8, 0, 6, 0, 0),
+        t_enc_r(0x33, 9, 0, 5, 0, 0),
+        t_enc_r(0x33, 10, 0, 8, 9, 0),
+    };
+    check_directed(m, "rotlive", rotlive, sizeof(rotlive)/4);
+    /* 64-bit rotate with XOR combine. */
+    const uint32_t rot64[] = {
+        t_enc_i(0x13, 5, 0, 0, -1234),
+        t_enc_shift(false, 6, 5, 5, 51, false),
+        t_enc_shift(false, 5, 1, 5, 13, false),
+        t_enc_r(0x33, 5, 4, 5, 6, 0),
+        t_enc_i(0x13, 6, 0, 0, 5),
+        t_enc_r(0x33, 8, 0, 5, 0, 0),
+    };
+    check_directed(m, "rot64", rot64, sizeof(rot64)/4);
+    /* Shift + ALU barrel-shifter fusions (all ops/directions). */
+    const uint32_t shiftalu[] = {
+        t_enc_i(0x1b, 5, 0, 0, -77),
+        t_enc_shift(false, 6, 1, 5, 5, false),
+        t_enc_r(0x33, 5, 0, 5, 6, 0),           /* add with temp dead */
+        t_enc_i(0x13, 6, 0, 0, 9),
+        t_enc_shift(false, 7, 5, 5, 3, false),
+        t_enc_r(0x33, 8, 4, 7, 5, 0),           /* xor with other dest */
+        t_enc_i(0x13, 7, 0, 0, 1),
+        t_enc_shift(false, 9, 5, 5, 9, true),
+        t_enc_r(0x33, 5, 7, 9, 5, 0),           /* and in-place */
+        t_enc_i(0x13, 9, 0, 0, 1),
+        t_enc_shift(true, 10, 1, 5, 4, false),
+        t_enc_r(0x3b, 11, 0, 8, 10, 0x20),      /* subw temp as rs2 */
+        t_enc_i(0x1b, 10, 0, 0, 1),
+        t_enc_shift(true, 12, 1, 5, 4, false),
+        t_enc_r(0x3b, 13, 0, 12, 8, 0x20),      /* subw temp as rs1: must not fuse */
+        t_enc_i(0x1b, 12, 0, 0, 1),
+        t_enc_r(0x33, 14, 0, 11, 13, 0),
+    };
+    check_directed(m, "shiftalu", shiftalu, sizeof(shiftalu)/4);
+    /* Immediate shifts at boundary 0/31/32/63 for both widths. */
+    const uint32_t shifts[] = {
+        t_enc_i(0x13, 5, 0, 0, -559038737),
+        t_enc_shift(false, 6, 1, 5, 0, false),
+        t_enc_shift(false, 7, 5, 5, 0, false),
+        t_enc_shift(false, 8, 5, 5, 0, true),
+        t_enc_shift(false, 9, 1, 5, 32, false),
+        t_enc_shift(false, 10, 5, 5, 32, false),
+        t_enc_shift(false, 11, 5, 5, 32, true),
+        t_enc_shift(false, 12, 1, 5, 63, false),
+        t_enc_shift(false, 13, 5, 5, 63, false),
+        t_enc_shift(false, 14, 5, 5, 63, true),
+        t_enc_shift(true, 15, 1, 5, 0, false),
+        t_enc_shift(true, 16, 5, 5, 0, false),
+        t_enc_shift(true, 17, 5, 5, 0, true),
+        t_enc_shift(true, 18, 1, 5, 17, false),
+        t_enc_shift(true, 19, 5, 5, 17, false),
+        t_enc_shift(true, 20, 5, 5, 17, true),
+        t_enc_shift(true, 21, 1, 5, 31, false),
+        t_enc_shift(true, 22, 5, 5, 31, false),
+        t_enc_shift(true, 23, 5, 5, 31, true),
+        t_enc_r(0x33, 24, 0, 15, 23, 0),
+    };
+    check_directed(m, "shifts", shifts, sizeof(shifts)/4);
+    /* Word sequence split across TBs (live-out must stay canonical). */
+    const uint32_t split[] = {
+        t_enc_i(0x1b, 5, 0, 0, -2),
+        t_enc_i(0x1b, 6, 0, 5, 1),              /* addiw x6,x5,1 */
+        t_enc_r(0x3b, 7, 0, 6, 0, 0),
+        t_enc_i(0x13, 8, 0, 0, 0),
+        t_enc_i(0x13, 9, 0, 0, 0),
+        t_enc_i(0x13, 10, 0, 0, 0),
+        t_enc_i(0x13, 11, 0, 0, 0),
+        t_enc_r(0x33, 12, 0, 6, 7, 0),          /* full-64 consumer after NOP gap */
+        t_enc_shift(true, 13, 5, 12, 31, false),
+        t_enc_shift(true, 12, 1, 12, 1, false),
+        t_enc_r(0x3b, 12, 0, 12, 13, 0),
+        t_enc_r(0x33, 14, 0, 12, 13, 0),
+    };
+    check_directed(m, "split", split, sizeof(split)/4);
+}
+
 int main(void) {
     const uint64_t base = 0x80000000;
     rv64_machine_t *m = create_machine(base, 1u << 20, 2);
@@ -83,6 +252,8 @@ int main(void) {
     }
     assert(jit->jit_exec_steps == 2048u * 96 && !jit->jit_fallback_steps);
     printf("JIT differential parity OK (%" PRIu64 " instructions)\n", jit->jit_exec_steps);
+    directed_tests(m);
+    printf("JIT directed fusion/SXTW OK\n");
     destroy_machine(m);
     return 0;
 }

@@ -23,8 +23,8 @@ extern "C" {
 #define RV_JIT_CODE_CAP           (64U * 1024U * 1024U)
 #define RV_JIT_SECONDARY_CODE_CAP (32U * 1024U * 1024U)
 #if RV_JIT_A64
-/* Allow 96 full vector or atomic operations including their slow exits. */
-#define RV_JIT_MAX_TB_BYTES       65536U
+/* Allow 255 instructions, including worst-case atomic/vector slow exits. */
+#define RV_JIT_MAX_TB_BYTES       262144U
 #else
 #define RV_JIT_MAX_TB_BYTES       24576U
 #endif
@@ -67,7 +67,11 @@ extern "C" {
 #define RV_VA_PAGE_ALIASED          0xFFFFFFFFFFFFFFFEULL
 
 /* Maximum RV64 instructions translated per Translation Block (<= 127 for imm8 budget cmp) */
+#if RV_JIT_A64
+#define RV_JIT_MAX_TB_INSNS  255U
+#else
 #define RV_JIT_MAX_TB_INSNS  96U
+#endif
 
 /*
  * 32-byte L1 Virtual-PC Jump Cache entry (exact power-of-2 size for fast inline x86_64 shift-5 lookup).

@@ -52,6 +52,9 @@ typedef struct {
     uint32_t flags, page, loop;
     uint64_t start;
     bool unlinked;
+    uint32_t cold_lbl0, cold_lbl1;
+    bool has_cold, cold_sync;
+    bool omit_sxtw;
 } a64_t;
 
 static void word(a64_t *b, uint32_t w) {
@@ -99,6 +102,12 @@ static void memop(a64_t *b, bool load, int reg, int base, unsigned off, unsigned
     rr(b, 0x39000000u | (scale << 30) | (load << 22) | ((off >> scale) << 10), reg, base);
 }
 static void ld(a64_t *b, int d, unsigned off) { memop(b, true, d, CTX, off, 3); }
+/* SoftMMU tag reads need acquire ordering only when another hart can race
+ * with this hart's SMC invalidation; single-hart JIT uses a plain load. */
+static void ld_tag(a64_t *b, int d, int base) {
+    if (b->jit->is_smp) rr(b, 0xc8dffc00, d, base); /* ldar */
+    else word(b, 0xf9400000u | ((uint32_t)base << 5) | (uint32_t)d);
+}
 static void st(a64_t *b, int s, unsigned off) { memop(b, false, s, CTX, off, 3); }
 static void jump(a64_t *b, uint32_t to) { word(b, a64_jump(b->pos, to)); }
 static uint32_t label(a64_t *b, unsigned cond) {
@@ -128,6 +137,7 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
         rr(b, 0xa9bf0000 | ((i+1) << 10), i, 31); /* stp [sp,#-16]! */
     mov(b, CTX, 0);
     mov(b, BUD, 1);
+    ld(b, PC, CPU_OFF(pc));
     word(b, 0xd61f0040); /* br x2 */
     jit->exit_epilogue_off = b->pos;
     mov(b, 0, BUD);

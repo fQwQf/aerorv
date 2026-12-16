@@ -26,6 +26,17 @@ static void sync_regs(a64_t *b) {
         st(b, b->slot[g], rv_reg_off(g));
     }
 }
+/* Caller-saved host registers used as extra self-loop guest GPR pins.
+ * C helper calls may clobber them: spill before the call, reload after. */
+static bool a64_is_vpin(int reg) { return reg >= 10 && reg <= 15; }
+static void spill_vpins(a64_t *b) {
+    for (unsigned g = 1; g < 32; ++g)
+        if (a64_is_vpin(b->slot[g])) st(b, b->slot[g], rv_reg_off(g));
+}
+static void reload_vpins(a64_t *b) {
+    for (unsigned g = 1; g < 32; ++g)
+        if (a64_is_vpin(b->slot[g])) ld(b, b->slot[g], rv_reg_off(g));
+}
 static void cmp(a64_t *b, int a, int c) { rrr(b, 0xeb00001f, ZR, a, c); }
 static void select_reg(a64_t *b, int d, int a, int c, unsigned cond) {
     rrr(b, 0x9a800000 | (cond << 12), d, a, c);
@@ -63,6 +74,19 @@ static void muldiv(a64_t *b, int d, int x, int y, unsigned f, uint32_t sf) {
         }
     }
 }
+static void a64_emit_shift_imm(a64_t *b, int d, int n, bool left, bool arith, bool w, unsigned sh) {
+    uint32_t base, immr, imms;
+    if (w) {
+        base = arith ? 0x13000000u : 0x53000000u;
+        imms = left ? (31u - sh) : 31u;
+        immr = left ? ((32u - sh) & 31u) : (sh & 31u);
+    } else {
+        base = arith ? 0x93400000u : 0xd3400000u;
+        imms = left ? (63u - sh) : 63u;
+        immr = left ? ((64u - sh) & 63u) : (sh & 63u);
+    }
+    word(b, base | (immr << 16) | (imms << 10) | ((uint32_t)n << 5) | (uint32_t)d);
+}
 static void alu(a64_t *b, const jit_insn_t *in) {
     if (!in->rd) return;
     int d = b->slot[in->rd] ? b->slot[in->rd] : 0;
@@ -89,6 +113,11 @@ static void alu(a64_t *b, const jit_insn_t *in) {
         rr(b, 0x9e670000, 0, x);
         word(b, 0x0e208c00); /* cmtst v0.8b,v0.8b,v0.8b */
         rr(b, 0x9e660000, d, 0);
+    } else if (immediate && (f == 1 || f == 5) && !(w && (in->insn & (1u << 25))) &&
+               ((f == 1 && (in->insn >> 26) == 0) ||
+                (f == 5 && ((in->insn >> 26) == 0 || (in->insn >> 26) == 0x10)))) {
+        unsigned shamt = (in->insn >> 20) & (w ? 31u : 63u);
+        a64_emit_shift_imm(b, d, x, f == 1, (in->insn >> 26) == 0x10, w, shamt);
     } else {
         int y;
         if (immediate) {
@@ -125,7 +154,7 @@ static void alu(a64_t *b, const jit_insn_t *in) {
             rrr(b, sf | op, d, x, y);
         }
     }
-    if (w) rr(b, 0x93407c00, d, d);
+    if (w && !b->omit_sxtw) rr(b, 0x93407c00, d, d);
     write_gpr(b, in->rd, d);
 }
 
@@ -196,8 +225,8 @@ static void translate_mem(a64_t *b, const jit_insn_t *in, unsigned i, bool store
     uint32_t reserved = 0;
     if (store) {
         memop(b, true, 5, CTX, CPU_OFF(res_valid), 2);
-        cmp(b, 5, ZR);
-        reserved = label(b, NE);
+        reserved = b->pos;
+        word(b, 0x35000000u | 5u); /* cbnz w5 */
     }
     int base = read_gpr(b, in->rs1, 1);
     addi(b, 1, base, disp);
@@ -206,17 +235,26 @@ static void translate_mem(a64_t *b, const jit_insn_t *in, unsigned i, bool store
     rr(b, 0xd34c5c00, 4, 1);
     ld(b, 3, store ? CPU_OFF(softmmu_w_active) : CPU_OFF(softmmu_r_active));
     rrr(b, 0x8b001000, 3, 3, 4);
-    rr(b, 0xc8dffc00, 5, 3);
-    cmp(b, 5, 2);
-    uint32_t hit = label(b, EQ);
+    uint32_t hit;
+    if (!b->jit->is_smp) {
+        word(b, 0xa9400065u); /* ldp x5, x0, [x3] (tag, addend) */
+        cmp(b, 5, 2);
+        hit = label(b, EQ);
+    } else {
+        ld_tag(b, 5, 3);
+        cmp(b, 5, 2);
+        hit = label(b, EQ);
+    }
+    spill_vpins(b);
     mov(b, 0, CTX);
     call(b, store ? (uintptr_t)rv64_softmmu_fill_w : (uintptr_t)rv64_softmmu_fill_r);
+    reload_vpins(b);
     cmp(b, 0, ZR);
     uint32_t refill = label(b, NE);
     if (store) bind(b, reserved);
     slow(b, in, i, fn);
     bind(b, hit);
-    memop(b, true, 0, 3, 8, 3);
+    if (b->jit->is_smp) memop(b, true, 0, 3, 8, 3);
     rrr(b, 0x8b000000, 0, 0, 1);
     bind(b, refill);
 }
@@ -247,16 +285,21 @@ static void memory(a64_t *b, const jit_insn_t *in, unsigned i) {
 
 /* Check the asynchronous exit word even on direct and pinned backedges. */
 static void guard(a64_t *b, unsigned count, bool loop) {
-    addi(b, 4, CTX, CPU_OFF(async_exit_flags));
-    rr(b, 0x88dffc00, 4, 4);
-    cmp(b, 4, ZR);
-    uint32_t stop = label(b, NE);
+    if (!b->jit->is_smp) {
+        memop(b, true, 4, CTX, CPU_OFF(async_exit_flags), 2);
+        b->cold_lbl0 = b->pos;
+        word(b, 0x35000000u | 4u); /* cbnz w4 */
+    } else {
+        addi(b, 4, CTX, CPU_OFF(async_exit_flags));
+        rr(b, 0x88dffc00, 4, 4);
+        b->cold_lbl0 = b->pos;
+        word(b, 0x35000000u | 4u);
+    }
     rr(b, 0xf1000000 | (count << 10), ZR, BUD);
-    uint32_t ok = label(b, HS);
-    bind(b, stop);
-    if (loop) sync_regs(b);
-    leave(b);
-    bind(b, ok);
+    b->cold_lbl1 = b->pos;
+    word(b, 0x54000000u | LO); /* b.lo budget exit */
+    b->has_cold = true;
+    b->cold_sync = loop;
 }
 
 static void direct(a64_t *b, uint64_t dest, unsigned count) {
@@ -266,7 +309,7 @@ static void direct(a64_t *b, uint64_t dest, unsigned count) {
         return;
     }
     sync_regs(b);
-    save_pc(b, dest);
+    addi(b, PC, PC, (int64_t)(dest - b->start));
     if (!b->unlinked) {
         _Static_assert(CPU_OFF(jit_last_patch_flags) == CPU_OFF(jit_last_patch_off)+4, "paired patch metadata");
         uint32_t patch = b->pos;
@@ -278,7 +321,216 @@ static void direct(a64_t *b, uint64_t dest, unsigned count) {
         imm(b, 1, (dest >> 12) != (b->start >> 12));
         memop(b, false, 1, CTX, CPU_OFF(jit_last_patch_is_cross), 0);
     }
+    /* Only reached when the exit has not been patched into a direct B. */
+    st(b, PC, CPU_OFF(pc));
     leave(b);
+}
+
+/* Decode RV64 immediate shifts. opcode 0x13 = 64-bit, 0x1b = 32-bit W. */
+typedef struct { bool w, left, arith; unsigned sh; } a64_shift_t;
+static bool a64_decode_shift(const jit_insn_t *in, a64_shift_t *out) {
+    if (in->ikind != IKIND_INLINE) return false;
+    if (in->opcode != 0x13 && in->opcode != 0x1b) return false;
+    if (in->f3 != 1 && in->f3 != 5) return false;
+    bool w = in->opcode == 0x1b;
+    unsigned f6 = (in->insn >> 26) & 0x3fu;
+    if (w && ((in->insn >> 25) & 1u)) return false;
+    unsigned sh = (in->insn >> 20) & (w ? 31u : 63u);
+    if (in->f3 == 1) {
+        if (f6 != 0) return false;
+        out->left = true; out->arith = false;
+    } else {
+        if (f6 == 0) { out->left = false; out->arith = false; }
+        else if (f6 == 0x10) { out->left = false; out->arith = true; }
+        else return false;
+    }
+    out->w = w; out->sh = sh;
+    return true;
+}
+/* Decode RV64I/M register-register integer ADD/SUB(XOR/OR/AND) with f7=0. */
+static bool a64_decode_combine(const jit_insn_t *in, bool *w, unsigned *f3) {
+    if (in->ikind != IKIND_INLINE) return false;
+    if (in->opcode != 0x33 && in->opcode != 0x3b) return false;
+    *w = in->opcode == 0x3b;
+    *f3 = in->f3;
+    if (in->f3 == 0) return in->f7 == 0 || in->f7 == 0x20;
+    /* RV64 has no 32-bit logical word ops; only ADDW/SUBW are valid W combines. */
+    if (*w) return false;
+    if (in->f3 == 4 || in->f3 == 6 || in->f3 == 7) return in->f7 == 0;
+    return false;
+}
+static bool a64_state_observing(const jit_insn_t *in) {
+    switch (in->opcode) {
+    case 0x03: case 0x23: case 0x2f: case 0x07: case 0x27:
+    case 0x53: case 0x57: case 0x43: case 0x47: case 0x4b: case 0x4f:
+    case 0x73:
+        return true;
+    default:
+        return false;
+    }
+}
+static bool a64_reads_gpr(const jit_insn_t *in, unsigned g) {
+    switch (in->opcode) {
+    case 0x13: case 0x1b: return in->rs1 == g;
+    case 0x33: case 0x3b: return in->rs1 == g || in->rs2 == g;
+    case 0x03: case 0x67: return in->rs1 == g;
+    case 0x23: case 0x2f: case 0x63: return in->rs1 == g || in->rs2 == g;
+    case 0x37: case 0x17: case 0x6f: return false;
+    default: return true;
+    }
+}
+static bool a64_writes_gpr(const jit_insn_t *in, unsigned g) {
+    switch (in->opcode) {
+    case 0x37: case 0x17: case 0x6f:
+    case 0x13: case 0x1b: case 0x33: case 0x3b:
+        return in->rd == g;
+    default:
+        return false;
+    }
+}
+/* True if the value of guest GPR g after insns[start-1] is provably
+ * overwritten before any read, trap point or TB exit. */
+static bool a64_reg_dead_after(const jit_insn_t *insns, unsigned count, unsigned start, unsigned g) {
+    if (g == 0) return true;
+    for (unsigned k = start; k < count; ++k) {
+        const jit_insn_t *in = &insns[k];
+        if (in->ikind != IKIND_INLINE) return false;
+        if (a64_reads_gpr(in, g)) return false;
+        if (a64_state_observing(in)) return false;
+        if (in->opcode == 0x63 || in->opcode == 0x67 ||
+            (in->opcode == 0x6f && !in->is_inlined_jal)) return false;
+        if (a64_writes_gpr(in, g)) return true;
+    }
+    return false;
+}
+static void a64_emit_shifted_alu(a64_t *b, unsigned f3, uint8_t f7, bool w,
+                                 int d, int n, int m, unsigned stype, unsigned sh) {
+    uint32_t base;
+    if (f3 == 0) {
+        if (f7 == 0x20) base = w ? 0x4b000000u : 0xcb000000u;
+        else            base = w ? 0x0b000000u : 0x8b000000u;
+    } else if (f3 == 4) base = w ? 0x4a000000u : 0xca000000u;
+    else if (f3 == 6) base = w ? 0x2a000000u : 0xaa000000u;
+    else               base = w ? 0x0a000000u : 0x8a000000u;
+    word(b, base | (stype << 22) | ((uint32_t)m << 16) | (sh << 10) |
+             ((uint32_t)n << 5) | (uint32_t)d);
+}
+static void a64_emit_ror(a64_t *b, bool w, int d, int n, unsigned rot) {
+    word(b, (w ? 0x13800000u : 0x93c00000u) | ((uint32_t)n << 16) |
+             (rot << 10) | ((uint32_t)n << 5) | (uint32_t)d);
+}
+/* Peephole fusions over the decoded micro-array:
+ *  - SLLI/SRLI/SRAI + ADD/SUB/XOR/OR/AND -> single shifted AArch64 ALU op
+ *  - logical shift pair + ADD/OR/XOR -> single ROR/EXTR
+ * Returns number of extra instructions consumed (0, 2 or 3). */
+static unsigned a64_try_fuse_alu(a64_t *b, const jit_insn_t *insns, unsigned i,
+                                 unsigned count, const uint8_t *omit_ext) {
+    const jit_insn_t *sh1 = &insns[i];
+    a64_shift_t s1;
+    if (!a64_decode_shift(sh1, &s1)) return 0;
+
+    if (i + 2 < count) {
+        const jit_insn_t *sh2 = &insns[i + 1];
+        const jit_insn_t *cb = &insns[i + 2];
+        a64_shift_t s2;
+        bool cw; unsigned cf3;
+        if (a64_decode_shift(sh2, &s2) && a64_decode_combine(cb, &cw, &cf3) &&
+            s1.w == s2.w && s1.w == cw && s1.left != s2.left &&
+            s1.sh && s2.sh && s1.sh + s2.sh == (s1.w ? 32u : 64u) &&
+            sh1->rs1 == sh2->rs1 && sh1->rs1 != 0 &&
+            sh1->rd && sh2->rd && cb->rd &&
+            sh1->rd != sh2->rd && sh1->rd != sh1->rs1) {
+            bool ops_ok = (cb->rs1 == sh1->rd && cb->rs2 == sh2->rd) ||
+                          (cb->rs1 == sh2->rd && cb->rs2 == sh1->rd);
+            bool rd_ok = cb->rd == sh1->rd || cb->rd == sh2->rd;
+            bool op_ok = (cf3 == 0 && cb->f7 == 0) || cf3 == 4 || cf3 == 6;
+            if (ops_ok && rd_ok && op_ok) {
+                unsigned temp = (cb->rd == sh1->rd) ? sh2->rd : sh1->rd;
+                if (temp != cb->rd && temp != 0 &&
+                    a64_reg_dead_after(insns, count, i + 3, temp)) {
+                    unsigned rot = s1.left ? s2.sh : s1.sh;
+                    int d = b->slot[cb->rd] ? b->slot[cb->rd] : 0;
+                    int n = read_gpr(b, sh1->rs1, 1);
+                    a64_emit_ror(b, s1.w, d, n, rot);
+                    if (s1.w && !omit_ext[i + 2]) rr(b, 0x93407c00, d, d);
+                    write_gpr(b, cb->rd, d);
+                    return 3;
+                }
+            }
+        }
+    }
+    if (i + 1 < count) {
+        const jit_insn_t *cb = &insns[i + 1];
+        bool cw; unsigned cf3;
+        if (!a64_decode_combine(cb, &cw, &cf3) || s1.w != cw) return 0;
+        if (!sh1->rd || !cb->rd) return 0;
+        if (!(cb->rs1 == sh1->rd || cb->rs2 == sh1->rd)) return 0;
+        if (cb->rs1 == sh1->rd && cb->rs2 == sh1->rd) return 0;
+        unsigned other = (cb->rs1 == sh1->rd) ? cb->rs2 : cb->rs1;
+        if (cf3 == 0 && cb->f7 == 0x20 && cb->rs2 != sh1->rd) return 0;
+        if (cb->rd != sh1->rd && !a64_reg_dead_after(insns, count, i + 2, sh1->rd)) return 0;
+        int d = b->slot[cb->rd] ? b->slot[cb->rd] : 0;
+        int rm = read_gpr(b, sh1->rs1, 2);
+        int rn = read_gpr(b, other, 1);
+        unsigned stype = s1.left ? 0u : (s1.arith ? 2u : 1u);
+        a64_emit_shifted_alu(b, cf3, cb->f7, cw, d, rn, rm, stype, s1.sh);
+        if (cw && !omit_ext[i + 1]) rr(b, 0x93407c00, d, d);
+        write_gpr(b, cb->rd, d);
+        return 2;
+    }
+    return 0;
+}
+
+/* Backward 32-bit upper-half requirement analysis. RV64 *W ops sign-extend
+ * bit 31 into the upper half, while AArch64 W ops zero-extend. A W result
+ * only needs SXTW when some later consumer (or an observable state point)
+ * can read the upper 32 bits before the register is overwritten. */
+static void a64_analyze_upper32(const jit_insn_t *insns, unsigned count, uint8_t *omit_ext) {
+    uint32_t need_full = 0xFFFFFFFFu;
+    for (int i = (int)count - 1; i >= 0; --i) {
+        const jit_insn_t *in = &insns[i];
+        uint32_t rd = in->rd, rs1 = in->rs1, rs2 = in->rs2;
+        switch (in->opcode) {
+        case 0x03: case 0x23: case 0x2f: case 0x07: case 0x27:
+        case 0x53: case 0x57: case 0x43: case 0x47: case 0x4b: case 0x4f:
+        case 0x73:
+            /* May trap or call a helper mid-TB: architectural state at any
+             * point during the instruction is fully observable. */
+            need_full = 0xFFFFFFFFu;
+            break;
+        case 0x13: case 0x33: {
+            uint32_t src = 0U;
+            if (rs1) src |= 1u << rs1;
+            if (in->opcode == 0x33 && rs2) src |= 1u << rs2;
+            if (rd) need_full &= ~(1u << rd);
+            need_full |= src;
+            break;
+        }
+        case 0x1b: case 0x3b: {
+            bool omit = rd != 0 && !(need_full & (1u << rd));
+            omit_ext[i] = (uint8_t)omit;
+            if (rs1 || (in->opcode == 0x3b && rs2)) { /* low-32-only source reads */ }
+            if (rd) need_full &= ~(1u << rd);
+            break;
+        }
+        case 0x37: case 0x17: case 0x6f:
+            if (rd) need_full &= ~(1u << rd);
+            break;
+        case 0x67:
+            if (rd) need_full &= ~(1u << rd);
+            if (rs1) need_full |= 1u << rs1;
+            break;
+        case 0x63:
+            if (rs1) need_full |= 1u << rs1;
+            if (rs2) need_full |= 1u << rs2;
+            break;
+        case 0x0f:
+            break;
+        default:
+            need_full = 0xFFFFFFFFu;
+            break;
+        }
+    }
 }
 
 static uint32_t a64_compile(rv64_jit_state_t *jit, const jit_insn_t *insns, unsigned count,
@@ -289,11 +541,14 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, const jit_insn_t *insns, unsi
     a64_t *b = &code;
     word(b, 0xd503249f); /* bti j */
     if (!loop) guard(b, count, false);
-    ld(b, PC, CPU_OFF(pc));
-    for (int reg = 22; reg <= 28; reg++) {
+    static const int pinned_slots[] = {22, 23, 24, 25, 26, 27, 28, 29, 10, 11, 12, 13, 14, 15};
+    unsigned npins = loop ? (sizeof(pinned_slots) / sizeof(pinned_slots[0])) : 7u;
+    unsigned min_score = loop ? 1U : 3U;
+    for (unsigned ps = 0; ps < npins; ++ps) {
+        int reg = pinned_slots[ps];
         unsigned best = 0;
         for (unsigned g = 1; g < 32; ++g)
-            if (score[g] > score[best]) best = g;
+            if (score[g] > best && score[g] >= min_score) best = g;
         if (!best) break;
         b->slot[best] = reg;
         score[best] = 0;
@@ -305,20 +560,42 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, const jit_insn_t *insns, unsi
         b->loop = b->pos;
         guard(b, count, true);
     }
+    uint8_t omit_ext[RV_JIT_MAX_TB_INSNS];
+    memset(omit_ext, 0, count);
+    a64_analyze_upper32(insns, count, omit_ext);
     for (unsigned i = 0; i < count; ++i) {
         const jit_insn_t *in = &insns[i];
+        b->omit_sxtw = omit_ext[i] != 0;
         uint64_t next = in->pc + in->len;
         if (in->ikind == IKIND_ILLEGAL) {
             system_exit(b, in, i);
             goto done;
         }
+        /* Peephole fusions before generic per-op lowering. */
+        unsigned fused = a64_try_fuse_alu(b, insns, i, count, omit_ext);
+        if (fused) {
+            i += fused - 1;
+            if (i + 1 == count) {
+                const jit_insn_t *last = &insns[i];
+                direct(b, last->pc + last->len, count);
+            }
+            continue;
+        }
         /* Both instructions retire together. Single-step TBs contain only
          * one instruction, so folding cannot obscure a budget exit. */
         const jit_insn_t *next_in = i+1 < count ? in+1 : NULL;
         if (next_in && in->rd && (in->opcode == 0x37 || in->opcode == 0x17) &&
-            next_in->opcode == 0x13 && !next_in->f3 &&
+            ((next_in->opcode == 0x13 && !next_in->f3) ||
+             (in->opcode == 0x37 && next_in->opcode == 0x1b && !next_in->f3)) &&
             next_in->rs1 == in->rd && next_in->rd == in->rd) {
-            int64_t val = (int32_t)(in->insn & ~4095u) + (int64_t)jit_imm_i(next_in->insn);
+            int64_t val;
+            if (next_in->opcode == 0x1b) {
+                /* LUI + ADDIW: truncate to 32 bits, then sign-extend bit 31. */
+                uint32_t v32 = (uint32_t)(in->insn & ~4095u) + (uint32_t)jit_imm_i(next_in->insn);
+                val = (int64_t)(int32_t)v32;
+            } else {
+                val = (int32_t)(in->insn & ~4095u) + (int64_t)jit_imm_i(next_in->insn);
+            }
             if (in->opcode == 0x37) imm(b, 0, val);
             else addi(b, 0, PC, (int64_t)(in->pc - b->start) + val);
             write_gpr(b, in->rd, 0);
@@ -360,9 +637,8 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, const jit_insn_t *insns, unsi
             addi(b, 0, PC, next - b->start);
             write_gpr(b, in->rd, 0);
             sync_regs(b);
-            st(b, 1, CPU_OFF(pc));
             addi(b, BUD, BUD, -(int)(i+1));
-            if (unlinked) leave(b);
+            if (unlinked) { st(b, 1, CPU_OFF(pc)); leave(b); }
             else indirect(b);
             goto done;
         case 0x73:
@@ -405,6 +681,13 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, const jit_insn_t *insns, unsi
     }
 done:
     if (b->overflow) return 0;
+    if (b->has_cold) {
+        bind(b, b->cold_lbl0);
+        bind(b, b->cold_lbl1);
+        st(b, PC, CPU_OFF(pc));
+        if (b->cold_sync) sync_regs(b);
+        leave(b);
+    }
     a64_publish(jit, start, b->pos);
     return b->pos;
 }

@@ -20,12 +20,14 @@ static void atomic_mem(a64_t *b, const jit_insn_t *in, unsigned i) {
     rr(b, 0xd34c5c00, 4, 1);
     ld(b, 3, lr ? CPU_OFF(softmmu_r_active) : CPU_OFF(softmmu_w_active));
     rrr(b, 0x8b001000, 3, 3, 4);
-    rr(b, 0xc8dffc00, 5, 3);
+    ld_tag(b, 5, 3);
     cmp(b, 5, 2);
     uint32_t hit = label(b, EQ);
     if (sc) addi(b, 2, 2, 1);
+    spill_vpins(b);
     mov(b, 0, CTX);
     call(b, lr ? (uintptr_t)rv64_softmmu_fill_r : (uintptr_t)rv64_softmmu_fill_w);
+    reload_vpins(b);
     cmp(b, 0, ZR);
     fail[nf++] = label(b, EQ);
     mov(b, 1, read_gpr(b, in->rs1, 1));

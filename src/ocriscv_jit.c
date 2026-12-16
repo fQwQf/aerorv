@@ -67,7 +67,7 @@ _Static_assert(offsetof(rv64_cpu_t, regs) == 0, "rv64_cpu_t.regs must be at offs
 _Static_assert(sizeof(rv64_softmmu_entry_t) == 16, "rv64_softmmu_entry_t must be 16 bytes");
 _Static_assert(offsetof(rv64_softmmu_entry_t, tag) == 0, "rv64_softmmu_entry_t.tag offset");
 _Static_assert(offsetof(rv64_softmmu_entry_t, addend) == 8, "rv64_softmmu_entry_t.addend offset");
-_Static_assert(RV_JIT_MAX_TB_INSNS <= 127U, "RV_JIT_MAX_TB_INSNS must fit in signed int8");
+_Static_assert(RV_JIT_A64 || RV_JIT_MAX_TB_INSNS <= 127U, "RV_JIT_MAX_TB_INSNS must fit in signed int8");
 
 #if RV_JIT_SUPPORTED
 #if RV_JIT_A64
@@ -8194,9 +8194,14 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
     if (out_fetch_cause != NULL && *out_fetch_cause != 0ULL) {
         return NULL;
     }
-    /* Compile-overflow retry with max_insns = 1 (guaranteed < 256 B, <= 1 slow stub!) */
+    /* Compile-overflow retry with a smaller block that is guaranteed to fit. */
+#if RV_JIT_A64
+    uint16_t retry_insns = 32U;
+#else
+    uint16_t retry_insns = 1U;
+#endif
     (void)jit_compile_tb_core(ctx, start_pc, start_pa, host_page, ram_page_4k, limit_4k, flags,
-                              1U, false, &tb, NULL, out_fetch_cause, out_fetch_tval);
+                              retry_insns, false, &tb, NULL, out_fetch_cause, out_fetch_tval);
     return tb;
 }
 

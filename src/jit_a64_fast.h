@@ -20,10 +20,12 @@ static void indirect(a64_t *b) {
     cmp(b, 3, 5);
     uint32_t flags = label(b, NE);
     memop(b, true, 3, 4, 8, 3);
+    mov(b, PC, 1);
     word(b, 0xd61f0060); /* br x3 */
     bind(b, pc);
     bind(b, tag);
     bind(b, flags);
+    st(b, 1, CPU_OFF(pc));
     leave(b);
 }
 
@@ -146,6 +148,7 @@ static void fp_op(a64_t *b, const jit_insn_t *in) {
     mov(b, 0, CTX);
     imm(b, 1, in->insn);
     call(b, (uintptr_t)rv64_jit_helper_fp_mid);
+    reload_vpins(b);
     if (b->slot[in->rd]) ld(b, b->slot[in->rd], rv_reg_off(in->rd));
     sync_doubles(b, true);
     if (done) bind(b, done);

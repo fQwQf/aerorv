@@ -2423,7 +2423,8 @@ static inline uint32_t jit_compute_flags(const rv64_cpu_t *ctx) {
     f |= (((ctx->fcsr >> 5) & 0x7U) << TB_FLAG_FRM_SHIFT);
     if (ctx->jit_clint_ticking != 0U) {
         f |= TB_FLAG_CLINT_TICK;
-    } else {
+    }
+    {
         bool time_ok = (priv == RV_PRIV_M) ||
                        (priv == RV_PRIV_S && (ctx->mcounteren & 2ULL) != 0ULL) ||
                        (priv == RV_PRIV_U && (ctx->mcounteren & 2ULL) != 0ULL && (ctx->scounteren & 2ULL) != 0ULL);
@@ -4288,7 +4289,12 @@ static uint8_t jit_classify_system(uint32_t insn, uint32_t flags,
             *out_is_term = true;
             return IKIND_SYS_HELPER;
         case RV_CSR_TIME:
+#if RV_JIT_A64
             if (is_pure_read && ((flags & TB_FLAG_TIME_OK) != 0U)) return IKIND_INLINE;
+#else
+            if (is_pure_read && ((flags & TB_FLAG_TIME_OK) != 0U) &&
+                ((flags & TB_FLAG_CLINT_TICK) == 0U)) return IKIND_INLINE;
+#endif
             *out_is_term = true;
             return IKIND_SYS_HELPER;
         case RV_CSR_MCYCLE:
@@ -4932,10 +4938,24 @@ static void x64_analyze_upper32(const jit_insn_t *insns, unsigned count, uint8_t
             need_full |= src;
             break;
         }
-        case 0x1b: case 0x3b:
-            if (rd != 0 && !(need_full & (1u << rd))) omit_ext[i] = 1U;
-            if (rd) need_full &= ~(1u << rd);
+        case 0x1b: case 0x3b: {
+            bool zba_full = in->opcode == 0x3b && in->f7 == 0x10 &&
+                            (in->f3 == 2 || in->f3 == 4 || in->f3 == 6);
+            bool add_uw = in->opcode == 0x3b && in->f7 == 0x04 && in->f3 == 0;
+            bool zext_h = in->opcode == 0x3b && in->f7 == 0x04 && in->f3 == 4 && in->rs2 == 0;
+            if (zba_full || add_uw) {
+                /* SH{1,2,3}ADD.UW / ADD.UW produce full 64-bit results and
+                 * consume the full upper 32 bits of rs2; only rs1 is zext.w. */
+                if (rd) need_full &= ~(1u << rd);
+                if (rs2) need_full |= 1u << rs2;
+            } else if (zext_h) {
+                if (rd) need_full &= ~(1u << rd);
+            } else {
+                if (rd != 0 && !(need_full & (1u << rd))) omit_ext[i] = 1U;
+                if (rd) need_full &= ~(1u << rd);
+            }
             break;
+        }
         case 0x37: case 0x17: case 0x6f:
             if (rd) need_full &= ~(1u << rd);
             break;
@@ -5186,6 +5206,13 @@ static bool jit_resolve_fetch_page(rv64_cpu_t *ctx, uint64_t va, uint32_t flags,
     return true;
 }
 
+static inline uint32_t jit_ss_index(uint64_t start_pa, uint32_t flags, uint16_t limit) {
+    uint64_t h = (start_pa >> 1) ^ (start_pa >> 13) ^
+                 ((uint64_t)flags * 2654435761ULL) ^
+                 ((uint64_t)limit * 2246822519ULL);
+    return (uint32_t)(h & RV_JIT_SS_MASK);
+}
+
 static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t start_pa,
                                 const uint8_t *host_page, uint32_t ram_page_4k,
                                 uint32_t limit_4k, uint32_t flags, uint16_t max_insns,
@@ -5423,9 +5450,14 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
         return false;
     }
 
-    /* Detect Self-Loop TB (never for cross-page 0xFFE or single-step TBs!) */
+    /* Detect Self-Loop TB (never for cross-page 0xFFE; A64 partial-tail TBs may loop
+     * to consume their remaining budget in one dispatch). */
     bool is_self_loop = false;
+#if RV_JIT_A64
+    if (!is_cross_page_tb) {
+#else
     if (!is_cross_page_tb && !is_single_step) {
+#endif
         const jit_insn_t *last = &insns[count - 1U];
         if (last->ikind == IKIND_INLINE && last->opcode == 0x63U) {
             uint64_t taken_pc = last->pc + (uint64_t)jit_imm_b(last->insn);
@@ -5626,8 +5658,8 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
     (void)ended_with_term;
     (void)tb_uses_fp_flags;
     (void)has_slow_before_first_fp_write;
-    uint32_t tb_end_off = a64_compile(jit, insns, count, flags, ram_page_4k, gpr_score,
-                                      is_self_loop, is_single_step || is_cross_page_tb,
+    uint32_t tb_end_off = a64_compile(jit, ctx, insns, count, flags, ram_page_4k, gpr_score,
+                                      is_self_loop, is_cross_page_tb, is_single_step,
                                       tb_start_off, tb_buf_cap, ctx->vtype);
     if (!tb_end_off) return false;
 #else
@@ -8246,13 +8278,15 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
 
     if (is_single_step) {
         jit->ss_code_used = tb_end_off - jit->ss_code_base;
-        uint32_t ss_idx = (uint32_t)(((start_pa >> 1) ^ (start_pa >> 13) ^ ((uint64_t)flags * 2654435761ULL)) & RV_JIT_SS_MASK);
+        uint32_t ss_idx = jit_ss_index(start_pa, flags, max_insns);
         rv64_ss_tb_t *ss = &jit->ss_table[ss_idx];
         ss->pa_pc = start_pa;
         ss->code = jit->code_buf + tb_start_off;
         ss->flags = flags;
         ss->pa_page1 = ram_page_4k;
         ss->pa_page2 = is_cross_page_tb ? ram_page_4k_2 : RV_JIT_NO_PAGE2;
+        ss->insn_count = count;
+        ss->limit = max_insns;
         ss->smc_gen = jit->smc_gen;
         ss->valid = 1U;
         if (out_ss_code != NULL) {
@@ -8336,35 +8370,54 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
 static uint8_t *jit_get_or_compile_ss_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t start_pa,
                                          const uint8_t *host_page, uint32_t ram_page_4k,
                                          uint32_t limit_4k, uint32_t base_flags,
+                                         int64_t budget_limit,
                                          uint64_t *out_fetch_cause, uint64_t *out_fetch_tval) {
     rv64_jit_state_t *jit = ctx->jit;
+#if RV_JIT_A64
+    /* A64 partial-tail TBs keep normal chainable exits so later same-page branches can
+     * patch directly to full/suffix TB code; cross-page exits stay unlinked. */
+    uint32_t ss_flags = base_flags;
+    uint32_t want = (budget_limit > 0) ? (uint32_t)budget_limit : 1U;
+    if (want > RV_JIT_TAIL_MAX_INSNS) {
+        want = RV_JIT_TAIL_MAX_INSNS;
+    }
+#else
     uint32_t ss_flags = base_flags | TB_FLAG_SINGLE_STEP;
-    uint32_t ss_idx = (uint32_t)(((start_pa >> 1) ^ (start_pa >> 13) ^ ((uint64_t)ss_flags * 2654435761ULL)) & RV_JIT_SS_MASK);
-    rv64_ss_tb_t *ss = &jit->ss_table[ss_idx];
-    if (ss->valid && ss->smc_gen == jit->smc_gen && ss->pa_pc == start_pa && ss->flags == ss_flags) {
-        bool ok = true;
-        if (JIT_UNLIKELY(ss->pa_page2 != RV_JIT_NO_PAGE2)) {
-            uint64_t next_va = (start_pc & ~0xFFFULL) + 0x1000ULL;
-            uint64_t pa2 = 0ULL;
-            const uint8_t *hp2 = NULL;
-            uint32_t p4k2 = 0U, lim2 = 0U;
-            bool is_zero2 = false;
-            uint64_t tc2 = 0ULL, tv2 = 0ULL;
-            if (!jit_resolve_fetch_page(ctx, next_va, base_flags, &pa2, &hp2, &p4k2, &lim2, &is_zero2, &tc2, &tv2) ||
-                lim2 < 2U || p4k2 != ss->pa_page2) {
-                ok = false;
+    uint32_t want = 1U;
+    (void)budget_limit;
+#endif
+    for (;;) {
+        uint32_t ss_idx = jit_ss_index(start_pa, ss_flags, (uint16_t)want);
+        rv64_ss_tb_t *ss = &jit->ss_table[ss_idx];
+        if (ss->valid && ss->smc_gen == jit->smc_gen && ss->pa_pc == start_pa &&
+            ss->flags == ss_flags && ss->limit == (uint16_t)want) {
+            bool ok = true;
+            if (JIT_UNLIKELY(ss->pa_page2 != RV_JIT_NO_PAGE2)) {
+                uint64_t next_va = (start_pc & ~0xFFFULL) + 0x1000ULL;
+                uint64_t pa2 = 0ULL;
+                const uint8_t *hp2 = NULL;
+                uint32_t p4k2 = 0U, lim2 = 0U;
+                bool is_zero2 = false;
+                uint64_t tc2 = 0ULL, tv2 = 0ULL;
+                if (!jit_resolve_fetch_page(ctx, next_va, base_flags, &pa2, &hp2, &p4k2, &lim2, &is_zero2, &tc2, &tv2) ||
+                    lim2 < 2U || p4k2 != ss->pa_page2) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                return ss->code;
             }
         }
-        if (ok) {
-            return ss->code;
+        uint8_t *code = NULL;
+        if (jit_compile_tb_core(ctx, start_pc, start_pa, host_page, ram_page_4k, limit_4k, ss_flags,
+                                (uint16_t)want, true, NULL, &code, out_fetch_cause, out_fetch_tval)) {
+            return code;
         }
+        if ((out_fetch_cause != NULL && *out_fetch_cause != 0ULL) || want == 1U) {
+            return NULL;
+        }
+        want = 1U;
     }
-    uint8_t *code = NULL;
-    if (!jit_compile_tb_core(ctx, start_pc, start_pa, host_page, ram_page_4k, limit_4k, ss_flags,
-                             1U, true, NULL, &code, out_fetch_cause, out_fetch_tval)) {
-        return NULL;
-    }
-    return code;
 }
 
 static inline bool jit_deliver_fetch_trap(rv64_cpu_t *ctx, uint64_t cause, uint64_t tval, int64_t *budget_io) {
@@ -8488,11 +8541,32 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_l
         uint8_t *entry_code = NULL;
         uint16_t entry_insns = 0U;
 
+#if RV_JIT_A64
+        bool l1_match = l1->tag == ctx->jit_l1_tag && l1->va_pc == pc && l1->flags == flags;
+        if (JIT_LIKELY(pending_patch_off == 0U && l1_match)) {
+            entry_code = l1->code;
+            entry_insns = (uint16_t)(l1->insn_count & 0x7FFFU);
+        } else if (pending_patch_off != 0U && l1_match &&
+                   pending_patch_flags == flags && pending_patch_is_cross == 0U &&
+                   pending_flush_gen == jit->flush_gen && pending_smc_gen == jit->smc_gen &&
+                   (l1->insn_count & 0x8000U) == 0U) {
+            /* Same-page direct branch target is already in the L1 VA cache: patch
+             * directly without re-walking fetch translation or the physical TB table.
+             * A same-page target shares the source physical page, and bit 15 of
+             * insn_count already guarantees the target is not a cross-page TB. */
+            uint32_t target_off = (uint32_t)(l1->code - jit->code_buf);
+            jit_set_chain(jit, pending_patch_off, target_off);
+            pending_patch_off = 0U;
+            entry_code = l1->code;
+            entry_insns = (uint16_t)(l1->insn_count & 0x7FFFU);
+        } else {
+#else
         if (JIT_LIKELY(pending_patch_off == 0U &&
                        l1->tag == ctx->jit_l1_tag && l1->va_pc == pc && l1->flags == flags)) {
             entry_code = l1->code;
             entry_insns = l1->insn_count;
         } else {
+#endif
             /* Resolve physical PC & probe VA-Independent Physical-PC TB cache! */
             uint64_t pa_pc = 0ULL;
             const uint8_t *host_page = NULL;
@@ -8571,7 +8645,12 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_l
             l1->code = tb->code;
             l1->tag = ctx->jit_l1_tag;
             l1->flags = flags;
+#if RV_JIT_A64
+            l1->insn_count = (uint16_t)(tb->insn_count |
+                ((tb->pa_page2 != RV_JIT_NO_PAGE2) ? 0x8000U : 0U));
+#else
             l1->insn_count = tb->insn_count;
+#endif
             jit->l1_va_page_filter[(uint32_t)((pc >> 12) & RV_JIT_L1_FILTER_MASK)] = 1U;
             if (JIT_UNLIKELY(tb->pa_page2 != RV_JIT_NO_PAGE2)) {
                 jit->l1_va_page_filter[(uint32_t)(((pc + 0x1000ULL) >> 12) & RV_JIT_L1_FILTER_MASK)] = 1U;
@@ -8652,7 +8731,7 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_l
                 }
                 continue;
             }
-            uint8_t *ss_code = jit_get_or_compile_ss_tb(ctx, pc, pa_pc, host_page, ram_page_4k, limit_4k, flags, &ftc, &ftv);
+            uint8_t *ss_code = jit_get_or_compile_ss_tb(ctx, pc, pa_pc, host_page, ram_page_4k, limit_4k, flags, budget, &ftc, &ftv);
             if (JIT_UNLIKELY(ss_code == NULL)) {
                 pending_patch_off = 0U;
                 if (ftc != 0ULL) {

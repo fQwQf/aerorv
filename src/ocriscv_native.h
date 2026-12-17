@@ -367,6 +367,11 @@ typedef struct rv64_machine {
 
 #define RV_FAST_UART_RING_SIZE 131072U
 
+/* Native register-file dirty flags (AArch64 selective state pull). */
+#define RV_STATE_DIRTY_FP    1U
+#define RV_STATE_DIRTY_VEC   2U
+#define RV_STATE_DIRTY_VALID 0x80000000U
+
 typedef struct rv64_cpu {
     /* Integer and floating-point register files (regs MUST stay at offset 0!) */
     uint64_t regs[32];
@@ -449,6 +454,8 @@ typedef struct rv64_cpu {
     uint8_t _softmmu_fault_pad[7];
     uint64_t softmmu_fault_cause;
     uint64_t softmmu_fault_tval;
+    uint32_t state_dirty;
+    uint32_t _state_dirty_pad;
     rv64_clint_live_t *jit_clint_live;
 
     /* Pending MMIO handoff state */
@@ -562,6 +569,10 @@ int64_t rv64_jit_helper_vec(rv64_cpu_t *ctx, uint64_t insn, uint64_t packed_len_
 int64_t rv64_jit_helper_vec_slow(rv64_cpu_t *ctx, uint64_t insn, uint64_t insn_len, uint64_t retired_before);
 int64_t rv64_jit_helper_vec_mid(rv64_cpu_t *ctx, uint64_t insn);
 uint64_t rv64_jit_helper_rdtime(rv64_cpu_t *ctx);
+uint64_t rv64_jit_helper_rdtime_at(rv64_cpu_t *ctx, uint64_t r12_at_insn);
+int64_t rv64_jit_sha256_rounds(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_count);
+int64_t rv64_jit_sha256_schedule(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_count);
+int64_t rv64_jit_sha256_loadswap(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_count, uint64_t tb_pc);
 
 #ifdef __cplusplus
 }

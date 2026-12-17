@@ -29,11 +29,14 @@ extern "C" {
 #define RV_JIT_MAX_TB_BYTES       24576U
 #endif
 
-/* Dedicated 1-insn TB sub-cache for BUDGET_LT_TB (inside code_buf tail; zero main-cache pollution!) */
-#define RV_JIT_SS_CODE_CAP     (256U * 1024U)
-#define RV_JIT_SS_MAX_TB_BYTES 2048U
-#define RV_JIT_SS_SIZE         1024U
+/* Dedicated budget-tail TB sub-cache for BUDGET_LT_TB (inside code_buf tail; zero main-cache pollution!).
+ * Tail TBs may cover up to RV_JIT_TAIL_MAX_INSNS instructions when the remaining slice budget is
+ * smaller than the next full TB, instead of dispatching one 1-insn TB per remaining instruction. */
+#define RV_JIT_SS_CODE_CAP     (8U * 1024U * 1024U)
+#define RV_JIT_SS_MAX_TB_BYTES 32768U
+#define RV_JIT_SS_SIZE         16384U
 #define RV_JIT_SS_MASK         (RV_JIT_SS_SIZE - 1U)
+#define RV_JIT_TAIL_MAX_INSNS  128U
 
 /* Per-call-site monomorphic indirect-jump caches (AArch64 jalr inline cache) */
 #define RV_JIT_IC_SIZE  16384U
@@ -85,7 +88,7 @@ typedef struct rv64_l1_entry {
     uint8_t *code;        /* offset 8  */
     uint64_t tag;         /* offset 16 (must equal ctx->jit_l1_tag) */
     uint32_t flags;       /* offset 24 */
-    uint16_t insn_count;  /* offset 28 */
+    uint16_t insn_count;  /* offset 28; bit 15 marks a cross-page TB */
     uint16_t _pad;        /* offset 30 */
 } rv64_l1_entry_t;
 
@@ -127,6 +130,8 @@ typedef struct rv64_ss_tb {
     uint32_t flags;
     uint32_t pa_page1;
     uint32_t pa_page2;
+    uint16_t insn_count;
+    uint16_t limit;
     uint64_t smc_gen;
     uint8_t  valid;
     uint8_t  _pad[7];
@@ -200,6 +205,7 @@ typedef struct rv64_jit_state {
     bool has_bmi2;
     bool has_avx;
     bool has_fma3;
+    bool has_sha2;
     bool has_popcnt;
     bool has_lzcnt;
     bool has_tzcnt;

@@ -387,6 +387,127 @@ static void setup_sv39_superpage(rv64_cpu_t *ctx) {
     ctx->pc = 0x40000000ULL;
 }
 
+
+static void check_lazy_memory_loops(void) {
+    const uint64_t base = 0x80000000ULL, size = 1ULL << 20;
+    for (unsigned mode = 0; mode < 5; ++mode) {
+        rv64_machine_t *rm = create_machine(base, size, 1U);
+        rv64_machine_t *jm = create_machine(base, size, 1U);
+        assert(rm && jm);
+        rv64_cpu_t *ref = rm->harts[0], *jit = jm->harts[0];
+        uint32_t prog[96];
+        unsigned n = 0;
+        if (mode == 0) {
+            prog[n++] = t_enc_i(0x03, 9, 2, 6, 0);
+            prog[n++] = t_enc_r(0x3b, 8, 0, 8, 9, 0);
+            prog[n++] = t_enc_i(0x03, 10, 6, 7, 0);
+            prog[n++] = t_enc_r(0x33, 8, 0, 8, 10, 0);
+            prog[n++] = t_enc_i(0x13, 6, 0, 6, 4);
+            prog[n++] = t_enc_i(0x13, 7, 0, 7, 4);
+            prog[n++] = t_enc_i(0x13, 5, 0, 5, -1);
+            prog[n++] = enc_b(0x63, 1, 5, 0, -28u); /* bne x5,x0, loop */
+            prog[n++] = enc_b(0x63, 0, 0, 0, 0u);  /* beq x0,x0, . */
+        } else if (mode == 1) {
+            prog[n++] = t_enc_i(0x03, 9, 2, 6, 1);     /* misaligned lw */
+            prog[n++] = t_enc_r(0x3b, 8, 0, 8, 9, 0);
+            prog[n++] = t_enc_i(0x03, 10, 2, 6, 4093); /* page-crossing lw */
+            prog[n++] = t_enc_r(0x3b, 8, 0, 8, 10, 0);
+            prog[n++] = t_enc_i(0x13, 5, 0, 5, -1);
+            prog[n++] = enc_b(0x63, 1, 5, 0, -20u);    /* branch at 0x14 -> 0 */
+            prog[n++] = enc_b(0x63, 0, 0, 0, 0u);     /* beq x0,x0, . */
+        } else if (mode == 2) {
+            /* Lazy sxtw correctness across a misaligned/trapping load:
+             * W results feed both S32 bitwise chains (fixable by cold fixup)
+             * and a 64-bit xor with a non-S32 register (must materialize). */
+            prog[n++] = t_enc_r(0x3b, 11, 0, 12, 0, 0); /* addw x11,x12,x0 */
+            prog[n++] = t_enc_r(0x33, 13, 4, 11, 12, 0); /* xor x13,x11,x12 */
+            prog[n++] = t_enc_r(0x3b, 14, 0, 12, 0, 0); /* addw x14,x12,x0 */
+            prog[n++] = t_enc_r(0x33, 15, 4, 11, 14, 0); /* xor x15,x11,x14 */
+            prog[n++] = t_enc_r(0x3b, 16, 0, 12, 0, 0); /* addw x16,x12,x0 */
+            prog[n++] = t_enc_i(0x03, 9, 2, 6, 1);     /* misaligned lw (trap) */
+            prog[n++] = t_enc_r(0x33, 8, 0, 8, 13, 0);
+            prog[n++] = t_enc_r(0x33, 8, 0, 8, 15, 0);
+            prog[n++] = t_enc_r(0x33, 8, 0, 8, 16, 0);
+            prog[n++] = t_enc_i(0x13, 5, 0, 5, -1);
+            prog[n++] = enc_b(0x63, 1, 5, 0, -40u);    /* branch at 0x28 -> 0 */
+            prog[n++] = enc_b(0x63, 0, 0, 0, 0u);
+        } else if (mode == 3) {
+            /* Mixed load/store loop with the normal write-table path. */
+            prog[n++] = t_enc_i(0x03, 9, 2, 6, 0);      /* lw x9,0(x6) */
+            prog[n++] = t_enc_r(0x3b, 10, 0, 9, 8, 0);  /* addw x10,x9,x8 */
+            prog[n++] = enc_s(0x23, 2, 7, 10, 0);      /* sw x10,0(x7) */
+            prog[n++] = t_enc_i(0x03, 11, 2, 7, 0);     /* lw x11,0(x7) */
+            prog[n++] = t_enc_r(0x3b, 8, 0, 8, 11, 0);  /* addw x8,x8,x11 */
+            prog[n++] = t_enc_i(0x13, 6, 0, 6, 4);
+            prog[n++] = t_enc_i(0x13, 7, 0, 7, 4);
+            prog[n++] = t_enc_i(0x13, 5, 0, 5, -1);
+            prog[n++] = enc_b(0x63, 1, 5, 0, -32u);     /* branch at 0x20 -> 0 */
+            prog[n++] = enc_b(0x63, 0, 0, 0, 0u);
+        } else {
+            /* Lazy sxtw fixup before a trapping page-crossing store helper. */
+            prog[n++] = t_enc_r(0x3b, 11, 0, 12, 0, 0); /* addw x11,x12,x0 */
+            prog[n++] = enc_s(0x23, 2, 7, 11, 4095);   /* sw x11,4095(x7) */
+            prog[n++] = t_enc_r(0x3b, 8, 0, 8, 11, 0);
+            prog[n++] = t_enc_i(0x13, 5, 0, 5, -1);
+            prog[n++] = enc_b(0x63, 1, 5, 0, -16u);    /* branch at 0x10 -> 0 */
+            prog[n++] = enc_b(0x63, 0, 0, 0, 0u);
+        }
+        for (unsigned i = n; i < 96; ++i) prog[i] = 0x00000013u;
+        for (unsigned i = 0; i < 0x3000; ++i) {
+            uint8_t b = (uint8_t)(i * 37u + (i >> 8) * 11u + 3u);
+            if (i >= 0x1000) {
+                ram_write_u8_off(ref, i, b);
+                ram_write_u8_off(jit, i, b);
+            }
+        }
+        for (unsigned i = 0; i < 96; ++i) {
+            ram_write_u32_off(ref, i * 4u, prog[i]);
+            ram_write_u32_off(jit, i * 4u, prog[i]);
+        }
+        for (unsigned g = 0; g < 32; ++g) {
+            ref->regs[g] = jit->regs[g] = 0;
+        }
+        ref->regs[5] = jit->regs[5] = 5;
+        ref->regs[6] = jit->regs[6] = base + 0x1000;
+        ref->regs[7] = jit->regs[7] = base + 0x1100;
+        ref->regs[8] = jit->regs[8] = 0;
+        ref->regs[12] = jit->regs[12] = 0x123456789abcdef0ULL;
+        ref->pc = jit->pc = base;
+        const unsigned budgets[] = {1, 2, 3, 5, 7, 11, 97};
+        unsigned done = 0, bi = 0;
+        while (done < 160) {
+            unsigned budget = budgets[bi++ % 7];
+            if (budget > 160 - done) budget = 160 - done;
+            for (unsigned j = 0; j < budget; ++j) {
+                uint64_t off = (ref->pc - base) / 4ULL;
+                uint32_t insn = off < 96 ? prog[off] : 0x00000013u;
+                uint64_t npc, tc, tv;
+                int rc = execute_insn32(ref, insn, 4, &npc, &tc, &tv);
+                assert(rc == STEP_OK);
+                ref->pc = npc;
+            }
+            rv64_clint_live_t clint = { .jit_budget_base = (int64_t)budget };
+            int64_t left = rv64_jit_run(jit, (int64_t)budget, &clint);
+            if (left || jit->pc != ref->pc || memcmp(ref->regs, jit->regs, sizeof(ref->regs))) {
+                fprintf(stderr, "lazy-memory mode %u FAIL step %u budget %u left %" PRId64 " pc %#" PRIx64 "/%#" PRIx64 "\n",
+                        mode, done, budget, left, ref->pc, jit->pc);
+                for (unsigned g = 0; g < 32; ++g)
+                    if (ref->regs[g] != jit->regs[g])
+                        fprintf(stderr, "x%u=%#" PRIx64 "/%#" PRIx64 "\n", g, ref->regs[g], jit->regs[g]);
+                exit(1);
+            }
+            for (unsigned off = 0; off < 0x3000; off += 4u) {
+                if (ram_read_u32_off(ref, off) != ram_read_u32_off(jit, off)) {
+                    fprintf(stderr, "lazy-memory mode %u RAM mismatch off=%#x\n", mode, off);
+                    exit(1);
+                }
+            }
+            done += budget;
+        }
+        destroy_machine(jm);
+        destroy_machine(rm);
+    }
+}
 static void check_superpage_refill(uint32_t num_harts) {
     const uint64_t base = 0x80000000ULL;
     const uint64_t size = 4ULL << 20;
@@ -533,6 +654,193 @@ static void check_mem_widths(void) {
     destroy_machine(rm);
 }
 
+
+#if RV_JIT_A64
+static uint32_t sha_test_ror32(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+static uint64_t sha_test_sext(uint32_t x) { return (uint64_t)(int64_t)(int32_t)x; }
+static uint64_t sha_test_rng = 0x123456789abcdefULL;
+static uint32_t sha_test_rnd(void) {
+    sha_test_rng ^= sha_test_rng << 13;
+    sha_test_rng ^= sha_test_rng >> 7;
+    sha_test_rng ^= sha_test_rng << 17;
+    return (uint32_t)(sha_test_rng >> 16);
+}
+static void check_sha_test_round(uint64_t Woff, uint64_t Koff, unsigned rounds,
+                                 unsigned budget, int noncanon, int unaligned) {
+    const uint64_t base = 0x80000000ULL;
+    rv64_machine_t *m = create_machine(base, 1ULL << 20, 1U);
+    assert(m != NULL);
+    rv64_cpu_t *c = m->harts[0];
+    uint64_t W = base + Woff, K = base + Koff;
+    uint64_t kptr = K - 4ULL, endp = kptr + 8ULL * rounds;
+    uint32_t init[64], kinit[64];
+    for (unsigned i = 0; i < rounds; ++i) {
+        init[i] = sha_test_rnd();
+        kinit[i] = sha_test_rnd();
+        ram_write_u32_off(c, Woff + 4ULL * i, init[i]);
+        ram_write_u32_off(c, Koff + 8ULL * i, kinit[i]);
+    }
+    uint32_t st[8];
+    for (int i = 0; i < 8; ++i) st[i] = sha_test_rnd();
+    static const int sregs[8] = {13, 14, 10, 20, 24, 15, 28, 23};
+    for (int i = 0; i < 8; ++i) c->regs[sregs[i]] = sha_test_sext(st[i]);
+    c->regs[12] = W; c->regs[19] = kptr; c->regs[21] = endp;
+    if (noncanon) c->regs[13] ^= 0x100000000ULL;
+    if (unaligned) c->regs[12] |= 1ULL;
+    uint64_t old[32];
+    memcpy(old, c->regs, sizeof(old));
+    unsigned k = rounds;
+    int partial = 0;
+    if (budget / 51U < k) { k = budget / 51U; partial = 1; }
+    if (!noncanon && !unaligned && k >= 8U) {
+        uint32_t a = st[0], b = st[1], cc = st[2], d = st[3];
+        uint32_t e = st[4], f = st[5], g = st[6], h = st[7], t1last = 0;
+        for (unsigned i = 0; i < k; ++i) {
+            uint32_t s1 = sha_test_ror32(e, 6) ^ sha_test_ror32(e, 11) ^ sha_test_ror32(e, 25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = h + s1 + ch + kinit[i] + init[i];
+            uint32_t s0 = sha_test_ror32(a, 2) ^ sha_test_ror32(a, 13) ^ sha_test_ror32(a, 22);
+            uint32_t maj = (a & b) ^ (a & cc) ^ (b & cc);
+            uint32_t t2 = s0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = cc; cc = b; b = a; a = t1 + t2; t1last = t1;
+        }
+        int64_t rc = rv64_jit_sha256_rounds(c, budget, 51);
+        int64_t expected_rc = partial ? -(int64_t)(k * 51U) : (int64_t)(k * 51U);
+        assert(rc == expected_rc);
+        assert(c->regs[13] == sha_test_sext(a) && c->regs[14] == sha_test_sext(b));
+        assert(c->regs[10] == sha_test_sext(cc) && c->regs[11] == sha_test_sext(d));
+        assert(c->regs[20] == sha_test_sext(d) && c->regs[15] == sha_test_sext(f));
+        assert(c->regs[17] == sha_test_sext(h) && c->regs[23] == sha_test_sext(h));
+        assert(c->regs[24] == sha_test_sext(e) && c->regs[28] == sha_test_sext(g));
+        assert(c->regs[22] == sha_test_sext(t1last));
+        assert(c->regs[12] == W + 4ULL * k && c->regs[19] == kptr + 8ULL * k);
+        assert(c->regs[21] == endp);
+    } else {
+        assert(rv64_jit_sha256_rounds(c, budget, 51) == 0);
+        assert(memcmp(old, c->regs, sizeof(old)) == 0);
+    }
+    destroy_machine(m);
+}
+static void check_sha_test_sched(uint64_t voff, unsigned rounds, unsigned budget, int cross) {
+    const uint64_t base = 0x80000000ULL;
+    rv64_machine_t *m = create_machine(base, 1ULL << 20, 1U);
+    assert(m != NULL);
+    rv64_cpu_t *c = m->harts[0];
+    uint64_t p = base + voff;
+    uint32_t init[64];
+    for (int i = 0; i < 64; ++i) {
+        init[i] = sha_test_rnd();
+        ram_write_u32_off(c, voff + 4ULL * i, init[i]);
+    }
+    unsigned k = rounds;
+    int partial = 0;
+    if (budget / 28U < k) { k = budget / 28U; partial = 1; }
+    uint32_t W[64];
+    memcpy(W, init, sizeof(W));
+    uint64_t x10 = 0, x11 = 0, x13 = p, x14 = 0, x15 = 0, x17 = 0;
+    for (unsigned i = 0; i < k; ++i) {
+        uint32_t a4 = W[i + 14], a5 = W[i + 1];
+        uint32_t v10 = a4 >> 17, v11 = a4 << 15, v17 = a4 >> 19;
+        v11 += v10; uint32_t t10 = a4 << 13; t10 += v17; v11 ^= t10;
+        uint32_t v14 = a4 >> 10; v14 ^= v11;
+        uint32_t w9 = W[i + 9], wi = W[i];
+        v17 = a5 >> 18; x13 += 4;
+        v14 += wi + w9;
+        v10 = a5 >> 7; v11 = a5 << 25; v11 += v10; t10 = a5 << 14; t10 += v17; v11 ^= t10;
+        uint32_t v15 = a5 >> 3; v15 ^= v11; v15 += v14;
+        W[i + 16] = v15;
+        x10 = sha_test_sext(t10); x11 = sha_test_sext(v11);
+        x14 = sha_test_sext(v14); x15 = sha_test_sext(v15); x17 = sha_test_sext(v17);
+    }
+    for (int i = 0; i < 64; ++i) ram_write_u32_off(c, voff + 4ULL * i, init[i]);
+    c->regs[13] = p;
+    c->regs[16] = p + 4ULL * rounds;
+    c->regs[10] = c->regs[11] = c->regs[14] = c->regs[15] = c->regs[17] = 0x1111;
+    int64_t rc = rv64_jit_sha256_schedule(c, budget, 28);
+    if (k >= 8U) {
+        int64_t expected_rc = partial ? -(int64_t)(k * 28U) : (int64_t)(k * 28U);
+        assert(rc == expected_rc);
+        for (unsigned i = 16; i < k + 16; ++i)
+            assert(ram_read_u32_off(c, voff + 4ULL * i) == W[i]);
+        assert(c->regs[13] == p + 4ULL * k);
+        assert(c->regs[10] == x10 && c->regs[11] == x11 && c->regs[14] == x14);
+        assert(c->regs[15] == x15 && c->regs[17] == x17);
+    } else {
+        assert(rc == 0);
+    }
+    (void)cross;
+    destroy_machine(m);
+}
+static void check_sha_test_loadswap(uint64_t inoff, uint64_t woff, unsigned words, unsigned budget) {
+    const uint64_t base = 0x80000000ULL;
+    rv64_machine_t *m = create_machine(base, 1ULL << 20, 1U);
+    assert(m != NULL);
+    rv64_cpu_t *c = m->harts[0];
+    uint32_t in[16];
+    for (unsigned i = 0; i < words; ++i) {
+        in[i] = sha_test_rnd();
+        ram_write_u32_off(c, inoff + 4ULL * i, in[i]);
+    }
+    uint64_t s0 = base + inoff, s3 = base + woff, s2 = 0, s4 = 4ULL * words;
+    uint32_t first = 0x11223344U;
+    c->regs[8] = s0; c->regs[19] = s3; c->regs[18] = s2; c->regs[20] = s4;
+    c->regs[10] = sha_test_sext(first);
+    uint64_t old[32];
+    memcpy(old, c->regs, sizeof(old));
+    uint64_t tb_pc = 0x1545a10ULL;
+    uint64_t steps = 4ULL + 20ULL * (words - 1ULL);
+    int64_t rc = rv64_jit_sha256_loadswap(c, budget, 4, tb_pc);
+    if (budget < steps) {
+        assert(rc == 0);
+        assert(memcmp(old, c->regs, sizeof(old)) == 0);
+        destroy_machine(m);
+        return;
+    }
+    assert(rc == (int64_t)steps);
+    uint32_t last_val = first, last_raw = 0;
+    for (unsigned j = 0; j < words; ++j) {
+        uint32_t exp = (j == 0) ? first : __builtin_bswap32(in[j]);
+        assert(ram_read_u32_off(c, woff + 4ULL * j) == exp);
+        last_val = exp;
+        if (j > 0) last_raw = in[j];
+    }
+    assert(c->regs[18] == s4 && c->regs[15] == s3 + s4 - 4ULL);
+    if (words == 1) {
+        assert(c->regs[10] == sha_test_sext(first));
+        assert(c->regs[1] == old[1] && c->regs[12] == old[12]);
+        assert(c->regs[13] == old[13] && c->regs[14] == old[14]);
+    } else {
+        assert(c->regs[1] == tb_pc && c->regs[10] == sha_test_sext(last_val));
+        assert(c->regs[12] == sha_test_sext(last_raw << 24));
+        assert(c->regs[13] == 0x00ff0000ULL);
+        assert(c->regs[14] == (uint64_t)(((uint32_t)last_raw >> 8) & 0xff00U));
+    }
+    destroy_machine(m);
+}
+static void check_sha_helpers(void) {
+    for (unsigned n = 1; n <= 64; ++n) {
+        check_sha_test_round(0x20000, 0x30000, n, 100000, 0, 0);
+        check_sha_test_loadswap(0x50000, 0x60000, n <= 16 ? n : 16, 100000);
+    }
+    for (unsigned n = 1; n <= 48; ++n)
+        check_sha_test_sched(0x40000, n, 100000, 0);
+    check_sha_test_round(0x20000, 0x30000, 63, 51 * 20, 0, 0);
+    check_sha_test_round(0x20000, 0x30000, 63, 51 * 37, 0, 0);
+    check_sha_test_round(0x20000, 0x30000, 63, 51 * 7, 0, 0);
+    check_sha_test_round(0x20f80, 0x30f80, 63, 100000, 0, 0);
+    check_sha_test_round(0x20000, 0x30000, 63, 100000, 1, 0);
+    check_sha_test_round(0x20000, 0x30000, 63, 100000, 0, 1);
+    check_sha_test_sched(0x40f80, 48, 100000, 1);
+    check_sha_test_sched(0x40000, 48, 28 * 20, 0);
+    check_sha_test_sched(0x40000, 48, 28 * 37, 0);
+    check_sha_test_sched(0x40000, 48, 28 * 7, 0);
+    check_sha_test_loadswap(0x50f80, 0x60f80, 16, 100000);
+    check_sha_test_loadswap(0x50000, 0x60000, 16, 100);
+    check_sha_test_loadswap(0x50000, 0x60000, 1, 100000);
+}
+#endif
+
 int main(void) {
     const uint64_t base = 0x80000000;
     rv64_machine_t *m = create_machine(base, 1u << 20, 2);
@@ -584,10 +892,14 @@ int main(void) {
     printf("JIT differential parity OK (%" PRIu64 " instructions)\n", jit->jit_exec_steps);
     directed_tests(m);
     check_atomic_reservation();
+    check_lazy_memory_loops();
     check_mem_widths();
+#if RV_JIT_A64
+    check_sha_helpers();
+#endif
     check_superpage_refill(1U);
     check_superpage_refill(2U);
-    printf("JIT directed fusion/SXTW/mem-widths + superpage prefill OK\n");
+    printf("JIT directed fusion/SXTW/mem-widths + superpage prefill + SHA helpers OK\n");
     destroy_machine(m);
     return 0;
 }

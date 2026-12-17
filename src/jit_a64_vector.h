@@ -1,6 +1,7 @@
 /* VLEN=128 fits one Q register. Guard speculative VTYPE against live
  * state: unlike privilege and FS/VS, VTYPE is not part of the TB key. */
 static void vec_dirty(a64_t *b) {
+    a64_mark_state_dirty(b, RV_STATE_DIRTY_VEC);
     ld(b, 4, CPU_OFF(mstatus));
     imm(b, 5, RV_MSTATUS_VS_DIRTY | RV_MSTATUS_SD);
     rrr(b, 0xaa000000, 4, 4, 5);
@@ -59,8 +60,8 @@ static bool vec_fast(a64_t *b, const jit_insn_t *in, unsigned i, uint64_t *hint)
         miss[n++] = label(b, NE);
     }
     if (mem) {
-        translate_mem(b, in, i, store, 0, nr * RV_VLENB, (uintptr_t)rv64_jit_helper_vec_slow);
-        rrr(b, 0x8b000000, 0, 0, 1); /* host_ptr = addend + va for qmem */
+        int va = translate_mem(b, in, i, store, 0, nr * RV_VLENB, (uintptr_t)rv64_jit_helper_vec_slow);
+        rrr(b, 0x8b000000, 0, 0, va); /* host_ptr = addend + va for qmem */
         addi(b, 4, CTX, CPU_OFF(vregs));
         for (unsigned k = 0; k < nr; k++) {
             qmem(b, true, 0, store ? 4 : 0, store ? in->rd + k : k);

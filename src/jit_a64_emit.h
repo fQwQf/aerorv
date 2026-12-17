@@ -2,6 +2,9 @@
  * alias. No mapping is simultaneously writable and executable. */
 #include <unistd.h>
 #include <assert.h>
+#if defined(__linux__)
+#include <sys/auxv.h>
+#endif
 
 _Static_assert(RV_JIT_CODE_CAP <= (1u << 27), "A64 B range");
 static void *a64_map(rv64_jit_state_t *jit, uint32_t size) {
@@ -103,6 +106,9 @@ typedef struct {
     uint16_t idx;
     uint8_t len;
     uint8_t is_store;
+    uint8_t va_reg;
+    uint8_t _va_pad[3];
+    uint32_t fix_mask;
     uintptr_t fn;
 } a64_mem_job_t;
 #define A64_MAX_SLOW_JOBS 256
@@ -118,9 +124,11 @@ typedef struct {
     uint32_t flags, page, loop;
     uint64_t start;
     bool unlinked;
+    bool partial;
     uint32_t cold_lbl0, cold_lbl1;
     bool has_cold, cold_sync;
     bool omit_sxtw;
+    const uint32_t *s32_before;
     a64_slow_job_t slow_jobs[A64_MAX_SLOW_JOBS];
     uint16_t slow_n;
     a64_mem_job_t mem_jobs[A64_MAX_MEM_JOBS];
@@ -208,6 +216,12 @@ static void call(a64_t *b, uintptr_t fn) {
 static void leave(a64_t *b) { jump(b, b->jit->exit_epilogue_off); }
 static void jit_detect_cpu_features(rv64_jit_state_t *jit) {
     jit->has_fma3 = true; /* fused multiply-add is baseline on arm64 Linux */
+#if defined(__linux__)
+    unsigned long hwcap = getauxval(AT_HWCAP);
+    jit->has_sha2 = (hwcap & (1UL << 6)) != 0UL; /* HWCAP_SHA2 */
+#else
+    jit->has_sha2 = false;
+#endif
 }
 static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     a64_t code = {.jit = jit, .cap = jit->code_cap};

@@ -6,6 +6,82 @@ available Linux AArch64 host; x86-64 changes are verified under `qemu-x86_64`.
 ## Landed
 
 AArch64:
+- Native SHA-256 hot-loop accelerators (AArch64 Linux with host HWCAP_SHA2
+  for the compression/schedule paths, runtime-gated so non-SHA2 hosts keep
+  scalar translation): the translator verifies the exact guest round-loop,
+  message-schedule-loop, and big-endian input load/byte-swap-loop instruction
+  patterns (including called byte-swap helper bytes) before emitting a call to
+  native helpers. The round loop runs 4 rounds at a time with ARMv8
+  `sha256h/sha256h2` (`vsha256hq_u32`/`vsha256h2q_u32`) plus a scalar tail for
+  the last round's exact architectural temps; the schedule loop uses
+  `vsha256su0q_u32`/`vsha256su1q_u32`; the input loop uses `__builtin_bswap32`
+  (`rev w`). Helpers validate/translate guest RAM pages through SoftMMU, reject
+  MMIO/non-RAM/code pages/reservations/unaligned or non-canonical S32 states,
+  preserve exact guest temporary registers, process partial budgets by
+  returning a negative step count so the scalar loop resumes for the remainder,
+  and exit through the normal chainable TB exit path. Saves large fractions of
+  the scalar round/schedule/load-loop work while preserving exact digest and
+  instruction accounting.
+- Multi-instruction budget-tail TB cache (AArch64): when the remaining slice
+  budget is smaller than the next full TB, the dispatcher now caches/compiles a
+  partial TB of up to 128 guest instructions keyed by `(physical PC, flags,
+  limit)` in an enlarged 16K-entry / 8 MiB tail-code cache instead of
+  single-stepping one 1-instruction TB per remaining instruction. A64 partial
+  tail TBs keep chainable same-page exits (ratcheting to full/suffix TBs) and
+  may use self-loop compilation so loops consume their remaining budget in one
+  dispatch; cross-page exits remain unlinked. This removed most of the
+  per-8192-step slice tail dispatcher round trips while preserving exact
+  instruction accounting. x86-64 keeps its previous single-step tail path.
+- A64 hot CSR inlining: pure reads of `CSR_TIME` (including the accelerated
+  CLINT-ticking harness) call a new mid-TB helper that first flushes pending
+  step/CLINT accounting to the current instruction, avoiding a full TB exit and
+  dispatcher round trip; `CSRRCI sstatus` (non-zero immediate, notably clearing
+  SIE) updates the native `mstatus` and returns the exact masked old value
+  inline. Profiling boot+single+direct50 dropped CSR helper calls from ~897K to
+  ~214K and dispatcher iterations from ~12.0M to ~2.9M (partial-tail cache also
+  contributing), and removed ~680K helper exits.
+- A64 pending-chain patch L1 fast path: encode a cross-page marker in bit 15 of
+  the L1 entry's `insn_count`, and when a same-page direct-branch patch target
+  is already present in the L1 VA cache patch it directly without re-walking
+  fetch translation or the physical TB hash table.
+- Java/native per-slice state synchronization overhead:
+  - A64 native register-file dirty flags (`state_dirty` FP/vector bits in
+    `outMeta[13]`, guarded by a valid bit so older/other-architecture native
+    libraries still trigger full pulls) let `runBatch` skip FP/vector JNI array
+    transfers and Java loops when the guest did not touch FP/vector state; all
+    FP/vector write paths (JIT inline/helper, slow loads, MMIO completion,
+    interpreter loads/FMA/vector) mark the corresponding dirty bit.
+  - Bulk native-snapshot application (`RiscVCpu.setRegsFromNative`,
+    `FpUnit.setRawRegs`, `VectorUnit.setRawLongs`, `CsrFile.setFromNative`
+    preserving every WARL mask) and a generation-counter Java `Mmu.flushTlb()`
+    replace per-field loops and the 256-entry fill on every pull.
+  - CLINT/PLIC state versions avoid redundant per-batch CLINT/PLIC tick/push
+    operations when no external state changed, while preserving full syncs on
+    external changes, MMIO, SMP/atomic-MIP and push/reset paths. CLINT packs all
+    native slice parameters in one synchronized call and merges the common
+    single-hart native mtime result without recomputing already-correct CSR
+    pending bits; the fast path falls back to exact `syncMtimeFromNative` on
+    backwards time or external CLINT changes.
+  - `runHartBatch` acquires the handle-guard read lock once per batch instead of
+    per slice/pull/MIP push (MMIO/syscall paths remain reentrant/guarded).
+- Zba upper-32 liveness correctness fix: `SH{1,2,3}ADD.UW`/`ADD.UW` produce full
+  64-bit results and consume the full upper half of `rs2`; `ZEXT.H` is a not a
+  sign-extending W producer. Both A64 and x86-64 backward upper-32 analyzers now
+  model these separately, fixing multi-instruction TB mismatches exposed by
+  partial-tail/cached TBs (x86-64 parity regression test now passes).
+- Direct-to-pinned-register loads (no scratch->slot `mov`), dead `JAL x0`
+  link-address add removal, zero-displacement base-register VA reuse (also
+  applied to vector memory helpers), and NOT(temp)+AND/OR/XOR fusion into
+  `bic`/`orn`/`eon`. Windowed rotate detection now also sees through
+  intervening instructions already folded to ROR combines.
+- Lazy W-op sign-extension for straight-line, fully-pinned integer loop TBs:
+  a conservative forward S32-domain analysis identifies registers whose
+  architectural value is sign-extended low-32; W results consumed only by
+  low-32 operations keep zero-extended upper halves in the hot loop, and the
+  precise slow/trap memory helpers emit cold-path `sxtw` fixups for all
+  S32-domain registers. Conservative fallbacks materialize sources for
+  non-S32 bitwise mixes and disable low-only narrowing for non-recoverable
+  64-bit arithmetic/MUL variants.
 - SoftMMU fast-path tag loads (`ldr` on single-hart, `ldp` tag+addend), `cbnz` guards.
 - Register-offset host memory operands `[addend, va]` remove the per-load/store
   `add host, addend, va`; byte accesses use the page TAG mask directly instead of
@@ -73,9 +149,11 @@ Shared / x86-64:
 
 - AArch64 `make -C native test-jit`: 196608 random instructions + directed fusion,
   SXTW, logical-immediate, control-flow, inline-cache, cold-memory, all signed/
-  unsigned load/store widths, Sv39 2 MiB prefilled-slot tests, and isolated-RAM
+  unsigned load/store widths, Sv39 2 MiB prefilled-slot tests, isolated-RAM
   LR/SC reservation invalidation tests (ordinary store same/different granule,
-  W/D) pass.
+  W/D), and five loop modes covering aligned/misaligned/page-crossing loads,
+  mixed load/store, lazy-sxtw S32/non-S32 bitwise mixes, trapping crossing
+  stores, and RAM parity checks pass.
 - x86-64 parity + directed tests (including the new atomic reservation test)
   pass under `qemu-x86_64`; JNI symbol parity between linux-aarch64 and
   linux-x86_64 libraries passes (101 symbols).
@@ -116,6 +194,52 @@ Shared / x86-64:
   27.3k); the profile workload including 50 console SHA lines dropped total
   VM exits 47,427 -> 16,947 once the fast UART MMIO path was enabled, and the
   console-output task improved 1.823s -> 1.565s.
+- SHA-focused incremental A/B (previous HEAD f706991 -> lazy-sxtw/Stage-A,
+  12 runs across 2 boots, `sha256sum` over 50 copies of busybox on tmpfs,
+  median): 1.2087s -> 1.1715s (-3.1%; host run-to-run noise is several percent).
+  Cumulative full-suite 3-round medians vs the original f780140 baseline:
+  sha50 2.6869s -> 1.6008s (-40.4%); disk32 2.1325s -> 1.5721s (-26.3%);
+  sha256 0.0460s -> 0.0429s (-6.7%); py1m 1.1138s -> 0.8860s (-20.5%);
+  boot ~1.120s -> 1.104s (host-noise dominated).
+- SHA-256 native-accelerator incremental A/B vs previous HEAD 6ae9d9b
+  (`perf-dev` DiskBoot, 2 alternating boots, 3 repeats of each command per boot;
+  host wall medians): single `sha256sum /bin/busybox` 45.9ms -> 39.0ms (-15.0%);
+  50-file direct args 1191.3ms -> 946.6ms (-20.5%); 50-file single-process
+  pipeline 1112.5ms -> 860.8ms (-22.6%); 50 separate invocations loop
+  1559.5ms -> 1282.4ms (-17.8%); non-SHA `busybox true` x50 remained within host
+  noise (268.6ms -> 246.4ms). Guest digests for `/bin/busybox` and the 50-copy
+  pipeline matched expected SHA-256 values, and `fallback=0` on all runs.
+- SHA native helper differential tests cover 1..64 round-loop counts, partial
+  budgets, cross-page windows, non-canonical/unaligned fallback, 1..48 schedule
+  counts with partial budgets, and 1..16 input byte-swap words with exact
+  temporary-register parity; A64 and x86-64 parity suites and 52 JUnit tests
+  pass.
+- Final remaining-bottleneck round incremental A/B vs previous HEAD 745287e
+  (AArch64 `DiskBoot`, 8192-step slices, 2 variants alternating across 3 boots;
+  host wall medians, boot heavily host-noise-dominated): single
+  `sha256sum /bin/busybox` 38.0ms -> 33.5ms (-11.8%); 50-file direct args
+  (one `sha256sum` with 50 paths) 1056.2ms -> 820.0ms (-22.4%); 50 separate
+  invocations loop 1437.1ms -> 1142.9ms (-20.5%); non-SHA `busybox true` x50
+  277.8ms -> 265.9ms (within host noise; earlier no-input rounds ~250ms);
+  Python 1M squares 909.6ms -> 828.6ms (-8.9%). Harness-side
+  `System.in.available()` accounts for ~250ms of a direct50 run on this host
+  (measured via temporary DiskBoot instrumentation), so emulator-library gains
+  are larger than the wall-clock deltas. Guest SHA digests, persistence across
+  reboot (`saved.bin` SHA and SQLite count 1->2), and `fallback=0` verified.
+- Native/budget-tail profiling (boot+single+direct50): L1 jump-cache dispatcher
+  iterations ~12.0M -> ~2.9M; `budget < TB` single-step iterations ~8.7M ->
+  ~0.73M; `rv64_jit_helper_csr` calls ~897K -> ~214K; Java pull profile
+  ~171ms -> ~53ms; JIT compile count ~170K -> ~65K. These counts are
+  deterministic instrumentation observations, while wall-clock benefit was
+  confirmed by alternating A/B above.
+- Verification for this round: AArch64 `make test-jit` (196608 random + directed
+  + SHA + tail/chain tests) passes; x86-64 parity under `qemu-x86_64` passes
+  (including the fixed Zba `.uw` multi-instruction case); JUnit suite 52 tests
+  passes (CPU/SMP/vector/bitmanip/PFlash/VirtIO native I/O), JNI symbol parity
+  101 symbols OK; x86-64 runtime microbenchmarks (ALU and mixed load/store,
+  whole-budget and 8192-step chunks) show no consistent regression (changes
+  within qemu-x86_64 noise; A64-specific new paths are compile-gated out on
+  x86-64).
 - x86-64 runtime microbenchmarks under `qemu-x86_64` (200M guest insns):
   rotate+word 0.0331s (baseline 0.0332s); word-chain 0.2099s (baseline 0.2099s);
   mixed ALU+memory 0.1661s (baseline 0.1664s): no regression. New SBI timer and
@@ -123,6 +247,18 @@ Shared / x86-64:
 
 ## Evaluated and reverted (measured regression or no gain)
 
+- A64 rotate+XOR folding into shifted-register `eor ..., ror #k` for lazy S32
+  loops: isolated SHA round-loop microbenchmark regressed ~15% (35.1ms ->
+  40.5ms) despite fewer instructions, due higher latency/port pressure on the
+  shifted-ROR critical path; reverted.
+- A64 conditional-branch fallthrough trace inlining (forward same-page branches
+  with cold side-exit stubs): full SHA/loop workloads regressed ~25%, as static
+  fallthrough selection often traced the cold path in UBSan-guarded guest
+  kernel code; reverted.
+- Java-side lazy vector-state sync skip experiment (skipping vector JNI/Java
+  copy when vstate CSRs are zero): no obvious consistent timing gain and
+  whole-register vector edge cases would need explicit dirty tracking; not
+  landed.
 - Hotness-gated Tier-0 interpreter / Tier-1 JIT: per-instruction C interpreter cost
   exceeded saved compile cost in this single-pass JIT; 1-10% slower, reverted.
 - Persistent static ABI GPR pinning (4 globals, minimal sp/ra, and persistent
@@ -131,6 +267,10 @@ Shared / x86-64:
   including x7..x9/x30) is retained instead.
 - Return-site inline cache: mostly polymorphic returns, overhead on miss; reverted
   (call-like JALR inline cache retained).
+- Per-loop single-entry SoftMMU load cache (tag/addend in spare host registers):
+  removed lookup instructions on hits but added alignment/miss branches; A/B on
+  sha50 showed no consistent gain and mixed load/store loops regressed ~3%.
+  Reverted in favor of the lazy-sxtw and direct-address work above.
 - Sv39 512-entry full-superpage SoftMMU prefill into the 4096-entry direct-mapped
   table: heavy collisions caused repeated refills; 15-25% slower, reverted. The
   retained replacement is the bounded 16-entry (64 KiB host slot) prefill above.

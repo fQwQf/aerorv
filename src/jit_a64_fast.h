@@ -65,7 +65,7 @@ static void indirect(a64_t *b, int ic_slot) {
 }
 
 /* Permissions and read-only CSR encodings were checked by pass 1. */
-static bool csr_fast(a64_t *b, const jit_insn_t *in) {
+static bool csr_fast(a64_t *b, const jit_insn_t *in, unsigned i) {
     if (in->ikind != IKIND_INLINE || !in->f3) return false;
     unsigned csr = in->insn >> 20, op = in->f3 & 3, off;
     bool write = op == 1 || in->rs1;
@@ -74,8 +74,31 @@ static bool csr_fast(a64_t *b, const jit_insn_t *in) {
         memop(b, true, 0, CTX, CPU_OFF(hart_id), 2);
         write_gpr(b, in->rd, 0);
         return true;
+    case RV_CSR_TIME:
+        if (write || (b->flags & TB_FLAG_TIME_OK) == 0U) return false;
+        sync_regs(b);
+        mov(b, 0, CTX);
+        addi(b, 1, BUD, -(int64_t)i);
+        call(b, (uintptr_t)rv64_jit_helper_rdtime_at);
+        reload_vpins(b);
+        sync_doubles(b, true);
+        write_gpr(b, in->rd, 0);
+        return true;
     case RV_CSR_SSTATUS: case RV_CSR_MSTATUS: case RV_CSR_SATP:
-        if (write) return false;
+        if (write) {
+            if (csr != RV_CSR_SSTATUS || in->f3 != 7) return false;
+            ld(b, 0, CPU_OFF(mstatus));
+            mov(b, 1, 0);
+            imm(b, 2, RV_SSTATUS_READ_MASK);
+            rrr(b, 0x8a000000, 1, 1, 2);
+            write_gpr(b, in->rd, 1);
+            if (in->rs1 & 2U) {
+                imm(b, 2, ~RV_MSTATUS_SIE);
+                rrr(b, 0x8a000000, 0, 0, 2);
+                st(b, 0, CPU_OFF(mstatus));
+            }
+            return true;
+        }
         ld(b, 0, csr == RV_CSR_SATP ? CPU_OFF(satp) : CPU_OFF(mstatus));
         if (csr == RV_CSR_SSTATUS) {
             imm(b, 1, RV_SSTATUS_READ_MASK);

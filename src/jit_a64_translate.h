@@ -1117,7 +1117,8 @@ static void a64_emit_sha256_loadswap_accel(a64_t *b, uint64_t exit_pc, unsigned 
 
 static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx, const jit_insn_t *insns, unsigned count,
                             uint32_t flags, uint32_t page, uint16_t *score, bool loop,
-                            bool unlinked, bool partial, uint32_t start, uint32_t cap, uint64_t vtype) {
+                            bool unlinked, bool partial, uint32_t start, uint32_t cap, uint64_t vtype,
+                            bool tier0, rv64_tb_t *hot_tb) {
     a64_t code = {.jit=jit, .pos=start, .cap=cap, .start=insns->pc, .flags=flags,
                   .page=page, .unlinked=unlinked, .partial=partial, .s32_before=NULL};
     a64_t *b = &code;
@@ -1126,6 +1127,21 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx, const jit_in
                           a64_match_sha256_loadswap(ctx, insns, count, loop, flags,
                                                     &sha_load_exit_pc);
     word(b, 0xd503249f); /* bti j */
+    if (tier0 && hot_tb != NULL) {
+        /* Lightweight execution heat counter for Tier-0 -> Tier-1 promotion.
+         * Clobbers only x16..x18 before any pinned guest register is loaded. */
+        imm(b, 16, (uintptr_t)&hot_tb->hot_hits);
+        memop(b, true, 17, 16, 0, 1);   /* ldrh w17,[x16] */
+        addi(b, 17, 17, 1);
+        memop(b, false, 17, 16, 0, 1);  /* strh w17,[x16] */
+        imm(b, 18, RV_JIT_TIER0_HOT);
+        cmp(b, 17, 18);
+        uint32_t keep_tier0 = label(b, NE);
+        st(b, PC, CPU_OFF(pc));
+        st(b, PC, CPU_OFF(jit_tier_va));
+        leave(b);
+        bind(b, keep_tier0);
+    }
     if (!loop) {
         guard(b, count, false);
         if (sha_load_accel) a64_emit_sha256_loadswap_accel(b, sha_load_exit_pc, count);
@@ -1143,7 +1159,8 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx, const jit_in
     uint8_t sel_g[20], sel_r[20];
     unsigned nsel = 0;
     unsigned npins = sizeof(pinned_slots) / sizeof(pinned_slots[0]);
-    unsigned min_score = loop ? 1U : 3U;
+    if (tier0 && npins > 8U) npins = 8U; /* small cold window: light pin set */
+    unsigned min_score = loop ? (tier0 ? 2U : 1U) : 3U;
     for (unsigned ps = 0; ps < npins; ++ps) {
         int reg = pinned_slots[ps];
         if (has_atomic && reg >= 7 && reg <= 9) continue;
@@ -1158,7 +1175,7 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx, const jit_in
         sel_r[nsel] = (uint8_t)reg;
         ++nsel;
     }
-    bool lazy_ok = loop &&
+    bool lazy_ok = !tier0 && loop &&
         !(((flags & TB_FLAG_MPRV) != 0U) && ((flags & 3U) == (uint32_t)RV_PRIV_M));
     uint32_t used = 0u;
     if (lazy_ok) {
@@ -1230,16 +1247,25 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx, const jit_in
     }
     uint32_t s32_before[RV_JIT_MAX_TB_INSNS];
     bool lazy_sxtw = lazy_ok;
-    if (lazy_sxtw) a64_compute_s32_domain(insns, count, s32_before);
-    b->s32_before = lazy_sxtw ? s32_before : NULL;
     uint8_t omit_ext[RV_JIT_MAX_TB_INSNS];
     memset(omit_ext, 0, count);
-    a64_analyze_upper32(insns, count, omit_ext, lazy_sxtw, s32_before);
     uint8_t skip_rot[RV_JIT_MAX_TB_INSNS];
     a64_rot_t rot[RV_JIT_MAX_TB_INSNS];
     a64_not_t notf[RV_JIT_MAX_TB_INSNS];
-    a64_find_rotates(insns, count, skip_rot, rot);
-    a64_find_not_fuses(insns, count, skip_rot, rot, notf);
+    if (!tier0) {
+        if (lazy_sxtw) a64_compute_s32_domain(insns, count, s32_before);
+        b->s32_before = lazy_sxtw ? s32_before : NULL;
+        a64_analyze_upper32(insns, count, omit_ext, lazy_sxtw, s32_before);
+        a64_find_rotates(insns, count, skip_rot, rot);
+        a64_find_not_fuses(insns, count, skip_rot, rot, notf);
+    } else {
+        /* Tier-0: skip multi-pass dataflow/rotation analyses; keep basic
+         * immediate/shift-combine fusions only. */
+        b->s32_before = NULL;
+        memset(skip_rot, 0, count);
+        memset(rot, 0, count * sizeof(a64_rot_t));
+        memset(notf, 0, count * sizeof(a64_not_t));
+    }
     for (unsigned i = 0; i < count; ++i) {
         const jit_insn_t *in = &insns[i];
         if (skip_rot[i] == 1u) continue;

@@ -1,13 +1,36 @@
-/* Linux AAPCS64 emitter. Offsets are bytes from the beginning of either
- * alias. No mapping is simultaneously writable and executable. */
+/* AAPCS64 emitter for Linux (memfd dual RW/RX aliases) and macOS
+ * (single MAP_JIT mapping with per-thread pthread_jit_write_protect_np W^X). */
 #include <unistd.h>
 #include <assert.h>
-#if defined(__linux__)
-#include <sys/auxv.h>
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <sys/mman.h>
+#include <sys/sysctl.h>
+#include <libkern/OSCacheControl.h>
+#ifndef MAP_ANON
+#define MAP_ANON MAP_ANONYMOUS
+#endif
+#ifndef MAP_JIT
+#define MAP_JIT 0x800
+#endif
 #endif
 
 _Static_assert(RV_JIT_CODE_CAP <= (1u << 27), "A64 B range");
+static inline void a64_jit_write_protect(bool enable) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    pthread_jit_write_protect_np(enable ? 1 : 0);
+#else
+    (void)enable;
+#endif
+}
 static void *a64_map(rv64_jit_state_t *jit, uint32_t size) {
+#if defined(__APPLE__)
+    void *mem = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                     MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+    if (mem == MAP_FAILED) return MAP_FAILED;
+    jit->writable = (uint8_t *)mem;
+    return mem;
+#else
     int fd = memfd_create("ocriscv-jit", MFD_CLOEXEC);
     if (fd < 0) return MAP_FAILED;
     void *rx = MAP_FAILED;
@@ -20,6 +43,7 @@ static void *a64_map(rv64_jit_state_t *jit, uint32_t size) {
     }
     close(fd);
     return rx;
+#endif
 }
 
 static void a64_flush_pending(rv64_jit_state_t *jit);
@@ -48,6 +72,12 @@ static void a64_flush_pending(rv64_jit_state_t *jit) {
     jit->flush_cnt = 0u;
     jit->flush_pending = false;
     if (cnt == 0u) return;
+#if defined(__APPLE__)
+    for (uint32_t i = 0; i < cnt; ++i) {
+        sys_icache_invalidate(jit->code_buf + jit->flush_lo[i],
+                              (size_t)(jit->flush_hi[i] - jit->flush_lo[i]));
+    }
+#else
     uint64_t ctr = 0;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
     uint32_t dline = 4u << ((uint32_t)(ctr >> 16) & 0xFu);
@@ -70,6 +100,7 @@ static void a64_flush_pending(rv64_jit_state_t *jit) {
             __asm__ volatile("ic ivau, %0" :: "r"(cp) : "memory");
     }
     __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+#endif
 }
 
 #define A64_NOP 0xd503201fu
@@ -215,13 +246,8 @@ static void call(a64_t *b, uintptr_t fn) {
 }
 static void leave(a64_t *b) { jump(b, b->jit->exit_epilogue_off); }
 static void jit_detect_cpu_features(rv64_jit_state_t *jit) {
-    jit->has_fma3 = true; /* fused multiply-add is baseline on arm64 Linux */
-#if defined(__linux__)
-    unsigned long hwcap = getauxval(AT_HWCAP);
-    jit->has_sha2 = (hwcap & (1UL << 6)) != 0UL; /* HWCAP_SHA2 */
-#else
-    jit->has_sha2 = false;
-#endif
+    jit->has_fma3 = true; /* fused multiply-add is baseline on arm64 */
+    jit->has_sha2 = rv64_host_has_sha2();
 }
 static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     a64_t code = {.jit = jit, .cap = jit->code_cap};

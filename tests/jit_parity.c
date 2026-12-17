@@ -986,6 +986,54 @@ static void check_sha_helpers(void) {
 }
 #endif
 
+#if RV_JIT_A64
+/* A >48-instruction cold window must compile as Tier-0 (48 insns), count hot
+ * executions, and promote to the full 255-instruction Tier-1 block without
+ * corrupting chained execution or budget accounting. */
+static void check_tier_upgrade(void) {
+    const uint64_t base = 0x80000000ULL;
+    rv64_machine_t *m = create_machine(base, 1ULL << 20, 2U);
+    assert(m);
+    rv64_cpu_t *jit = m->harts[1];
+    uint32_t prog[64];
+    unsigned n = 0;
+    for (unsigned i = 0; i < 60; ++i)
+        prog[n++] = t_enc_i(0x13, 6, 0, 6, 1); /* addi x6,x6,1 */
+    prog[n++] = t_enc_i(0x13, 5, 0, 5, -1);   /* addi x5,x5,-1 */
+    int32_t loop_off = -(int32_t)(n * 4U);
+    prog[n++] = enc_b(0x63, 1, 5, 0, loop_off); /* bne x5,x0,start */
+    prog[n++] = enc_b(0x63, 0, 0, 0, 0);      /* beq x0,x0,. */
+    assert(n == 63);
+    for (unsigned i = 0; i < n; ++i) ram_write_u32_off(jit, i * 4U, prog[i]);
+    jit->pc = base;
+    jit->regs[5] = 10U;
+    jit->regs[6] = 0U;
+    const int64_t steps = 63 * 30;
+    rv64_clint_live_t clint = {.jit_budget_base = steps};
+    int64_t left = rv64_jit_run(jit, steps, &clint);
+    if (left != 0 || jit->regs[5] != 0U || jit->regs[6] != 600U ||
+        jit->pc != base + 62ULL * 4ULL) {
+        fprintf(stderr, "tierupgrade FAIL left=%" PRId64 " x5=%#" PRIx64
+                " x6=%#" PRIx64 " pc=%#" PRIx64 "\n",
+                left, jit->regs[5], jit->regs[6], jit->pc);
+        exit(1);
+    }
+    rv64_jit_state_t *js = jit->jit;
+    bool saw_t0 = false, saw_t1 = false;
+    for (uint32_t i = 0; i < js->tb_alloc_used; ++i) {
+        rv64_tb_t *tb = &js->tb_pool[i];
+        if (!tb->valid || tb->pa_pc != base) continue;
+        if (tb->tier == 0U && tb->insn_count == RV_JIT_TIER0_MAX_INSNS) saw_t0 = true;
+        if (tb->tier == 1U && tb->insn_count > RV_JIT_TIER0_MAX_INSNS) saw_t1 = true;
+    }
+    if (!saw_t0 || !saw_t1) {
+        fprintf(stderr, "tierupgrade FAIL saw_t0=%d saw_t1=%d\n", saw_t0, saw_t1);
+        exit(1);
+    }
+    destroy_machine(m);
+}
+#endif
+
 int main(void) {
     const uint64_t base = 0x80000000;
     rv64_machine_t *m = create_machine(base, 1u << 20, 2);
@@ -1046,6 +1094,9 @@ int main(void) {
 #endif
     check_superpage_refill(1U);
     check_superpage_refill(2U);
+#if RV_JIT_A64
+    check_tier_upgrade();
+#endif
     printf("JIT directed fusion/SXTW/mem-widths + superpage prefill + SHA helpers OK\n");
     destroy_machine(m);
     return 0;

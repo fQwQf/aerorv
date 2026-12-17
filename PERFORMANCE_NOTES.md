@@ -10,6 +10,15 @@ Portability / correctness hardening:
 - AArch64 `x18` pinning is now compile-time gated off for Android (`__ANDROID__`)
   and all non-Linux AArch64 ABIs, leaving 18 pinned slots there while standard
   Linux keeps the 19-slot configuration.
+- macOS Apple Silicon A64 JIT HAL: `a64_map` uses a single `MAP_JIT` mapping
+  (`MAP_PRIVATE|MAP_ANON|MAP_JIT`), code publication uses
+  `sys_icache_invalidate`, and the dispatcher brackets `enter_fn` with
+  `pthread_jit_write_protect_np(1/0)` so compiled code executes with W^X
+  protection and compiles with writes enabled. SHA-2 host detection now uses
+  `sysctlbyname("hw.optional.armv8_2_sha2")` on Apple and `getauxval(AT_HWCAP)`
+  on Linux (also enabling the existing A64 SHA helper parity tests on Linux);
+  `NativeLoader` recognizes a `macos-aarch64` dylib resource with clean
+  pure-Java fallback when absent. Linux code paths are unchanged.
 - Added a cross-hart LR/SC differential test: hart 0 takes an LR reservation,
   hart 1 performs an ordinary fast-path store, and hart 0's SC must fail via
   the host atomic CAS even though its local reservation flag remained set.
@@ -48,7 +57,56 @@ x86-64 (verified on a real AMD Ryzen 7 7840H host and under `qemu-x86_64`):
   50 separate invocations 1247.2ms -> 1046.7ms (-16.1%); Python 1M squares
   802.5ms -> 787.8ms (-1.8%). Guest digests and fallback=0 verified.
 
+Core / tooling architecture:
+- Pure C core library split (`make core` builds `native/build/libocriscv.a` and
+  `libocriscv.so` with `-DOCRISCV_NO_JNI`; no JVM/JNI dependency, verified zero
+  `Java_*` exports) and a standalone `ocriscv-cli` (`make cli`) that loads
+  flat binaries or ELF64 RISC-V PT_LOAD segments, runs with the optimizing JIT
+  by default (`--no-jit` for the C interpreter), maps UART16550 MMIO for console
+  output, and handles M-mode ECALL exit codes. `native/include/ocriscv.h`
+  exposes lifecycle, sparse RAM, register/PC/privilege, CLINT/slice execution,
+  MMIO completion and JIT controls as a stable C API. `make test-core` runs a
+  C API loop/MMIO test plus raw/ELF and JIT/interpreter CLI smoke tests; passes
+  on both the AArch64 host and the real x86_64 host. JNI bridge functions remain
+  compile-gated so the full plugin library still builds the same core and
+  existing Java/JNI behavior is unchanged.
+
+JNI / Java session:
+- Zero-copy DirectByteBuffer state and slice handoff: native hart state is the
+  single source of truth (`rv64_cpu_t.regs/fregs/vregs` plus a contiguous
+  `jni_csrs[33]` CSR mirror). `NativeExecutionSession` binds DirectByteBuffers
+  to those native arrays and the CSR mirror, writes register/vector/CSR state
+  directly into native memory before a slice, and reads native memory directly
+  after a slice; `runHartSliceDirect`/`runSliceDirect` accept direct ByteBuffers
+  for the 6-long CLINT parameters and 14-long out-meta result so those per-slice
+  JNI array copies are removed too. Legacy array methods remain for older
+  binary fallback and tests. A new JUnit test cross-checks direct views against
+  the legacy snapshot and runs a slice through the direct path. Real x86-64
+  host A/B (4 rounds, medians, prior build -> direct-buffer build): single
+  33.3ms -> 31.1ms (-6.6%), direct50 865.9ms -> 852.4ms (-1.6%), loop50
+  1039.2ms -> 1037.0ms, py1m 778.3ms -> 777.4ms, true50 unchanged; boot-only
+  8-round A/B 251.0ms vs 251.6ms (neutral within noise). Real-host JUnit 50
+  tests and x86 parity pass; A64 50 tests and parity pass.
+
 AArch64:
+- Adaptive Tier-0/Tier-1 compilation window: a cold compile is probed with a
+  48-instruction window; a TB that ends naturally within the window is compiled
+  once normally (no wasted promotion), while a TB truncated by the window is
+  emitted as a lightweight Tier-0 block (skips multi-pass S32/upper-32/rotate/
+  NOT-fusion analyses, caps dynamic pins at 8, uses basic shift/ALU fusions).
+  Its prologue increments a per-TB heat counter and, at 8 hot entries, exits
+  with the TB entry PC in `jit_tier_va`; the dispatcher recompiles the full
+  255-instruction Tier-1 block, patches the old Tier-0 entry after its BTI pad
+  with a direct branch to the new code (preserving chained calls/returns and
+  avoiding any O(32K) L1/IC scans), and recovers a stale L1 budget-tail entry
+  only when zero-progress execution occurs. A dedicated parity test builds a
+  63-instruction loop, verifies Tier-0 48-insn creation, promotion to a >48-insn
+  Tier-1 block, exact result/PC, and budget accounting. Clean DiskBoot A/B
+  (8 alternating rounds, medians baseline -> tiered): boot 336.5ms -> 331.4ms
+  (host-noise dominated), single 31.1ms -> 31.1ms, direct50 803.8ms -> 802.3ms,
+  loop50 1088.0ms -> 1092.3ms, true50 246.5ms -> 232.7ms, py1m 807.6ms ->
+  801.2ms; hot paths are neutral within host noise with no regression, so
+  Tier-0 is limited to actually-truncated cold windows rather than all TBs.
 - Multi-context SoftMMU + SATP ASID support (in `rv64_cpu_t` / `CsrFile` /
   x86 SATP inline): preserve the 16-bit satp.ASID field, cache 4 recent satp
   contexts x 3 privilege/SUM banks, and issue ASID-targeted SFENCE.VMA
@@ -332,6 +390,10 @@ Shared / x86-64:
   copy when vstate CSRs are zero): no obvious consistent timing gain and
   whole-register vector edge cases would need explicit dirty tracking; not
   landed.
+- Unconditional Tier-0 compilation of every TB (window 48, full-speed or cheap
+  Tier-0) followed by hotness promotion: extra upgrade compile/code and the
+  prologue heat check on all hot paths regressed whole workloads by ~10-25%;
+  reverted in favor of the conditional cold-window design above.
 - Hotness-gated Tier-0 interpreter / Tier-1 JIT: per-instruction C interpreter cost
   exceeded saved compile cost in this single-pass JIT; 1-10% slower, reverted.
 - Persistent static ABI GPR pinning (4 globals, minimal sp/ra, and persistent

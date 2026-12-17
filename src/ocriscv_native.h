@@ -477,6 +477,7 @@ typedef struct rv64_cpu {
     uint64_t softmmu_fault_tval;
     uint32_t state_dirty;
     uint32_t _state_dirty_pad;
+    uint64_t jit_tier_va;      /* Nonzero: Tier-0 hot-exit requested Tier-1 compile */
     rv64_clint_live_t *jit_clint_live;
 
     /* Pending MMIO handoff state */
@@ -542,6 +543,9 @@ typedef struct rv64_cpu {
     uint64_t tlb_super_base[RV_TLB_MAX_SUPER];
     uint64_t tlb_super_mask[RV_TLB_MAX_SUPER];
     rv64_tlb_entry_t tlb[RV_TLB_SIZE];
+
+    /* Contiguous CSR snapshot backing JNI DirectByteBuffer state views (single native source). */
+    uint64_t jni_csrs[RV_CSR_ARRAY_LEN];
 } rv64_cpu_t;
 
 /* Shared internal helpers exported from ocriscv_native.c for ocriscv_jit.c */

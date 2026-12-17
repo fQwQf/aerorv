@@ -43,7 +43,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
 #include <sys/mman.h>
 #endif
 #endif
@@ -2060,9 +2060,9 @@ bool rv64_jit_ensure_init(rv64_cpu_t *ctx) {
         free(jit->page_tb_head);
 #if defined(_WIN32)
         VirtualFree(mem, 0, MEM_RELEASE);
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
         munmap(mem, code_alloc);
-#if RV_JIT_A64
+#if RV_JIT_A64 && defined(__linux__)
         munmap(jit->writable, code_alloc);
 #endif
 #endif
@@ -2098,6 +2098,11 @@ bool rv64_jit_ensure_init(rv64_cpu_t *ctx) {
 #if RV_JIT_A64
     jit->flush_cnt = 0U;
     jit->flush_pending = false;
+#if defined(__APPLE__)
+    /* MAP_JIT regions are per-thread W^X protected on Apple Silicon; start
+     * with writes enabled so trampoline/TB generation can populate code. */
+    a64_jit_write_protect(false);
+#endif
 #endif
 
     jit_detect_cpu_features(jit);
@@ -2129,9 +2134,9 @@ void rv64_jit_destroy(rv64_cpu_t *ctx) {
     if (jit->code_buf != NULL) {
 #if defined(_WIN32)
         VirtualFree(jit->code_buf, 0, MEM_RELEASE);
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
         munmap(jit->code_buf, jit->code_alloc_size);
-#if RV_JIT_A64
+#if RV_JIT_A64 && defined(__linux__)
         munmap(jit->writable, jit->code_alloc_size);
 #endif
 #endif
@@ -5387,6 +5392,20 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
             rv64_jit_flush(ctx);
         }
     }
+    bool tb_tier0 = false;
+    rv64_tb_t *hot_tb = NULL;
+#if RV_JIT_A64
+    /* Probe with the cold window; only TBs actually truncated by the window
+     * take the Tier-0 cheap-compile path. Short/cold code ending naturally
+     * before the window is compiled once through the normal Tier-1 compiler. */
+    bool allow_tier0 = !is_single_step && (jit->force_tier1 == 0U) &&
+                       (max_insns > RV_JIT_TIER0_MAX_INSNS);
+    if (allow_tier0) {
+        max_insns = RV_JIT_TIER0_MAX_INSNS;
+    }
+#else
+    (void)hot_tb;
+#endif
     {
         rv64_machine_t *m_pre = ctx->machine;
         uint8_t my_bit_pre = (uint8_t)(1U << ctx->hart_id);
@@ -5600,6 +5619,14 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
     if (count == 0U) {
         return false;
     }
+#if RV_JIT_A64
+    tb_tier0 = allow_tier0 && (count == RV_JIT_TIER0_MAX_INSNS) && !ended_with_term;
+    if (tb_tier0 && jit->tb_alloc_used < RV_JIT_MAX_TBS) {
+        hot_tb = &jit->tb_pool[jit->tb_alloc_used];
+    } else if (tb_tier0) {
+        tb_tier0 = false;
+    }
+#endif
 
     /* Detect Self-Loop TB (never for cross-page 0xFFE; A64 partial-tail TBs may loop
      * to consume their remaining budget in one dispatch). */
@@ -5811,7 +5838,7 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
     (void)has_slow_before_first_fp_write;
     uint32_t tb_end_off = a64_compile(jit, ctx, insns, count, flags, ram_page_4k, gpr_score,
                                       is_self_loop, is_cross_page_tb, is_single_step,
-                                      tb_start_off, tb_buf_cap, ctx->vtype);
+                                      tb_start_off, tb_buf_cap, ctx->vtype, tb_tier0, hot_tb);
     if (!tb_end_off) return false;
 #else
     jit_ctx_t jc;
@@ -8480,6 +8507,8 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
     tb->pa_page2 = is_cross_page_tb ? ram_page_4k_2 : RV_JIT_NO_PAGE2;
     tb->insn_count = count;
     tb->valid = 1U;
+    tb->tier = tb_tier0 ? 0U : 1U;
+    tb->hot_hits = 0U;
 
     uint32_t h = jit_phys_hash(start_pa, flags);
     tb->next_in_ht = jit->phys_ht_head[h];
@@ -8540,6 +8569,52 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                               retry_insns, false, &tb, NULL, out_fetch_cause, out_fetch_tval);
     return tb;
 }
+
+#if RV_JIT_A64
+/* Promote a hot Tier-0 physical TB to a full Tier-1 TB. The old Tier-0 code
+ * entry (after its BTI landing pad) is patched to branch into the new code so
+ * already-patched direct chains and stale L1/IC entries keep working without
+ * O(32K) cache scans; the dispatcher clears a stale L1 entry only if its old
+ * instruction count makes a budget-tail call exit with zero progress. */
+static void jit_tier_upgrade(rv64_cpu_t *ctx, uint64_t va) {
+    rv64_jit_state_t *jit = ctx->jit;
+    if (JIT_UNLIKELY(jit == NULL || va == 0ULL)) return;
+    uint32_t flags = jit_compute_flags(ctx);
+    uint64_t pa = 0ULL, tc = 0ULL, tv = 0ULL;
+    const uint8_t *hp = NULL;
+    uint32_t p4k = 0U, lim = 0U;
+    bool zero = false;
+    if (!jit_resolve_fetch_page(ctx, va, flags, &pa, &hp, &p4k, &lim, &zero, &tc, &tv)) return;
+    rv64_tb_t *old_tb = NULL;
+    uint32_t h = jit_phys_hash(pa, flags);
+    for (int32_t tid = jit->phys_ht_head[h]; tid >= 0; tid = jit->tb_pool[tid].next_in_ht) {
+        rv64_tb_t *cand = &jit->tb_pool[tid];
+        if (cand->valid && cand->pa_pc == pa && cand->flags == flags && cand->tier == 0U) {
+            old_tb = cand;
+            break;
+        }
+    }
+    if (old_tb == NULL) return;
+    uint64_t old_flush_gen = jit->flush_gen;
+    jit->force_tier1 = 1U;
+    rv64_tb_t *new_tb = NULL;
+    bool ok = jit_compile_tb_core(ctx, va, pa, hp, p4k, lim, flags, RV_JIT_MAX_TB_INSNS,
+                                  false, &new_tb, NULL, &tc, &tv);
+    jit->force_tier1 = 0U;
+    if (!ok || new_tb == NULL) return;
+    if (jit->flush_gen != old_flush_gen) return; /* old code was flushed; new TB is live */
+    uint32_t old_off = (uint32_t)(old_tb->code - jit->code_buf);
+    uint32_t new_off = (uint32_t)(new_tb->code - jit->code_buf);
+    /* Offset 0 is the Tier-0 BTI landing pad (bti j); patch the hot-check
+     * instruction after it so indirect branches still land on a valid pad. */
+    jit_set_chain(jit, old_off + 4U, new_off);
+    /* L1/IC entries still pointing at old code are safe for full-budget
+     * entries (they execute the entry branch above). If a stale insn_count
+     * makes a target TB exit with zero progress, the dispatcher clears that
+     * L1 entry and next lookup adopts the fresh Tier-1 descriptor; no O(32K)
+     * cache scans are needed on upgrade. */
+}
+#endif
 
 static uint8_t *jit_get_or_compile_ss_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t start_pa,
                                          const uint8_t *host_page, uint32_t ram_page_4k,
@@ -8697,6 +8772,15 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_l
             jit_update_l1_tag(ctx);
             flags = jit_compute_flags(ctx);
         }
+#if RV_JIT_A64
+        if (JIT_UNLIKELY(ctx->jit_tier_va != 0ULL)) {
+            uint64_t tier_va = ctx->jit_tier_va;
+            ctx->jit_tier_va = 0ULL;
+            pending_patch_off = 0U;
+            jit_tier_upgrade(ctx, tier_va);
+            continue;
+        }
+#endif
 
         uint64_t pc = ctx->pc;
         if (JIT_UNLIKELY((pc & 1ULL) != 0ULL)) {
@@ -8937,7 +9021,13 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_l
         a64_flush_pending(jit);
 #endif
 
+#if RV_JIT_A64
+        a64_jit_write_protect(true);
+#endif
         int64_t next_budget = jit->enter_fn(ctx, budget, entry_code);
+#if RV_JIT_A64
+        a64_jit_write_protect(false);
+#endif
         int64_t executed = budget - next_budget;
         budget = next_budget;
 
@@ -8958,6 +9048,20 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_l
         if (JIT_UNLIKELY(executed == 0)) {
             /* Chained into another TB whose entry budget check exited with budget < tb2->insn_count */
             pending_patch_off = 0U;
+#if RV_JIT_A64
+            if (budget > 0) {
+                /* Also handles a Tier-0->Tier-1 patched entry reached with a
+                 * stale L1 insn_count: drop that L1 entry so the next lookup
+                 * adopts the Tier-1 descriptor and picks the tail-cache path. */
+                uint64_t p = ctx->pc;
+                uint32_t idx = (uint32_t)(((p >> 1) ^ (p >> 15) ^ (p >> 29) ^
+                                           (uint32_t)ctx->jit_l1_tag) & RV_JIT_L1_MASK);
+                rv64_l1_entry_t *e = &jit->l1_cache[idx];
+                if (e->tag == ctx->jit_l1_tag && e->va_pc == p && e->flags == flags) {
+                    e->tag = 0ULL;
+                }
+            }
+#endif
             continue;
         }
 

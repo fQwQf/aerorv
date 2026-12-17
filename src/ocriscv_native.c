@@ -14,8 +14,29 @@
 
 #include "ocriscv_native.h"
 #include "ocriscv_jit.h"
+#include "../include/ocriscv.h"
 
+#ifdef OCRISCV_NO_JNI
+/* Pure C core build has no JVM dependency; these scalar aliases keep the shared
+ * core helpers compilable while JNI bridge functions are compiled out below. */
+typedef int64_t jlong;
+typedef int32_t jint;
+typedef int8_t jboolean;
+typedef uint8_t jbyte;
+typedef uint16_t jchar;
+typedef int16_t jshort;
+typedef float jfloat;
+typedef double jdouble;
+typedef int32_t jsize;
+#ifndef JNI_FALSE
+#define JNI_FALSE 0
+#endif
+#ifndef JNI_TRUE
+#define JNI_TRUE 1
+#endif
+#else
 #include <jni.h>
+#endif
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +53,12 @@
 #include <errno.h>
 #include <sys/uio.h>
 #include <sys/stat.h>
+#endif
+
+#if defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#elif defined(__aarch64__) && defined(__APPLE__)
+#include <sys/sysctl.h>
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -1810,6 +1837,7 @@ static void cpu_reset(rv64_cpu_t *ctx, uint64_t entry_pc) {
     ctx->jit_fallback_steps = 0ULL;
     ctx->jit_vm_exit_steps = 0ULL;
     ctx->jit_exit_code = 0U;
+    ctx->jit_tier_va = 0ULL;
     ctx->softmmu_fault_pending = 0U;
     __atomic_store_n(&ctx->async_exit_flags, 0U, __ATOMIC_RELEASE);
     ctx->smc_inv_count = 0U;
@@ -8189,13 +8217,33 @@ bool rv64_host_has_sha2(void) {
     }
     return cached != 0;
 }
+#elif defined(__aarch64__) && defined(__linux__)
+bool rv64_host_has_sha2(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        unsigned long hwcap = getauxval(AT_HWCAP);
+        cached = ((hwcap & (1UL << 6)) != 0UL) ? 1 : 0; /* HWCAP_SHA2 */
+    }
+    return cached != 0;
+}
+#elif defined(__aarch64__) && defined(__APPLE__)
+bool rv64_host_has_sha2(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        int value = 0;
+        size_t size = sizeof(value);
+        cached = (sysctlbyname("hw.optional.armv8_2_sha2", &value, &size,
+                               NULL, 0) == 0 && value != 0) ? 1 : 0;
+    }
+    return cached != 0;
+}
 #else
 bool rv64_host_has_sha2(void) {
     return false;
 }
 #endif
 
-#if (defined(__aarch64__) || defined(__x86_64__)) && defined(__linux__)
+#if defined(__aarch64__) || (defined(__x86_64__) && defined(__linux__))
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #else
@@ -9154,6 +9202,7 @@ static void rv_virtio_fd_release_path(const char *path) {
 }
 #endif
 
+#ifndef OCRISCV_NO_JNI
 static jint rv_virtio_direct_flush(JNIEnv *env, jstring path) {
 #if defined(_WIN32)
     (void)env; (void)path;
@@ -9175,7 +9224,9 @@ static jint rv_virtio_direct_flush(JNIEnv *env, jstring path) {
     return (rc == 0) ? 0 : -1;
 #endif
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 static jint rv_virtio_direct_io(JNIEnv *env, jlong handle, jlong guest_addr, jint len,
                                 jlong file_off, jstring path, jboolean read_only,
                                 bool to_guest) {
@@ -9264,27 +9315,35 @@ static jint rv_virtio_direct_io(JNIEnv *env, jlong handle, jlong guest_addr, jin
     return (jint)len;
 #endif
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_virtioBlockRead(
     JNIEnv *env, jclass cls, jlong handle, jlong guestAddr, jint len,
     jlong fileOffset, jstring path, jboolean readOnly) {
     (void)cls;
     return rv_virtio_direct_io(env, handle, guestAddr, len, fileOffset, path, readOnly, true);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_virtioBlockWrite(
     JNIEnv *env, jclass cls, jlong handle, jlong guestAddr, jint len,
     jlong fileOffset, jstring path, jboolean readOnly) {
     (void)cls;
     return rv_virtio_direct_io(env, handle, guestAddr, len, fileOffset, path, readOnly, false);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_virtioBlockFlush(
     JNIEnv *env, jclass cls, jstring path) {
     (void)cls;
     return rv_virtio_direct_flush(env, path);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_virtioBlockClose(
     JNIEnv *env, jclass cls, jstring path) {
     (void)cls;
@@ -9299,6 +9358,7 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_virtioBlockClose(
     (void)env; (void)path;
 #endif
 }
+#endif /* OCRISCV_NO_JNI */
 
 /* ============================================================================
  * JNI Bridge Functions (com.ocriscv.cpu.NativeCpuBridge)
@@ -9400,6 +9460,7 @@ static rv64_machine_t *create_machine(uint64_t ramBase, uint64_t ramSize, uint32
     return m;
 }
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_create(
     JNIEnv *env, jclass cls, jlong ramBase, jlong ramSize) {
     (void)env;
@@ -9409,7 +9470,9 @@ JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_create(
     }
     return (jlong)(uintptr_t)create_machine((uint64_t)ramBase, (uint64_t)ramSize, 1U);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_createMachine(
     JNIEnv *env, jclass cls, jlong ramBase, jlong ramSize, jint numHarts) {
     (void)env;
@@ -9419,7 +9482,9 @@ JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_createMachine(
     }
     return (jlong)(uintptr_t)create_machine((uint64_t)ramBase, (uint64_t)ramSize, (uint32_t)numHarts);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getNumHarts(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
@@ -9427,14 +9492,18 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getNumHarts(
     rv64_machine_t *m = handle_to_machine(handle);
     return (m != NULL) ? (jint)m->num_harts : 0;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_destroy(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
     (void)cls;
     destroy_machine(handle_to_machine(handle));
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_reset(
     JNIEnv *env, jclass cls, jlong handle, jlong entryPc) {
     (void)env;
@@ -9445,7 +9514,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_reset(
     }
     cpu_reset(ctx, (uint64_t)entryPc);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_resetHart(
     JNIEnv *env, jclass cls, jlong handle, jint hartId, jlong entryPc) {
     (void)env;
@@ -9456,7 +9527,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_resetHart(
     }
     cpu_reset(ctx, (uint64_t)entryPc);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_clearRam(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
@@ -9467,7 +9540,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_clearRam(
     }
     ram_clear_m(m);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_resizeRam(
     JNIEnv *env, jclass cls, jlong handle, jlong newSize) {
     (void)env;
@@ -9478,7 +9553,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_resizeRam(
     }
     ram_resize_m(m, (uint64_t)newSize);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getAllocatedPageCount(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
@@ -9495,7 +9572,9 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getAllocatedPageCoun
     }
     return count;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_flushTlb(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
@@ -9507,7 +9586,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_flushTlb(
     tlb_flush(ctx);
     rv64_jit_invalidate_va_cache(ctx);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_flushHartTlb(
     JNIEnv *env, jclass cls, jlong handle, jint hartId) {
     (void)env;
@@ -9519,7 +9600,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_flushHartTlb(
     tlb_flush(ctx);
     rv64_jit_invalidate_va_cache(ctx);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_flushJitCache(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
@@ -9530,7 +9613,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_flushJitCache(
     }
     rv64_jit_flush(ctx);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_flushHartJitCache(
     JNIEnv *env, jclass cls, jlong handle, jint hartId) {
     (void)env;
@@ -9541,7 +9626,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_flushHartJitCache(
     }
     rv64_jit_flush(ctx);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRamByte(
     JNIEnv *env, jclass cls, jlong handle, jlong physAddr) {
     (void)env;
@@ -9553,7 +9640,9 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRamByte(
     uint8_t v = ram_read_u8_off_m(m, (uint64_t)physAddr - m->ram_base);
     return (jint)(int8_t)v;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRam16(
     JNIEnv *env, jclass cls, jlong handle, jlong physAddr) {
     (void)env;
@@ -9565,7 +9654,9 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRam16(
     uint16_t v = ram_read_u16_off_m(m, (uint64_t)physAddr - m->ram_base);
     return (jint)(int16_t)v;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRam32(
     JNIEnv *env, jclass cls, jlong handle, jlong physAddr) {
     (void)env;
@@ -9577,7 +9668,9 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRam32(
     uint32_t v = ram_read_u32_off_m(m, (uint64_t)physAddr - m->ram_base);
     return (jint)(int32_t)v;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRam64(
     JNIEnv *env, jclass cls, jlong handle, jlong physAddr) {
     (void)env;
@@ -9589,7 +9682,9 @@ JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRam64(
     uint64_t v = ram_read_u64_off_m(m, (uint64_t)physAddr - m->ram_base);
     return (jlong)v;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRam8(
     JNIEnv *env, jclass cls, jlong handle, jlong physAddr, jint val) {
     (void)env;
@@ -9600,7 +9695,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRam8(
     }
     ram_write_u8_off_m(m, (uint64_t)physAddr - m->ram_base, (uint8_t)val);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRam16(
     JNIEnv *env, jclass cls, jlong handle, jlong physAddr, jint val) {
     (void)env;
@@ -9611,7 +9708,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRam16(
     }
     ram_write_u16_off_m(m, (uint64_t)physAddr - m->ram_base, (uint16_t)val);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRam32(
     JNIEnv *env, jclass cls, jlong handle, jlong physAddr, jint val) {
     (void)env;
@@ -9622,7 +9721,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRam32(
     }
     ram_write_u32_off_m(m, (uint64_t)physAddr - m->ram_base, (uint32_t)val);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRam64(
     JNIEnv *env, jclass cls, jlong handle, jlong physAddr, jlong val) {
     (void)env;
@@ -9633,7 +9734,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRam64(
     }
     ram_write_u64_off_m(m, (uint64_t)physAddr - m->ram_base, (uint64_t)val);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRamBytes(
     JNIEnv *env, jclass cls, jlong handle, jlong physAddr, jbyteArray dst, jint dstOff, jint len) {
     (void)cls;
@@ -9682,7 +9785,9 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_readRamBytes(
     }
     return JNI_TRUE;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRamBytes(
     JNIEnv *env, jclass cls, jlong handle, jlong physAddr, jbyteArray src, jint srcOff, jint len) {
     (void)cls;
@@ -9724,7 +9829,9 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_writeRamBytes(
     rv64_jit_smc_write_range_machine(m, (uint64_t)physAddr - m->ram_base, (uint32_t)len);
     return JNI_TRUE;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_zeroRamBytes(
     JNIEnv *env, jclass cls, jlong handle, jlong physAddr, jint len) {
     (void)env;
@@ -9772,28 +9879,9 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_zeroRamBytes(
     rv64_jit_smc_write_range_machine(m, (uint64_t)physAddr - m->ram_base, (uint32_t)len);
     return JNI_TRUE;
 }
+#endif /* OCRISCV_NO_JNI */
 
-static void copy_cpu_regs_from_jni(
-    JNIEnv *env, rv64_cpu_t *ctx, jlongArray regs, jlongArray fregs, jlongArray csrs, bool sync_mip) {
-    jlong rbuf[32];
-    jlong fbuf[32];
-    jlong cbuf[RV_CSR_ARRAY_LEN];
-
-    (*env)->GetLongArrayRegion(env, regs, 0, 32, rbuf);
-    (*env)->GetLongArrayRegion(env, fregs, 0, 32, fbuf);
-    (*env)->GetLongArrayRegion(env, csrs, 0, RV_CSR_ARRAY_LEN, cbuf);
-
-    ctx->regs[0] = 0ULL;
-    for (int i = 1; i < 32; i++) {
-        ctx->regs[i] = (uint64_t)rbuf[i];
-    }
-    for (int i = 0; i < 32; i++) {
-        ctx->fregs[i] = (uint64_t)fbuf[i];
-    }
-#if RV_JIT_A64
-    ctx->state_dirty &= ~RV_STATE_DIRTY_FP;
-#endif
-
+static void apply_csrs_to_ctx(rv64_cpu_t *ctx, const jlong *cbuf, bool sync_mip) {
     ctx->pc                = (uint64_t)cbuf[0];
     ctx->privilege         = (int32_t)cbuf[1];
     ctx->host_sbi_enabled  = (cbuf[2] != 0) ? 1 : 0;
@@ -9831,102 +9919,7 @@ static void copy_cpu_regs_from_jni(
     ctx->vtype             = (uint64_t)cbuf[32];
 }
 
-static void sync_state_to_native_core(
-    JNIEnv *env, rv64_cpu_t *ctx, jlongArray regs, jlongArray fregs, jlongArray csrs) {
-    if (ctx == NULL || regs == NULL || fregs == NULL || csrs == NULL) {
-        return;
-    }
-
-    copy_cpu_regs_from_jni(env, ctx, regs, fregs, csrs, true);
-    /* In SMP mode, SC uses host CAS against lr_res_val which is not serialized across snapshots;
-     * clearing res_valid on full state restore prevents false SC matches (RISC-V permits SC fail). */
-    if (ctx->machine != NULL && ctx->machine->num_harts > 1U) {
-        set_reservation_valid(ctx, 0);
-        ctx->lr_res_val = 0ULL;
-    }
-
-    ctx->mmio_pending = 0;
-    ctx->unhandled_trap_pending = 0;
-    ctx->clint_insn_accum = 0U;
-    ctx->jit_exec_steps = 0ULL;
-    ctx->jit_fallback_steps = 0ULL;
-    ctx->jit_vm_exit_steps = 0ULL;
-    ctx->jit_exit_code = 0U;
-    ctx->softmmu_fault_pending = 0U;
-    tlb_flush(ctx);
-    rv64_jit_flush(ctx);
-}
-
-JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncStateToNative(
-    JNIEnv *env, jclass cls, jlong handle, jlongArray regs, jlongArray fregs, jlongArray csrs) {
-    (void)cls;
-    sync_state_to_native_core(env, handle_to_ctx(handle), regs, fregs, csrs);
-}
-
-JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncHartStateToNative(
-    JNIEnv *env, jclass cls, jlong handle, jint hartId, jlongArray regs, jlongArray fregs, jlongArray csrs) {
-    (void)cls;
-    sync_state_to_native_core(env, handle_to_hart(handle, hartId), regs, fregs, csrs);
-}
-
-static void sync_cpu_regs_to_native_core(
-    JNIEnv *env, rv64_cpu_t *ctx, jlongArray regs, jlongArray fregs, jlongArray csrs) {
-    if (ctx == NULL || regs == NULL || fregs == NULL || csrs == NULL) {
-        return;
-    }
-
-    uint64_t old_satp = ctx->satp;
-    copy_cpu_regs_from_jni(env, ctx, regs, fregs, csrs, ctx->num_harts <= 1U);
-
-    ctx->mmio_pending = 0;
-    ctx->unhandled_trap_pending = 0;
-    if (ctx->satp != old_satp) {
-        rv64_softmmu_on_satp_change(ctx);
-        rv64_jit_on_satp_change(ctx);
-    }
-}
-
-JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncCpuRegsToNative(
-    JNIEnv *env, jclass cls, jlong handle, jlongArray regs, jlongArray fregs, jlongArray csrs) {
-    (void)cls;
-    sync_cpu_regs_to_native_core(env, handle_to_ctx(handle), regs, fregs, csrs);
-}
-
-JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncHartCpuRegsToNative(
-    JNIEnv *env, jclass cls, jlong handle, jint hartId, jlongArray regs, jlongArray fregs, jlongArray csrs) {
-    (void)cls;
-    sync_cpu_regs_to_native_core(env, handle_to_hart(handle, hartId), regs, fregs, csrs);
-}
-
-static void sync_state_from_native_core(
-    JNIEnv *env, rv64_cpu_t *ctx, jlongArray regs, jlongArray fregs, jlongArray csrs) {
-    if (ctx == NULL || regs == NULL || fregs == NULL || csrs == NULL) {
-        return;
-    }
-
-    jlong rbuf[32];
-    jlong fbuf[32];
-    jlong cbuf[RV_CSR_ARRAY_LEN];
-
-    rbuf[0] = 0;
-    for (int i = 1; i < 32; i++) {
-        rbuf[i] = (jlong)ctx->regs[i];
-    }
-#if RV_JIT_A64
-    bool copy_fp = (ctx->state_dirty & RV_STATE_DIRTY_FP) != 0U;
-    if (copy_fp) {
-        for (int i = 0; i < 32; i++) {
-            fbuf[i] = (jlong)ctx->fregs[i];
-        }
-        ctx->state_dirty &= ~RV_STATE_DIRTY_FP;
-    }
-#else
-    bool copy_fp = true;
-    for (int i = 0; i < 32; i++) {
-        fbuf[i] = (jlong)ctx->fregs[i];
-    }
-#endif
-
+static void pack_csrs_from_ctx(const rv64_cpu_t *ctx, jlong *cbuf) {
     cbuf[0]  = (jlong)ctx->pc;
     cbuf[1]  = (jlong)ctx->privilege;
     cbuf[2]  = (jlong)(ctx->host_sbi_enabled ? 1 : 0);
@@ -9960,6 +9953,144 @@ static void sync_state_from_native_core(
     cbuf[30] = (jlong)(ctx->vcsr & 0x7U);
     cbuf[31] = (jlong)ctx->vl;
     cbuf[32] = (jlong)ctx->vtype;
+}
+
+#ifndef OCRISCV_NO_JNI
+static void copy_cpu_regs_from_jni(
+    JNIEnv *env, rv64_cpu_t *ctx, jlongArray regs, jlongArray fregs, jlongArray csrs, bool sync_mip) {
+    jlong rbuf[32];
+    jlong fbuf[32];
+    jlong cbuf[RV_CSR_ARRAY_LEN];
+
+    (*env)->GetLongArrayRegion(env, regs, 0, 32, rbuf);
+    (*env)->GetLongArrayRegion(env, fregs, 0, 32, fbuf);
+    (*env)->GetLongArrayRegion(env, csrs, 0, RV_CSR_ARRAY_LEN, cbuf);
+
+    ctx->regs[0] = 0ULL;
+    for (int i = 1; i < 32; i++) {
+        ctx->regs[i] = (uint64_t)rbuf[i];
+    }
+    for (int i = 0; i < 32; i++) {
+        ctx->fregs[i] = (uint64_t)fbuf[i];
+    }
+#if RV_JIT_A64
+    ctx->state_dirty &= ~RV_STATE_DIRTY_FP;
+#endif
+    apply_csrs_to_ctx(ctx, cbuf, sync_mip);
+}
+#endif /* OCRISCV_NO_JNI */
+
+#ifndef OCRISCV_NO_JNI
+static void sync_state_to_native_core(
+    JNIEnv *env, rv64_cpu_t *ctx, jlongArray regs, jlongArray fregs, jlongArray csrs) {
+    if (ctx == NULL || regs == NULL || fregs == NULL || csrs == NULL) {
+        return;
+    }
+
+    copy_cpu_regs_from_jni(env, ctx, regs, fregs, csrs, true);
+    /* In SMP mode, SC uses host CAS against lr_res_val which is not serialized across snapshots;
+     * clearing res_valid on full state restore prevents false SC matches (RISC-V permits SC fail). */
+    if (ctx->machine != NULL && ctx->machine->num_harts > 1U) {
+        set_reservation_valid(ctx, 0);
+        ctx->lr_res_val = 0ULL;
+    }
+
+    ctx->mmio_pending = 0;
+    ctx->unhandled_trap_pending = 0;
+    ctx->clint_insn_accum = 0U;
+    ctx->jit_exec_steps = 0ULL;
+    ctx->jit_fallback_steps = 0ULL;
+    ctx->jit_vm_exit_steps = 0ULL;
+    ctx->jit_exit_code = 0U;
+    ctx->jit_tier_va = 0ULL;
+    ctx->softmmu_fault_pending = 0U;
+    tlb_flush(ctx);
+    rv64_jit_flush(ctx);
+}
+#endif /* OCRISCV_NO_JNI */
+
+#ifndef OCRISCV_NO_JNI
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncStateToNative(
+    JNIEnv *env, jclass cls, jlong handle, jlongArray regs, jlongArray fregs, jlongArray csrs) {
+    (void)cls;
+    sync_state_to_native_core(env, handle_to_ctx(handle), regs, fregs, csrs);
+}
+#endif /* OCRISCV_NO_JNI */
+
+#ifndef OCRISCV_NO_JNI
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncHartStateToNative(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId, jlongArray regs, jlongArray fregs, jlongArray csrs) {
+    (void)cls;
+    sync_state_to_native_core(env, handle_to_hart(handle, hartId), regs, fregs, csrs);
+}
+#endif /* OCRISCV_NO_JNI */
+
+#ifndef OCRISCV_NO_JNI
+static void sync_cpu_regs_to_native_core(
+    JNIEnv *env, rv64_cpu_t *ctx, jlongArray regs, jlongArray fregs, jlongArray csrs) {
+    if (ctx == NULL || regs == NULL || fregs == NULL || csrs == NULL) {
+        return;
+    }
+
+    uint64_t old_satp = ctx->satp;
+    copy_cpu_regs_from_jni(env, ctx, regs, fregs, csrs, ctx->num_harts <= 1U);
+
+    ctx->mmio_pending = 0;
+    ctx->unhandled_trap_pending = 0;
+    if (ctx->satp != old_satp) {
+        rv64_softmmu_on_satp_change(ctx);
+        rv64_jit_on_satp_change(ctx);
+    }
+}
+#endif /* OCRISCV_NO_JNI */
+
+#ifndef OCRISCV_NO_JNI
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncCpuRegsToNative(
+    JNIEnv *env, jclass cls, jlong handle, jlongArray regs, jlongArray fregs, jlongArray csrs) {
+    (void)cls;
+    sync_cpu_regs_to_native_core(env, handle_to_ctx(handle), regs, fregs, csrs);
+}
+#endif /* OCRISCV_NO_JNI */
+
+#ifndef OCRISCV_NO_JNI
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncHartCpuRegsToNative(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId, jlongArray regs, jlongArray fregs, jlongArray csrs) {
+    (void)cls;
+    sync_cpu_regs_to_native_core(env, handle_to_hart(handle, hartId), regs, fregs, csrs);
+}
+#endif /* OCRISCV_NO_JNI */
+
+#ifndef OCRISCV_NO_JNI
+static void sync_state_from_native_core(
+    JNIEnv *env, rv64_cpu_t *ctx, jlongArray regs, jlongArray fregs, jlongArray csrs) {
+    if (ctx == NULL || regs == NULL || fregs == NULL || csrs == NULL) {
+        return;
+    }
+
+    jlong rbuf[32];
+    jlong fbuf[32];
+    jlong cbuf[RV_CSR_ARRAY_LEN];
+
+    rbuf[0] = 0;
+    for (int i = 1; i < 32; i++) {
+        rbuf[i] = (jlong)ctx->regs[i];
+    }
+#if RV_JIT_A64
+    bool copy_fp = (ctx->state_dirty & RV_STATE_DIRTY_FP) != 0U;
+    if (copy_fp) {
+        for (int i = 0; i < 32; i++) {
+            fbuf[i] = (jlong)ctx->fregs[i];
+        }
+        ctx->state_dirty &= ~RV_STATE_DIRTY_FP;
+    }
+#else
+    bool copy_fp = true;
+    for (int i = 0; i < 32; i++) {
+        fbuf[i] = (jlong)ctx->fregs[i];
+    }
+#endif
+
+    pack_csrs_from_ctx(ctx, cbuf);
 
     (*env)->SetLongArrayRegion(env, regs, 0, 32, rbuf);
     if (copy_fp) {
@@ -9967,19 +10098,25 @@ static void sync_state_from_native_core(
     }
     (*env)->SetLongArrayRegion(env, csrs, 0, RV_CSR_ARRAY_LEN, cbuf);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncStateFromNative(
     JNIEnv *env, jclass cls, jlong handle, jlongArray regs, jlongArray fregs, jlongArray csrs) {
     (void)cls;
     sync_state_from_native_core(env, handle_to_ctx(handle), regs, fregs, csrs);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncHartStateFromNative(
     JNIEnv *env, jclass cls, jlong handle, jint hartId, jlongArray regs, jlongArray fregs, jlongArray csrs) {
     (void)cls;
     sync_state_from_native_core(env, handle_to_hart(handle, hartId), regs, fregs, csrs);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 static void sync_vregs_to_native_core(JNIEnv *env, rv64_cpu_t *ctx, jlongArray vregs) {
     if (ctx == NULL || vregs == NULL) {
         return;
@@ -9993,19 +10130,25 @@ static void sync_vregs_to_native_core(JNIEnv *env, rv64_cpu_t *ctx, jlongArray v
     ctx->state_dirty &= ~RV_STATE_DIRTY_VEC;
 #endif
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncVectorRegsToNative(
     JNIEnv *env, jclass cls, jlong handle, jlongArray vregs) {
     (void)cls;
     sync_vregs_to_native_core(env, handle_to_ctx(handle), vregs);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncHartVectorRegsToNative(
     JNIEnv *env, jclass cls, jlong handle, jint hartId, jlongArray vregs) {
     (void)cls;
     sync_vregs_to_native_core(env, handle_to_hart(handle, hartId), vregs);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 static void sync_vregs_from_native_core(JNIEnv *env, rv64_cpu_t *ctx, jlongArray vregs) {
     if (ctx == NULL || vregs == NULL) {
         return;
@@ -10022,19 +10165,158 @@ static void sync_vregs_from_native_core(JNIEnv *env, rv64_cpu_t *ctx, jlongArray
     }
     (*env)->SetLongArrayRegion(env, vregs, 0, RV_VREG_LONGS, vbuf);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncVectorRegsFromNative(
     JNIEnv *env, jclass cls, jlong handle, jlongArray vregs) {
     (void)cls;
     sync_vregs_from_native_core(env, handle_to_ctx(handle), vregs);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncHartVectorRegsFromNative(
     JNIEnv *env, jclass cls, jlong handle, jint hartId, jlongArray vregs) {
     (void)cls;
     sync_vregs_from_native_core(env, handle_to_hart(handle, hartId), vregs);
 }
+#endif /* OCRISCV_NO_JNI */
 
+/* ============================================================================
+ * Zero-copy DirectByteBuffer state views (native rv64_cpu_t is single source).
+ * Java writes/reads native register arrays and the contiguous CSR mirror in
+ * place; only tiny status/CRC-style projector calls cross JNI.
+ * ========================================================================== */
+
+#ifndef OCRISCV_NO_JNI
+static jobject make_state_view(JNIEnv *env, const void *ptr, jlong bytes) {
+    if (env == NULL || ptr == NULL || bytes <= 0) {
+        return NULL;
+    }
+    return (*env)->NewDirectByteBuffer(env, (void *)(uintptr_t)ptr, bytes);
+}
+#endif /* OCRISCV_NO_JNI */
+
+#ifndef OCRISCV_NO_JNI
+JNIEXPORT jobject JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getHartRegsView(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId) {
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_hart(handle, hartId);
+    return make_state_view(env, ctx ? (const void *)ctx->regs : NULL,
+                           (jlong)(sizeof(ctx->regs)));
+}
+#endif /* OCRISCV_NO_JNI */
+
+#ifndef OCRISCV_NO_JNI
+JNIEXPORT jobject JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getHartFregsView(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId) {
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_hart(handle, hartId);
+    return make_state_view(env, ctx ? (const void *)ctx->fregs : NULL,
+                           (jlong)(sizeof(ctx->fregs)));
+}
+#endif /* OCRISCV_NO_JNI */
+
+#ifndef OCRISCV_NO_JNI
+JNIEXPORT jobject JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getHartVregsView(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId) {
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_hart(handle, hartId);
+    return make_state_view(env, ctx ? (const void *)ctx->vregs : NULL,
+                           (jlong)(sizeof(ctx->vregs)));
+}
+#endif /* OCRISCV_NO_JNI */
+
+#ifndef OCRISCV_NO_JNI
+JNIEXPORT jobject JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getHartCsrsView(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId) {
+    (void)cls;
+    rv64_cpu_t *ctx = handle_to_hart(handle, hartId);
+    return make_state_view(env, ctx ? (const void *)ctx->jni_csrs : NULL,
+                           (jlong)(sizeof(ctx->jni_csrs)));
+}
+#endif /* OCRISCV_NO_JNI */
+
+static void sync_direct_state_to_native_core(rv64_cpu_t *ctx, bool full) {
+    if (ctx == NULL) {
+        return;
+    }
+    uint64_t old_satp = ctx->satp;
+    ctx->regs[0] = 0ULL;
+#if RV_JIT_A64
+    ctx->state_dirty &= ~(RV_STATE_DIRTY_FP | RV_STATE_DIRTY_VEC);
+#endif
+    apply_csrs_to_ctx(ctx, (const jlong *)(const void *)ctx->jni_csrs,
+                      full || ctx->num_harts <= 1U);
+    if (full) {
+        /* In SMP mode, SC uses host CAS against lr_res_val which is not serialized across
+         * snapshots; clear it on full restore (RISC-V permits SC fail). */
+        if (ctx->machine != NULL && ctx->machine->num_harts > 1U) {
+            set_reservation_valid(ctx, 0);
+            ctx->lr_res_val = 0ULL;
+        }
+        ctx->mmio_pending = 0;
+        ctx->unhandled_trap_pending = 0;
+        ctx->clint_insn_accum = 0U;
+        ctx->jit_exec_steps = 0ULL;
+        ctx->jit_fallback_steps = 0ULL;
+        ctx->jit_vm_exit_steps = 0ULL;
+        ctx->jit_exit_code = 0U;
+        ctx->jit_tier_va = 0ULL;
+        ctx->softmmu_fault_pending = 0U;
+        tlb_flush(ctx);
+        rv64_jit_flush(ctx);
+    } else {
+        ctx->mmio_pending = 0;
+        ctx->unhandled_trap_pending = 0;
+        if (ctx->satp != old_satp) {
+            rv64_softmmu_on_satp_change(ctx);
+            rv64_jit_on_satp_change(ctx);
+        }
+    }
+}
+
+#ifndef OCRISCV_NO_JNI
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncHartStateToNativeDirect(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId, jboolean full) {
+    (void)env;
+    (void)cls;
+    sync_direct_state_to_native_core(handle_to_hart(handle, hartId), full != JNI_FALSE);
+}
+#endif /* OCRISCV_NO_JNI */
+
+static jlong sync_direct_state_from_native_core(rv64_cpu_t *ctx, bool pull_fp, bool pull_vec) {
+    if (ctx == NULL) {
+        return 0;
+    }
+    pack_csrs_from_ctx(ctx, (jlong *)(void *)ctx->jni_csrs);
+    uint32_t dirty = ctx->state_dirty;
+#if RV_JIT_A64
+    if ((dirty & RV_STATE_DIRTY_FP) != 0U && pull_fp) {
+        ctx->state_dirty &= ~RV_STATE_DIRTY_FP;
+    }
+    if ((dirty & RV_STATE_DIRTY_VEC) != 0U && pull_vec) {
+        ctx->state_dirty &= ~RV_STATE_DIRTY_VEC;
+    }
+#else
+    (void)pull_fp;
+    (void)pull_vec;
+#endif
+    return (jlong)dirty;
+}
+
+#ifndef OCRISCV_NO_JNI
+JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncHartStateFromNativeDirect(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId, jboolean pullFp, jboolean pullVec) {
+    (void)env;
+    (void)cls;
+    return sync_direct_state_from_native_core(handle_to_hart(handle, hartId),
+                                              pullFp != JNI_FALSE, pullVec != JNI_FALSE);
+}
+#endif /* OCRISCV_NO_JNI */
+
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jbyteArray JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_exportRamSparse(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)cls;
@@ -10084,7 +10366,9 @@ JNIEXPORT jbyteArray JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_exportRamSpars
 
     return out;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_importRamSparse(
     JNIEnv *env, jclass cls, jlong handle, jbyteArray blob) {
     (void)cls;
@@ -10143,7 +10427,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_importRamSparse(
         }
     }
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 static void run_slice_write_out_meta(JNIEnv *env, jlongArray outMeta, const jlong out[14]) {
     if (outMeta == NULL) {
         return;
@@ -10155,6 +10441,7 @@ static void run_slice_write_out_meta(JNIEnv *env, jlongArray outMeta, const jlon
     jsize n = (len < 14) ? len : 14;
     (*env)->SetLongArrayRegion(env, outMeta, 0, n, out);
 }
+#endif /* OCRISCV_NO_JNI */
 
 static inline jlong slice_state_dirty_out(const rv64_cpu_t *ctx) {
 #if RV_JIT_A64
@@ -10165,17 +10452,21 @@ static inline jlong slice_state_dirty_out(const rv64_cpu_t *ctx) {
 #endif
 }
 
-static jint run_hart_slice_core(
-    JNIEnv *env, rv64_cpu_t *ctx, jint maxSteps, jlongArray clintParams, jlongArray outMeta) {
-    jlong out[14] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+static jint run_hart_slice_core_raw(
+    rv64_cpu_t *ctx, jint maxSteps, const jlong *cparams, jlong out[14]) {
+    if (out == NULL) {
+        return RV_EXIT_BUDGET;
+    }
+    for (int i = 0; i < 14; ++i) {
+        out[i] = 0;
+    }
 
     if (ctx == NULL) {
-        run_slice_write_out_meta(env, outMeta, out);
         return RV_EXIT_BUDGET;
     }
 
     rv64_machine_t *m = ctx->machine;
-    bool has_clint = (clintParams != NULL);
+    bool has_clint = (cparams != NULL);
     bool live_wallclock = false;
     uint64_t mtime = ctx->time_value;
     uint64_t mtimecmp = UINT64_MAX;
@@ -10185,8 +10476,6 @@ static jint run_hart_slice_core(
     uint64_t ticks_per_256 = 0ULL;
 
     if (has_clint) {
-        jlong cparams[6];
-        (*env)->GetLongArrayRegion(env, clintParams, 0, 6, cparams);
         mtime           = (uint64_t)cparams[0];
         mtimecmp        = (uint64_t)cparams[1];
         stimecmp        = (uint64_t)cparams[2];
@@ -10237,7 +10526,6 @@ static jint run_hart_slice_core(
         out[8] = (jlong)rv64_mip_load_atomic(ctx);
         out[12] = (m != NULL && __atomic_load_n(&m->fast_uart_tx_count, __ATOMIC_ACQUIRE) != 0U) ? 1 : 0;
         out[13] = slice_state_dirty_out(ctx);
-        run_slice_write_out_meta(env, outMeta, out);
         return RV_EXIT_UNHANDLED_TRAP;
     }
 
@@ -10253,7 +10541,6 @@ static jint run_hart_slice_core(
             out[8] = (jlong)rv64_mip_load_atomic(ctx);
             out[12] = (m != NULL && __atomic_load_n(&m->fast_uart_tx_count, __ATOMIC_ACQUIRE) != 0U) ? 1 : 0;
             out[13] = slice_state_dirty_out(ctx);
-            run_slice_write_out_meta(env, outMeta, out);
             return RV_EXIT_BUDGET;
         }
     }
@@ -10560,22 +10847,85 @@ static jint run_hart_slice_core(
     out[11] = (jlong)(sbi_timer_armed ? 1 : 0);
     out[12] = (m != NULL && __atomic_load_n(&m->fast_uart_tx_count, __ATOMIC_ACQUIRE) != 0U) ? 1 : 0;
     out[13] = slice_state_dirty_out(ctx);
-
-    run_slice_write_out_meta(env, outMeta, out);
     return (jint)exit_code;
 }
 
+#ifndef OCRISCV_NO_JNI
+static jint run_hart_slice_core(
+    JNIEnv *env, rv64_cpu_t *ctx, jint maxSteps, jlongArray clintParams, jlongArray outMeta) {
+    jlong cparams[6];
+    const jlong *cp = NULL;
+    if (clintParams != NULL) {
+        (*env)->GetLongArrayRegion(env, clintParams, 0, 6, cparams);
+        cp = cparams;
+    }
+    jlong out[14];
+    jint rc = run_hart_slice_core_raw(ctx, maxSteps, cp, out);
+    run_slice_write_out_meta(env, outMeta, out);
+    return rc;
+}
+#endif /* OCRISCV_NO_JNI */
+
+#ifndef OCRISCV_NO_JNI
+static jint run_hart_slice_direct(
+    JNIEnv *env, rv64_cpu_t *ctx, jint maxSteps, jobject clintParams, jobject outMeta) {
+    const jlong *cp = NULL;
+    if (clintParams != NULL) {
+        if ((*env)->GetDirectBufferCapacity(env, clintParams) < 6) {
+            return RV_EXIT_BUDGET;
+        }
+        cp = (const jlong *)(*env)->GetDirectBufferAddress(env, clintParams);
+        if (cp == NULL) {
+            return RV_EXIT_BUDGET;
+        }
+    }
+    jlong local_out[14];
+    jlong *out = local_out;
+    if (outMeta != NULL) {
+        if ((*env)->GetDirectBufferCapacity(env, outMeta) < 14) {
+            return RV_EXIT_BUDGET;
+        }
+        void *p = (*env)->GetDirectBufferAddress(env, outMeta);
+        if (p == NULL) {
+            return RV_EXIT_BUDGET;
+        }
+        out = (jlong *)p;
+    }
+    return run_hart_slice_core_raw(ctx, maxSteps, cp, out);
+}
+#endif /* OCRISCV_NO_JNI */
+
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_runSlice(
     JNIEnv *env, jclass cls, jlong handle, jint maxSteps, jlongArray clintParams, jlongArray outMeta) {
     (void)cls;
     return run_hart_slice_core(env, handle_to_ctx(handle), maxSteps, clintParams, outMeta);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_runHartSlice(
     JNIEnv *env, jclass cls, jlong handle, jint hartId, jint maxSteps, jlongArray clintParams, jlongArray outMeta) {
     (void)cls;
     return run_hart_slice_core(env, handle_to_hart(handle, hartId), maxSteps, clintParams, outMeta);
 }
+#endif /* OCRISCV_NO_JNI */
+
+#ifndef OCRISCV_NO_JNI
+JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_runSliceDirect(
+    JNIEnv *env, jclass cls, jlong handle, jint maxSteps, jobject clintParams, jobject outMeta) {
+    (void)cls;
+    return run_hart_slice_direct(env, handle_to_ctx(handle), maxSteps, clintParams, outMeta);
+}
+#endif /* OCRISCV_NO_JNI */
+
+#ifndef OCRISCV_NO_JNI
+JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_runHartSliceDirect(
+    JNIEnv *env, jclass cls, jlong handle, jint hartId, jint maxSteps, jobject clintParams, jobject outMeta) {
+    (void)cls;
+    return run_hart_slice_direct(env, handle_to_hart(handle, hartId), maxSteps, clintParams, outMeta);
+}
+#endif /* OCRISCV_NO_JNI */
 
 static bool complete_mmio_core(rv64_cpu_t *ctx, jlong readValue, jboolean fault,
                                jlong faultCause, jlong faultTval, bool clearUnhandledFlag) {
@@ -10633,6 +10983,7 @@ static bool complete_mmio_core(rv64_cpu_t *ctx, jlong readValue, jboolean fault,
     return false;
 }
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_completeMmio(
     JNIEnv *env, jclass cls, jlong handle, jlong readValue, jboolean fault,
     jlong faultCause, jlong faultTval) {
@@ -10640,7 +10991,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_completeMmio(
     (void)cls;
     (void)complete_mmio_core(handle_to_ctx(handle), readValue, fault, faultCause, faultTval, false);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_completeHartMmio(
     JNIEnv *env, jclass cls, jlong handle, jint hartId, jlong readValue, jboolean fault,
     jlong faultCause, jlong faultTval) {
@@ -10653,7 +11006,9 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_completeHartMmio
     bool unhandled = complete_mmio_core(ctx, readValue, fault, faultCause, faultTval, true);
     return unhandled ? JNI_TRUE : JNI_FALSE;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_completeMmioWithMip(
     JNIEnv *env, jclass cls, jlong handle, jlong mip, jlong readValue, jboolean fault,
     jlong faultCause, jlong faultTval) {
@@ -10667,7 +11022,9 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_completeMmioWith
     bool unhandled = complete_mmio_core(ctx, readValue, fault, faultCause, faultTval, true);
     return unhandled ? JNI_TRUE : JNI_FALSE;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_completeHartMmioWithMip(
     JNIEnv *env, jclass cls, jlong handle, jint hartId, jlong mip, jlong readValue, jboolean fault,
     jlong faultCause, jlong faultTval) {
@@ -10681,7 +11038,9 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_completeHartMmio
     bool unhandled = complete_mmio_core(ctx, readValue, fault, faultCause, faultTval, true);
     return unhandled ? JNI_TRUE : JNI_FALSE;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_advancePcAfterEcall(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
@@ -10695,7 +11054,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_advancePcAfterEcall(
     ctx->minstret++;
     ctx->clint_insn_accum++;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_advanceHartPcAfterEcall(
     JNIEnv *env, jclass cls, jlong handle, jint hartId) {
     (void)env;
@@ -10709,7 +11070,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_advanceHartPcAfterEc
     ctx->minstret++;
     ctx->clint_insn_accum++;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_setMip(
     JNIEnv *env, jclass cls, jlong handle, jlong mip) {
     (void)env;
@@ -10720,7 +11083,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_setMip(
     }
     __atomic_store_n(&ctx->mip, (uint64_t)mip, __ATOMIC_RELEASE);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_setHartMip(
     JNIEnv *env, jclass cls, jlong handle, jint hartId, jlong mip) {
     (void)env;
@@ -10731,7 +11096,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_setHartMip(
     }
     __atomic_store_n(&ctx->mip, (uint64_t)mip, __ATOMIC_RELEASE);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_updateHartMipBits(
     JNIEnv *env, jclass cls, jlong handle, jint hartId, jlong setBits, jlong clearBits) {
     (void)env;
@@ -10745,7 +11112,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_updateHartMipBits(
         __atomic_fetch_or(&ctx->async_exit_flags, RV_EXIT_FLAG_IRQ, __ATOMIC_SEQ_CST);
     }
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getHartMip(
     JNIEnv *env, jclass cls, jlong handle, jint hartId) {
     (void)env;
@@ -10756,7 +11125,9 @@ JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getHartMip(
     }
     return (jlong)rv64_mip_load_atomic(ctx);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_setHartState(
     JNIEnv *env, jclass cls, jlong handle, jint hartId, jint state) {
     (void)env;
@@ -10767,7 +11138,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_setHartState(
     }
     __atomic_store_n(&ctx->hart_state, (uint32_t)state, __ATOMIC_RELEASE);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getHartState(
     JNIEnv *env, jclass cls, jlong handle, jint hartId) {
     (void)env;
@@ -10778,7 +11151,9 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getHartState(
     }
     return (jint)__atomic_load_n(&ctx->hart_state, __ATOMIC_ACQUIRE);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_setHartAsyncFlags(
     JNIEnv *env, jclass cls, jlong handle, jint hartId, jint flags) {
     (void)env;
@@ -10789,7 +11164,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_setHartAsyncFlags(
     }
     __atomic_fetch_or(&ctx->async_exit_flags, (uint32_t)flags, __ATOMIC_SEQ_CST);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_clearHartAsyncFlags(
     JNIEnv *env, jclass cls, jlong handle, jint hartId, jint flags) {
     (void)env;
@@ -10800,7 +11177,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_clearHartAsyncFlags(
     }
     __atomic_fetch_and(&ctx->async_exit_flags, ~(uint32_t)flags, __ATOMIC_SEQ_CST);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getHartAsyncFlags(
     JNIEnv *env, jclass cls, jlong handle, jint hartId) {
     (void)env;
@@ -10811,7 +11190,9 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getHartAsyncFlags(
     }
     return (jint)__atomic_load_n(&ctx->async_exit_flags, __ATOMIC_ACQUIRE);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_pollHartAsyncSelf(
     JNIEnv *env, jclass cls, jlong handle, jint hartId) {
     (void)env;
@@ -10822,7 +11203,9 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_pollHartAsyncSel
     }
     return rv64_process_async_flags(ctx) ? JNI_TRUE : JNI_FALSE;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_hasHartPendingWakeupIrq(
     JNIEnv *env, jclass cls, jlong handle, jint hartId) {
     (void)env;
@@ -10833,7 +11216,9 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_hasHartPendingWa
     }
     return ((rv64_mip_load_atomic(ctx) & ctx->mie) != 0ULL) ? JNI_TRUE : JNI_FALSE;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_enqueueHartRfence(
     JNIEnv *env, jclass cls, jlong handle, jint hartId, jint mask, jlong va, jlong size) {
     (void)env;
@@ -10844,7 +11229,9 @@ JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_enqueueHartRfence(
     }
     return (jlong)rv64_enqueue_rfence_hart(ctx, (uint32_t)mask, (uint64_t)va, (uint64_t)size);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getHartRfenceAckSeq(
     JNIEnv *env, jclass cls, jlong handle, jint hartId) {
     (void)env;
@@ -10855,7 +11242,9 @@ JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getHartRfenceAckSeq
     }
     return (jlong)__atomic_load_n(&ctx->rfence_ack_seq, __ATOMIC_ACQUIRE);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncMachineClintAnchor(
     JNIEnv *env, jclass cls, jlong handle, jlong anchorMtime, jboolean liveWallclock) {
     (void)env;
@@ -10881,7 +11270,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncMachineClintAnch
         __atomic_store_n(&m->mtime_anchor_seq, ((seq + 1U) | 1U) + 1U, __ATOMIC_RELEASE);
     }
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_beginAsyncIoTimeHold(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
@@ -10891,7 +11282,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_beginAsyncIoTimeHold
         __atomic_add_fetch(&m->io_time_hold, 1U, __ATOMIC_ACQ_REL);
     }
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_endAsyncIoTimeHold(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
@@ -10904,7 +11297,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_endAsyncIoTimeHold(
         }
     }
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_configureFastUart(
     JNIEnv *env, jclass cls, jlong handle, jlong baseAddr, jboolean txSafe, jboolean rxPending) {
     (void)env;
@@ -10940,7 +11335,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_configureFastUart(
     __atomic_store_n(&m->fast_uart_rx_pending, (rxPending != JNI_FALSE) ? 1U : 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&m->fast_uart_base, (uint64_t)baseAddr, __ATOMIC_RELEASE);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_drainFastUart(
     JNIEnv *env, jclass cls, jlong handle, jbyteArray out) {
     (void)cls;
@@ -10974,7 +11371,9 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_drainFastUart(
     }
     return (jint)n;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getMachineLiveMtime(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
@@ -10986,7 +11385,9 @@ JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getMachineLiveMtime
     }
     return (jlong)live;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_setJitEnabled(
     JNIEnv *env, jclass cls, jlong handle, jboolean enabled) {
     (void)env;
@@ -11006,7 +11407,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_setJitEnabled(
         }
     }
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_setHartJitEnabled(
     JNIEnv *env, jclass cls, jlong handle, jint hartId, jboolean enabled) {
     (void)env;
@@ -11023,7 +11426,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_setHartJitEnabled(
         }
     }
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_isJitActive(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
@@ -11039,7 +11444,9 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_isJitActive(
     }
     return JNI_FALSE;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getJitCompiledBlocks(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
@@ -11056,7 +11463,9 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getJitCompiledBlocks
     }
     return (jint)sum;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getJitFlushCount(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
@@ -11074,7 +11483,9 @@ JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getJitFlushCount(
     }
     return (jlong)sum;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getJitExecSteps(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
@@ -11091,7 +11502,9 @@ JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getJitExecSteps(
     }
     return (jlong)sum;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getJitFallbackSteps(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
@@ -11108,7 +11521,9 @@ JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getJitFallbackSteps
     }
     return (jlong)sum;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getJitVmExitSteps(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
@@ -11125,7 +11540,9 @@ JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getJitVmExitSteps(
     }
     return (jlong)sum;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeConfigureVram(
     JNIEnv *env, jclass cls, jlong handle, jlong base, jint width, jint height, jint apertureBytes, jboolean clearMemory) {
     (void)env;
@@ -11220,7 +11637,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeConfigureVram(
     machine_config_unlock(m);
     free(old_buf);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeConfigureVramAlias(
     JNIEnv *env, jclass cls, jlong handle, jlong aliasBase) {
     (void)env;
@@ -11241,7 +11660,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeConfigureVramA
     }
     machine_config_unlock(m);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeWriteVramPixels(
     JNIEnv *env, jclass cls, jlong handle, jintArray srcPixels, jboolean markDirty, jboolean hasWrites) {
     (void)cls;
@@ -11300,7 +11721,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeWriteVramPixel
     }
     __atomic_store_n(&m->vram_has_writes, (hasWrites != JNI_FALSE) ? 1U : 0U, __ATOMIC_RELEASE);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeReadVramWords(
     JNIEnv *env, jclass cls, jlong handle, jint wordOffset, jintArray dst, jint count) {
     (void)cls;
@@ -11328,7 +11751,9 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeReadVramWords(
     (*env)->ReleasePrimitiveArrayCritical(env, dst, out, 0);
     return (jint)n;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeDrainVramDirtyTiles(
     JNIEnv *env, jclass cls, jlong handle, jintArray dstPixels, jlongArray outDirtyBits) {
     (void)cls;
@@ -11428,6 +11853,7 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeDrainVramD
 
     return (has_writes != 0U || any_dirty) ? JNI_TRUE : JNI_FALSE;
 }
+#endif /* OCRISCV_NO_JNI */
 
 /* Single-JNI VirtIO-GPU 2D scatter-gather rectangle read + fast BGRA/BGRX/RGBA/RGBX/ARGB/XRGB/ABGR/XBGR swizzle! */
 static bool sg_read_ram_bytes_m(const rv64_machine_t *m, uint64_t phys_addr, uint8_t *dst, uint32_t len) {
@@ -11509,6 +11935,7 @@ static void sg_swizzle_row(const uint8_t *src, uint32_t *dst, uint32_t count, ji
     }
 }
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeReadScatterGatherRect(
     JNIEnv *env, jclass cls, jlong handle, jlongArray segAddrs, jintArray segLens, jint segCount,
     jint srcOffsetBytes, jint rowStrideBytes, jint widthPx, jint heightPx, jint format,
@@ -11620,7 +12047,9 @@ JNIEXPORT jboolean JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeReadScatte
     }
     return JNI_TRUE;
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeConfigurePFlash(
     JNIEnv *env, jclass cls, jlong handle, jint slot, jlong base, jlong size, jbyteArray defaultFillPer64k) {
     (void)cls;
@@ -11692,7 +12121,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeConfigurePFlas
     pf->has_jit_tb = 0U;
     machine_flush_softmmu_all_harts(m);
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeSetPFlashArrayMode(
     JNIEnv *env, jclass cls, jlong handle, jint slot, jboolean arrayMode) {
     (void)env;
@@ -11713,7 +12144,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeSetPFlashArray
         machine_sync_flush_all_harts(m, need_jit);
     }
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativePatchPFlash(
     JNIEnv *env, jclass cls, jlong handle, jint slot, jint offset, jbyteArray data, jint dataOff, jint len) {
     (void)cls;
@@ -11769,7 +12202,9 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativePatchPFlash(
         machine_sync_flush_all_harts(m, need_jit);
     }
 }
+#endif /* OCRISCV_NO_JNI */
 
+#ifndef OCRISCV_NO_JNI
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeFillPFlash(
     JNIEnv *env, jclass cls, jlong handle, jint slot, jint offset, jint len, jbyte fillByte) {
     (void)env;
@@ -11837,3 +12272,301 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_nativeFillPFlash(
         machine_sync_flush_all_harts(m, need_jit);
     }
 }
+#endif /* OCRISCV_NO_JNI */
+
+/* ============================================================================
+ * Public pure-C core API (native/include/ocriscv.h) — shared by libocriscv
+ * and the standalone ocriscv-cli; no JNI/JVM types cross this boundary.
+ * ========================================================================== */
+
+struct ocriscv_machine {
+    rv64_machine_t *m;
+};
+
+static rv64_cpu_t *ocriscv_hart_ptr(ocriscv_machine_t *machine, uint32_t hart) {
+    if (machine == NULL || machine->m == NULL || hart >= machine->m->num_harts) {
+        return NULL;
+    }
+    return machine->m->harts[hart];
+}
+
+static const rv64_cpu_t *ocriscv_hart_ptr_const(const ocriscv_machine_t *machine, uint32_t hart) {
+    if (machine == NULL || machine->m == NULL || hart >= machine->m->num_harts) {
+        return NULL;
+    }
+    return machine->m->harts[hart];
+}
+
+ocriscv_machine_t *ocriscv_create(uint64_t ram_base, uint64_t ram_size, uint32_t num_harts) {
+    if (ram_size > RV_MAX_NATIVE_RAM_BYTES) {
+        return NULL;
+    }
+    if (num_harts < 1U) {
+        num_harts = 1U;
+    }
+    if (num_harts > RV_MAX_HARTS) {
+        num_harts = RV_MAX_HARTS;
+    }
+    rv64_machine_t *m = create_machine(ram_base, ram_size, num_harts);
+    if (m == NULL) {
+        return NULL;
+    }
+    ocriscv_machine_t *handle = (ocriscv_machine_t *)calloc(1U, sizeof(ocriscv_machine_t));
+    if (handle == NULL) {
+        destroy_machine(m);
+        return NULL;
+    }
+    handle->m = m;
+    return handle;
+}
+
+void ocriscv_destroy(ocriscv_machine_t *machine) {
+    if (machine == NULL) {
+        return;
+    }
+    destroy_machine(machine->m);
+    machine->m = NULL;
+    free(machine);
+}
+
+uint32_t ocriscv_num_harts(const ocriscv_machine_t *machine) {
+    return (machine != NULL && machine->m != NULL) ? machine->m->num_harts : 0U;
+}
+
+void ocriscv_reset(ocriscv_machine_t *machine, uint32_t hart, uint64_t entry_pc) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL) {
+        return;
+    }
+    cpu_reset(ctx, entry_pc);
+}
+
+bool ocriscv_ram_read(const ocriscv_machine_t *machine, uint64_t phys_addr, void *dst, size_t len) {
+    if (machine == NULL || machine->m == NULL || (len > 0U && dst == NULL)) {
+        return false;
+    }
+    rv64_machine_t *m = machine->m;
+    if (len == 0U) {
+        return ram_in_bounds_m(m, phys_addr, 0ULL) || len == 0U;
+    }
+    if (!ram_in_bounds_m(m, phys_addr, (uint64_t)len)) {
+        return false;
+    }
+    uint8_t *out = (uint8_t *)dst;
+    uint64_t cur = phys_addr - m->ram_base;
+    size_t remaining = len;
+    while (remaining > 0U) {
+        uint32_t page_idx = (uint32_t)(cur >> RV_RAM_PAGE_SHIFT);
+        uint32_t page_off = (uint32_t)(cur & RV_RAM_PAGE_MASK);
+        size_t chunk = (size_t)RV_RAM_PAGE_SIZE - page_off;
+        if (chunk > remaining) chunk = remaining;
+        const uint8_t *page = __atomic_load_n(&m->pages[page_idx], __ATOMIC_ACQUIRE);
+        if (page != NULL) {
+            memcpy(out, page + page_off, chunk);
+        } else {
+            memset(out, 0, chunk);
+        }
+        out += chunk;
+        cur += chunk;
+        remaining -= chunk;
+    }
+    return true;
+}
+
+bool ocriscv_ram_write(ocriscv_machine_t *machine, uint64_t phys_addr, const void *src, size_t len) {
+    if (machine == NULL || machine->m == NULL || (len > 0U && src == NULL)) {
+        return false;
+    }
+    rv64_machine_t *m = machine->m;
+    if (len == 0U) {
+        return ram_in_bounds_m(m, phys_addr, 0ULL);
+    }
+    if (!ram_in_bounds_m(m, phys_addr, (uint64_t)len)) {
+        return false;
+    }
+    rv64_cpu_t *single_ctx = (m->num_harts == 1U) ? m->harts[0] : NULL;
+    const uint8_t *in = (const uint8_t *)src;
+    uint64_t cur = phys_addr - m->ram_base;
+    size_t remaining = len;
+    while (remaining > 0U) {
+        uint32_t page_idx = (uint32_t)(cur >> RV_RAM_PAGE_SHIFT);
+        uint32_t page_off = (uint32_t)(cur & RV_RAM_PAGE_MASK);
+        size_t chunk = (size_t)RV_RAM_PAGE_SIZE - page_off;
+        if (chunk > remaining) chunk = remaining;
+        uint8_t *page = ram_get_or_alloc_page_m(m, single_ctx, page_idx);
+        if (page == NULL) {
+            return false;
+        }
+        memcpy(page + page_off, in, chunk);
+        in += chunk;
+        cur += chunk;
+        remaining -= chunk;
+    }
+    uint64_t off = phys_addr - m->ram_base;
+    size_t left = len;
+    while (left > 0U) {
+        uint32_t chunk = (left > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)left;
+        rv64_jit_smc_write_range_machine(m, off, chunk);
+        off += chunk;
+        left -= chunk;
+    }
+    return true;
+}
+
+bool ocriscv_ram_zero(ocriscv_machine_t *machine, uint64_t phys_addr, size_t len) {
+    if (machine == NULL || machine->m == NULL) {
+        return false;
+    }
+    rv64_machine_t *m = machine->m;
+    if (len == 0U) {
+        return ram_in_bounds_m(m, phys_addr, 0ULL);
+    }
+    if (!ram_in_bounds_m(m, phys_addr, (uint64_t)len)) {
+        return false;
+    }
+    rv64_cpu_t *single_ctx = (m->num_harts == 1U) ? m->harts[0] : NULL;
+    uint64_t cur = phys_addr - m->ram_base;
+    size_t remaining = len;
+    while (remaining > 0U) {
+        uint32_t page_idx = (uint32_t)(cur >> RV_RAM_PAGE_SHIFT);
+        uint32_t page_off = (uint32_t)(cur & RV_RAM_PAGE_MASK);
+        size_t chunk = (size_t)RV_RAM_PAGE_SIZE - page_off;
+        if (chunk > remaining) chunk = remaining;
+        uint8_t *page = ram_get_or_alloc_page_m(m, single_ctx, page_idx);
+        if (page == NULL) {
+            return false;
+        }
+        memset(page + page_off, 0, chunk);
+        cur += chunk;
+        remaining -= chunk;
+    }
+    rv64_jit_smc_write_range_machine(m, phys_addr - m->ram_base,
+                                     (uint32_t)((len > (size_t)UINT32_MAX) ? UINT32_MAX : len));
+    return true;
+}
+
+uint64_t ocriscv_get_reg(const ocriscv_machine_t *machine, uint32_t hart, uint32_t index) {
+    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+    if (ctx == NULL || index >= 32U) {
+        return 0ULL;
+    }
+    return (index == 0U) ? 0ULL : ctx->regs[index];
+}
+
+void ocriscv_set_reg(ocriscv_machine_t *machine, uint32_t hart, uint32_t index, uint64_t value) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL || index == 0U || index >= 32U) {
+        return;
+    }
+    ctx->regs[index] = value;
+}
+
+uint64_t ocriscv_get_pc(const ocriscv_machine_t *machine, uint32_t hart) {
+    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+    return (ctx != NULL) ? ctx->pc : 0ULL;
+}
+
+void ocriscv_set_pc(ocriscv_machine_t *machine, uint32_t hart, uint64_t pc) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx != NULL) {
+        ctx->pc = pc;
+    }
+}
+
+void ocriscv_set_privilege(ocriscv_machine_t *machine, uint32_t hart, int privilege) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx != NULL && (privilege == RV_PRIV_U || privilege == RV_PRIV_S || privilege == RV_PRIV_M)) {
+        ctx->privilege = (int32_t)privilege;
+    }
+}
+
+void ocriscv_set_jit_enabled(ocriscv_machine_t *machine, bool enabled) {
+    if (machine == NULL || machine->m == NULL) {
+        return;
+    }
+    for (uint32_t h = 0U; h < machine->m->num_harts; ++h) {
+        if (machine->m->harts[h] != NULL) {
+            machine->m->harts[h]->jit_enabled = enabled ? 1 : 0;
+        }
+    }
+}
+
+bool ocriscv_is_jit_active(const ocriscv_machine_t *machine, uint32_t hart) {
+    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+    return ctx != NULL && ctx->jit != NULL;
+}
+
+int ocriscv_run_slice(ocriscv_machine_t *machine, uint32_t hart, int32_t max_steps,
+                      const ocriscv_clint_t *clint, ocriscv_slice_result_t *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL) {
+        return OCRISCV_EXIT_BUDGET;
+    }
+    jlong cparams[6];
+    const jlong *cp = NULL;
+    if (clint != NULL) {
+        cparams[0] = (jlong)clint->mtime;
+        cparams[1] = (jlong)clint->mtimecmp;
+        cparams[2] = (jlong)clint->stimecmp;
+        cparams[3] = clint->sbi_timer_armed ? 1LL : 0LL;
+        cparams[4] = (jlong)(clint->msip & 1);
+        cparams[5] = (clint->ticks_per_256_insns < 0) ? -1LL : (jlong)clint->ticks_per_256_insns;
+        cp = cparams;
+    }
+    jlong raw[14];
+    jint rc = run_hart_slice_core_raw(ctx, (jint)max_steps, cp, raw);
+    if (out != NULL) {
+        out->exit_code = (int)rc;
+        out->steps_executed = (int64_t)raw[1];
+        out->trap_cause = (uint64_t)raw[2];
+        out->trap_tval = (uint64_t)raw[3];
+        out->mmio_phys_addr = (uint64_t)raw[4];
+        out->mmio_width = (uint32_t)raw[5];
+        out->mmio_write_val = (uint64_t)raw[6];
+        out->new_mtime = (uint64_t)raw[7];
+        out->mip = (uint64_t)raw[8];
+        out->timer_valid = (int)raw[9];
+        out->stimecmp = (uint64_t)raw[10];
+        out->sbi_timer_armed = (int)raw[11];
+        out->fast_uart_tx = (int)raw[12];
+        out->state_dirty = (uint64_t)raw[13];
+    }
+    return (int)rc;
+}
+
+bool ocriscv_complete_mmio(ocriscv_machine_t *machine, uint32_t hart, uint64_t read_value,
+                           bool fault, uint64_t fault_cause, uint64_t fault_tval) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL) {
+        return false;
+    }
+    return complete_mmio_core(ctx, (jlong)read_value, fault ? JNI_TRUE : JNI_FALSE,
+                              (jlong)fault_cause, (jlong)fault_tval, false);
+}
+
+void ocriscv_advance_pc_after_ecall(ocriscv_machine_t *machine, uint32_t hart) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL) {
+        return;
+    }
+    ctx->pc += (uint64_t)(uint32_t)ctx->pending_ecall_len;
+    ctx->mcycle++;
+    ctx->minstret++;
+    ctx->clint_insn_accum++;
+}
+
+void ocriscv_set_mip(ocriscv_machine_t *machine, uint32_t hart, uint64_t mip) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx != NULL) {
+        __atomic_store_n(&ctx->mip, mip, __ATOMIC_RELEASE);
+    }
+}
+
+uint64_t ocriscv_get_mip(const ocriscv_machine_t *machine, uint32_t hart) {
+    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+    return (ctx != NULL) ? rv64_mip_load_atomic(ctx) : 0ULL;
+}
+

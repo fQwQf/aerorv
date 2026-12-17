@@ -83,6 +83,44 @@ endif
 clean:
 	rm -f $(LINUX_OUT) $(WIN_OUT) $(ARM_OUT)
 
+# Pure C core library (no JNI/JVM dependency) and standalone CLI.
+CORE_DIR := build
+CORE_LIB := $(CORE_DIR)/libocriscv.a
+CORE_SO  := $(CORE_DIR)/libocriscv.so
+CLI_BIN  := $(CORE_DIR)/ocriscv-cli
+CORE_CFLAGS := -O3 -fomit-frame-pointer -fno-math-errno -std=c11 -Wall -Wextra \
+	-DOCRISCV_NO_JNI -fPIC -Iinclude
+
+.PHONY: core cli test-core
+core: $(CORE_LIB) $(CORE_SO)
+
+cli: $(CLI_BIN)
+
+$(CORE_DIR)/ocriscv_native.o: src/ocriscv_native.c src/ocriscv_native.h src/ocriscv_jit.h include/ocriscv.h
+	@mkdir -p $(CORE_DIR)
+	$(CC_LINUX) $(CORE_CFLAGS) -c $< -o $@
+
+$(CORE_DIR)/ocriscv_jit.o: src/ocriscv_jit.c src/ocriscv_jit.h src/ocriscv_native.h src/jit_a64_*.h
+	@mkdir -p $(CORE_DIR)
+	$(CC_LINUX) $(CORE_CFLAGS) $(if $(filter aarch64 arm64,$(HOST_ARCH)),-march=armv8-a,) -c $< -o $@
+
+$(CORE_LIB): $(CORE_DIR)/ocriscv_native.o $(CORE_DIR)/ocriscv_jit.o
+	$(AR) rcs $@ $^
+
+$(CORE_SO): $(CORE_DIR)/ocriscv_native.o $(CORE_DIR)/ocriscv_jit.o
+	$(CC_LINUX) -shared -o $@ $^ -lm
+
+$(CLI_BIN): cli/ocriscv-cli.c $(CORE_LIB) include/ocriscv.h
+	@mkdir -p $(CORE_DIR)
+	$(CC_LINUX) $(CORE_CFLAGS) $< $(CORE_LIB) -lm -o $@
+
+test-core: core cli
+	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	$(CC_LINUX) $(CORE_CFLAGS) tests/core_api_test.c $(CORE_LIB) -lm -o "$$tmp/core_test"; \
+	"$$tmp/core_test"; \
+	sh tests/run_core_cli_test.sh "$(CLI_BIN)"; \
+	echo "Core/CLI tests OK"
+
 # Linux host-side differential test. No Forge/Gradle installation required.
 .PHONY: test-jit
 test-jit:

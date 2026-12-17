@@ -7,14 +7,14 @@
 extern "C" {
 #endif
 
-#if defined(__aarch64__) && defined(__linux__) && !defined(__AARCH64EB__)
+#if defined(__aarch64__) && (defined(__linux__) || defined(__APPLE__)) && !defined(__AARCH64EB__)
 #define RV_JIT_A64 1
-/* x18 is the platform-reserved register on Android (and non-Linux AArch64
- * ABIs such as macOS/Windows); only reclaim it on standard Linux. */
-#if defined(__ANDROID__)
-#define RV_JIT_A64_X18_PIN 0
-#else
+/* x18 is the platform-reserved register on Android/macOS and other non-Linux
+ * AArch64 ABIs; only reclaim it on standard Linux. */
+#if defined(__linux__) && !defined(__ANDROID__)
 #define RV_JIT_A64_X18_PIN 1
+#else
+#define RV_JIT_A64_X18_PIN 0
 #endif
 #else
 #define RV_JIT_A64 0
@@ -45,6 +45,10 @@ extern "C" {
 #define RV_JIT_SS_SIZE         16384U
 #define RV_JIT_SS_MASK         (RV_JIT_SS_SIZE - 1U)
 #define RV_JIT_TAIL_MAX_INSNS  128U
+
+/* AArch64 Tier-0 cold compilation window and upgrade threshold. */
+#define RV_JIT_TIER0_MAX_INSNS 48U
+#define RV_JIT_TIER0_HOT       8U
 
 /* Per-call-site monomorphic indirect-jump caches (AArch64 jalr inline cache) */
 #define RV_JIT_IC_SIZE  16384U
@@ -111,7 +115,9 @@ typedef struct rv64_tb {
     uint32_t pa_page2;     /* Second 4 KiB physical RAM page index for 0xFFE cross-page TB, else RV_JIT_NO_PAGE2 */
     uint16_t insn_count;   /* Number of RV64 instructions in TB */
     uint8_t  valid;        /* 1 if live, 0 if invalidated by single-page SMC */
-    uint8_t  _pad;
+    uint8_t  tier;         /* 0 = Tier-0 cold compile, 1 = Tier-1 full compile */
+    uint16_t hot_hits;     /* Tier-0 execution counter (upgrade trigger) */
+    uint16_t _pad;
     int32_t  next_in_ht;    /* Next TB index in phys_ht bucket, or -1 */
     int32_t  next_on_page1; /* Next TB index on physical page pa_page1, or -1 */
     int32_t  next_on_page2; /* Next TB index on physical page pa_page2, or -1 */
@@ -176,6 +182,7 @@ typedef struct rv64_jit_state {
     /* Dedicated single-step 1-insn TB sub-cache (for 0 < budget < tb->insn_count) */
     uint32_t ss_code_base;
     uint32_t ss_code_used;
+    uint8_t  force_tier1;
     rv64_ss_tb_t *ss_table;
 
     /* Physical-PC TB pool & hash table */

@@ -278,6 +278,11 @@ static void system_exit(a64_t *b, const jit_insn_t *in, unsigned i) {
         imm(b, 2, in->len);
         imm(b, 3, i);
         exit_call(b, (uintptr_t)rv64_jit_helper_priv);
+    } else if (in->opcode == 0x0f && in->f3 == 2) {
+        imm(b, 1, in->insn);
+        imm(b, 2, (i << 8) | in->len);
+        mov(b, 3, BUD);
+        exit_call(b, (uintptr_t)rv64_jit_helper_cbo_zero);
     } else {
         imm(b, 1, in->insn);
         imm(b, 2, (i << 8) | in->len);
@@ -990,6 +995,36 @@ static void a64_emit_sha256_sched_accel(a64_t *b, uint64_t exit_pc, unsigned cou
     bind(b, skip_br);
 }
 
+static void a64_emit_mem_loop_accel(a64_t *b, uint64_t exit_pc, unsigned count, uint64_t meta) {
+    if (!b->jit->is_smp) {
+        memop(b, true, 4, CTX, CPU_OFF(async_exit_flags), 2);
+    } else {
+        addi(b, 6, CTX, CPU_OFF(async_exit_flags));
+        rr(b, 0x88dffc00, 4, 6);
+    }
+    cmp(b, 4, ZR);
+    uint32_t skip_br = label(b, NE);
+    sync_regs(b);
+    mov(b, 0, CTX);
+    mov(b, 1, BUD);
+    imm(b, 2, meta);
+    call(b, (uintptr_t)rv64_jit_mem_loop);
+    cmp(b, 0, ZR);
+    uint32_t partial_br = label(b, LT);
+    uint32_t fail_br = label(b, EQ);
+    rrr(b, 0xcb000000, BUD, BUD, 0);
+    a64_exit_chain_no_sync(b, exit_pc);
+    bind(b, partial_br);
+    rrr(b, 0xcb000000, 1, ZR, 0);
+    rrr(b, 0xcb000000, BUD, BUD, 1);
+    bind(b, fail_br);
+    for (unsigned g = 1U; g < 32U; ++g) {
+        if (b->slot[g]) ld(b, b->slot[g], rv_reg_off((unsigned)g));
+    }
+    (void)count;
+    bind(b, skip_br);
+}
+
 static void a64_emit_sha256_accel(a64_t *b, uint64_t exit_pc, unsigned count) {
     /* Respect pending asynchronous exits before taking the accelerated path. */
     if (!b->jit->is_smp) {
@@ -1238,10 +1273,17 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx, const jit_in
                            a64_match_sha256_round_loop(insns, count, loop, &sha_exit_pc);
     bool sha_sched_accel = !sha_round_accel && loop && jit->has_sha2 && !jit->is_smp &&
                            a64_match_sha256_schedule_loop(insns, count, loop, &sha_exit_pc);
+    jit_mem_loop_t a64_mem_ml;
+    bool a64_mem_loop_accel = !sha_round_accel && !sha_sched_accel && loop && !jit->is_smp &&
+                              jit_match_mem_loop(insns, count, loop, &a64_mem_ml);
     if (loop) {
         pin_doubles(b, insns, count);
         if (sha_round_accel) a64_emit_sha256_accel(b, sha_exit_pc, count);
         else if (sha_sched_accel) a64_emit_sha256_sched_accel(b, sha_exit_pc, count);
+        else if (a64_mem_loop_accel) {
+            a64_emit_mem_loop_accel(b, a64_mem_ml.exit_pc, count,
+                                    jit_mem_loop_meta(&a64_mem_ml, count));
+        }
         b->loop = b->pos;
         guard(b, count, true);
     }
@@ -1294,6 +1336,57 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx, const jit_in
         if (in->ikind == IKIND_ILLEGAL) {
             system_exit(b, in, i);
             goto done;
+        }
+        /* ANDI + BEQ/BNE rd,x0 fusion: the zero test consumes the masked value
+         * directly. For a single-bit mask emit a TBZ/TBNZ on the source (still
+         * materializing rd for architectural liveness); for other encodable
+         * masks use ANDS flags + conditional branch, eliminating the compare. */
+        if (i + 1u < count && skip_rot[i] == 0u && skip_rot[i + 1u] == 0u &&
+            in->ikind == IKIND_INLINE && in->opcode == 0x13 && in->f3 == 7 &&
+            in->rd != 0u && in->rs1 != 0u &&
+            insns[i + 1u].ikind == IKIND_INLINE && insns[i + 1u].opcode == 0x63 &&
+            (insns[i + 1u].f3 == 0u || insns[i + 1u].f3 == 1u)) {
+            const jit_insn_t *ain = in;
+            const jit_insn_t *br = &insns[i + 1u];
+            bool br_zero_rs2 = (br->rs2 == 0u && br->rs1 == ain->rd);
+            bool br_zero_rs1 = (br->rs1 == 0u && br->rs2 == ain->rd);
+            if (br_zero_rs2 || br_zero_rs1) {
+                uint64_t imm = (uint64_t)(int64_t)jit_imm_i(ain->insn);
+                uint32_t N = 0, immr = 0, imms = 0;
+                bool encodable = a64_encode_logical_imm(imm, &N, &immr, &imms);
+                if (encodable) {
+                    bool one_bit = (imm != 0ULL) && ((imm & (imm - 1ULL)) == 0ULL) &&
+                                   (imm < 4096ULL);
+                    if (one_bit) {
+                        unsigned bit = (unsigned)__builtin_ctzll(imm);
+                        alu(b, ain);
+                        int src = read_gpr(b, ain->rs1, 1);
+                        uint32_t other = b->pos;
+                        uint32_t test_op = (br->f3 == 0u) ? 1u : 0u; /* BEQ: skip when bit set (tbnz); BNE: skip when clear (tbz) */
+                        uint32_t tb = 0x36000000u | (test_op << 24) |
+                                      (((bit >> 5) & 1u) << 31) |
+                                      ((bit & 31u) << 19) | (uint32_t)src;
+                        word(b, tb);
+                        direct(b, br->pc + jit_imm_b(br->insn), i + 2u);
+                        uint32_t delta = (b->pos - other) >> 2;
+                        uint32_t *w = (uint32_t *)(jit->writable + other);
+                        *w |= (delta & 0x3fffu) << 5;
+                        direct(b, br->pc + br->len, i + 2u);
+                        goto done;
+                    }
+                    int d = b->slot[ain->rd] ? b->slot[ain->rd] : 2;
+                    int x = read_gpr(b, ain->rs1, 1);
+                    word(b, 0xf2000000u | (N << 22) | (immr << 16) | (imms << 10) |
+                             ((uint32_t)x << 5) | (uint32_t)d);
+                    write_gpr(b, ain->rd, d);
+                    static const unsigned cond[] = {EQ, NE, 0, 0, LT, GE, LO, HS};
+                    uint32_t other = label(b, cond[br->f3] ^ 1);
+                    direct(b, br->pc + jit_imm_b(br->insn), i + 2u);
+                    bind(b, other);
+                    direct(b, br->pc + br->len, i + 2u);
+                    goto done;
+                }
+            }
         }
         /* Peephole fusions before generic per-op lowering. */
         unsigned fused = (skip_rot[i] == 0u)
@@ -1395,10 +1488,30 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx, const jit_in
             system_exit(b, in, i);
             goto done;
         case 0x0f:
+            if (in->f3 == 2U) {
+                system_exit(b, in, i);
+                goto done;
+            }
             word(b, 0xd5033bbf); /* dmb ish */
+            if (in->f3 == 1U && jit->is_smp) {
+                /* SMP FENCE.I: exit the TB without chain-patching so the
+                 * dispatcher drains pending cross-hart SMC invalidation. */
+                sync_regs(b);
+                addi(b, BUD, BUD, -(int)(i + 1U));
+                addi(b, PC, PC, (int64_t)(next - b->start));
+                st(b, PC, CPU_OFF(pc));
+                leave(b);
+                goto done;
+            }
             break;
         case 0x2f:
             if ((flags & TB_FLAG_MPRV) && (flags & 3) == RV_PRIV_M) {
+                slow(b, in, i, (uintptr_t)rv64_jit_helper_amo_slow);
+                goto done;
+            }
+            if (jit->is_smp && (((in->insn >> 27) == 2U) || ((in->insn >> 27) == 3U))) {
+                /* SMP LR/SC: use the precise C helper so cross-hart reservation
+                 * invalidation and same-value ABA detection stay coherent. */
                 slow(b, in, i, (uintptr_t)rv64_jit_helper_amo_slow);
                 goto done;
             }

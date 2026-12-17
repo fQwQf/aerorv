@@ -126,4 +126,4 @@ test-core: core cli
 test-jit:
 	@set -e; runner=$$(mktemp); trap 'rm -f "$$runner"' EXIT; \
 	$(CC_LINUX) $(CFLAGS_COMMON) -I"$(JAVA_HOME_LINUX)/include" -I"$(JAVA_HOME_LINUX)/include/linux" \
-		tests/jit_parity.c src/ocriscv_jit.c -lm -o "$$runner"; "$$runner"
+		tests/jit_parity.c src/ocriscv_jit.c -lm -pthread -o "$$runner"; "$$runner"

@@ -39,6 +39,14 @@ x86-64 (verified on a real AMD Ryzen 7 7840H host and under `qemu-x86_64`):
   (-5.5%), loop50 1493.5ms -> 1482.6ms (-0.7%), py1m 806.1ms -> 801.9ms,
   boot 257.9ms -> 255.4ms, direct50 neutral. No x86-64 regression.
 
+- x86-64 read SoftMMU base moved out of the permanent R13 pin: load paths load
+  `ctx->softmmu_r_active` into scratch R8 (the shared refill trampoline already
+  returns the direct host pointer on refill), freeing R13 as an 8th dynamic GPR
+  cache slot for loop/straight-line TBs. Trampoline entry/helper-reload now load
+  only `ctx->softmmu_w_fast`. Real-host 6-round A/B vs previous build was
+  neutral within noise: boot 256.6ms -> 255.8ms, single 31.7ms -> 31.5ms,
+  direct50 864.7ms -> 866.9ms, loop50 1040.8ms -> 1038.9ms, true50 158.3ms ->
+  158.1ms, py1m 799.6ms -> 800.3ms; x86 parity and 50 JUnit tests pass.
 - Inline `CSR_TIME` pure reads on x86-64 even with CLINT ticking: call the
   CLINT-flushing `rv64_jit_helper_rdtime_at` mid-TB (preserving guest pinned
   slots via the helper-call trampoline) instead of exiting through
@@ -88,7 +96,59 @@ JNI / Java session:
   8-round A/B 251.0ms vs 251.6ms (neutral within noise). Real-host JUnit 50
   tests and x86 parity pass; A64 50 tests and parity pass.
 
+Cross-hart hardening (SMP):
+- Machine-wide QSBR reclamation barrier for JIT code/TB-pool reuse: `rv64_jit_flush` now brackets body teardown with `rv64_jit_qsbr_begin/end`. A reclaiming hart increments a machine epoch, sets `RV_EXIT_FLAG_JIT_QSBR` on every peer, and waits until each peer has either reached a slice/TB quiescent boundary (`in_slice == 0 && jit_in_run == 0`) or reported the new epoch after leaving compiled code. Readers gate at `rv64_jit_run` entry/loop and `run_hart_slice_core` entry; `rv64_process_async_flags` exits JIT/slice on the QSBR flag, and `rv64_jit_qsbr_enter` reports the epoch while waiting for the reclaim gate to clear. Concurrent reclaimers serialize safely (report/wait rather than deadlock), and the writer clears all QSBR flags/active state on release. The barrier covers both explicit flushes and TB-pool/code-cache full eviction inside compilation.
+- x86_64 runtime rel32 patch cache-line safety: placeholder emitters (`emit_jmp_rel32_placeholder`, `emit_jcc_rel32_placeholder`) pad with NOPs before the opcode whenever the 4-byte displacement field would straddle a 64-byte cache line; `jit_set_chain` defensively refuses a crossing patch (leaving the safe original exit block) instead of writing a torn immediate. The chain-exit return-address offset invariant (patch field 19 bytes before return) is preserved by padding before the JMP opcode. `rv64_jit_rel32_alignment_selftest` validates every starting offset 0..63 for JMP/JCC placeholders and compiles/runs as part of x86 parity.
+- Added pthread-based concurrent QSBR/reclamation parity test (`check_qsbr_reclaim`): a peer hart runs a long JIT self-loop while the main hart flushes its TB cache, verifying the peer is forced to a quiescent exit, flags/gates clear, the peer resumes correctly, and a forced TB-pool-full eviction path triggers the same barrier under an active peer. Core/CLI tests, A64/x86 parity (including the new test), 50 JUnit tests pass on both AArch64 and real x86_64.
+
 AArch64:
+- Zicboz support: `cbo.zero` (funct12=0x004, funct3=2) zeroes the aligned
+  64-byte cache block via architectural store translation, invalidates matching
+  LR/SC reservations, and notifies SMC so zeroed code pages invalidate JIT TBs;
+  non-RAM targets raise a store access fault. The interpreter and both JITs
+  execute it through a precise C helper. DeviceTreeBuilder now advertises
+  `_zicboz` in the CPU ISA string and `riscv,cboz-block-size = 64` under
+  `/cpus`; FDT tests were updated and a raw/JIT parity test verifies aligned
+  block zeroing (including unaligned-address alignment down) and bounds.
+- memcpy/memset loop pattern recognition: shared self-loop matcher detects
+  the common RISC-V byte/word/half/double `memset` (`sb/sh/sw/sd; addi ptr;
+  addi count,-1; bne`) and forward `memcpy` (`lbu/lhu/lwu/ld; sb/sh/sw/sd;
+  addi src; addi dst; addi count,-1; bne`) loops. Both A64 and x86 TB prologues
+  call a native helper (`rv64_jit_mem_loop`) that validates translations/RAM/
+  no-code-pages/no-overlap/no-reservation, processes up to 4096 iterations per
+  batch with exact register updates, returns negative retired steps on partial
+  budget batches so the normal TB guard/scalar path takes over, and performs
+  page-chunk host fills/copies. Differential parity covers byte memset and
+  memcpy loops across partial 1200-step slices and exact final registers/memory.
+  Real x86_64 4-round A/B was within host noise (boot 254.6->257.0ms, single
+  31.2->30.6ms, direct50 861.7->871.4ms, loop50 1048.2->1039.6ms, py1m
+  803.0->796.1ms); x86/A64 parity, core/CLI tests and 50 JUnit tests pass.
+- A64 ANDI+BEQ/BNE zero-test fusion: a single-bit mask emits an architectural
+  ANDI plus TBZ/TBNZ directly on the source; other A64-encodable masks use ANDS
+  flags plus a conditional branch, removing the compare instruction while still
+  materializing rd for exact architectural state. Differential parity covers
+  single-bit/multi-bit masks, taken/not-taken paths, and rd liveness. 4-round
+  host A/B was host-noise dominated with no clear gain; retained with parity and
+  no regression risk (x86_64 unaffected).
+- A64 RET inline L1 lookup verified with a repeated call/return differential
+  test (`retloop`) exercising the inline SATP-tagged L1 lookup path; SMP FENCE.I
+  now exits the TB after `dmb ish` (without chain patching) so the dispatcher
+  drains pending cross-hart SMC invalidation.
+- SMP LR/SC hardening: a machine-wide reservation mask tracks all harts with
+  active reservations and the shared `softmmu_w_fast` write view points at the
+  empty/invalid table whenever any reservation is active, forcing stores on all
+  harts through the precise slow path. `rv64_softmmu_fill_w` refuses to cache
+  writes during an active reservation, and C/helper invalidation now clears any
+  hart's overlapping reservation (including same-value ABA stores). SMP JIT
+  LR/SC instructions execute through the precise C helper so reservation
+  invalidation is coherent; single-hart paths remain inline. A cross-hart parity
+  test now verifies a same-value store still breaks the peer's reservation and
+  forces SC to fail. x86_64 trampoline/reloads load `softmmu_w_fast` directly;
+  TB pool flush clears descriptor valid bits. Real x86_64 8-round A/B vs the
+  pre-change build: boot 254.5ms -> 255.1ms (neutral), single 31.9ms -> 31.5ms,
+  direct50 862.5ms -> 855.7ms, loop50 1038.4ms -> 1032.3ms, true50 161.3ms ->
+  157.4ms, py1m 782.1ms -> 784.1ms (within noise). A64/x86 parity, core/CLI
+  tests and 50 JUnit tests pass.
 - Adaptive Tier-0/Tier-1 compilation window: a cold compile is probed with a
   48-instruction window; a TB that ends naturally within the window is compiled
   once normally (no wasted promotion), while a TB truncated by the window is

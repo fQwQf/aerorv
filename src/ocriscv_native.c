@@ -535,8 +535,11 @@ void rv64_softmmu_sync_active(rv64_cpu_t *ctx) {
     ctx->softmmu_ctx_cur = c;
     ctx->softmmu_r_active = sc->r[b];
     ctx->softmmu_w_active = sc->w[b];
-    ctx->softmmu_w_fast = ctx->res_valid ? (rv64_softmmu_entry_t *)ctx->softmmu_empty
-                                           : sc->w[b];
+    bool smp_res = (ctx->machine != NULL && ctx->machine->num_harts > 1U &&
+                    __atomic_load_n(&ctx->machine->smp_res_mask, __ATOMIC_ACQUIRE) != 0U);
+    ctx->softmmu_w_fast = (ctx->res_valid || smp_res)
+                              ? (rv64_softmmu_entry_t *)ctx->softmmu_empty
+                              : sc->w[b];
     ctx->softmmu_r_pa_active = sc->r_pa[b];
     ctx->softmmu_w_pa_active = sc->w_pa[b];
 }
@@ -837,6 +840,119 @@ static void rv64_drain_smc_ring(rv64_cpu_t *ctx) {
     }
 }
 
+/* ============================================================================
+ * Machine-wide QSBR reclamation barrier for JIT code buffers / TB pools.
+ *
+ * Readers report the current epoch whenever they are at a TB/slice safe point
+ * (rv64_jit_qsbr_enter) and are forced out of compiled code/slices by
+ * RV_EXIT_FLAG_JIT_QSBR. A reclaiming hart increments the epoch, waits until
+ * every other hart is either outside a slice/JIT run or has reported the new
+ * epoch, then may reset/reuse code buffers and TB descriptors. It clears the
+ * flags/active gate afterwards so readers resume.
+ * ========================================================================== */
+
+static void rv64_jit_qsbr_report(rv64_cpu_t *ctx, uint64_t epoch) {
+    rv64_machine_t *m = ctx->machine;
+    if (m == NULL || ctx->hart_id >= RV_MAX_HARTS) {
+        return;
+    }
+    __atomic_store_n(&m->jit_qs_epoch[ctx->hart_id], epoch, __ATOMIC_RELEASE);
+}
+
+void rv64_jit_qsbr_enter(rv64_cpu_t *ctx) {
+    if (ctx == NULL || ctx->machine == NULL || ctx->machine->num_harts <= 1U) {
+        return;
+    }
+    rv64_machine_t *m = ctx->machine;
+    if (__atomic_load_n(&m->jit_qsbr_active, __ATOMIC_ACQUIRE) == 0U) {
+        return;
+    }
+    uint32_t spins = 0U;
+    for (;;) {
+        uint64_t epoch = __atomic_load_n(&m->jit_qsbr_epoch, __ATOMIC_ACQUIRE);
+        rv64_jit_qsbr_report(ctx, epoch);
+        if (__atomic_load_n(&m->jit_qsbr_active, __ATOMIC_ACQUIRE) == 0U) {
+            return;
+        }
+        if (++spins >= 256U) {
+            rv_thread_yield();
+            spins = 0U;
+        }
+    }
+}
+
+void rv64_jit_qsbr_begin(rv64_cpu_t *ctx) {
+    if (ctx == NULL || ctx->machine == NULL || ctx->machine->num_harts <= 1U) {
+        return;
+    }
+    rv64_machine_t *m = ctx->machine;
+    uint32_t spins = 0U;
+    /* Wait for any concurrent reclaim (reporting our quiescent epoch if it is
+     * waiting on a hart that happens to be at a dispatcher boundary). */
+    for (;;) {
+        if (__atomic_load_n(&m->jit_qsbr_active, __ATOMIC_ACQUIRE) != 0U) {
+            uint64_t ep = __atomic_load_n(&m->jit_qsbr_epoch, __ATOMIC_ACQUIRE);
+            rv64_jit_qsbr_report(ctx, ep);
+            if (++spins >= 64U) {
+                rv_thread_yield();
+                spins = 0U;
+            }
+            continue;
+        }
+        if (__atomic_exchange_n(&m->jit_qsbr_lock, 1U, __ATOMIC_ACQUIRE) == 0U) {
+            break;
+        }
+        if (++spins >= 64U) {
+            rv_thread_yield();
+            spins = 0U;
+        }
+    }
+    uint64_t epoch = __atomic_load_n(&m->jit_qsbr_epoch, __ATOMIC_RELAXED) + 1ULL;
+    __atomic_store_n(&m->jit_qsbr_epoch, epoch, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->jit_qsbr_active, 1U, __ATOMIC_RELEASE);
+    for (uint32_t h = 0U; h < m->num_harts; ++h) {
+        rv64_cpu_t *hc = m->harts[h];
+        if (hc == NULL || h == ctx->hart_id) {
+            continue;
+        }
+        __atomic_fetch_or(&hc->async_exit_flags, RV_EXIT_FLAG_JIT_QSBR, __ATOMIC_SEQ_CST);
+    }
+    for (uint32_t h = 0U; h < m->num_harts; ++h) {
+        rv64_cpu_t *hc = m->harts[h];
+        if (hc == NULL || h == ctx->hart_id) {
+            continue;
+        }
+        uint32_t wait_spins = 0U;
+        for (;;) {
+            uint64_t qs = __atomic_load_n(&m->jit_qs_epoch[h], __ATOMIC_ACQUIRE);
+            uint32_t in_slice = __atomic_load_n(&hc->in_slice, __ATOMIC_ACQUIRE);
+            uint32_t in_run = __atomic_load_n(&hc->jit_in_run, __ATOMIC_ACQUIRE);
+            if (qs >= epoch || (in_slice == 0U && in_run == 0U)) {
+                break;
+            }
+            if (++wait_spins >= 256U) {
+                rv_thread_yield();
+                wait_spins = 0U;
+            }
+        }
+    }
+}
+
+void rv64_jit_qsbr_end(rv64_cpu_t *ctx) {
+    if (ctx == NULL || ctx->machine == NULL || ctx->machine->num_harts <= 1U) {
+        return;
+    }
+    rv64_machine_t *m = ctx->machine;
+    for (uint32_t h = 0U; h < m->num_harts; ++h) {
+        rv64_cpu_t *hc = m->harts[h];
+        if (hc != NULL) {
+            __atomic_fetch_and(&hc->async_exit_flags, ~RV_EXIT_FLAG_JIT_QSBR, __ATOMIC_SEQ_CST);
+        }
+    }
+    __atomic_store_n(&m->jit_qsbr_active, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->jit_qsbr_lock, 0U, __ATOMIC_RELEASE);
+}
+
 bool rv64_process_async_flags(rv64_cpu_t *ctx) {
     if (ctx == NULL) {
         return false;
@@ -912,6 +1028,11 @@ bool rv64_process_async_flags(rv64_cpu_t *ctx) {
     if ((flags & RV_EXIT_FLAG_IRQ) != 0U) {
         __atomic_fetch_and(&ctx->async_exit_flags, ~RV_EXIT_FLAG_IRQ, __ATOMIC_SEQ_CST);
         ctx->jit_check_irq = 1U;
+    }
+    if ((flags & RV_EXIT_FLAG_JIT_QSBR) != 0U) {
+        /* Leave bit set until the reclaiming hart finishes and clears it; returning true
+         * makes rv64_jit_run / run_hart_slice_core break to a quiescent boundary. */
+        return true;
     }
     return (flags & (RV_EXIT_FLAG_PAUSE | RV_EXIT_FLAG_STOP)) != 0U;
 }
@@ -1837,6 +1958,7 @@ static void cpu_reset(rv64_cpu_t *ctx, uint64_t entry_pc) {
     ctx->jit_fallback_steps = 0ULL;
     ctx->jit_vm_exit_steps = 0ULL;
     ctx->jit_exit_code = 0U;
+    ctx->jit_in_run = 0U;
     ctx->jit_tier_va = 0ULL;
     ctx->softmmu_fault_pending = 0U;
     __atomic_store_n(&ctx->async_exit_flags, 0U, __ATOMIC_RELEASE);
@@ -2819,7 +2941,10 @@ uint8_t *rv64_softmmu_fill_w(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
     if (RV_UNLIKELY(va_page != expected_tag || !ctx->softmmu_initialized)) {
         return NULL;
     }
-    if (RV_UNLIKELY(!is_sc && ctx->res_valid != 0)) {
+    if (RV_UNLIKELY(!is_sc &&
+                   (ctx->res_valid != 0 ||
+                    (ctx->machine != NULL && ctx->machine->num_harts > 1U &&
+                     __atomic_load_n(&ctx->machine->smp_res_mask, __ATOMIC_ACQUIRE) != 0U)))) {
         return NULL;
     }
     if (RV_UNLIKELY(ctx->privilege == RV_PRIV_M && (ctx->mstatus & RV_MSTATUS_MPRV) != 0ULL)) {
@@ -2969,19 +3094,81 @@ RV_INLINE bool needs_data_translation(const rv64_cpu_t *ctx) {
     return mpp != RV_PRIV_M;
 }
 
+RV_INLINE void smp_res_lock(rv64_machine_t *m) {
+    while (__atomic_exchange_n(&m->smp_res_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {
+        /* short critical section: spin */
+    }
+}
+RV_INLINE void smp_res_unlock(rv64_machine_t *m) {
+    __atomic_store_n(&m->smp_res_lock, 0U, __ATOMIC_RELEASE);
+}
+static void smp_res_refresh_fast_views(rv64_machine_t *m) {
+    uint32_t mask = __atomic_load_n(&m->smp_res_mask, __ATOMIC_ACQUIRE);
+    for (uint32_t h = 0U; h < m->num_harts; h++) {
+        rv64_cpu_t *hc = m->harts[h];
+        if (hc == NULL || !hc->softmmu_initialized || hc->softmmu_empty == NULL) {
+            continue;
+        }
+        rv64_softmmu_entry_t *fast = (mask != 0U)
+            ? (rv64_softmmu_entry_t *)hc->softmmu_empty
+            : hc->softmmu_w_active;
+        __atomic_store_n(&hc->softmmu_w_fast, fast, __ATOMIC_RELEASE);
+    }
+}
+
 RV_INLINE void set_reservation_valid(rv64_cpu_t *ctx, int valid) {
+    bool compute_fast = (ctx->softmmu_initialized && ctx->softmmu_w_active != NULL);
+    if (ctx->machine != NULL && ctx->machine->num_harts > 1U) {
+        rv64_machine_t *m = ctx->machine;
+        uint32_t bit = 1U << (ctx->hart_id & 31U);
+        smp_res_lock(m);
+        ctx->res_valid = valid ? 1 : 0;
+        uint32_t old_mask = __atomic_load_n(&m->smp_res_mask, __ATOMIC_RELAXED);
+        uint32_t new_mask = valid ? (old_mask | bit) : (old_mask & ~bit);
+        __atomic_store_n(&m->smp_res_mask, new_mask, __ATOMIC_RELEASE);
+        smp_res_refresh_fast_views(m);
+        smp_res_unlock(m);
+        return;
+    }
     ctx->res_valid = valid ? 1 : 0;
-    if (ctx->softmmu_initialized && ctx->softmmu_w_active != NULL) {
+    if (compute_fast) {
         ctx->softmmu_w_fast = valid ? (rv64_softmmu_entry_t *)ctx->softmmu_empty
                                     : ctx->softmmu_w_active;
     }
 }
 
 RV_INLINE void invalidate_reservation(rv64_cpu_t *ctx, uint64_t phys_addr, uint64_t width) {
-    if (RV_UNLIKELY(ctx->res_valid != 0 && width > 0ULL)) {
+    if (RV_UNLIKELY(width == 0ULL)) {
+        return;
+    }
+    uint64_t first_granule = phys_addr & ~7ULL;
+    uint64_t last_granule = (phys_addr + width - 1ULL) & ~7ULL;
+    if (ctx->machine != NULL && ctx->machine->num_harts > 1U) {
+        rv64_machine_t *m = ctx->machine;
+        smp_res_lock(m);
+        uint32_t mask = __atomic_load_n(&m->smp_res_mask, __ATOMIC_RELAXED);
+        bool changed = false;
+        for (uint32_t h = 0U; h < m->num_harts; h++) {
+            rv64_cpu_t *hc = m->harts[h];
+            if (hc == NULL || hc->res_valid == 0) {
+                continue;
+            }
+            uint64_t res_granule = hc->res_addr & ~7ULL;
+            if (res_granule == first_granule || res_granule == last_granule) {
+                hc->res_valid = 0;
+                mask &= ~(1U << (h & 31U));
+                changed = true;
+            }
+        }
+        if (changed) {
+            __atomic_store_n(&m->smp_res_mask, mask, __ATOMIC_RELEASE);
+            smp_res_refresh_fast_views(m);
+        }
+        smp_res_unlock(m);
+        return;
+    }
+    if (RV_UNLIKELY(ctx->res_valid != 0)) {
         uint64_t res_granule = ctx->res_addr & ~7ULL;
-        uint64_t first_granule = phys_addr & ~7ULL;
-        uint64_t last_granule = (phys_addr + width - 1ULL) & ~7ULL;
         if (res_granule == first_granule || res_granule == last_granule) {
             set_reservation_valid(ctx, 0);
         }
@@ -7483,6 +7670,41 @@ int64_t rv64_jit_helper_priv(rv64_cpu_t *ctx, uint64_t insn, uint64_t len, uint6
 #endif
 
 
+/* Zicboz cbo.zero: zero the aligned 64-byte cache block containing rs1.
+ * Uses architectural store permission/translation and SMC notification so
+ * zeroed code pages are invalidated just like ordinary stores. Non-RAM
+ * targets raise a store access fault (CMOs on device memory are unspecified). */
+static int execute_cbo_zero(rv64_cpu_t *ctx, uint32_t rs1, uint64_t next_pc,
+                            uint64_t *trap_cause, uint64_t *trap_tval) {
+    (void)next_pc;
+    uint64_t base_va = ctx->regs[rs1] & ~(uint64_t)(RV_ZICBOZ_BLOCK_SIZE - 1U);
+    bool xlate = needs_data_translation(ctx);
+    rv64_machine_t *m = ctx->machine;
+    for (uint32_t off = 0U; off < RV_ZICBOZ_BLOCK_SIZE; off += 8U) {
+        uint64_t va = base_va + off;
+        uint64_t pa = va;
+        uint8_t *hp = NULL;
+        if (xlate) {
+            if (RV_UNLIKELY(!mmu_translate(ctx, va, RV_ACC_STORE, &pa, &hp, trap_cause, trap_tval))) {
+                return STEP_TRAP;
+            }
+        }
+        if (m == NULL || !ram_in_bounds(ctx, pa, 8ULL) || (xlate && hp == NULL)) {
+            *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
+            *trap_tval = va;
+            return STEP_TRAP;
+        }
+        invalidate_reservation(ctx, pa, 8ULL);
+        if (xlate) {
+            write_le64(hp + (pa & 0xFFFULL), 0ULL);
+        } else {
+            ram_write_u64_off(ctx, pa - m->ram_base, 0ULL);
+        }
+        rv64_jit_smc_write_range(ctx, pa - m->ram_base, 8U);
+    }
+    return STEP_OK;
+}
+
 RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
                              uint64_t *out_next_pc, uint64_t *trap_cause, uint64_t *trap_tval) {
     uint32_t opcode = insn & 0x7FU;
@@ -7888,7 +8110,18 @@ op_imm_32_done:
             if (rd != 0U) ctx->regs[rd] = sext32_to_64(res);
             break;
         }
-        case 0x0F: { /* MISC-MEM (FENCE, FENCE.I — coherent via store-time SMC + SMP barrier) */
+        case 0x0F: { /* MISC-MEM (FENCE, FENCE.I, Zicboz cbo.zero) */
+            if (f3 == 2U) {
+                /* cbo.zero: funct12=0x004, rd=0, any rs1 */
+                if ((insn >> 20) != 0x004U || rd != 0U) {
+                    goto illegal;
+                }
+                int st = execute_cbo_zero(ctx, rs1, next_pc, trap_cause, trap_tval);
+                if (st != STEP_OK) {
+                    return st;
+                }
+                break;
+            }
             if (f3 != 0U && f3 != 1U) {
                 goto illegal;
             }
@@ -8762,6 +8995,166 @@ int64_t rv64_jit_sha256_loadswap(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_c
 }
 #endif
 
+/* Pattern-recognized guest memcpy/memset loop accelerator (single-hart RAM).
+ * Metadata packing matches jit_mem_loop_meta(): tb_count | kind<<16 |
+ * width_shift<<24 | dst<<32 | src<<40 | val_or_tmp<<48 | count<<56.
+ * Returns positive retired steps on full completion, negative steps on a
+ * budget-limited partial batch, or 0 to reject and let scalar code run. */
+static const uint8_t rv64_memloop_zero_page[4096] = { 0 };
+#define RV_MEMLOOP_MAX_ITERS 4096ULL
+#define RV_MEMLOOP_MAX_PAGES 16U
+
+int64_t rv64_jit_mem_loop(rv64_cpu_t *ctx, uint64_t budget, uint64_t meta) {
+    if (ctx == NULL || ctx->machine == NULL) return 0;
+    rv64_machine_t *m = ctx->machine;
+    if (m->num_harts != 1U || ctx->res_valid != 0) return 0;
+    if (!ctx->softmmu_initialized) return 0;
+    if (ctx->privilege == RV_PRIV_M && (ctx->mstatus & RV_MSTATUS_MPRV) != 0ULL) return 0;
+    uint32_t tb_count = (uint32_t)(meta & 0xFFFFULL);
+    uint32_t kind = (uint32_t)((meta >> 16) & 0xFFULL);
+    uint32_t shift = (uint32_t)((meta >> 24) & 0xFFULL);
+    uint32_t dst_reg = (uint32_t)((meta >> 32) & 31ULL);
+    uint32_t src_reg = (uint32_t)((meta >> 40) & 31ULL);
+    uint32_t val_reg = (uint32_t)((meta >> 48) & 31ULL);
+    uint32_t count_reg = (uint32_t)((meta >> 56) & 31ULL);
+    if (tb_count == 0U || (kind != 1U && kind != 2U) || shift > 3U ||
+        dst_reg == 0U || count_reg == 0U) {
+        return 0;
+    }
+    uint64_t step = 1ULL << shift;
+    uint64_t count = ctx->regs[count_reg];
+    if ((int64_t)count <= 0) return 0;
+    uint64_t max_iters = budget / tb_count;
+    if (max_iters == 0ULL) return 0;
+    uint64_t iters = count;
+    if (iters > max_iters) iters = max_iters;
+    if (iters > RV_MEMLOOP_MAX_ITERS) iters = RV_MEMLOOP_MAX_ITERS;
+    if (iters < 4ULL) return 0;
+    uint64_t dst_va = ctx->regs[dst_reg];
+    uint64_t src_va = (kind == 2U) ? ctx->regs[src_reg] : 0ULL;
+    if ((dst_va & (step - 1ULL)) != 0ULL || (kind == 2U && (src_va & (step - 1ULL)) != 0ULL)) {
+        return 0;
+    }
+    uint64_t bytes = iters * step;
+    if (bytes < iters || bytes > RV_MEMLOOP_MAX_ITERS * 8ULL) return 0;
+    if (kind == 2U && dst_va < src_va + bytes && src_va < dst_va + bytes) {
+        return 0; /* overlapping ranges fall back to exact forward scalar loop */
+    }
+    bool xlate = needs_data_translation(ctx);
+    uint64_t dst_pa_page[RV_MEMLOOP_MAX_PAGES];
+    uint64_t src_pa_page[RV_MEMLOOP_MAX_PAGES];
+    uint8_t *dst_host[RV_MEMLOOP_MAX_PAGES];
+    const uint8_t *src_host[RV_MEMLOOP_MAX_PAGES];
+    uint64_t dst_start_page = dst_va & ~0xFFFULL;
+    uint64_t dst_end_page = (dst_va + bytes - 1ULL) & ~0xFFFULL;
+    uint32_t dst_pages = (uint32_t)(((dst_end_page - dst_start_page) >> 12) + 1ULL);
+    uint64_t src_start_page = 0ULL;
+    uint32_t src_pages = 0U;
+    if (src_va != 0ULL) {
+        src_start_page = src_va & ~0xFFFULL;
+        uint64_t src_end_page = (src_va + bytes - 1ULL) & ~0xFFFULL;
+        src_pages = (uint32_t)(((src_end_page - src_start_page) >> 12) + 1ULL);
+    }
+    if (dst_pages > RV_MEMLOOP_MAX_PAGES || src_pages > RV_MEMLOOP_MAX_PAGES) return 0;
+
+    /* Pass 1: validate every page translation, RAM backing, and absence of JIT code. */
+    for (uint32_t i = 0U; i < dst_pages; ++i) {
+        uint64_t va = dst_start_page + ((uint64_t)i << 12);
+        uint64_t pa = va;
+        uint8_t *hp = NULL;
+        uint64_t tc = 0ULL, tv = 0ULL;
+        if (xlate && !mmu_translate(ctx, va, RV_ACC_STORE, &pa, &hp, &tc, &tv)) return 0;
+        if (!ram_in_bounds(ctx, pa & ~0xFFFULL, 1ULL)) return 0;
+        uint64_t off = (pa & ~0xFFFULL) - m->ram_base;
+        uint32_t p4k = (uint32_t)(off >> 12);
+        if (m->smc_code_page_4k != NULL && p4k < m->smc_code_page_4k_len &&
+            __atomic_load_n(&m->smc_code_page_4k[p4k], __ATOMIC_ACQUIRE) != 0U) {
+            return 0;
+        }
+        dst_pa_page[i] = pa & ~0xFFFULL;
+    }
+    if (kind == 2U) {
+        for (uint32_t i = 0U; i < src_pages; ++i) {
+            uint64_t va = src_start_page + ((uint64_t)i << 12);
+            uint64_t pa = va;
+            uint8_t *hp = NULL;
+            uint64_t tc = 0ULL, tv = 0ULL;
+            if (xlate && !mmu_translate(ctx, va, RV_ACC_LOAD, &pa, &hp, &tc, &tv)) return 0;
+            if (!ram_in_bounds(ctx, pa & ~0xFFFULL, 1ULL)) return 0;
+            src_pa_page[i] = pa & ~0xFFFULL;
+        }
+    }
+
+    /* Pass 2: acquire host page pointers (allocating write pages; read pages may be zero). */
+    for (uint32_t i = 0U; i < dst_pages; ++i) {
+        uint64_t off = dst_pa_page[i] - m->ram_base;
+        uint8_t *page64 = ram_get_or_alloc_page_m(m, ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
+        if (page64 == NULL) return 0;
+        dst_host[i] = page64 + (off & RV_RAM_PAGE_MASK);
+    }
+    if (kind == 2U) {
+        for (uint32_t i = 0U; i < src_pages; ++i) {
+            uint64_t off = src_pa_page[i] - m->ram_base;
+            uint8_t *page64 = __atomic_load_n(&m->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)], __ATOMIC_ACQUIRE);
+            src_host[i] = (page64 != NULL) ? (page64 + (off & RV_RAM_PAGE_MASK))
+                                           : rv64_memloop_zero_page;
+        }
+    }
+
+    if (kind == 1U) {
+        uint64_t v = ctx->regs[val_reg];
+        uint8_t pat[8];
+        uint32_t width = 1U << shift;
+        for (uint32_t b = 0U; b < width; ++b) pat[b] = (uint8_t)(v >> (b * 8U));
+        uint64_t cur = dst_va;
+        uint64_t remaining = bytes;
+        while (remaining > 0ULL) {
+            uint32_t page_i = (uint32_t)(((cur & ~0xFFFULL) - dst_start_page) >> 12);
+            uint32_t off = (uint32_t)(cur & 0xFFFULL);
+            uint64_t chunk = 4096ULL - (uint64_t)off;
+            if (chunk > remaining) chunk = remaining;
+            uint8_t *dst = dst_host[page_i] + off;
+            for (uint64_t k = 0ULL; k < chunk; k += width) {
+                memcpy(dst + k, pat, width);
+            }
+            cur += chunk;
+            remaining -= chunk;
+        }
+    } else {
+        uint64_t src_cur = src_va;
+        uint64_t dst_cur = dst_va;
+        uint64_t remaining = bytes;
+        while (remaining > 0ULL) {
+            uint32_t si = (uint32_t)(((src_cur & ~0xFFFULL) - src_start_page) >> 12);
+            uint32_t di = (uint32_t)(((dst_cur & ~0xFFFULL) - dst_start_page) >> 12);
+            uint32_t so = (uint32_t)(src_cur & 0xFFFULL);
+            uint32_t doff = (uint32_t)(dst_cur & 0xFFFULL);
+            uint64_t chunk = 4096ULL - (uint64_t)so;
+            uint64_t dchunk = 4096ULL - (uint64_t)doff;
+            if (dchunk < chunk) chunk = dchunk;
+            if (chunk > remaining) chunk = remaining;
+            memcpy(dst_host[di] + doff, src_host[si] + so, (size_t)chunk);
+            src_cur += chunk;
+            dst_cur += chunk;
+            remaining -= chunk;
+        }
+        uint64_t last_src = src_va + bytes - (1ULL << shift);
+        uint32_t li = (uint32_t)(((last_src & ~0xFFFULL) - src_start_page) >> 12);
+        uint32_t lo = (uint32_t)(last_src & 0xFFFULL);
+        uint32_t width = 1U << shift;
+        uint64_t last_val = 0ULL;
+        for (uint32_t b = 0U; b < width; ++b) {
+            last_val |= ((uint64_t)src_host[li][lo + b]) << (b * 8U);
+        }
+        if (val_reg != 0U) ctx->regs[val_reg] = last_val;
+        ctx->regs[src_reg] = src_va + bytes;
+    }
+    ctx->regs[dst_reg] = dst_va + bytes;
+    ctx->regs[count_reg] = count - iters;
+    int64_t steps = (int64_t)(iters * (uint64_t)tb_count);
+    return (iters == count) ? steps : -steps;
+}
+
 int64_t rv64_jit_helper_trap(rv64_cpu_t *ctx, uint64_t cause, uint64_t tval, uint64_t retired_before) {
     int tres = handle_trap(ctx, cause, tval);
     if (tres == RV_EXIT_UNHANDLED_TRAP) {
@@ -8995,6 +9388,24 @@ int64_t rv64_jit_helper_csr(rv64_cpu_t *ctx, uint64_t insn64, uint64_t packed_le
         ctx->jit_flags_dirty = 1U;
         ctx->jit_check_irq = 2U;
     }
+    return (int64_t)(retired_before + 1ULL);
+}
+
+int64_t rv64_jit_helper_cbo_zero(rv64_cpu_t *ctx, uint64_t insn64, uint64_t packed_len_ret,
+                                 uint64_t r12_tb_start) {
+    uint32_t insn = (uint32_t)insn64;
+    uint32_t insn_len = (uint32_t)(packed_len_ret & 0xFFULL);
+    uint64_t retired_before = packed_len_ret >> 8;
+    int64_t r12_at_insn = (int64_t)r12_tb_start - (int64_t)retired_before;
+    rv64_clint_flush_steps(ctx, r12_at_insn);
+    uint32_t rs1 = (insn >> 15) & 0x1FU;
+    uint64_t tc = 0ULL;
+    uint64_t tv = 0ULL;
+    int st = execute_cbo_zero(ctx, rs1, ctx->pc + insn_len, &tc, &tv);
+    if (st != STEP_OK) {
+        return rv64_jit_helper_trap(ctx, tc, tv, retired_before);
+    }
+    ctx->pc += (uint64_t)insn_len;
     return (int64_t)(retired_before + 1ULL);
 }
 
@@ -10529,6 +10940,17 @@ static jint run_hart_slice_core_raw(
         return RV_EXIT_UNHANDLED_TRAP;
     }
 
+    if (ctx->machine != NULL && ctx->machine->num_harts > 1U) {
+        uint32_t qspins = 0U;
+        while (__atomic_load_n(&ctx->machine->jit_qsbr_active, __ATOMIC_ACQUIRE) != 0U) {
+            uint64_t ep = __atomic_load_n(&ctx->machine->jit_qsbr_epoch, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&ctx->machine->jit_qs_epoch[ctx->hart_id], ep, __ATOMIC_RELEASE);
+            if (++qspins >= 64U) {
+                rv_thread_yield();
+                qspins = 0U;
+            }
+        }
+    }
     __atomic_store_n(&ctx->in_slice, 1U, __ATOMIC_SEQ_CST);
 
     if (RV_UNLIKELY(__atomic_load_n(&ctx->async_exit_flags, __ATOMIC_ACQUIRE) != 0U)) {

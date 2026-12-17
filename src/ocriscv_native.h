@@ -32,6 +32,9 @@ extern "C" {
 #define RV_VREG_LONGS  64U
 #define RV_VTYPE_VILL  0x8000000000000000ULL
 
+/* Zicboz cache-block size advertised by the platform FDT. */
+#define RV_ZICBOZ_BLOCK_SIZE 64U
+
 /* QEMU MTTCG Multi-Core SMP limits & states (pure C11, Linux .so & Windows MinGW .dll identical) */
 #define RV_MAX_HARTS                8U
 #define RV_HART_STATE_STOPPED       0U
@@ -46,6 +49,7 @@ extern "C" {
 #define RV_EXIT_FLAG_PAUSE      (1U << 3)
 #define RV_EXIT_FLAG_STOP       (1U << 4)
 #define RV_EXIT_FLAG_VRAM_FLUSH (1U << 5)
+#define RV_EXIT_FLAG_JIT_QSBR   (1U << 6)
 
 /* Remote fence request bits (rv64_cpu_t.rfence_mask) */
 #define RV_RFENCE_FENCE_I        (1U << 0)
@@ -384,6 +388,17 @@ typedef struct rv64_machine {
     uint32_t fast_uart_tx_lock;
     uint32_t fast_uart_tx_enabled;
     uint32_t fast_uart_rx_pending;
+
+    /* Cross-hart LR/SC reservation tracking (SMP only; single-hart uses local res_valid). */
+    uint32_t smp_res_lock;
+    uint32_t smp_res_mask; /* bit h set while hart h holds a reservation */
+
+    /* Machine-wide JIT QSBR reclamation barrier: code buffers/TB pools may only be
+     * reset/reused after all other harts reach a quiescent boundary. */
+    uint32_t jit_qsbr_lock;
+    uint32_t jit_qsbr_active;
+    uint64_t jit_qsbr_epoch;
+    uint64_t jit_qs_epoch[RV_MAX_HARTS];
 } rv64_machine_t;
 
 #define RV_FAST_UART_RING_SIZE 131072U
@@ -414,6 +429,7 @@ typedef struct rv64_cpu {
     uint32_t hart_state;
     uint32_t async_exit_flags;
     uint32_t in_slice;
+    uint32_t jit_in_run;   /* 1 while hart is inside rv64_jit_run (QSBR active reader) */
     rv64_machine_t *machine;
 
     /* CSRs */
@@ -567,6 +583,9 @@ bool rv64_tlb_flush_va(rv64_cpu_t *ctx, uint64_t va);
 void rv64_clint_flush_steps(rv64_cpu_t *ctx, int64_t current_r12);
 int  rv64_jit_handle_trap_raw(rv64_cpu_t *ctx, uint64_t cause, uint64_t tval);
 bool rv64_process_async_flags(rv64_cpu_t *ctx);
+void rv64_jit_qsbr_enter(rv64_cpu_t *ctx);
+void rv64_jit_qsbr_begin(rv64_cpu_t *ctx);
+void rv64_jit_qsbr_end(rv64_cpu_t *ctx);
 void rv64_smc_notify_write_page(rv64_cpu_t *writer_ctx, rv64_machine_t *m, uint32_t page_4k);
 void rv64_smc_notify_code_page_cross_hart(rv64_cpu_t *compiler_ctx, uint32_t page_4k);
 uint64_t rv64_mip_load_atomic(const rv64_cpu_t *ctx);
@@ -584,6 +603,7 @@ int64_t rv64_jit_helper_priv(rv64_cpu_t *ctx, uint64_t insn, uint64_t len, uint6
 #endif
 int64_t rv64_jit_helper_csr(rv64_cpu_t *ctx, uint64_t insn, uint64_t packed_len_ret, uint64_t r12_tb_start);
 int64_t rv64_jit_helper_fp_mid(rv64_cpu_t *ctx, uint64_t insn);
+int64_t rv64_jit_helper_cbo_zero(rv64_cpu_t *ctx, uint64_t insn, uint64_t packed_len_ret, uint64_t r12_tb_start);
 int64_t rv64_jit_helper_vec(rv64_cpu_t *ctx, uint64_t insn, uint64_t packed_len_ret, uint64_t r12_tb_start);
 int64_t rv64_jit_helper_vec_slow(rv64_cpu_t *ctx, uint64_t insn, uint64_t insn_len, uint64_t retired_before);
 int64_t rv64_jit_helper_vec_mid(rv64_cpu_t *ctx, uint64_t insn);
@@ -593,6 +613,7 @@ bool rv64_host_has_sha2(void);
 int64_t rv64_jit_sha256_rounds(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_count);
 int64_t rv64_jit_sha256_schedule(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_count);
 int64_t rv64_jit_sha256_loadswap(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_count, uint64_t tb_pc);
+int64_t rv64_jit_mem_loop(rv64_cpu_t *ctx, uint64_t budget, uint64_t meta);
 
 #ifdef __cplusplus
 }

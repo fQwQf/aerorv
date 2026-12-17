@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <inttypes.h>
 #include <assert.h>
+#include <pthread.h>
 
 static uint64_t seed = UINT64_C(0xc001d00d5555abcd);
 static uint64_t random64(void) {
@@ -330,7 +331,7 @@ static void check_cross_hart_reservation(void) {
     h0->regs[6] = base + 0x2000ULL;
     h1->regs[6] = base + 0x2000ULL;
     h0->regs[8] = 0x22222222ULL;
-    h1->regs[9] = 0x12345678ULL;
+    h1->regs[9] = 0x11111111ULL; /* same-value ABA store must still break reservation */
     h0->pc = base;
     h1->pc = base + 0x100ULL;
     rv64_clint_live_t c0 = { .jit_budget_base = 1 };
@@ -340,14 +341,14 @@ static void check_cross_hart_reservation(void) {
     rv64_clint_live_t c1 = { .jit_budget_base = 1 };
     int64_t l1 = rv64_jit_run(h1, 1, &c1);
     assert(l1 == 0 && h1->pc == base + 0x104ULL);
-    assert(ram_read_u32_off(h0, 0x2000) == 0x12345678u);
-    /* h0's local reservation flag is still 1: SC must fail via memory CAS. */
-    assert(h0->res_valid == 1);
+    assert(ram_read_u32_off(h0, 0x2000) == 0x11111111u);
+    /* Cross-hart store (even same value) must have broken h0's reservation. */
+    assert(h0->res_valid == 0);
     rv64_clint_live_t c2 = { .jit_budget_base = 1 };
     int64_t l2 = rv64_jit_run(h0, 1, &c2);
     assert(l2 == 0 && h0->pc == base + 8ULL);
     assert(h0->regs[7] == 1ULL && h0->res_valid == 0);
-    assert(ram_read_u32_off(h0, 0x2000) == 0x12345678u);
+    assert(ram_read_u32_off(h0, 0x2000) == 0x11111111u);
     destroy_machine(m);
 }
 
@@ -514,6 +515,33 @@ static void directed_tests(rv64_machine_t *m) {
         enc_b(0x63, 0, 0, 0, 0),
     };
     check_control_program(m, "mem_cold", mem_cold, sizeof(mem_cold)/4, 101);
+    const uint32_t andi_branch[] = {
+        enc_i(0x13, 5, 0, 0, 0x15),
+        enc_i(0x13, 6, 7, 5, 1),
+        enc_b(0x63, 0, 6, 0, 8),
+        enc_i(0x13, 7, 0, 7, 1),
+        enc_i(0x13, 8, 7, 5, 0xff),
+        enc_b(0x63, 1, 8, 0, 8),
+        enc_i(0x13, 7, 0, 7, 10),
+        enc_i(0x13, 9, 7, 5, 2),
+        enc_b(0x63, 0, 9, 0, 8),
+        enc_i(0x13, 7, 0, 7, 2),
+        enc_i(0x13, 9, 7, 5, 0x1f),
+        enc_b(0x63, 1, 9, 0, 8),
+        enc_i(0x13, 7, 0, 7, 4),
+        enc_b(0x63, 0, 0, 0, 0),
+    };
+    check_control_program(m, "andi_branch", andi_branch, sizeof(andi_branch)/4, 40);
+    /* Repeated call/return loop: RET uses the inline L1 lookup path. */
+    const uint32_t retloop[] = {
+        enc_u(0x17, 5, 0),
+        enc_i(0x13, 5, 0, 5, 20),
+        enc_i(0x67, 1, 0, 5, 0),
+        enc_i(0x13, 12, 0, 12, 1),
+        enc_b(0x63, 0, 0, 0, (uint32_t)-16),
+        enc_i(0x67, 0, 0, 1, 0),
+    };
+    check_control_program(m, "retloop", retloop, sizeof(retloop)/4, 60);
 }
 
 static void setup_sv39_superpage(rv64_cpu_t *ctx) {
@@ -1034,6 +1062,255 @@ static void check_tier_upgrade(void) {
 }
 #endif
 
+static void check_mem_loop_accel(void) {
+    const uint64_t base = 0x80000000ULL;
+    rv64_machine_t *m = create_machine(base, 1ULL << 20, 2U);
+    assert(m != NULL);
+    rv64_cpu_t *c = m->harts[1];
+    for (uint32_t off = 0; off < 4096U; ++off) {
+        ram_write_u8_off(c, 0x4000U + off, (uint8_t)(off * 37U + 11U));
+        ram_write_u8_off(c, 0x5000U + off, 0u);
+        ram_write_u8_off(c, 0x3000U + off, 0u);
+    }
+    /* byte memset loop at offset 0 */
+    ram_write_u32_off(c, 0x000U, enc_s(0x23, 0, 5, 6, 0));        /* sb x6,0(x5) */
+    ram_write_u32_off(c, 0x004U, t_enc_i(0x13, 5, 0, 5, 1));      /* addi x5,x5,1 */
+    ram_write_u32_off(c, 0x008U, t_enc_i(0x13, 7, 0, 7, -1));     /* addi x7,x7,-1 */
+    ram_write_u32_off(c, 0x00cU, enc_b(0x63, 1, 7, 0, -12));      /* bne x7,x0,0 */
+    ram_write_u32_off(c, 0x010U, t_enc_i(0x13, 9, 0, 0, 77));     /* addi x9,x0,77 */
+    ram_write_u32_off(c, 0x014U, 0x0000006fu);                    /* jal x0,0 */
+    /* byte memcpy loop at offset 0x100 */
+    ram_write_u32_off(c, 0x100U, t_enc_i(0x03, 6, 4, 5, 0));      /* lbu x6,0(x5) */
+    ram_write_u32_off(c, 0x104U, enc_s(0x23, 0, 7, 6, 0));        /* sb x6,0(x7) */
+    ram_write_u32_off(c, 0x108U, t_enc_i(0x13, 5, 0, 5, 1));      /* addi x5,x5,1 */
+    ram_write_u32_off(c, 0x10cU, t_enc_i(0x13, 7, 0, 7, 1));      /* addi x7,x7,1 */
+    ram_write_u32_off(c, 0x110U, t_enc_i(0x13, 8, 0, 8, -1));     /* addi x8,x8,-1 */
+    ram_write_u32_off(c, 0x114U, enc_b(0x63, 1, 8, 0, -20));      /* bne x8,x0,0x100 */
+    ram_write_u32_off(c, 0x118U, t_enc_i(0x13, 9, 0, 0, 55));     /* addi x9,x0,55 */
+    ram_write_u32_off(c, 0x11cU, 0x0000006fu);                    /* jal x0,0 */
+
+    c->privilege = RV_PRIV_M;
+    c->satp = 0ULL;
+    c->res_valid = 0;
+    /* memset 1000 bytes, partial-budget slices */
+    c->pc = base;
+    c->regs[5] = base + 0x3000ULL;
+    c->regs[6] = 0x5aULL;
+    c->regs[7] = 1000ULL;
+    c->regs[9] = 0ULL;
+    int64_t budget = 1000LL * 4LL + 8LL;
+    while (budget > 0) {
+        rv64_clint_live_t next = {.jit_budget_base = budget};
+        int64_t rem = rv64_jit_run(c, budget, &next);
+        budget = rem;
+    }
+    assert(c->regs[7] == 0ULL && c->regs[9] == 77ULL);
+    assert(c->regs[5] == base + 0x3000ULL + 1000ULL);
+    for (uint32_t off = 0; off < 1000U; ++off) {
+        if (ram_read_u8_off(c, 0x3000U + off) != 0x5aU) {
+            fprintf(stderr, "memloop memset mismatch off=%u\n", off);
+            exit(1);
+        }
+    }
+    /* memcpy 1000 bytes with 200-iteration slice chunks */
+    c->pc = base + 0x100ULL;
+    c->regs[5] = base + 0x4000ULL;
+    c->regs[6] = 0ULL;
+    c->regs[7] = base + 0x5000ULL;
+    c->regs[8] = 1000ULL;
+    c->regs[9] = 0ULL;
+    for (int slice = 0; slice < 20; ++slice) {
+        rv64_clint_live_t next = {.jit_budget_base = 1200LL};
+        int64_t rem = rv64_jit_run(c, 1200LL, &next);
+        assert(rem == 0);
+    }
+    /* enough budget for the trailing addi + jal? use a final slice */
+    rv64_clint_live_t tail = {.jit_budget_base = 16LL};
+    (void)rv64_jit_run(c, 16LL, &tail);
+    assert(c->regs[8] == 0ULL && c->regs[9] == 55ULL);
+    assert(c->regs[5] == base + 0x4000ULL + 1000ULL);
+    assert(c->regs[7] == base + 0x5000ULL + 1000ULL);
+    assert(c->regs[6] == (uint64_t)((999U * 37U + 11U) & 0xFFU));
+    for (uint32_t off = 0; off < 1000U; ++off) {
+        if (ram_read_u8_off(c, 0x5000U + off) != (uint8_t)(off * 37U + 11U)) {
+            fprintf(stderr, "memloop memcpy mismatch off=%u\n", off);
+            exit(1);
+        }
+    }
+    destroy_machine(m);
+}
+
+static void check_cbo_zero(void) {
+    const uint64_t base = 0x80000000ULL;
+    rv64_machine_t *m = create_machine(base, 1ULL << 20, 2U);
+    assert(m != NULL);
+    rv64_cpu_t *c = m->harts[1];
+    const uint64_t mem_off = 0x2000ULL;
+    for (uint32_t off = 0x1F00U; off < 0x2100U; off += 4U) {
+        ram_write_u32_off(c, off, 0xAAAAAAAAu);
+    }
+    const uint32_t cbo_zero_a5 = (0x004U << 20) | (5U << 15) | (2U << 12) | 0x0FU;
+    ram_write_u32_off(c, 0, cbo_zero_a5);
+    c->pc = base;
+    c->privilege = RV_PRIV_M;
+    c->satp = 0ULL;
+    c->regs[5] = base + mem_off + 0x13ULL; /* block-alignment down */
+    rv64_clint_live_t clint = {.jit_budget_base = 1};
+    int64_t left = rv64_jit_run(c, 1, &clint);
+    if (left != 0 || c->pc != base + 4ULL || c->regs[5] != base + mem_off + 0x13ULL) {
+        fprintf(stderr, "cbo.zero control failed left=%" PRId64 " pc=%#" PRIx64 "\n", left, c->pc);
+        exit(1);
+    }
+    for (uint32_t off = 0x1F00U; off < 0x2100U; off += 4U) {
+        uint32_t v = ram_read_u32_off(c, off);
+        bool in_block = (off >= mem_off) && (off < mem_off + 64U);
+        uint32_t expect = in_block ? 0U : 0xAAAAAAAAu;
+        if (v != expect) {
+            fprintf(stderr, "cbo.zero memory mismatch off=%#" PRIx32 " got=%#" PRIx32 " expect=%#" PRIx32 "\n",
+                    off, v, expect);
+            exit(1);
+        }
+    }
+    destroy_machine(m);
+}
+
+typedef struct {
+    rv64_cpu_t *hart;
+    int64_t budget;
+    int done;
+    int64_t ret;
+} qsbr_thread_arg_t;
+
+static void *qsbr_jit_worker(void *arg) {
+    qsbr_thread_arg_t *a = (qsbr_thread_arg_t *)arg;
+    rv64_clint_live_t cl = { .jit_budget_base = a->budget };
+    a->ret = rv64_jit_run(a->hart, a->budget, &cl);
+    __atomic_store_n(&a->done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+/* Cross-hart QSBR reclaim test: a peer hart executes a long self-loop JIT
+ * critical section while this hart flushes/reuses its TB code buffer. The
+ * barrier must force the peer out of compiled code to a quiescent boundary
+ * (RV_EXIT_FLAG_JIT_QSBR), wait for it, then safely reset TB descriptors/code
+ * and clear the request. Also exercises the TB-pool-full eviction path. */
+static void check_qsbr_reclaim(void) {
+    const uint64_t base = 0x80000000ULL;
+    rv64_machine_t *m = create_machine(base, 1ULL << 20, 2U);
+    assert(m != NULL);
+    rv64_cpu_t *h0 = m->harts[0], *h1 = m->harts[1];
+
+    /* h1: tight self-loop incrementing x1 and publishing it to RAM so the
+     * parent can observe active execution while x1 stays JIT-pinned. */
+    ram_write_u32_off(h1, 0x100U, t_enc_i(0x13, 1, 0, 1, 1)); /* addi x1,x1,1 */
+    ram_write_u32_off(h1, 0x104U, enc_s(0x23, 2, 2, 1, 0));    /* sw x1,0(x2) */
+    ram_write_u32_off(h1, 0x108U, enc_b(0x63, 0, 0, 0, (uint32_t)-8)); /* beq x0,x0,0x100 */
+    ram_write_u32_off(h1, 0x2000U, 0U);
+    /* h0: simple straight-line TB. */
+    ram_write_u32_off(h0, 0x000U, t_enc_i(0x13, 2, 0, 2, 1));
+    ram_write_u32_off(h0, 0x004U, t_enc_i(0x13, 3, 0, 3, 1));
+    ram_write_u32_off(h0, 0x008U, 0x00000013u);
+
+    for (uint32_t h = 0U; h < 2U; ++h) {
+        rv64_cpu_t *c = m->harts[h];
+        c->pc = base + (h == 1U ? 0x100ULL : 0ULL);
+        c->privilege = RV_PRIV_M;
+        c->satp = 0ULL;
+        c->mstatus = RV_DEFAULT_MSTATUS;
+        c->res_valid = 0;
+    }
+    h0->regs[2] = 0; h0->regs[3] = 0;
+    h1->regs[1] = 0;
+    h1->regs[2] = base + 0x2000ULL;
+    assert(rv64_jit_ensure_init(h0));
+    rv64_clint_live_t c0 = {.jit_budget_base = 1};
+    assert(rv64_jit_run(h0, 1, &c0) == 0);
+    assert(h0->jit->tb_alloc_used >= 1U);
+
+    /* 1) Explicit flush while h1 is actively executing compiled code. */
+    qsbr_thread_arg_t arg = { .hart = h1, .budget = (1LL << 40), .done = 0 };
+    pthread_t th;
+    assert(pthread_create(&th, NULL, qsbr_jit_worker, &arg) == 0);
+    int ready = 0;
+    for (uint32_t i = 0U; i < 200000U; ++i) {
+        if (__atomic_load_n(&h1->jit_in_run, __ATOMIC_ACQUIRE) != 0U &&
+            ram_read_u32_off(h1, 0x2000U) != 0U) {
+            ready = 1;
+            break;
+        }
+        sched_yield();
+    }
+    assert(ready);
+    rv64_jit_flush(h0);
+    int peer_done = 0;
+    for (uint32_t i = 0U; i < 200000U; ++i) {
+        if (__atomic_load_n(&arg.done, __ATOMIC_ACQUIRE) != 0) {
+            peer_done = 1;
+            break;
+        }
+        sched_yield();
+    }
+    assert(peer_done);
+    pthread_join(th, NULL);
+    assert((__atomic_load_n(&h1->async_exit_flags, __ATOMIC_ACQUIRE) & RV_EXIT_FLAG_JIT_QSBR) == 0U);
+    assert(__atomic_load_n(&m->jit_qsbr_active, __ATOMIC_ACQUIRE) == 0U);
+    assert(h0->jit->tb_alloc_used == 0U);
+    assert(h0->jit->code_used == h0->jit->trampoline_end);
+    assert(__atomic_load_n(&h1->regs[1], __ATOMIC_ACQUIRE) > 0ULL);
+
+    /* Peer can safely execute again after reclamation. */
+    h1->pc = base + 0x100ULL; h1->regs[1] = 0; h1->regs[2] = base + 0x2000ULL;
+    ram_write_u32_off(h1, 0x2000U, 0U);
+    rv64_clint_live_t c1 = {.jit_budget_base = 64};
+    assert(rv64_jit_run(h1, 64, &c1) == 0);
+    assert(__atomic_load_n(&h1->regs[1], __ATOMIC_ACQUIRE) > 0ULL);
+    /* Flushed hart recompiles and runs correctly. */
+    h0->pc = base; h0->regs[2] = 0; h0->regs[3] = 0;
+    rv64_clint_live_t c0b = {.jit_budget_base = 2};
+    assert(rv64_jit_run(h0, 2, &c0b) == 0);
+    assert(h0->regs[2] == 1ULL && h0->regs[3] == 1ULL);
+    assert(h0->jit->tb_alloc_used >= 1U);
+
+    /* 2) Force TB-pool-full eviction path under a concurrent active peer. */
+    h1->pc = base + 0x100ULL; h1->regs[1] = 0; h1->regs[2] = base + 0x2000ULL;
+    ram_write_u32_off(h1, 0x2000U, 0U);
+    qsbr_thread_arg_t arg2 = { .hart = h1, .budget = (1LL << 40), .done = 0 };
+    pthread_t th2;
+    assert(pthread_create(&th2, NULL, qsbr_jit_worker, &arg2) == 0);
+    ready = 0;
+    for (uint32_t i = 0U; i < 200000U; ++i) {
+        if (__atomic_load_n(&h1->jit_in_run, __ATOMIC_ACQUIRE) != 0U &&
+            ram_read_u32_off(h1, 0x2000U) != 0U) {
+            ready = 1;
+            break;
+        }
+        sched_yield();
+    }
+    assert(ready);
+    ram_write_u32_off(h0, 0x020U, t_enc_i(0x13, 2, 0, 2, 1));
+    h0->pc = base + 0x020ULL;
+    h0->regs[2] = 0; h0->regs[3] = 0;
+    h0->jit->tb_alloc_used = RV_JIT_MAX_TBS; /* force compile path pre-flush */
+    rv64_clint_live_t c0c = {.jit_budget_base = 1};
+    assert(rv64_jit_run(h0, 1, &c0c) == 0);
+    peer_done = 0;
+    for (uint32_t i = 0U; i < 200000U; ++i) {
+        if (__atomic_load_n(&arg2.done, __ATOMIC_ACQUIRE) != 0) {
+            peer_done = 1;
+            break;
+        }
+        sched_yield();
+    }
+    assert(peer_done);
+    pthread_join(th2, NULL);
+    assert(__atomic_load_n(&m->jit_qsbr_active, __ATOMIC_ACQUIRE) == 0U);
+    assert((__atomic_load_n(&h1->async_exit_flags, __ATOMIC_ACQUIRE) & RV_EXIT_FLAG_JIT_QSBR) == 0U);
+    assert(h0->jit->tb_alloc_used >= 1U && h0->jit->tb_alloc_used < RV_JIT_MAX_TBS);
+    assert(h0->regs[2] == 1ULL);
+
+    destroy_machine(m);
+}
+
 int main(void) {
     const uint64_t base = 0x80000000;
     rv64_machine_t *m = create_machine(base, 1u << 20, 2);
@@ -1089,6 +1366,15 @@ int main(void) {
     check_cross_hart_reservation();
     check_lazy_memory_loops();
     check_mem_widths();
+    check_cbo_zero();
+    check_mem_loop_accel();
+    check_qsbr_reclaim();
+#if !RV_JIT_A64 && (defined(__x86_64__) || defined(_M_X64))
+    if (!rv64_jit_rel32_alignment_selftest()) {
+        fprintf(stderr, "x86 rel32 alignment selftest FAILED\n");
+        return 1;
+    }
+#endif
 #if RV_JIT_A64 || (defined(__x86_64__) && defined(__linux__))
     if (rv64_host_has_sha2()) check_sha_helpers();
 #endif

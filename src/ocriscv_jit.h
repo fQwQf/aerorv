@@ -240,6 +240,9 @@ void rv64_jit_on_ram_resize(rv64_cpu_t *ctx);
 /* Execution & introspection */
 int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_live);
 bool rv64_jit_is_active(rv64_cpu_t *ctx);
+#if !RV_JIT_A64
+bool rv64_jit_rel32_alignment_selftest(void);
+#endif
 int32_t rv64_jit_compiled_blocks(const rv64_cpu_t *ctx);
 
 /* Inline targeted SMC check helpers for C RAM writers (4 KiB granularity — cross-hart bitmask aware!) */

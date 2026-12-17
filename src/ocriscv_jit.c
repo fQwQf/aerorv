@@ -7643,14 +7643,15 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
                         emit_not_r64(b, X64_R8);
                         emit_alu_r64_r64(b, 0x23U, X64_R8, X64_RAX);
                     }
-                    /* Exact csr_set_satp: accept mode 0 (BARE) or 8 (SV39), ignore unsupported modes */
+                    /* Exact csr_set_satp: accept mode 0 (BARE) or 8 (SV39, preserving
+                     * the 16-bit ASID field), ignore unsupported modes. */
                     emit_mov_r64_r64(b, X64_RCX, X64_R8);
                     emit_shift_r64_imm(b, SH_EXT_SHR, X64_RCX, 60U);
-                    emit_mov_r64_imm64(b, X64_RDX, RV_PPN_MASK);
                     emit_test_r32_r32(b, X64_RCX, X64_RCX);
                     uint32_t jz_bare = emit_jcc_rel32_placeholder(b, X64_CC_E);
                     emit_alu_r32_imm(b, ALU_EXT_CMP, X64_RCX, RV_SATP_MODE_SV39);
                     uint32_t jne_keep = emit_jcc_rel32_placeholder(b, X64_CC_NE);
+                    emit_mov_r64_imm64(b, X64_RDX, RV_PPN_MASK | RV_SATP_ASID_MASK);
                     emit_alu_r64_r64(b, 0x23U, X64_R8, X64_RDX);
                     emit_mov_r64_imm64(b, X64_RCX, ((uint64_t)RV_SATP_MODE_SV39) << 60);
                     emit_alu_r64_r64(b, 0x0BU, X64_R8, X64_RCX);
@@ -7658,6 +7659,7 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
                     if (JIT_LIKELY(!b->overflow)) {
                         patch_rel32(b->buf, jz_bare, b->pos);
                     }
+                    emit_mov_r64_imm64(b, X64_RDX, RV_PPN_MASK);
                     emit_alu_r64_r64(b, 0x23U, X64_R8, X64_RDX);
                     if (JIT_LIKELY(!b->overflow)) {
                         patch_rel32(b->buf, jmp_store, b->pos);

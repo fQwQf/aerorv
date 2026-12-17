@@ -207,6 +207,108 @@ static void check_atomic_reservation(void) {
     destroy_machine(jm);
     destroy_machine(rm);
 }
+static uint32_t t_enc_csr(uint32_t f3, uint32_t rd, uint32_t csr, uint32_t rs1) {
+    return (csr << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | 0x73u;
+}
+
+/* Differential test for inline CSR read/modify/write forms: SSTATUS (including
+ * exact WARL/SD recomputation), FFLAGS/FRM/FCSR, and SATP ASID preservation. */
+static void check_csr_forms(void) {
+    const uint64_t base = 0x80000000ULL, size = 1ULL << 20;
+    rv64_machine_t *m = create_machine(base, size, 2U);
+    assert(m);
+    rv64_cpu_t *ref = m->harts[0], *jit = m->harts[1];
+    (void)ref; (void)jit;
+    uint32_t prog[64];
+    unsigned n = 0;
+    /* SSTATUS read/write/set/clear/immediate forms with varied source regs. */
+    prog[n++] = t_enc_csr(1, 5, RV_CSR_SSTATUS, 6);
+    prog[n++] = t_enc_csr(1, 0, RV_CSR_SSTATUS, 7);
+    prog[n++] = t_enc_csr(2, 8, RV_CSR_SSTATUS, 9);
+    prog[n++] = t_enc_csr(3, 10, RV_CSR_SSTATUS, 11);
+    prog[n++] = t_enc_csr(5, 12, RV_CSR_SSTATUS, 0x1f);
+    prog[n++] = t_enc_csr(6, 13, RV_CSR_SSTATUS, 0x02);
+    prog[n++] = t_enc_csr(7, 14, RV_CSR_SSTATUS, 0x02);
+    prog[n++] = t_enc_csr(7, 15, RV_CSR_SSTATUS, 0x1f);
+    prog[n++] = t_enc_csr(2, 16, RV_CSR_SSTATUS, 0);
+    prog[n++] = t_enc_csr(2, 0, RV_CSR_SSTATUS, 20); /* restore FS=DIRTY */
+    /* FP CSRs: FFLAGS / FRM / FCSR all operation forms. */
+    prog[n++] = t_enc_csr(1, 5, RV_CSR_FFLAGS, 6);
+    prog[n++] = t_enc_csr(2, 7, RV_CSR_FFLAGS, 8);
+    prog[n++] = t_enc_csr(3, 9, RV_CSR_FFLAGS, 10);
+    prog[n++] = t_enc_csr(5, 11, RV_CSR_FFLAGS, 7);
+    prog[n++] = t_enc_csr(6, 12, RV_CSR_FFLAGS, 0x1a);
+    prog[n++] = t_enc_csr(7, 13, RV_CSR_FFLAGS, 0x05);
+    prog[n++] = t_enc_csr(2, 14, RV_CSR_FFLAGS, 0);
+    prog[n++] = t_enc_csr(1, 5, RV_CSR_FRM, 6);
+    prog[n++] = t_enc_csr(2, 7, RV_CSR_FRM, 8);
+    prog[n++] = t_enc_csr(3, 9, RV_CSR_FRM, 10);
+    prog[n++] = t_enc_csr(7, 11, RV_CSR_FRM, 5);
+    prog[n++] = t_enc_csr(1, 5, RV_CSR_FCSR, 6);
+    prog[n++] = t_enc_csr(2, 7, RV_CSR_FCSR, 8);
+    prog[n++] = t_enc_csr(3, 9, RV_CSR_FCSR, 10);
+    prog[n++] = t_enc_csr(5, 11, RV_CSR_FCSR, 0x1f);
+    prog[n++] = t_enc_csr(2, 12, RV_CSR_FCSR, 0);
+    /* SATP writes in M-mode (no translation active) check ASID preservation. */
+    prog[n++] = t_enc_csr(1, 5, RV_CSR_SATP, 6);
+    prog[n++] = t_enc_csr(2, 7, RV_CSR_SATP, 8);
+    prog[n++] = t_enc_csr(3, 9, RV_CSR_SATP, 10);
+    prog[n++] = t_enc_csr(5, 11, RV_CSR_SATP, 0x0a);
+    prog[n++] = t_enc_csr(2, 12, RV_CSR_SATP, 0);
+    assert(n <= 64U);
+    const unsigned budgets[] = {1, 2, 3, 5, 7, 11, 97};
+    for (unsigned trial = 0; trial < 48; ++trial) {
+        for (unsigned g = 1; g < 32; ++g)
+            ref->regs[g] = jit->regs[g] = random64();
+        ref->regs[20] = jit->regs[20] = 3ULL << RV_MSTATUS_FS_SHIFT;
+        ref->pc = jit->pc = base;
+        ref->privilege = jit->privilege = RV_PRIV_M;
+        uint64_t ms = RV_DEFAULT_MSTATUS |
+            (random64() & (RV_MSTATUS_WRITE_MASK | RV_MSTATUS_SD));
+        /* Keep FP enabled (FS != OFF) so FP CSR tests execute without trapping. */
+        ms = (ms & ~RV_MSTATUS_FS_MASK) |
+             (((random64() % 3U) + 1U) << RV_MSTATUS_FS_SHIFT);
+        ref->mstatus = jit->mstatus = ms;
+        ref->fcsr = jit->fcsr = (uint32_t)(random64() & 0xFFU);
+        ref->satp = jit->satp = 0ULL;
+        for (unsigned i = 0; i < n; ++i)
+            ram_write_u32_off(jit, (uint64_t)i * 4ULL, prog[i]);
+        unsigned pc = 0, bi = trial % (sizeof(budgets) / sizeof(budgets[0]));
+        while (pc < n) {
+            unsigned budget = budgets[bi++ % (sizeof(budgets) / sizeof(budgets[0]))];
+            if (budget > n - pc) budget = n - pc;
+            for (unsigned j = 0; j < budget; ++j) {
+                uint64_t npc = 0, tc = 0, tv = 0;
+                int rc = execute_insn32(ref, prog[pc + j], 4, &npc, &tc, &tv);
+                if (rc != STEP_OK) {
+                    fprintf(stderr, "csr_forms ref bad insn pc=%u rc=%d\\n", pc + j, rc);
+                    abort();
+                }
+                ref->pc = npc;
+            }
+            rv64_clint_live_t clint = { .jit_budget_base = (int64_t)budget };
+            int64_t left = rv64_jit_run(jit, (int64_t)budget, &clint);
+            if (left || jit->pc != ref->pc || jit->fcsr != ref->fcsr ||
+                jit->mstatus != ref->mstatus || jit->satp != ref->satp ||
+                memcmp(ref->regs, jit->regs, sizeof(ref->regs))) {
+                fprintf(stderr, "csr_forms FAIL trial=%u pc=%u budget=%u left=%" PRId64 "\\n",
+                        trial, pc, budget, left);
+                fprintf(stderr, "  pc %#" PRIx64 "/%#" PRIx64 " mstatus %#" PRIx64 "/%#" PRIx64
+                                " fcsr %x/%x satp %#" PRIx64 "/%#" PRIx64 "\\n",
+                        ref->pc, jit->pc, ref->mstatus, jit->mstatus, ref->fcsr, jit->fcsr,
+                        ref->satp, jit->satp);
+                for (unsigned g = 0; g < 32; ++g)
+                    if (ref->regs[g] != jit->regs[g])
+                        fprintf(stderr, "  x%u=%#" PRIx64 "/%#" PRIx64 "\\n",
+                                g, ref->regs[g], jit->regs[g]);
+                exit(1);
+            }
+            pc += budget;
+        }
+    }
+    destroy_machine(m);
+}
+
 static void directed_tests(rv64_machine_t *m) {
     /* LUI + ADDI / ADDIW constant pairs (including 32-bit sign-wrap). */
     const uint32_t luipairs[] = {
@@ -575,14 +677,15 @@ static void check_superpage_refill(uint32_t num_harts) {
      * the active 64 KiB host slots, including pages the guest never touched. */
     uint32_t idx0 = (uint32_t)((0x40003000ULL >> 12) & RV_SOFTMMU_MASK);
     uint32_t idx1 = (uint32_t)((0x40013000ULL >> 12) & RV_SOFTMMU_MASK);
+    const rv64_softmmu_ctx_t *smc = &jit->softmmu_ctx[jit->softmmu_ctx_cur];
     if ((num_harts == 1U &&
-         (jit->softmmu_w[1][idx0].tag != 0x40003000ULL ||
-          jit->softmmu_w[1][idx1].tag != 0x40013000ULL)) ||
-        jit->softmmu_r[1][idx0].tag != 0x40003000ULL ||
-        jit->softmmu_r[1][idx1].tag != 0x40013000ULL) {
+         (smc->w[1][idx0].tag != 0x40003000ULL ||
+          smc->w[1][idx1].tag != 0x40013000ULL)) ||
+        smc->r[1][idx0].tag != 0x40003000ULL ||
+        smc->r[1][idx1].tag != 0x40013000ULL) {
         fprintf(stderr, "superpage prefill harts=%u table not prefilled w=%" PRIx64
                         " r=%" PRIx64 "\n", num_harts,
-                jit->softmmu_w[1][idx0].tag, jit->softmmu_r[1][idx0].tag);
+                smc->w[1][idx0].tag, smc->r[1][idx0].tag);
         exit(1);
     }
     uint32_t v2000 = ram_read_u32_off(jit, 0x2000 >> 0);
@@ -891,6 +994,7 @@ int main(void) {
     assert(jit->jit_exec_steps == 2048u * 96 && !jit->jit_fallback_steps);
     printf("JIT differential parity OK (%" PRIu64 " instructions)\n", jit->jit_exec_steps);
     directed_tests(m);
+    check_csr_forms();
     check_atomic_reservation();
     check_lazy_memory_loops();
     check_mem_widths();

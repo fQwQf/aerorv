@@ -84,20 +84,172 @@ static bool csr_fast(a64_t *b, const jit_insn_t *in, unsigned i) {
         sync_doubles(b, true);
         write_gpr(b, in->rd, 0);
         return true;
-    case RV_CSR_SSTATUS: case RV_CSR_MSTATUS: case RV_CSR_SATP:
+    case RV_CSR_FFLAGS: case RV_CSR_FRM: case RV_CSR_FCSR: {
+        bool fflags = (csr == RV_CSR_FFLAGS);
+        bool frm = (csr == RV_CSR_FRM);
+        memop(b, true, 0, CTX, CPU_OFF(fcsr), 2);
+        if (fflags) {
+            imm(b, 1, 0x1F);
+            rrr(b, 0x8a000000, 2, 0, 1);
+        } else if (frm) {
+            a64_emit_shift_imm(b, 2, 0, false, false, true, 5);
+            imm(b, 1, 7);
+            rrr(b, 0x8a000000, 2, 2, 1);
+        } else {
+            imm(b, 1, 0xFF);
+            rrr(b, 0x8a000000, 2, 0, 1);
+        }
         if (write) {
-            if (csr != RV_CSR_SSTATUS || in->f3 != 7) return false;
-            ld(b, 0, CPU_OFF(mstatus));
-            mov(b, 1, 0);
-            imm(b, 2, RV_SSTATUS_READ_MASK);
-            rrr(b, 0x8a000000, 1, 1, 2);
-            write_gpr(b, in->rd, 1);
-            if (in->rs1 & 2U) {
-                imm(b, 2, ~RV_MSTATUS_SIE);
-                rrr(b, 0x8a000000, 0, 0, 2);
-                st(b, 0, CPU_OFF(mstatus));
+            if (in->f3 & 4U) {
+                imm(b, 3, in->rs1);
+            } else {
+                int src = read_gpr(b, in->rs1, 3);
+                mov(b, 3, src);
             }
+            if (op == 1U) mov(b, 4, 3);
+            else if (op == 2U) rrr(b, 0xaa000000, 4, 2, 3);
+            else rrr(b, 0x8a200000, 4, 2, 3);
+            if (fflags) {
+                imm(b, 1, 0x1F);
+                rrr(b, 0x8a000000, 4, 4, 1);
+                imm(b, 1, ~0x1F);
+                rrr(b, 0x8a000000, 0, 0, 1);
+                rrr(b, 0xaa000000, 0, 0, 4);
+            } else if (frm) {
+                imm(b, 1, 7);
+                rrr(b, 0x8a000000, 4, 4, 1);
+                a64_emit_shift_imm(b, 4, 4, true, false, true, 5);
+                imm(b, 1, 0x1F);
+                rrr(b, 0x8a000000, 0, 0, 1);
+                rrr(b, 0xaa000000, 0, 0, 4);
+            } else {
+                imm(b, 1, 0xFF);
+                rrr(b, 0x8a000000, 4, 4, 1);
+                mov(b, 0, 4);
+            }
+            memop(b, false, 0, CTX, CPU_OFF(fcsr), 2);
+            fp_dirty(b);
+            if (frm || csr == RV_CSR_FCSR) {
+                imm(b, 1, 1);
+                memop(b, false, 1, CTX, CPU_OFF(jit_flags_dirty), 0);
+            }
+        }
+        write_gpr(b, in->rd, 2);
+        return true;
+    }
+    case RV_CSR_SSTATUS: case RV_CSR_MSTATUS: case RV_CSR_SATP:
+        if (write && csr == RV_CSR_SATP) {
+            /* Inline SATP write/modify with full ASID field (terminates TB). */
+            ld(b, 2, CPU_OFF(satp)); /* x2 = old satp */
+            mov(b, 0, 2);            /* x0 = kept value for unsupported modes */
+            if (in->f3 & 4U) {
+                imm(b, 3, in->rs1);
+            } else {
+                int src = read_gpr(b, in->rs1, 3);
+                mov(b, 3, src);
+            }
+            if (op == 1U) mov(b, 4, 3);
+            else if (op == 2U) rrr(b, 0xaa000000, 4, 2, 3);
+            else rrr(b, 0x8a200000, 4, 2, 3);
+            a64_emit_shift_imm(b, 5, 4, false, false, false, 60);
+            cmp(b, 5, ZR);
+            uint32_t bare = label(b, EQ);
+            imm(b, 6, 8);
+            cmp(b, 5, 6);
+            uint32_t keep = label(b, NE);
+            imm(b, 6, RV_PPN_MASK | RV_SATP_ASID_MASK);
+            rrr(b, 0x8a000000, 0, 4, 6);
+            imm(b, 6, ((uint64_t)RV_SATP_MODE_SV39) << 60);
+            rrr(b, 0xaa000000, 0, 0, 6);
+            uint32_t stored = b->pos;
+            jump(b, 0); /* placeholder -> done */
+            bind(b, bare);
+            imm(b, 6, RV_PPN_MASK);
+            rrr(b, 0x8a000000, 0, 4, 6);
+            bind(b, keep);
+            /* patch jump(0) inserted before bare to here */
+            uint32_t done = b->pos;
+            uint32_t *jw = (uint32_t *)(b->jit->writable + stored);
+            *jw = a64_jump(stored, done);
+            st(b, 0, CPU_OFF(satp));
+            write_gpr(b, in->rd, 2);
+            imm(b, 1, 1);
+            memop(b, false, 1, CTX, CPU_OFF(jit_satp_changed), 0);
+            memop(b, false, 1, CTX, CPU_OFF(jit_flags_dirty), 0);
+            imm(b, 1, 2);
+            memop(b, false, 1, CTX, CPU_OFF(jit_check_irq), 0);
             return true;
+        }
+        if (write) {
+            if (csr != RV_CSR_SSTATUS) return false;
+            if (in->f3 == 7U && (in->rs1 & ~2U) == 0U) {
+                /* CSRRCI sstatus clears SIE only: never terminates TB. */
+                ld(b, 0, CPU_OFF(mstatus));
+                mov(b, 1, 0);
+                imm(b, 2, RV_SSTATUS_READ_MASK);
+                rrr(b, 0x8a000000, 1, 1, 2);
+                write_gpr(b, in->rd, 1);
+                if (in->rs1 & 2U) {
+                    imm(b, 2, ~RV_MSTATUS_SIE);
+                    rrr(b, 0x8a000000, 0, 0, 2);
+                    st(b, 0, CPU_OFF(mstatus));
+                }
+                return true;
+            }
+            if ((in->f3 == 1U || in->f3 == 2U || in->f3 == 3U || in->f3 == 5U)) {
+                /* Full SSTATUS write/read-modify-write (terminates TB): preserve
+                 * exact WARL/SD semantics and force flag+IRQ resync on exit. */
+                ld(b, 0, CPU_OFF(mstatus));
+                imm(b, 1, RV_SSTATUS_READ_MASK);
+                rrr(b, 0x8a000000, 2, 0, 1); /* x2 = old_sstatus */
+                if (in->f3 == 5U) {
+                    imm(b, 3, in->rs1);
+                } else {
+                    int src = read_gpr(b, in->rs1, 3);
+                    mov(b, 3, src);
+                }
+                if (in->f3 == 1U || in->f3 == 5U) mov(b, 4, 3);
+                else if (in->f3 == 2U) rrr(b, 0xaa000000, 4, 2, 3); /* ORR */
+                else rrr(b, 0x8a200000, 4, 2, 3);                  /* BIC */
+                imm(b, 5, RV_SSTATUS_WRITE_MASK);
+                rrr(b, 0x8a000000, 4, 4, 5);
+                imm(b, 5, ~RV_SSTATUS_WRITE_MASK);
+                rrr(b, 0x8a000000, 0, 0, 5);
+                rrr(b, 0xaa000000, 0, 0, 4);
+                imm(b, 5, RV_MSTATUS_UXL_64 | RV_MSTATUS_SXL_64);
+                rrr(b, 0xaa000000, 0, 0, 5);
+                /* Recompute SD from FS/VS DIRTY exactly as csr_set_mstatus. */
+                uint32_t N, img, ims;
+                if (a64_encode_logical_imm(~RV_MSTATUS_SD, &N, &img, &ims)) {
+                    word(b, 0x92000000u | (N << 22) | (img << 16) | (ims << 10) |
+                             ((uint32_t)0 << 5) | 0u);
+                } else {
+                    imm(b, 6, ~RV_MSTATUS_SD);
+                    rrr(b, 0x8a000000, 0, 0, 6);
+                }
+                a64_emit_shift_imm(b, 5, 0, false, false, false, 9);
+                imm(b, 6, 0x33);
+                rrr(b, 0x8a000000, 5, 5, 6);
+                addi(b, 5, 5, 0x11);
+                imm(b, 6, 0x44);
+                rrr(b, 0x8a000000, 5, 5, 6);
+                cmp(b, 5, ZR);
+                uint32_t no_sd = label(b, EQ);
+                if (a64_encode_logical_imm(RV_MSTATUS_SD, &N, &img, &ims)) {
+                    word(b, 0xb2000000u | (N << 22) | (img << 16) | (ims << 10) |
+                             ((uint32_t)0 << 5) | 0u);
+                } else {
+                    imm(b, 6, RV_MSTATUS_SD);
+                    rrr(b, 0xaa000000, 0, 0, 6);
+                }
+                bind(b, no_sd);
+                st(b, 0, CPU_OFF(mstatus));
+                write_gpr(b, in->rd, 2);
+                imm(b, 1, 0x0201U); /* jit_flags_dirty=1, jit_check_irq=2 */
+                memop(b, false, 1, CTX, CPU_OFF(jit_flags_dirty), 1);
+                return true;
+            }
+            return false;
         }
         ld(b, 0, csr == RV_CSR_SATP ? CPU_OFF(satp) : CPU_OFF(mstatus));
         if (csr == RV_CSR_SSTATUS) {

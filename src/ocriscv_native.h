@@ -75,6 +75,7 @@ extern "C" {
 
 /* QEMU-style SoftMMU geometry (3 banks: U-mode, S(SUM=0)/Bare, S(SUM=1)) */
 #define RV_SOFTMMU_BANKS    3U
+#define RV_SOFTMMU_CONTEXTS 4U
 #define RV_SOFTMMU_SIZE     4096U
 #define RV_SOFTMMU_MASK     (RV_SOFTMMU_SIZE - 1U)
 #define RV_SOFTMMU_SLOW_BIT 1ULL
@@ -238,6 +239,7 @@ extern "C" {
 #define RV_PTE_D (1ULL << 7)
 #define RV_PTE_RESERVED_MASK 0xFFC0000000000000ULL
 #define RV_PPN_MASK          0x00000FFFFFFFFFFFULL
+#define RV_SATP_ASID_MASK    0x0FFFF00000000000ULL
 
 /* FP flags and NaN constants */
 #define RV_FP_FLAG_NX (1U << 0)
@@ -268,6 +270,25 @@ typedef struct rv64_tlb_entry {
     uint8_t level; /* 0=4KiB, 1=2MiB megapage, 2=1GiB gigapage */
     uint8_t _pad[6];
 } rv64_tlb_entry_t;
+
+/* Per-address-space SoftMMU cache set: one recent satp context (3 privilege/SUM
+ * banks each). Context switches reuse warm tables instead of flushing them. */
+typedef struct rv64_softmmu_ctx {
+    rv64_softmmu_entry_t *r[RV_SOFTMMU_BANKS];
+    rv64_softmmu_entry_t *w[RV_SOFTMMU_BANKS];
+    uint64_t *r_pa[RV_SOFTMMU_BANKS];
+    uint64_t *w_pa[RV_SOFTMMU_BANKS];
+    uint64_t r_dirty[RV_SOFTMMU_BANKS];
+    uint64_t w_dirty[RV_SOFTMMU_BANKS];
+    uint64_t bank_satp[RV_SOFTMMU_BANKS];
+    uint8_t bank_mxr[RV_SOFTMMU_BANKS];
+    uint8_t bank_is_sv39[RV_SOFTMMU_BANKS];
+    uint8_t r_has_zero[RV_SOFTMMU_BANKS];
+    uint8_t valid;
+    uint8_t _pad[3];
+    uint64_t satp;
+    uint64_t lru;
+} rv64_softmmu_ctx_t;
 
 struct rv64_l1_entry;
 struct rv64_jit_state;
@@ -500,17 +521,11 @@ typedef struct rv64_cpu {
     uint64_t rfence_req_seq;
     uint64_t rfence_ack_seq;
 
-    /* SoftMMU 3-bank backing storage (heap-allocated on hart create) */
-    rv64_softmmu_entry_t *softmmu_r[RV_SOFTMMU_BANKS];
-    rv64_softmmu_entry_t *softmmu_w[RV_SOFTMMU_BANKS];
-    uint64_t *softmmu_r_pa[RV_SOFTMMU_BANKS];
-    uint64_t *softmmu_w_pa[RV_SOFTMMU_BANKS];
-    uint64_t softmmu_r_dirty[RV_SOFTMMU_BANKS];
-    uint64_t softmmu_w_dirty[RV_SOFTMMU_BANKS];
-    uint64_t softmmu_bank_satp[RV_SOFTMMU_BANKS];
-    uint8_t softmmu_bank_mxr[RV_SOFTMMU_BANKS];
-    uint8_t softmmu_bank_is_sv39[RV_SOFTMMU_BANKS];
-    uint8_t softmmu_r_has_zero[RV_SOFTMMU_BANKS];
+    /* SoftMMU multi-context bank ring (heap-allocated on hart create) */
+    rv64_softmmu_ctx_t softmmu_ctx[RV_SOFTMMU_CONTEXTS];
+    uint32_t softmmu_ctx_cur;
+    uint32_t _softmmu_ctx_pad;
+    uint64_t softmmu_ctx_lru;
     uint8_t softmmu_initialized;
 
     /* Private QEMU TCG-style JIT state (lazily initialized on first execution!) */

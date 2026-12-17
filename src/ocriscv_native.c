@@ -4020,6 +4020,27 @@ enum {
  * Performs a guest load of width 1/2/4/8 bytes at virtual address `va`.
  * Returns STEP_OK (storing value into *out_val), STEP_TRAP, or STEP_MMIO_READ.
  */
+RV_INLINE bool fast_uart_tx_append(rv64_machine_t *m, uint8_t ch) {
+    if (RV_UNLIKELY(m == NULL || m->fast_uart_tx_ring == NULL)) {
+        return false;
+    }
+    while (__atomic_exchange_n(&m->fast_uart_tx_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {}
+    uint32_t cap = m->fast_uart_tx_cap;
+    uint32_t count = __atomic_load_n(&m->fast_uart_tx_count, __ATOMIC_RELAXED);
+    uint32_t tail = m->fast_uart_tx_tail;
+    if (RV_UNLIKELY(count >= cap)) {
+        m->fast_uart_tx_head = (m->fast_uart_tx_head + 1U) % cap;
+        count--;
+    }
+    m->fast_uart_tx_ring[tail] = ch;
+    tail++;
+    if (tail >= cap) tail = 0U;
+    m->fast_uart_tx_tail = tail;
+    __atomic_store_n(&m->fast_uart_tx_count, count + 1U, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->fast_uart_tx_lock, 0U, __ATOMIC_RELEASE);
+    return true;
+}
+
 RV_INLINE int guest_load(rv64_cpu_t *ctx, uint64_t va, int width, bool is_signed, bool is_fp,
                          uint32_t rd, uint64_t next_pc, uint64_t *out_val,
                          uint64_t *trap_cause, uint64_t *trap_tval) {
@@ -4149,6 +4170,16 @@ RV_INLINE int guest_load(rv64_cpu_t *ctx, uint64_t va, int width, bool is_signed
     }
 
 mmio_handoff:
+    {
+        rv64_machine_t *fam = ctx->machine;
+        uint64_t fbase = (fam != NULL) ? __atomic_load_n(&fam->fast_uart_base, __ATOMIC_ACQUIRE) : 0ULL;
+        if (RV_UNLIKELY(fbase != 0ULL) &&
+            pa == fbase + 5ULL && width <= 4 && !is_fp &&
+            __atomic_load_n(&fam->fast_uart_rx_pending, __ATOMIC_ACQUIRE) == 0U) {
+            *out_val = 0x60ULL; /* LSR_THRE | LSR_TEMT */
+            return STEP_OK;
+        }
+    }
     ctx->mmio_pending = 1;
     ctx->mmio_is_write = 0;
     ctx->mmio_rd = (int32_t)rd;
@@ -4262,6 +4293,18 @@ RV_INLINE int guest_store(rv64_cpu_t *ctx, uint64_t va, int width, uint64_t val,
     }
 
 mmio_handoff:
+    {
+        rv64_machine_t *fam = ctx->machine;
+        uint64_t fbase = (fam != NULL) ? __atomic_load_n(&fam->fast_uart_base, __ATOMIC_ACQUIRE) : 0ULL;
+        if (RV_UNLIKELY(fbase != 0ULL) &&
+            pa == fbase &&
+            __atomic_load_n(&fam->fast_uart_tx_enabled, __ATOMIC_ACQUIRE) != 0U) {
+            invalidate_reservation(ctx, pa, (uint64_t)width);
+            if (RV_LIKELY(fast_uart_tx_append(fam, (uint8_t)val))) {
+                return STEP_OK;
+            }
+        }
+    }
     invalidate_reservation(ctx, pa, (uint64_t)width);
     ctx->mmio_pending = 1;
     ctx->mmio_is_write = 1;
@@ -8067,13 +8110,16 @@ int64_t rv64_jit_helper_amo_slow(rv64_cpu_t *ctx, uint64_t insn64, uint64_t insn
     return (int64_t)(retired_before + 1ULL);
 }
 
-int64_t rv64_jit_helper_ecall(rv64_cpu_t *ctx, uint64_t insn_len, uint64_t retired_before) {
+static uint64_t rv64_clint_live_refresh_time(rv64_cpu_t *ctx, rv64_clint_live_t *clint);
+
+int64_t rv64_jit_helper_ecall(rv64_cpu_t *ctx, uint64_t insn_len, uint64_t retired_before,
+                             uint64_t r12_tb_start) {
     if (ctx->privilege == RV_PRIV_U) {
         return rv64_jit_helper_trap(ctx, RV_CAUSE_ECALL_U, 0ULL, retired_before);
     }
     if (ctx->privilege == RV_PRIV_S) {
         if (ctx->host_sbi_enabled != 0) {
-            /* C-level bypass for high-frequency SBI v2 BASE queries. */
+            /* C-level bypass for high-frequency SBI queries and timer programming. */
             uint64_t eid = ctx->regs[17];
             uint64_t fid = ctx->regs[16];
             if (eid == 0x10ULL && fid <= 3ULL) {
@@ -8093,6 +8139,30 @@ int64_t rv64_jit_helper_ecall(rv64_cpu_t *ctx, uint64_t insn_len, uint64_t retir
                 ctx->regs[11] = value;
                 ctx->pc += insn_len;
                 return (int64_t)(retired_before + 1ULL);
+            }
+            if (eid == 0x00ULL || (eid == 0x54494D45ULL && fid == 0ULL)) {
+                rv64_clint_live_t *clint = ctx->jit_clint_live;
+                if (clint != NULL && clint->has_clint) {
+                    uint64_t target = ctx->regs[10];
+                    int64_t r12_after = (int64_t)r12_tb_start - (int64_t)(retired_before + 1ULL);
+                    rv64_clint_flush_steps(ctx, r12_after);
+                    if (eid == 0x54494D45ULL) {
+                        ctx->regs[10] = 0ULL;
+                        ctx->regs[11] = 0ULL;
+                    } else {
+                        ctx->regs[10] = 0ULL;
+                    }
+                    ctx->pc += insn_len;
+                    (void)rv64_clint_live_refresh_time(ctx, clint);
+                    clint->stimecmp = target;
+                    clint->sbi_timer_armed = true;
+                    clint_sync_to_cpu(ctx, clint->mtime, clint->mtimecmp,
+                                      clint->stimecmp, clint->sbi_timer_armed, clint->msip);
+                    if ((rv64_mip_load_atomic(ctx) & ctx->mie) != 0ULL) {
+                        ctx->jit_check_irq = 1U;
+                    }
+                    return (int64_t)(retired_before + 1ULL);
+                }
             }
             ctx->pending_ecall_len = (int32_t)insn_len;
             ctx->jit_exit_code = RV_EXIT_SBI_ECALL;
@@ -8237,29 +8307,41 @@ int64_t rv64_jit_helper_vec_mid(rv64_cpu_t *ctx, uint64_t insn64) {
     return 0;
 }
 
-uint64_t rv64_jit_helper_rdtime(rv64_cpu_t *ctx) {
-    rv64_clint_live_t *clint = ctx->jit_clint_live;
+static uint64_t rv64_clint_live_refresh_time(rv64_cpu_t *ctx, rv64_clint_live_t *clint) {
     uint64_t live = 0ULL;
-    if (RV_LIKELY(clint != NULL && clint->has_clint && rv_read_machine_live_mtime(ctx->machine, &live))) {
-        if (live > clint->mtime) {
-            clint->mtime = live;
-            clint_sync_to_cpu(ctx, clint->mtime, clint->mtimecmp,
-                              clint->stimecmp, clint->sbi_timer_armed, clint->msip);
+    if (clint != NULL && clint->has_clint) {
+        if (RV_LIKELY(rv_read_machine_live_mtime(ctx->machine, &live))) {
+            if (live > clint->mtime) clint->mtime = live;
+            return clint->mtime;
+        }
+        if (RV_LIKELY(ctx->mtime_live_wallclock != 0U)) {
+            uint64_t now_ns = rv_host_monotonic_ns();
+            uint64_t delta_ns = (now_ns >= ctx->mtime_anchor_ns) ? (now_ns - ctx->mtime_anchor_ns) : 0ULL;
+            live = ctx->mtime_anchor_val + (delta_ns / 100ULL);
+            if (live > clint->mtime) clint->mtime = live;
         }
         return clint->mtime;
     }
-    if (RV_LIKELY(ctx->mtime_live_wallclock != 0U && clint != NULL && clint->has_clint)) {
+    if (ctx->mtime_live_wallclock != 0U) {
         uint64_t now_ns = rv_host_monotonic_ns();
         uint64_t delta_ns = (now_ns >= ctx->mtime_anchor_ns) ? (now_ns - ctx->mtime_anchor_ns) : 0ULL;
         live = ctx->mtime_anchor_val + (delta_ns / 100ULL);
-        if (live > clint->mtime) {
-            clint->mtime = live;
-            clint_sync_to_cpu(ctx, clint->mtime, clint->mtimecmp,
-                              clint->stimecmp, clint->sbi_timer_armed, clint->msip);
-        }
-        return clint->mtime;
+        if (live > ctx->time_value) return live;
     }
     return ctx->time_value;
+}
+
+uint64_t rv64_jit_helper_rdtime(rv64_cpu_t *ctx) {
+    rv64_clint_live_t *clint = ctx->jit_clint_live;
+    if (RV_LIKELY(clint != NULL && clint->has_clint)) {
+        uint64_t t = rv64_clint_live_refresh_time(ctx, clint);
+        if (ctx->time_value != t) {
+            clint_sync_to_cpu(ctx, t, clint->mtimecmp,
+                              clint->stimecmp, clint->sbi_timer_armed, clint->msip);
+        }
+        return t;
+    }
+    return rv64_clint_live_refresh_time(ctx, clint);
 }
 
 RV_INLINE rv64_machine_t *handle_to_machine(jlong handle) {
@@ -8337,6 +8419,28 @@ static void rv_virtio_fd_release_path(const char *path) {
     __atomic_store_n(&rv_virtio_fd_lock, 0, __ATOMIC_RELEASE);
 }
 #endif
+
+static jint rv_virtio_direct_flush(JNIEnv *env, jstring path) {
+#if defined(_WIN32)
+    (void)env; (void)path;
+    return -2;
+#else
+    if (env == NULL || path == NULL) return -2;
+    const char *cpath = (*env)->GetStringUTFChars(env, path, NULL);
+    if (cpath == NULL) return -1;
+    /* Open a private descriptor: async flushes run off-thread and must not race the
+     * cached descriptor table used by pwritev/preadv or a concurrent backend close. */
+    int fd = open(cpath, O_RDWR);
+    (*env)->ReleaseStringUTFChars(env, path, cpath);
+    if (fd < 0) return -2;
+    int rc;
+    do { rc = fdatasync(fd); } while (rc < 0 && errno == EINTR);
+    int saved_errno = errno;
+    close(fd);
+    errno = saved_errno;
+    return (rc == 0) ? 0 : -1;
+#endif
+}
 
 static jint rv_virtio_direct_io(JNIEnv *env, jlong handle, jlong guest_addr, jint len,
                                 jlong file_off, jstring path, jboolean read_only,
@@ -8441,6 +8545,12 @@ JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_virtioBlockWrite(
     return rv_virtio_direct_io(env, handle, guestAddr, len, fileOffset, path, readOnly, false);
 }
 
+JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_virtioBlockFlush(
+    JNIEnv *env, jclass cls, jstring path) {
+    (void)cls;
+    return rv_virtio_direct_flush(env, path);
+}
+
 JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_virtioBlockClose(
     JNIEnv *env, jclass cls, jstring path) {
     (void)cls;
@@ -8493,6 +8603,8 @@ static void destroy_machine(rv64_machine_t *m) {
     m->pages = NULL;
     free(m->smc_code_page_4k);
     m->smc_code_page_4k = NULL;
+    free(m->fast_uart_tx_ring);
+    m->fast_uart_tx_ring = NULL;
     free(m);
 }
 
@@ -9273,7 +9385,7 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_importRamSparse(
     }
 }
 
-static void run_slice_write_out_meta(JNIEnv *env, jlongArray outMeta, const jlong out[9]) {
+static void run_slice_write_out_meta(JNIEnv *env, jlongArray outMeta, const jlong out[13]) {
     if (outMeta == NULL) {
         return;
     }
@@ -9281,13 +9393,13 @@ static void run_slice_write_out_meta(JNIEnv *env, jlongArray outMeta, const jlon
     if (len <= 0) {
         return;
     }
-    jsize n = (len < 9) ? len : 9;
+    jsize n = (len < 13) ? len : 13;
     (*env)->SetLongArrayRegion(env, outMeta, 0, n, out);
 }
 
 static jint run_hart_slice_core(
     JNIEnv *env, rv64_cpu_t *ctx, jint maxSteps, jlongArray clintParams, jlongArray outMeta) {
-    jlong out[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    jlong out[13] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 
     if (ctx == NULL) {
         run_slice_write_out_meta(env, outMeta, out);
@@ -9333,6 +9445,10 @@ static jint run_hart_slice_core(
             ticks_per_256 = (cparams[5] > 0) ? (uint64_t)cparams[5] : 0ULL;
             ctx->mtime_live_wallclock = 0U;
         }
+        if (ticks_per_256 != 0ULL && m != NULL &&
+            __atomic_load_n(&m->io_time_hold, __ATOMIC_ACQUIRE) != 0U) {
+            ticks_per_256 = 0ULL;
+        }
         while (RV_UNLIKELY(ctx->clint_insn_accum >= 256U)) {
             ctx->clint_insn_accum -= 256U;
             mtime += ticks_per_256;
@@ -9351,6 +9467,7 @@ static jint run_hart_slice_core(
         out[3] = (jlong)ctx->last_trap_tval;
         out[7] = (jlong)mtime;
         out[8] = (jlong)rv64_mip_load_atomic(ctx);
+        out[12] = (m != NULL && __atomic_load_n(&m->fast_uart_tx_count, __ATOMIC_ACQUIRE) != 0U) ? 1 : 0;
         run_slice_write_out_meta(env, outMeta, out);
         return RV_EXIT_UNHANDLED_TRAP;
     }
@@ -9365,6 +9482,7 @@ static jint run_hart_slice_core(
             out[1] = 0;
             out[7] = (jlong)(has_clint ? mtime : ctx->time_value);
             out[8] = (jlong)rv64_mip_load_atomic(ctx);
+            out[12] = (m != NULL && __atomic_load_n(&m->fast_uart_tx_count, __ATOMIC_ACQUIRE) != 0U) ? 1 : 0;
             run_slice_write_out_meta(env, outMeta, out);
             return RV_EXIT_BUDGET;
         }
@@ -9373,6 +9491,7 @@ static jint run_hart_slice_core(
     int32_t steps = 0;
     uint32_t clint_accum = ctx->clint_insn_accum;
     int32_t exit_code = RV_EXIT_BUDGET;
+    bool sbi_timer_dirty = false;
     ctx->jit_clint_ticking = (has_clint && ticks_per_256 > 0ULL) ? 1U : 0U;
 
     while (steps < maxSteps) {
@@ -9463,6 +9582,12 @@ static jint run_hart_slice_core(
                     steps += (int32_t)executed;
                     clint_accum = clint_live.clint_accum;
                     mtime = clint_live.mtime;
+                    if (clint_live.stimecmp != stimecmp || clint_live.sbi_timer_armed != sbi_timer_armed) {
+                        stimecmp = clint_live.stimecmp;
+                        sbi_timer_armed = clint_live.sbi_timer_armed;
+                        sbi_timer_dirty = true;
+                        clint_sync_to_cpu(ctx, mtime, mtimecmp, stimecmp, sbi_timer_armed, msip);
+                    }
                 }
                 if (RV_UNLIKELY(ctx->jit_exit_code != 0U)) {
                     uint8_t je = ctx->jit_exit_code;
@@ -9660,6 +9785,10 @@ static jint run_hart_slice_core(
     out[1] = (jlong)steps;
     out[7] = (jlong)(has_clint ? mtime : ctx->time_value);
     out[8] = (jlong)rv64_mip_load_atomic(ctx);
+    out[9] = (has_clint && sbi_timer_dirty) ? 1 : 0;
+    out[10] = (jlong)stimecmp;
+    out[11] = (jlong)(sbi_timer_armed ? 1 : 0);
+    out[12] = (m != NULL && __atomic_load_n(&m->fast_uart_tx_count, __ATOMIC_ACQUIRE) != 0U) ? 1 : 0;
 
     run_slice_write_out_meta(env, outMeta, out);
     return (jint)exit_code;
@@ -9977,6 +10106,99 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_syncMachineClintAnch
         __atomic_store_n(&m->mtime_anchor_val, (uint64_t)anchorMtime, __ATOMIC_RELAXED);
         __atomic_store_n(&m->mtime_anchor_seq, ((seq + 1U) | 1U) + 1U, __ATOMIC_RELEASE);
     }
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_beginAsyncIoTimeHold(
+    JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m != NULL) {
+        __atomic_add_fetch(&m->io_time_hold, 1U, __ATOMIC_ACQ_REL);
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_endAsyncIoTimeHold(
+    JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m != NULL) {
+        uint32_t cur = __atomic_load_n(&m->io_time_hold, __ATOMIC_ACQUIRE);
+        while (cur != 0U && !__atomic_compare_exchange_n(&m->io_time_hold, &cur, cur - 1U, false,
+                                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        }
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_configureFastUart(
+    JNIEnv *env, jclass cls, jlong handle, jlong baseAddr, jboolean txSafe, jboolean rxPending) {
+    (void)env;
+    (void)cls;
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL) {
+        return;
+    }
+    if (baseAddr <= 0) {
+        __atomic_store_n(&m->fast_uart_base, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&m->fast_uart_tx_enabled, 0U, __ATOMIC_RELEASE);
+        __atomic_store_n(&m->fast_uart_rx_pending, 0U, __ATOMIC_RELEASE);
+        return;
+    }
+    if (m->fast_uart_tx_ring == NULL) {
+        while (__atomic_exchange_n(&m->fast_uart_tx_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {}
+        if (m->fast_uart_tx_ring == NULL) {
+            uint8_t *ring = (uint8_t *)calloc((size_t)RV_FAST_UART_RING_SIZE, 1U);
+            if (ring != NULL) {
+                m->fast_uart_tx_ring = ring;
+                m->fast_uart_tx_cap = RV_FAST_UART_RING_SIZE;
+                m->fast_uart_tx_head = 0U;
+                m->fast_uart_tx_tail = 0U;
+                __atomic_store_n(&m->fast_uart_tx_count, 0U, __ATOMIC_RELEASE);
+            }
+        }
+        __atomic_store_n(&m->fast_uart_tx_lock, 0U, __ATOMIC_RELEASE);
+        if (m->fast_uart_tx_ring == NULL) {
+            return;
+        }
+    }
+    __atomic_store_n(&m->fast_uart_tx_enabled, (txSafe != JNI_FALSE) ? 1U : 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->fast_uart_rx_pending, (rxPending != JNI_FALSE) ? 1U : 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->fast_uart_base, (uint64_t)baseAddr, __ATOMIC_RELEASE);
+}
+
+JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_drainFastUart(
+    JNIEnv *env, jclass cls, jlong handle, jbyteArray out) {
+    (void)cls;
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL || out == NULL || m->fast_uart_tx_ring == NULL || m->fast_uart_tx_cap == 0U) {
+        return 0;
+    }
+    jsize len = (*env)->GetArrayLength(env, out);
+    if (len <= 0) {
+        return 0;
+    }
+    if (len > 4096) {
+        len = 4096;
+    }
+    uint8_t tmp[4096];
+    while (__atomic_exchange_n(&m->fast_uart_tx_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {}
+    uint32_t cap = m->fast_uart_tx_cap;
+    uint32_t head = m->fast_uart_tx_head;
+    uint32_t count = __atomic_load_n(&m->fast_uart_tx_count, __ATOMIC_RELAXED);
+    uint32_t n = (count < (uint32_t)len) ? count : (uint32_t)len;
+    for (uint32_t i = 0U; i < n; i++) {
+        tmp[i] = m->fast_uart_tx_ring[head];
+        head++;
+        if (head >= cap) head = 0U;
+    }
+    m->fast_uart_tx_head = head;
+    __atomic_store_n(&m->fast_uart_tx_count, count - n, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->fast_uart_tx_lock, 0U, __ATOMIC_RELEASE);
+    if (n > 0U) {
+        (*env)->SetByteArrayRegion(env, out, 0, (jsize)n, (const jbyte *)tmp);
+    }
+    return (jint)n;
 }
 
 JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_getMachineLiveMtime(

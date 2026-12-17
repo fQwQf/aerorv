@@ -5806,9 +5806,9 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
             } else if (f3 == 0U && insn == 0x00000073U) { /* Non-delegated ECALL */
                 emit_mov_r32_imm32(b, X64_RAX, (uint32_t)in->len);
                 emit_mov_r32_imm32(b, X64_RCX, (uint32_t)i);
-                emit_xor_r32_r32(b, X64_RDX, X64_RDX);
+                emit_mov_r64_r64(b, X64_RDX, X64_R12);
                 uint64_t fn_ec = 0ULL;
-                int64_t (*p_ec)(rv64_cpu_t *, uint64_t, uint64_t) = rv64_jit_helper_ecall;
+                int64_t (*p_ec)(rv64_cpu_t *, uint64_t, uint64_t, uint64_t) = rv64_jit_helper_ecall;
                 memcpy(&fn_ec, &p_ec, sizeof(fn_ec));
                 jit_emit_call_c_helper(&jc, fn_ec);
             } else if (f3 == 0U && insn == 0x00100073U) { /* EBREAK */

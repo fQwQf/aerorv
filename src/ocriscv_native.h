@@ -344,11 +344,28 @@ typedef struct rv64_machine {
     uint64_t mtime_anchor_val;
     uint32_t mtime_live_wallclock;
     uint32_t mtime_anchor_seq;
+    /* Nonzero while an asynchronous host I/O op is pending: freeze instruction-driven CLINT
+     * time so accelerated-clock harnesses cannot hit guest I/O timeouts while work overlaps. */
+    uint32_t io_time_hold;
     uint32_t clint_msip[RV_MAX_HARTS];
     uint64_t clint_mtimecmp[RV_MAX_HARTS];
     uint64_t clint_stimecmp[RV_MAX_HARTS];
     uint8_t  clint_sbi_timer_armed[RV_MAX_HARTS];
+
+    /* Fast polled-16550 MMIO path: UART TX bytes are queued natively and drained into the
+     * Java Uart16550Device at batch end; LSR reads return 0x60 when no RX byte is pending. */
+    uint64_t fast_uart_base;
+    uint8_t *fast_uart_tx_ring;
+    uint32_t fast_uart_tx_cap;
+    uint32_t fast_uart_tx_head;
+    uint32_t fast_uart_tx_tail;
+    uint32_t fast_uart_tx_count;
+    uint32_t fast_uart_tx_lock;
+    uint32_t fast_uart_tx_enabled;
+    uint32_t fast_uart_rx_pending;
 } rv64_machine_t;
+
+#define RV_FAST_UART_RING_SIZE 131072U
 
 typedef struct rv64_cpu {
     /* Integer and floating-point register files (regs MUST stay at offset 0!) */
@@ -534,7 +551,7 @@ int64_t rv64_jit_helper_ld_slow(rv64_cpu_t *ctx, uint64_t insn, uint64_t insn_le
 int64_t rv64_jit_helper_st_slow(rv64_cpu_t *ctx, uint64_t insn, uint64_t insn_len, uint64_t retired_before);
 int64_t rv64_jit_helper_amo_slow(rv64_cpu_t *ctx, uint64_t insn, uint64_t insn_len, uint64_t retired_before);
 int64_t rv64_jit_helper_trap(rv64_cpu_t *ctx, uint64_t cause, uint64_t tval, uint64_t retired_before);
-int64_t rv64_jit_helper_ecall(rv64_cpu_t *ctx, uint64_t insn_len, uint64_t retired_before);
+int64_t rv64_jit_helper_ecall(rv64_cpu_t *ctx, uint64_t insn_len, uint64_t retired_before, uint64_t r12_tb_start);
 int64_t rv64_jit_helper_wfi(rv64_cpu_t *ctx, uint64_t insn_len, uint64_t retired_before, uint64_t r12_tb_start);
 #if defined(__aarch64__)
 int64_t rv64_jit_helper_priv(rv64_cpu_t *ctx, uint64_t insn, uint64_t len, uint64_t retired);

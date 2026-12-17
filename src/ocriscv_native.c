@@ -356,6 +356,7 @@ static bool softmmu_init(rv64_cpu_t *ctx) {
     ctx->softmmu_initialized = 1U;
     ctx->softmmu_r_active = ctx->softmmu_r[1];
     ctx->softmmu_w_active = ctx->softmmu_w[1];
+    ctx->softmmu_w_fast = ctx->softmmu_w[1];
     ctx->softmmu_r_pa_active = ctx->softmmu_r_pa[1];
     ctx->softmmu_w_pa_active = ctx->softmmu_w_pa[1];
     return true;
@@ -375,6 +376,7 @@ static void softmmu_destroy(rv64_cpu_t *ctx) {
     ctx->softmmu_initialized = 0U;
     ctx->softmmu_r_active = NULL;
     ctx->softmmu_w_active = NULL;
+    ctx->softmmu_w_fast = NULL;
     ctx->softmmu_r_pa_active = NULL;
     ctx->softmmu_w_pa_active = NULL;
 }
@@ -447,6 +449,8 @@ void rv64_softmmu_sync_active(rv64_cpu_t *ctx) {
 
     ctx->softmmu_r_active = ctx->softmmu_r[b];
     ctx->softmmu_w_active = ctx->softmmu_w[b];
+    ctx->softmmu_w_fast = ctx->res_valid ? (rv64_softmmu_entry_t *)ctx->softmmu_empty
+                                           : ctx->softmmu_w[b];
     ctx->softmmu_r_pa_active = ctx->softmmu_r_pa[b];
     ctx->softmmu_w_pa_active = ctx->softmmu_w_pa[b];
 }
@@ -1647,6 +1651,9 @@ static void cpu_reset(rv64_cpu_t *ctx, uint64_t entry_pc) {
     ctx->privilege = RV_PRIV_M;
     ctx->host_sbi_enabled = 0;
     ctx->res_valid = 0;
+    if (ctx->softmmu_initialized && ctx->softmmu_w_active != NULL) {
+        ctx->softmmu_w_fast = ctx->softmmu_w_active;
+    }
     ctx->res_addr = 0ULL;
     ctx->lr_res_val = 0ULL;
     ctx->pending_ecall_len = 4;
@@ -2782,13 +2789,21 @@ RV_INLINE bool needs_data_translation(const rv64_cpu_t *ctx) {
     return mpp != RV_PRIV_M;
 }
 
+RV_INLINE void set_reservation_valid(rv64_cpu_t *ctx, int valid) {
+    ctx->res_valid = valid ? 1 : 0;
+    if (ctx->softmmu_initialized && ctx->softmmu_w_active != NULL) {
+        ctx->softmmu_w_fast = valid ? (rv64_softmmu_entry_t *)ctx->softmmu_empty
+                                    : ctx->softmmu_w_active;
+    }
+}
+
 RV_INLINE void invalidate_reservation(rv64_cpu_t *ctx, uint64_t phys_addr, uint64_t width) {
     if (RV_UNLIKELY(ctx->res_valid != 0 && width > 0ULL)) {
         uint64_t res_granule = ctx->res_addr & ~7ULL;
         uint64_t first_granule = phys_addr & ~7ULL;
         uint64_t last_granule = (phys_addr + width - 1ULL) & ~7ULL;
         if (res_granule == first_granule || res_granule == last_granule) {
-            ctx->res_valid = 0;
+            set_reservation_valid(ctx, 0);
         }
     }
 }
@@ -2798,7 +2813,7 @@ RV_INLINE void invalidate_reservation(rv64_cpu_t *ctx, uint64_t phys_addr, uint6
  * ========================================================================== */
 
 static int handle_trap(rv64_cpu_t *ctx, uint64_t cause, uint64_t tval) {
-    ctx->res_valid = 0;
+    set_reservation_valid(ctx, 0);
     bool is_interrupt = (cause & RV_INTERRUPT_BIT) != 0ULL;
     uint64_t cause_code = cause & ~RV_INTERRUPT_BIT;
 
@@ -4318,7 +4333,7 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
             } else {
                 val = ram_read_u32_off(ctx, off);
             }
-            ctx->res_valid = 1;
+            set_reservation_valid(ctx, 1);
             ctx->res_addr = pa;
             ctx->lr_res_val = (uint64_t)val;
             if (rd != 0U) ctx->regs[rd] = sext32_to_64(val);
@@ -4330,7 +4345,7 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
                 return false;
             }
             bool ok = (ctx->res_valid != 0) && (ctx->res_addr == pa);
-            ctx->res_valid = 0;
+            set_reservation_valid(ctx, 0);
             if (ok) {
                 if (!ram_in_bounds(ctx, pa, 4ULL)) {
                     *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
@@ -4463,7 +4478,7 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
             } else {
                 val = ram_read_u64_off(ctx, off);
             }
-            ctx->res_valid = 1;
+            set_reservation_valid(ctx, 1);
             ctx->res_addr = pa;
             ctx->lr_res_val = val;
             if (rd != 0U) ctx->regs[rd] = val;
@@ -4475,7 +4490,7 @@ static bool execute_atomic(rv64_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32_t
                 return false;
             }
             bool ok = (ctx->res_valid != 0) && (ctx->res_addr == pa);
-            ctx->res_valid = 0;
+            set_reservation_valid(ctx, 0);
             if (ok) {
                 if (!ram_in_bounds(ctx, pa, 8ULL)) {
                     *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
@@ -7169,7 +7184,7 @@ static bool execute_privileged(rv64_cpu_t *ctx, uint32_t insn, uint64_t *next_pc
         if (ctx->privilege < RV_PRIV_S) return false;
         uint64_t mstatus = ctx->mstatus;
         if (ctx->privilege == RV_PRIV_S && (mstatus & RV_MSTATUS_TSR) != 0ULL) return false;
-        ctx->res_valid = 0;
+        set_reservation_valid(ctx, 0);
         int spp = ((mstatus & RV_MSTATUS_SPP) != 0ULL) ? RV_PRIV_S : RV_PRIV_U;
         bool spie = (mstatus & RV_MSTATUS_SPIE) != 0ULL;
         uint64_t next_mstatus = (mstatus & ~(RV_MSTATUS_SIE | RV_MSTATUS_SPP | RV_MSTATUS_MPRV)) |
@@ -7180,7 +7195,7 @@ static bool execute_privileged(rv64_cpu_t *ctx, uint32_t insn, uint64_t *next_pc
         *next_pc = ctx->sepc;
     } else if (insn == 0x30200073U) { /* MRET */
         if (ctx->privilege != RV_PRIV_M) return false;
-        ctx->res_valid = 0;
+        set_reservation_valid(ctx, 0);
         uint64_t mstatus = ctx->mstatus;
         int mpp = (int)((mstatus & RV_MSTATUS_MPP_MASK) >> RV_MSTATUS_MPP_SHIFT);
         bool mpie = (mstatus & RV_MSTATUS_MPIE) != 0ULL;
@@ -8933,7 +8948,7 @@ static void copy_cpu_regs_from_jni(
     ctx->pc                = (uint64_t)cbuf[0];
     ctx->privilege         = (int32_t)cbuf[1];
     ctx->host_sbi_enabled  = (cbuf[2] != 0) ? 1 : 0;
-    ctx->res_valid         = (cbuf[3] != 0) ? 1 : 0;
+    set_reservation_valid(ctx, cbuf[3] != 0);
     ctx->res_addr          = (uint64_t)cbuf[4];
     ctx->pending_ecall_len = (cbuf[5] == 2) ? 2 : 4;
     ctx->mstatus           = (uint64_t)cbuf[6];
@@ -8977,7 +8992,7 @@ static void sync_state_to_native_core(
     /* In SMP mode, SC uses host CAS against lr_res_val which is not serialized across snapshots;
      * clearing res_valid on full state restore prevents false SC matches (RISC-V permits SC fail). */
     if (ctx->machine != NULL && ctx->machine->num_harts > 1U) {
-        ctx->res_valid = 0;
+        set_reservation_valid(ctx, 0);
         ctx->lr_res_val = 0ULL;
     }
 

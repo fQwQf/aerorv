@@ -58,6 +58,8 @@ static void atomic_mem(a64_t *b, const jit_insn_t *in, unsigned i) {
         st(b, 8, CPU_OFF(lr_res_val));
         imm(b, 3, 1);
         memop(b, false, 3, CTX, CPU_OFF(res_valid), 2);
+        ld(b, 4, CPU_OFF(softmmu_empty));
+        st(b, 4, CPU_OFF(softmmu_w_fast));
     } else {
         int src = read_gpr(b, in->rs2, 2);
         uint32_t bad = 0, mismatch = 0;
@@ -65,6 +67,8 @@ static void atomic_mem(a64_t *b, const jit_insn_t *in, unsigned i) {
             imm(b, 8, 1);
             memop(b, true, 3, CTX, CPU_OFF(res_valid), 2);
             memop(b, false, ZR, CTX, CPU_OFF(res_valid), 2);
+            ld(b, 4, CPU_OFF(softmmu_w_active));
+            st(b, 4, CPU_OFF(softmmu_w_fast));
             cmp(b, 3, ZR);
             bad = label(b, EQ);
             ld(b, 4, CPU_OFF(res_addr));

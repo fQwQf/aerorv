@@ -408,6 +408,7 @@ typedef struct rv64_cpu {
     /* Hot SoftMMU & TCG-JIT v4 pointers (kept near struct start for compact RBX+disp addressing!) */
     rv64_softmmu_entry_t *softmmu_r_active;
     rv64_softmmu_entry_t *softmmu_w_active;
+    rv64_softmmu_entry_t *softmmu_w_fast; /* A64 fast-store view: empty table while reservation active */
     const rv64_softmmu_entry_t *softmmu_empty;
     uint64_t *softmmu_r_pa_active;
     uint64_t *softmmu_w_pa_active;

@@ -45,6 +45,10 @@ static uint32_t t_enc_shift(bool w, uint32_t rd, uint32_t f3, uint32_t rs1, uint
     return ((arith ? 0x10u : 0u) << 26) | ((sh & (w ? 31u : 63u)) << 20) |
            (rs1 << 15) | (f3 << 12) | (rd << 7) | (w ? 0x1bu : 0x13u);
 }
+static uint32_t enc_a(uint32_t funct5, uint32_t f3, uint32_t rd, uint32_t rs1, uint32_t rs2, uint32_t aqrl) {
+    return ((funct5 & 0x1fu) << 27) | ((rs2 & 0x1fu) << 20) | (rs1 << 15) |
+           ((f3 & 0x7u) << 12) | (rd << 7) | ((aqrl & 0x3u) << 25) | 0x2fu;
+}
 static void check_directed(rv64_machine_t *m, const char *name, const uint32_t *body, unsigned n) {
     rv64_cpu_t *ref = m->harts[0], *jit = m->harts[1];
     uint32_t prog[96];
@@ -116,6 +120,92 @@ static void check_control_program(rv64_machine_t *m, const char *name,
                 fprintf(stderr, "x%u=%#" PRIx64 "/%#" PRIx64 "\n", g, ref->regs[g], jit->regs[g]);
         exit(1);
     }
+}
+
+/* LR/SC reservation semantics need independent backing RAM for the reference
+ * hart and the JIT hart because ordinary stores mutate memory. */
+static void check_atomic_reservation(void) {
+    const uint64_t base = 0x80000000ULL, size = 1ULL << 20;
+    rv64_machine_t *rm = create_machine(base, size, 1U);
+    rv64_machine_t *jm = create_machine(base, size, 2U);
+    assert(rm && jm);
+    rv64_cpu_t *ref = rm->harts[0], *jit = jm->harts[1];
+    const uint32_t prog[21] = {
+        enc_u(0x17, 5, 0),
+        t_enc_i(0x13, 5, 0, 5, 0x400),
+        t_enc_i(0x13, 6, 0, 0, 0x123),
+        enc_s(0x23, 2, 5, 6, 0),            /* sw x6,0(x5) */
+        enc_s(0x23, 3, 5, 6, 0),            /* sd x6,0(x5) */
+        enc_a(0x02, 2, 8, 5, 0, 0),         /* lr.w x8,(x5) */
+        t_enc_i(0x13, 9, 0, 0, 0x456),
+        enc_s(0x23, 2, 5, 9, 0),            /* sw x9,0(x5): invalidates reservation */
+        t_enc_i(0x13, 10, 0, 0, 0x789),
+        enc_a(0x03, 2, 11, 5, 10, 0),       /* sc.w x11,x10,(x5): must fail */
+        t_enc_i(0x03, 12, 2, 5, 0),         /* lw x12,0(x5): 0x456 */
+        enc_a(0x02, 2, 13, 5, 0, 0),        /* lr.w x13,(x5) */
+        enc_s(0x23, 2, 5, 9, 8),            /* sw x9,8(x5): other granule */
+        enc_a(0x03, 2, 14, 5, 10, 0),       /* sc.w x14,x10,(x5): must succeed */
+        t_enc_i(0x03, 15, 2, 5, 0),         /* lw x15,0(x5): 0x789 */
+        enc_a(0x02, 3, 16, 5, 0, 0),        /* lr.d x16,(x5) */
+        enc_s(0x23, 3, 5, 9, 0),            /* sd x9,0(x5): invalidates reservation */
+        enc_a(0x03, 3, 17, 5, 10, 0),       /* sc.d x17,x10,(x5): must fail */
+        enc_a(0x02, 3, 18, 5, 0, 0),        /* lr.d x18,(x5) */
+        enc_a(0x03, 3, 19, 5, 10, 0),       /* sc.d x19,x10,(x5): must succeed */
+        t_enc_i(0x03, 20, 3, 5, 0),         /* ld x20,0(x5): 0x789 */
+    };
+    const unsigned budgets[] = {1, 2, 3, 5, 7, 11, 97};
+    for (unsigned trial = 0; trial < 8; ++trial) {
+        for (unsigned g = 0; g < 32; ++g) {
+            if (g) ref->regs[g] = jit->regs[g] = random64();
+            ref->fregs[g] = jit->fregs[g] = random64();
+        }
+        ref->pc = jit->pc = base;
+        ref->fcsr = jit->fcsr = 0;
+        for (unsigned i = 0; i < 96; ++i) {
+            uint32_t w = i < 21 ? prog[i] : 0x00000013u;
+            ram_write_u32_off(ref, i * 4, w);
+            ram_write_u32_off(jit, i * 4, w);
+        }
+        for (unsigned off = 0x3f0; off < 0x430; off += 8) {
+            uint64_t v = random64();
+            /* write through the data stores in the program; clear initial cells first */
+            uint32_t lo = (uint32_t)v, hi = (uint32_t)(v >> 32);
+            ram_write_u32_off(ref, off, lo); ram_write_u32_off(ref, off + 4, hi);
+            ram_write_u32_off(jit, off, lo); ram_write_u32_off(jit, off + 4, hi);
+        }
+        unsigned pc = 0, bi = trial % 7;
+        while (pc < 96) {
+            unsigned budget = budgets[bi++ % 7];
+            if (budget > 96 - pc) budget = 96 - pc;
+            for (unsigned j = 0; j < budget; ++j) {
+                const uint32_t insn = pc + j < 21 ? prog[pc + j] : 0x00000013u;
+                uint64_t npc = 0, tc = 0, tv = 0;
+                int rc = execute_insn32(ref, insn, 4, &npc, &tc, &tv);
+                assert(rc == STEP_OK);
+                ref->pc = npc;
+            }
+            rv64_clint_live_t clint = { .jit_budget_base = (int64_t)budget };
+            int64_t left = rv64_jit_run(jit, (int64_t)budget, &clint);
+            if (left || jit->pc != ref->pc ||
+                memcmp(ref->regs, jit->regs, sizeof(ref->regs))) {
+                fprintf(stderr, "atomic_resv FAIL trial %u pc %u budget %u left %" PRId64 "\n",
+                        trial, pc, budget, left);
+                for (unsigned g = 0; g < 32; ++g)
+                    if (ref->regs[g] != jit->regs[g])
+                        fprintf(stderr, "x%u=%#" PRIx64 "/%#" PRIx64 "\n", g, ref->regs[g], jit->regs[g]);
+                exit(1);
+            }
+            for (unsigned off = 0x3f0; off < 0x430; off += 8) {
+                if (ram_read_u64_off(ref, off) != ram_read_u64_off(jit, off)) {
+                    fprintf(stderr, "atomic_resv mem FAIL off=%#x\n", off);
+                    exit(1);
+                }
+            }
+            pc += budget;
+        }
+    }
+    destroy_machine(jm);
+    destroy_machine(rm);
 }
 static void directed_tests(rv64_machine_t *m) {
     /* LUI + ADDI / ADDIW constant pairs (including 32-bit sign-wrap). */
@@ -493,6 +583,7 @@ int main(void) {
     assert(jit->jit_exec_steps == 2048u * 96 && !jit->jit_fallback_steps);
     printf("JIT differential parity OK (%" PRIu64 " instructions)\n", jit->jit_exec_steps);
     directed_tests(m);
+    check_atomic_reservation();
     check_mem_widths();
     check_superpage_refill(1U);
     check_superpage_refill(2U);

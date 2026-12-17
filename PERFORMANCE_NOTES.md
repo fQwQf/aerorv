@@ -1,11 +1,68 @@
 # JIT optimization scope and measurements
 
 This change set keeps only optimizations with measured positive results on the
-available Linux AArch64 host; x86-64 changes are verified under `qemu-x86_64`.
+available Linux AArch64 host and a real Linux x86_64 host (AMD Ryzen 7 7840H);
+x86-64 changes are also verified under `qemu-x86_64`.
 
 ## Landed
 
+Portability / correctness hardening:
+- AArch64 `x18` pinning is now compile-time gated off for Android (`__ANDROID__`)
+  and all non-Linux AArch64 ABIs, leaving 18 pinned slots there while standard
+  Linux keeps the 19-slot configuration.
+- Added a cross-hart LR/SC differential test: hart 0 takes an LR reservation,
+  hart 1 performs an ordinary fast-path store, and hart 0's SC must fail via
+  the host atomic CAS even though its local reservation flag remained set.
+
+x86-64 (verified on a real AMD Ryzen 7 7840H host and under `qemu-x86_64`):
+- Native SHA-NI accelerators for the same guest SHA-256 round/schedule/loadswap
+  loops recognized on AArch64, runtime-gated by CPUID (SSSE3 + SSE4.1 + SHA-NI).
+  SHA-256 round/schedule cores use `sha256rnds2/msg1/msg2`; the x86 JIT emits a
+  TB-prologue helper call before pinned register allocation, preserving exact
+  budget accounting for full/partial rounds and chaining to the loop exit.
+  Real-host DiskBoot A/B (4 alternating rounds, medians, previous x86 build ->
+  SHA-NI): single `sha256sum /bin/busybox` 39.4ms -> 35.8ms (-9.1%); 50-file
+  direct args 1280.7ms -> 1045.5ms (-18.4%); 50 separate invocations
+  1476.0ms -> 1240.2ms (-16.0%); Python 1M squares neutral within host noise.
+  Guest SHA digests and `fallback=0` verified.
+- SATP ASID + multi-context SoftMMU caching also verified on the real x86 host:
+  previous baseline -> ASID/context-ring build medians single 42.1ms -> 39.8ms
+  (-5.5%), loop50 1493.5ms -> 1482.6ms (-0.7%), py1m 806.1ms -> 801.9ms,
+  boot 257.9ms -> 255.4ms, direct50 neutral. No x86-64 regression.
+
+- Inline `CSR_TIME` pure reads on x86-64 even with CLINT ticking: call the
+  CLINT-flushing `rv64_jit_helper_rdtime_at` mid-TB (preserving guest pinned
+  slots via the helper-call trampoline) instead of exiting through
+  `rv64_jit_helper_csr`. Native helper profiling over boot/single/direct50/py1m
+  showed 300,910 CSR 0xc01 helper exits removed; real-host A/B medians
+  (4 alternating rounds, previous -> new): boot 255.8ms -> 251.0ms (-1.9%),
+  single 32.0ms -> 31.2ms (-2.5%), direct50 884.1ms -> 869.3ms (-1.7%), py1m
+  791.7ms -> 781.3ms (-1.3%), loop50 neutral.
+- Multi-instruction budget-tail TB cache ported to x86-64: when the remaining
+  slice budget is smaller than the next full TB, x86 now caches a partial TB
+  covering up to `min(budget, RV_JIT_MAX_TB_INSNS)` instructions in the
+  dedicated 16K-entry / 8 MiB tail cache instead of single-stepping one
+  1-instruction TB per step. Real-host DiskBoot A/B (4 alternating rounds,
+  medians, SHA-NI build -> SHA-NI+tail cache): boot 258.5ms -> 249.6ms;
+  single 35.0ms -> 33.1ms; 50-file direct args 1039.9ms -> 869.5ms (-16.4%);
+  50 separate invocations 1247.2ms -> 1046.7ms (-16.1%); Python 1M squares
+  802.5ms -> 787.8ms (-1.8%). Guest digests and fallback=0 verified.
+
 AArch64:
+- Multi-context SoftMMU + SATP ASID support (in `rv64_cpu_t` / `CsrFile` /
+  x86 SATP inline): preserve the 16-bit satp.ASID field, cache 4 recent satp
+  contexts x 3 privilege/SUM banks, and issue ASID-targeted SFENCE.VMA
+  invalidation. Instrumented DiskBoot workload: SoftMMU fills fell from
+  142,259/89,195 (read/write) to 58,395/47,253 and full TLB/SoftMMU flushes
+  4,266 -> 330; guest logs `ASID mask=0xffff bits=16`. A/B medians were
+  neutral-to-positive (boot 329->327ms, single 33.1->31.3ms, direct50
+  829->827ms, loop50/py1m within host noise); no x86 regression.
+- AArch64 privileged CSR inline paths: all SSTATUS write/modify forms with exact
+  WARL/SD recomputation, FFLAGS/FRM/FCSR read/write, and SATP read/write with
+  mode/ASID preservation; CSRRCI SSTATUS falls back for non-SIE bits. Profiling
+  showed ~258k SSTATUS, ~32k FCSR and ~1.5k SATP helper exits per benchmark
+  workload removed; A/B medians: boot -3%, single -1.6%, direct50 -1.1%,
+  py1m -0.9%, loop50 neutral.
 - Native SHA-256 hot-loop accelerators (AArch64 Linux with host HWCAP_SHA2
   for the compression/schedule paths, runtime-gated so non-SHA2 hosts keep
   scalar translation): the translator verifies the exact guest round-loop,
@@ -31,7 +88,8 @@ AArch64:
   may use self-loop compilation so loops consume their remaining budget in one
   dispatch; cross-page exits remain unlinked. This removed most of the
   per-8192-step slice tail dispatcher round trips while preserving exact
-  instruction accounting. x86-64 keeps its previous single-step tail path.
+  instruction accounting. x86-64 now uses the same multi-instruction tail cache
+(see the x86-64 section above).
 - A64 hot CSR inlining: pure reads of `CSR_TIME` (including the accelerated
   CLINT-ticking harness) call a new mid-TB helper that first flushes pending
   step/CLINT accounting to the current instruction, avoiding a full TB exit and
@@ -157,6 +215,8 @@ Shared / x86-64:
 - x86-64 parity + directed tests (including the new atomic reservation test)
   pass under `qemu-x86_64`; JNI symbol parity between linux-aarch64 and
   linux-x86_64 libraries passes (101 symbols).
+- Real x86_64 host verification (AMD Ryzen 7 7840H, Debian 13, gcc 14): native
+  parity/C SR tests, 46 JUnit tests, and DiskBoot benchmark digests pass.
 - JUnit suite (52 tests incl. SMP, bitmanip/vector/CPU parity, direct VirtIO
   file/RAM iovec parity, and native flush + async virtual-time-hold test): OK.
 - Guest async-flush stress: 10/10 fresh-disk `dd` 4 MiB + `sync` + poweroff rounds
@@ -247,6 +307,19 @@ Shared / x86-64:
 
 ## Evaluated and reverted (measured regression or no gain)
 
+- x86-64 inline per-site L1 JALR lookup probe: py1m ~-1% but direct50
+  ~+1% and larger TBs; not a consistent obvious gain, reverted.
+- x86-64 direct-ABI SHA helper call (bypassing the generic helper-call
+  trampoline): within noise across single/direct50/loop50/py1m; reverted.
+- x86-64 TB window 96 -> 127 instructions: py1m/single regressed ~1-1.5%;
+  kept the 96-instruction cap.
+- x86-64 SSSE3-vectorized SHA loadswap copy: no consistent A/B gain and
+  py1m/single noise; reverted.
+- AArch64 ALU + zero-test branch fusion into ADDS/ANDS: neutral A/B; reverted.
+- AArch64 TB window 255 -> 128 instructions: boot/direct50 not consistently
+  better; kept 255.
+- AArch64 SHA helper redundant pre-call GPR sync removal: neutral within host
+  noise; reverted.
 - A64 rotate+XOR folding into shifted-register `eor ..., ror #k` for lazy S32
   loops: isolated SHA round-loop microbenchmark regressed ~15% (35.1ms ->
   40.5ms) despite fewer instructions, due higher latency/port pressure on the

@@ -274,6 +274,7 @@ static void jit_detect_cpu_features(rv64_jit_state_t *jit) {
     jit->has_popcnt = has_popcnt_bit;
     jit->has_lzcnt  = has_lzcnt_bit;
     jit->has_tzcnt  = has_tzcnt_bit;
+    jit->has_sha2   = rv64_host_has_sha2();
 }
 
 /* ============================================================================
@@ -802,13 +803,6 @@ static void emit_cmp_m32_imm(jit_buf_t *b, int base, int32_t disp, int32_t imm) 
         emit_modrm_disp(b, 7, base, disp);
         emit_i32(b, imm);
     }
-}
-
-static void emit_cmp_m8_imm(jit_buf_t *b, int base, int32_t disp, uint8_t imm) {
-    emit_rex_opt(b, 0, 0, base);
-    emit_u8(b, 0x80U);
-    emit_modrm_disp(b, 7, base, disp);
-    emit_u8(b, imm);
 }
 
 static void emit_or_m32_imm8(jit_buf_t *b, int base, int32_t disp, int8_t imm) {
@@ -4289,12 +4283,9 @@ static uint8_t jit_classify_system(uint32_t insn, uint32_t flags,
             *out_is_term = true;
             return IKIND_SYS_HELPER;
         case RV_CSR_TIME:
-#if RV_JIT_A64
+            /* Pure read of time stays inline mid-TB on both backends via the
+             * CLINT-flushing rdtime_at helper (no TB exit). */
             if (is_pure_read && ((flags & TB_FLAG_TIME_OK) != 0U)) return IKIND_INLINE;
-#else
-            if (is_pure_read && ((flags & TB_FLAG_TIME_OK) != 0U) &&
-                ((flags & TB_FLAG_CLINT_TICK) == 0U)) return IKIND_INLINE;
-#endif
             *out_is_term = true;
             return IKIND_SYS_HELPER;
         case RV_CSR_MCYCLE:
@@ -5206,6 +5197,166 @@ static bool jit_resolve_fetch_page(rv64_cpu_t *ctx, uint64_t va, uint32_t flags,
     return true;
 }
 
+#if !RV_JIT_A64
+/* ============================================================================
+ * x86_64 SHA-256 guest-loop recognition and helper emission
+ * ========================================================================== */
+static bool x64_fetch_insn_at(rv64_cpu_t *ctx, uint64_t pc, uint32_t flags,
+                              uint32_t *out_insn, uint8_t *out_len) {
+    uint64_t pa = 0ULL, tc = 0ULL, tv = 0ULL;
+    const uint8_t *hp = NULL;
+    uint32_t p4k = 0U, lim = 0U;
+    bool zero = false;
+    if (!jit_resolve_fetch_page(ctx, pc, flags, &pa, &hp, &p4k, &lim, &zero, &tc, &tv)) return false;
+    uint32_t off = (uint32_t)(pc & 0xFFFULL);
+    if (off + 2U > lim) return false;
+    uint16_t low = 0U;
+    if (!zero) {
+        if (hp == NULL) return false;
+        memcpy(&low, hp + off, 2u);
+    }
+    if ((low & 3U) != 3U) {
+        uint32_t insn = 0U;
+        if (!rv64_expand_compressed(low, &insn)) return false;
+        *out_insn = insn;
+        *out_len = 2U;
+        return true;
+    }
+    if (off + 4U > lim) return false;
+    uint16_t high = 0U;
+    if (!zero) memcpy(&high, hp + off + 2U, 2u);
+    *out_insn = (uint32_t)low | ((uint32_t)high << 16);
+    *out_len = 4U;
+    return true;
+}
+
+static bool x64_match_sha256_round_loop(const jit_insn_t *insns, unsigned count,
+                                        bool loop, uint64_t *exit_pc) {
+    if (!loop || count != 51U) return false;
+    static const uint32_t pat[51] = {
+        0x01c008b3u, 0x00a005b3u, 0x00f00e33u, 0x00e00533u, 0x018007b3u, 0x00d00733u,
+        0xeffff06fu,
+        0x0067d69bu, 0x01a79b1bu, 0x00db0b3bu, 0x00b7dc1bu, 0x0157969bu, 0x018686bbu,
+        0x00db4b33u, 0x0197dc1bu, 0x0077969bu, 0x018686bbu, 0x0166c6b3u, 0xfff7cb13u,
+        0x01c7fc33u, 0x011b7b33u, 0x018b4b33u, 0x016686bbu, 0x00062b03u, 0x00275c1bu,
+        0x00898993u, 0x00db06bbu, 0xffc9eb03u, 0x00460613u, 0x016686bbu, 0x01768b3bu,
+        0x00d7569bu, 0x01371b9bu, 0x00db8bbbu, 0x01e7169bu, 0x018686bbu, 0x00dbcbb3u,
+        0x01675c1bu, 0x00a7169bu, 0x018686bbu, 0x0176c6b3u, 0x00b54bb3u, 0x00b57c33u,
+        0x01777bb3u, 0x018bcbb3u, 0x017686bbu, 0x014b0c3bu, 0x00db06bbu, 0x00b00a33u,
+        0x01100bb3u, 0x053a9963u
+    };
+    for (unsigned i = 0U; i < 51U; ++i) {
+        const jit_insn_t *in = &insns[i];
+        if (in->ikind != IKIND_INLINE || in->insn != pat[i]) return false;
+    }
+    if (!insns[6].is_inlined_jal || insns[6].rd != 0U) return false;
+    if (insns[7].pc != insns[6].pc + (uint64_t)jit_imm_j(insns[6].insn)) return false;
+    if (insns[50].opcode != 0x63U ||
+        insns[50].pc + (uint64_t)jit_imm_b(insns[50].insn) != insns[0].pc) return false;
+    if (exit_pc != NULL) *exit_pc = insns[50].pc + insns[50].len;
+    return true;
+}
+
+static bool x64_match_sha256_schedule_loop(const jit_insn_t *insns, unsigned count,
+                                           bool loop, uint64_t *exit_pc) {
+    if (!loop || count != 28U) return false;
+    static const uint32_t pat[28] = {
+        0x0386a703u, 0x0046a783u, 0x0117551bu, 0x00f7159bu, 0x0137589bu, 0x00a585bbu,
+        0x00d7151bu, 0x0115053bu, 0x00a5c5b3u, 0x00a7571bu, 0x0246a503u, 0x00b74733u,
+        0x0006a583u, 0x0127d89bu, 0x00468693u, 0x00a585bbu, 0x00b7073bu, 0x0077d51bu,
+        0x0197959bu, 0x00a585bbu, 0x00e7951bu, 0x0115053bu, 0x00a5c5b3u, 0x0037d79bu,
+        0x00b7c7b3u, 0x00e787bbu, 0x02f6ae23u, 0xfad819e3u
+    };
+    for (unsigned i = 0U; i < 28U; ++i) {
+        const jit_insn_t *in = &insns[i];
+        if (in->ikind != IKIND_INLINE || in->insn != pat[i]) return false;
+    }
+    if (insns[27].opcode != 0x63U ||
+        insns[27].pc + (uint64_t)jit_imm_b(insns[27].insn) != insns[0].pc) return false;
+    if (exit_pc != NULL) *exit_pc = insns[27].pc + insns[27].len;
+    return true;
+}
+
+static bool x64_match_sha256_loadswap(rv64_cpu_t *ctx, const jit_insn_t *insns,
+                                      unsigned count, bool loop, uint32_t flags,
+                                      uint64_t *exit_pc) {
+    if (ctx == NULL || loop || count != 4U) return false;
+    static const uint32_t cont[4] = {
+        0x012987b3u, 0x00a7a023u, 0x00490913u, 0xff4917e3u
+    };
+    for (unsigned i = 0U; i < 4U; ++i) {
+        if (insns[i].ikind != IKIND_INLINE || insns[i].insn != cont[i]) return false;
+    }
+    if (insns[3].opcode != 0x63U) return false;
+    uint64_t cont_pc = insns[0].pc;
+    uint64_t loop_pc = insns[3].pc + (uint64_t)jit_imm_b(insns[3].insn);
+    static const uint32_t call_pat[3] = {
+        0x012407b3u, 0x0007a503u, 0x7ab090efu
+    };
+    uint64_t pc = loop_pc;
+    uint64_t jal_pc = 0ULL;
+    for (unsigned i = 0U; i < 3U; ++i) {
+        uint32_t w = 0U; uint8_t len = 0U;
+        if (!x64_fetch_insn_at(ctx, pc, flags, &w, &len)) return false;
+        if (w != call_pat[i]) return false;
+        if (i == 2U) jal_pc = pc;
+        pc += len;
+    }
+    if (pc != cont_pc) return false;
+    uint64_t bswap_pc = jal_pc + (uint64_t)jit_imm_j(call_pat[2]);
+    static const uint32_t bswap_pat[13] = {
+        0x000106b7u, 0x0185161bu, 0x0185579bu, 0x0085571bu, 0xf0068693u,
+        0x00d77733u, 0x00c7e7b3u, 0x00ff06b7u, 0x0085151bu, 0x00e7e7b3u,
+        0x00d57533u, 0x00f56533u, 0x00008067u
+    };
+    pc = bswap_pc;
+    for (unsigned i = 0U; i < 13U; ++i) {
+        uint32_t w = 0U; uint8_t len = 0U;
+        if (!x64_fetch_insn_at(ctx, pc, flags, &w, &len)) return false;
+        if (w != bswap_pat[i]) return false;
+        pc += len;
+    }
+    if (exit_pc != NULL) *exit_pc = insns[3].pc + insns[3].len;
+    return true;
+}
+
+/* Emit a prologue helper call for SHA-256 acceleration. The helper runs before
+ * any pinned-register slots are loaded/synced (guest state lives in ctx->regs).
+ * Positive return: budget -= steps and chain-exit to exit_pc.
+ * Negative (loop partial): budget += rc (subtract executed steps) and exit with
+ * PC at loop start so the dispatcher resumes the remaining budget cleanly.
+ * Zero: fall through to the normal translated body. */
+static void x64_emit_sha_helper(jit_ctx_t *jc, uint64_t fn_addr, uint32_t tb_count,
+                                uint64_t exit_pc, uint64_t tb_pc, bool is_loadswap) {
+    jit_buf_t *b = &jc->b;
+    emit_mov_r64_r64(b, X64_RAX, X64_R12);
+    emit_mov_r32_imm32(b, X64_RCX, tb_count);
+    if (is_loadswap) {
+        emit_mov_r64_imm64(b, X64_RDX, tb_pc);
+    }
+    jit_emit_call_c_helper(jc, fn_addr);
+    emit_test_r64_r64(b, X64_RAX, X64_RAX);
+    uint32_t jz_fail = emit_jcc_rel32_placeholder(b, X64_CC_E);
+    uint32_t js_partial = 0U;
+    if (!is_loadswap) {
+        js_partial = emit_jcc_rel32_placeholder(b, X64_CC_S);
+    }
+    emit_alu_r64_r64(b, 0x2BU, X64_R12, X64_RAX); /* sub r12, steps */
+    int64_t exit_delta = (int64_t)(exit_pc - (tb_pc & ~0xFFFULL));
+    jit_emit_chainable_exit_delta(jc, exit_delta, false);
+    if (!is_loadswap) {
+        if (JIT_LIKELY(!b->overflow)) patch_rel32(b->buf, js_partial, b->pos);
+        emit_alu_r64_r64(b, 0x03U, X64_R12, X64_RAX); /* add r12, negative rc */
+        emit_mov_r64_m64(b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+        uint32_t start_off = (uint32_t)(tb_pc & 0xFFFULL);
+        if (start_off != 0U) emit_lea_disp(b, X64_RAX, X64_RAX, (int32_t)start_off);
+        emit_mov_m64_r64(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
+        emit_jmp_to(b, jc->jit->exit_epilogue_off);
+    }
+    if (JIT_LIKELY(!b->overflow)) patch_rel32(b->buf, jz_fail, b->pos);
+}
+#endif /* !RV_JIT_A64 */
+
 static inline uint32_t jit_ss_index(uint64_t start_pa, uint32_t flags, uint16_t limit) {
     uint64_t h = (start_pa >> 1) ^ (start_pa >> 13) ^
                  ((uint64_t)flags * 2654435761ULL) ^
@@ -5697,6 +5848,14 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
         jc.fpr_to_slot[g] = -1;
     }
 
+    uint64_t sha_exit_pc = 0ULL;
+    bool sha_round_accel = is_self_loop && jit->has_sha2 && !jit->is_smp &&
+        x64_match_sha256_round_loop(insns, count, is_self_loop, &sha_exit_pc);
+    bool sha_sched_accel = !sha_round_accel && is_self_loop && jit->has_sha2 && !jit->is_smp &&
+        x64_match_sha256_schedule_loop(insns, count, is_self_loop, &sha_exit_pc);
+    bool sha_load_accel = !is_self_loop && jit->has_sha2 && !jit->is_smp &&
+        x64_match_sha256_loadswap(ctx, insns, count, is_self_loop, flags, &sha_exit_pc);
+
     /* Select top K <= 5 GPRs (for non-loops require score >= 3 so 1-use regs don't thrash!) */
     uint16_t min_gpr_score = jc.is_self_loop ? 1U : 3U;
     for (int s = 0; s < JIT_NUM_GPR_SLOTS; s++) {
@@ -5742,6 +5901,21 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
     /* Low-overhead unconditional async exit check (STOP/PAUSE/IRQ/RFENCE/SMC on both 1-hart and SMP) */
     emit_cmp_m32_imm(&jc.b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, async_exit_flags), 0);
     jc.entry_async_jne_off = emit_jcc_rel32_placeholder(&jc.b, X64_CC_NE);
+
+    if (sha_round_accel || sha_sched_accel || sha_load_accel) {
+        uint64_t fn_addr = 0ULL;
+        if (sha_round_accel) {
+            int64_t (*p_fn)(rv64_cpu_t *, uint64_t, uint64_t) = rv64_jit_sha256_rounds;
+            memcpy(&fn_addr, &p_fn, sizeof(fn_addr));
+        } else if (sha_sched_accel) {
+            int64_t (*p_fn)(rv64_cpu_t *, uint64_t, uint64_t) = rv64_jit_sha256_schedule;
+            memcpy(&fn_addr, &p_fn, sizeof(fn_addr));
+        } else {
+            int64_t (*p_fn)(rv64_cpu_t *, uint64_t, uint64_t, uint64_t) = rv64_jit_sha256_loadswap;
+            memcpy(&fn_addr, &p_fn, sizeof(fn_addr));
+        }
+        x64_emit_sha_helper(&jc, fn_addr, count, sha_exit_pc, start_pc, sha_load_accel);
+    }
 
     if (tb_uses_fp_flags) {
         /* Clear MXCSR sticky bits once in pre-header (ZERO times inside self-loop!) */
@@ -7480,20 +7654,18 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
                 }
                 if (csr == RV_CSR_TIME) {
                     if (rd != 0U) {
-                        emit_cmp_m8_imm(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, mtime_live_wallclock), 0U);
-                        uint32_t jne_live = emit_jcc_rel32_placeholder(b, X64_CC_NE);
-                        emit_mov_r64_m64(b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, time_value));
-                        uint32_t jmp_done = emit_jmp_rel32_placeholder(b);
-                        if (JIT_LIKELY(!b->overflow)) {
-                            patch_rel32(b->buf, jne_live, b->pos);
+                        /* Flush pending step/CLINT accounting up to this instruction
+                         * and read the live time without leaving the TB. */
+                        int32_t r12_bias = jc.is_self_loop
+                            ? ((int32_t)i - (int32_t)count) : (int32_t)i;
+                        emit_mov_r64_r64(b, X64_RAX, X64_R12);
+                        if (r12_bias != 0) {
+                            emit_alu_r64_imm(b, ALU_EXT_ADD, X64_RAX, -r12_bias);
                         }
                         uint64_t fn_rdt = 0ULL;
-                        uint64_t (*p_rdt)(rv64_cpu_t *) = rv64_jit_helper_rdtime;
+                        uint64_t (*p_rdt)(rv64_cpu_t *, uint64_t) = rv64_jit_helper_rdtime_at;
                         memcpy(&fn_rdt, &p_rdt, sizeof(fn_rdt));
                         jit_emit_call_c_helper(&jc, fn_rdt);
-                        if (JIT_LIKELY(!b->overflow)) {
-                            patch_rel32(b->buf, jmp_done, b->pos);
-                        }
                         jit_inval_zf(&jc);
                         jit_store_gpr64(&jc, rd, X64_RAX);
                     }
@@ -8384,9 +8556,16 @@ static uint8_t *jit_get_or_compile_ss_tb(rv64_cpu_t *ctx, uint64_t start_pc, uin
         want = RV_JIT_TAIL_MAX_INSNS;
     }
 #else
-    uint32_t ss_flags = base_flags | TB_FLAG_SINGLE_STEP;
-    uint32_t want = 1U;
-    (void)budget_limit;
+    /* x86-64 partial-tail TB cache: cache a multi-instruction TB covering the
+     * remaining slice budget instead of single-stepping one 1-insn TB per step. */
+    uint32_t ss_flags = base_flags;
+    uint32_t want = (budget_limit > 0) ? (uint32_t)budget_limit : 1U;
+    if (want > RV_JIT_MAX_TB_INSNS) {
+        want = RV_JIT_MAX_TB_INSNS;
+    }
+    if (want > RV_JIT_TAIL_MAX_INSNS) {
+        want = RV_JIT_TAIL_MAX_INSNS;
+    }
 #endif
     for (;;) {
         uint32_t ss_idx = jit_ss_index(start_pa, ss_flags, (uint16_t)want);

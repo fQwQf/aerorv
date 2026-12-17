@@ -37,7 +37,12 @@ static void sync_regs(a64_t *b) {
 /* Caller-saved host registers used as extra self-loop guest GPR pins.
  * C helper calls may clobber them: spill before the call, reload after. */
 static bool a64_is_vpin(int reg) {
-    return (reg >= 7 && reg <= 15) || reg == 18 || reg == 30;
+    return (reg >= 7 && reg <= 15) || reg == 30 ||
+#if RV_JIT_A64_X18_PIN
+           reg == 18;
+#else
+           false;
+#endif
 }
 static void spill_vpins(a64_t *b) {
     for (unsigned g = 1; g < 32; ++g)
@@ -1125,7 +1130,13 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx, const jit_in
         guard(b, count, false);
         if (sha_load_accel) a64_emit_sha256_loadswap_accel(b, sha_load_exit_pc, count);
     }
-    static const int pinned_slots[] = {22, 23, 24, 25, 26, 27, 28, 29, 10, 11, 12, 13, 14, 15, 18, 30, 7, 8, 9};
+    static const int pinned_slots[] = {
+        22, 23, 24, 25, 26, 27, 28, 29, 10, 11, 12, 13, 14, 15,
+#if RV_JIT_A64_X18_PIN
+        18,
+#endif
+        30, 7, 8, 9
+    };
     bool has_atomic = false;
     for (unsigned i = 0; i < count; ++i)
         if (insns[i].opcode == 0x2f) { has_atomic = true; break; }

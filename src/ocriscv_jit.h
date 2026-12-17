@@ -9,8 +9,16 @@ extern "C" {
 
 #if defined(__aarch64__) && defined(__linux__) && !defined(__AARCH64EB__)
 #define RV_JIT_A64 1
+/* x18 is the platform-reserved register on Android (and non-Linux AArch64
+ * ABIs such as macOS/Windows); only reclaim it on standard Linux. */
+#if defined(__ANDROID__)
+#define RV_JIT_A64_X18_PIN 0
+#else
+#define RV_JIT_A64_X18_PIN 1
+#endif
 #else
 #define RV_JIT_A64 0
+#define RV_JIT_A64_X18_PIN 0
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64) || RV_JIT_A64

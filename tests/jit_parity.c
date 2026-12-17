@@ -309,6 +309,48 @@ static void check_csr_forms(void) {
     destroy_machine(m);
 }
 
+/* Cross-hart LR/SC: an ordinary fast-path store from another hart must make
+ * the holder's SC fail via the host atomic CAS even though the holder's local
+ * reservation flag was not cleared by the writer. */
+static void check_cross_hart_reservation(void) {
+    const uint64_t base = 0x80000000ULL, size = 1ULL << 20;
+    rv64_machine_t *m = create_machine(base, size, 2U);
+    assert(m != NULL);
+    rv64_cpu_t *h0 = m->harts[0], *h1 = m->harts[1];
+    const uint32_t lr = enc_a(0x02, 2, 5, 6, 0, 0);      /* lr.w x5,(x6) */
+    const uint32_t sc = enc_a(0x03, 2, 7, 6, 8, 0);      /* sc.w x7,x8,(x6) */
+    const uint32_t sw = enc_s(0x23, 2, 6, 9, 0);         /* sw x9,0(x6) */
+    ram_write_u32_off(h0, 0x0000, lr);
+    ram_write_u32_off(h0, 0x0004, sc);
+    ram_write_u32_off(h0, 0x0100, sw);
+    ram_write_u32_off(h0, 0x2000, 0x11111111u);
+    h0->privilege = h1->privilege = RV_PRIV_M;
+    h0->mstatus = h1->mstatus = RV_DEFAULT_MSTATUS;
+    h0->satp = h1->satp = 0ULL;
+    h0->regs[6] = base + 0x2000ULL;
+    h1->regs[6] = base + 0x2000ULL;
+    h0->regs[8] = 0x22222222ULL;
+    h1->regs[9] = 0x12345678ULL;
+    h0->pc = base;
+    h1->pc = base + 0x100ULL;
+    rv64_clint_live_t c0 = { .jit_budget_base = 1 };
+    int64_t l0 = rv64_jit_run(h0, 1, &c0);
+    assert(l0 == 0 && h0->pc == base + 4ULL && h0->res_valid == 1);
+    assert(h0->regs[5] == 0x11111111ULL && h0->lr_res_val == 0x11111111ULL);
+    rv64_clint_live_t c1 = { .jit_budget_base = 1 };
+    int64_t l1 = rv64_jit_run(h1, 1, &c1);
+    assert(l1 == 0 && h1->pc == base + 0x104ULL);
+    assert(ram_read_u32_off(h0, 0x2000) == 0x12345678u);
+    /* h0's local reservation flag is still 1: SC must fail via memory CAS. */
+    assert(h0->res_valid == 1);
+    rv64_clint_live_t c2 = { .jit_budget_base = 1 };
+    int64_t l2 = rv64_jit_run(h0, 1, &c2);
+    assert(l2 == 0 && h0->pc == base + 8ULL);
+    assert(h0->regs[7] == 1ULL && h0->res_valid == 0);
+    assert(ram_read_u32_off(h0, 0x2000) == 0x12345678u);
+    destroy_machine(m);
+}
+
 static void directed_tests(rv64_machine_t *m) {
     /* LUI + ADDI / ADDIW constant pairs (including 32-bit sign-wrap). */
     const uint32_t luipairs[] = {
@@ -758,7 +800,7 @@ static void check_mem_widths(void) {
 }
 
 
-#if RV_JIT_A64
+#if RV_JIT_A64 || (defined(__x86_64__) && defined(__linux__))
 static uint32_t sha_test_ror32(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
 static uint64_t sha_test_sext(uint32_t x) { return (uint64_t)(int64_t)(int32_t)x; }
 static uint64_t sha_test_rng = 0x123456789abcdefULL;
@@ -996,10 +1038,11 @@ int main(void) {
     directed_tests(m);
     check_csr_forms();
     check_atomic_reservation();
+    check_cross_hart_reservation();
     check_lazy_memory_loops();
     check_mem_widths();
-#if RV_JIT_A64
-    check_sha_helpers();
+#if RV_JIT_A64 || (defined(__x86_64__) && defined(__linux__))
+    if (rv64_host_has_sha2()) check_sha_helpers();
 #endif
     check_superpage_refill(1U);
     check_superpage_refill(2U);

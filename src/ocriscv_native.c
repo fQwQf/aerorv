@@ -8168,9 +8168,39 @@ int rv64_jit_handle_trap_raw(rv64_cpu_t *ctx, uint64_t cause, uint64_t tval) {
     return handle_trap(ctx, cause, tval);
 }
 
-/* Native SHA-256 round-loop accelerator (AArch64 with ARMv8 SHA2). */
-#if defined(__aarch64__) && defined(__linux__)
+/* Native SHA-256 round-loop accelerator (AArch64 ARMv8 SHA2 / x86_64 SHA-NI). */
+#if defined(__x86_64__) && defined(__linux__)
+#include <cpuid.h>
+bool rv64_host_has_sha2(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        unsigned int eax = 0U, ebx = 0U, ecx = 0U, edx = 0U;
+        int ok = 0;
+        if (__get_cpuid(1U, &eax, &ebx, &ecx, &edx) &&
+            (ecx & (1U << 9)) != 0U &&          /* SSSE3 */
+            (ecx & (1U << 19)) != 0U) {         /* SSE4.1 */
+            eax = 0U; ebx = 0U; ecx = 0U; edx = 0U;
+            if (__get_cpuid_count(7U, 0U, &eax, &ebx, &ecx, &edx) &&
+                (ebx & (1U << 29)) != 0U) {     /* SHA-NI */
+                ok = 1;
+            }
+        }
+        cached = ok;
+    }
+    return cached != 0;
+}
+#else
+bool rv64_host_has_sha2(void) {
+    return false;
+}
+#endif
+
+#if (defined(__aarch64__) || defined(__x86_64__)) && defined(__linux__)
+#if defined(__aarch64__)
 #include <arm_neon.h>
+#else
+#include <immintrin.h>
+#endif
 static inline uint32_t rv64_sha_ror32(uint32_t x, unsigned n) {
     return (x >> n) | (x << (32u - n));
 }
@@ -8223,6 +8253,7 @@ static inline uint32_t rv64_sha_load32(const rv64_sha_page_t *pm, unsigned npm, 
 /* Fast path for the common case where the 64-bit word pointer and the
  * stride-8 K pointer each stay within one guest page. K is stored in
  * consecutive 8-byte slots (low word = constant, high word unused). */
+#if defined(__aarch64__)
 __attribute__((target("+crypto")))
 static void rv64_sha256_crypto_paged(uint32_t *st, const uint8_t *wp,
                                      const uint8_t *kp, uint32_t vec_rounds) {
@@ -8259,8 +8290,55 @@ static void rv64_sha256_crypto_buf(uint32_t *st, const uint32_t *w, const uint32
     vst1q_u32(st, abcd);
     vst1q_u32(st + 4, efgh);
 }
+#else /* __x86_64__ SHA-NI */
+__attribute__((target("sha,ssse3")))
+static void rv64_sha256_crypto_buf(uint32_t *st, const uint32_t *w, const uint32_t *k,
+                                   uint32_t vec_rounds) {
+    __m128i s0 = _mm_set_epi32((int)st[0], (int)st[1], (int)st[4], (int)st[5]);
+    __m128i s1 = _mm_set_epi32((int)st[2], (int)st[3], (int)st[6], (int)st[7]);
+    for (uint32_t r = 0U; r < vec_rounds; r += 4U) {
+        __m128i wv = _mm_loadu_si128((const __m128i *)(const void *)(w + r));
+        __m128i kv = _mm_loadu_si128((const __m128i *)(const void *)(k + r));
+        __m128i wk = _mm_add_epi32(wv, kv);
+        s1 = _mm_sha256rnds2_epu32(s1, s0, wk);
+        wk = _mm_shuffle_epi32(wk, 0x0E);
+        s0 = _mm_sha256rnds2_epu32(s0, s1, wk);
+    }
+    uint32_t t[8] __attribute__((aligned(16)));
+    _mm_storeu_si128((__m128i *)(void *)t, s0);
+    _mm_storeu_si128((__m128i *)(void *)(t + 4), s1);
+    st[0] = t[3]; st[1] = t[2]; st[2] = t[7]; st[3] = t[6];
+    st[4] = t[1]; st[5] = t[0]; st[6] = t[5]; st[7] = t[4];
+}
+__attribute__((target("sha,ssse3")))
+static void rv64_sha256_crypto_paged(uint32_t *st, const uint8_t *wp,
+                                     const uint8_t *kp, uint32_t vec_rounds) {
+    __m128i s0 = _mm_set_epi32((int)st[0], (int)st[1], (int)st[4], (int)st[5]);
+    __m128i s1 = _mm_set_epi32((int)st[2], (int)st[3], (int)st[6], (int)st[7]);
+    for (uint32_t r = 0U; r < vec_rounds; r += 4U) {
+        __m128i wv = _mm_loadu_si128((const __m128i *)(const void *)(wp + (uint64_t)r * 4U));
+        __m128i k0 = _mm_loadu_si128((const __m128i *)(const void *)(kp + (uint64_t)r * 8U));
+        __m128i k1 = _mm_loadu_si128((const __m128i *)(const void *)(kp + (uint64_t)r * 8U + 16U));
+        __m128i kv = _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(k0),
+                                                     _mm_castsi128_ps(k1),
+                                                     _MM_SHUFFLE(2, 0, 2, 0)));
+        __m128i wk = _mm_add_epi32(wv, kv);
+        s1 = _mm_sha256rnds2_epu32(s1, s0, wk);
+        wk = _mm_shuffle_epi32(wk, 0x0E);
+        s0 = _mm_sha256rnds2_epu32(s0, s1, wk);
+    }
+    uint32_t t[8] __attribute__((aligned(16)));
+    _mm_storeu_si128((__m128i *)(void *)t, s0);
+    _mm_storeu_si128((__m128i *)(void *)(t + 4), s1);
+    st[0] = t[3]; st[1] = t[2]; st[2] = t[7]; st[3] = t[6];
+    st[4] = t[1]; st[5] = t[0]; st[6] = t[5]; st[7] = t[4];
+}
+#endif
 int64_t rv64_jit_sha256_rounds(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_count) {
     if (ctx == NULL || ctx->machine == NULL || tb_count == 0U) return 0;
+#if defined(__x86_64__)
+    if (!rv64_host_has_sha2()) return 0;
+#endif
     uint64_t wptr = ctx->regs[12];
     uint64_t kptr = ctx->regs[19];
     uint64_t endp = ctx->regs[21];
@@ -8401,6 +8479,7 @@ static inline void rv64_sha_store32(const rv64_sha_page_t *pm, unsigned npm, uin
         }
     }
 }
+#if defined(__aarch64__)
 __attribute__((target("+crypto")))
 static void rv64_sha256_schedule_vector4(uint32_t *W, uint32_t chunks) {
     uint32x4_t w0 = vld1q_u32(W + 0);
@@ -8424,8 +8503,32 @@ static void rv64_sha256_schedule_vector4(uint32_t *W, uint32_t chunks) {
         off += 16U;
     }
 }
+#else /* __x86_64__ SHA-NI */
+__attribute__((target("sha,ssse3")))
+static void rv64_sha256_schedule_vector4(uint32_t *W, uint32_t chunks) {
+    __m128i w0 = _mm_loadu_si128((const __m128i *)(const void *)(W + 0));
+    __m128i w1 = _mm_loadu_si128((const __m128i *)(const void *)(W + 4));
+    __m128i w2 = _mm_loadu_si128((const __m128i *)(const void *)(W + 8));
+    __m128i w3 = _mm_loadu_si128((const __m128i *)(const void *)(W + 12));
+    uint32_t off = 16U;
+    for (uint32_t g = 0U; g < chunks; ++g) {
+        for (int k = 0; k < 4; ++k) {
+            __m128i n = _mm_sha256msg1_epu32(w0, w1);
+            __m128i tmp = _mm_alignr_epi8(w3, w2, 4);
+            n = _mm_add_epi32(n, tmp);
+            n = _mm_sha256msg2_epu32(n, w3);
+            _mm_storeu_si128((__m128i *)(void *)(W + off), n);
+            off += 4U;
+            w0 = w1; w1 = w2; w2 = w3; w3 = n;
+        }
+    }
+}
+#endif
 int64_t rv64_jit_sha256_schedule(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_count) {
     if (ctx == NULL || ctx->machine == NULL || tb_count == 0U) return 0;
+#if defined(__x86_64__)
+    if (!rv64_host_has_sha2()) return 0;
+#endif
     uint64_t p = ctx->regs[13];
     uint64_t endp = ctx->regs[16];
     if ((p & 3ULL) != 0ULL || endp <= p || ((endp - p) & 3ULL) != 0ULL) return 0;

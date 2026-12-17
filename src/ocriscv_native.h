@@ -585,6 +585,7 @@ int64_t rv64_jit_helper_vec_slow(rv64_cpu_t *ctx, uint64_t insn, uint64_t insn_l
 int64_t rv64_jit_helper_vec_mid(rv64_cpu_t *ctx, uint64_t insn);
 uint64_t rv64_jit_helper_rdtime(rv64_cpu_t *ctx);
 uint64_t rv64_jit_helper_rdtime_at(rv64_cpu_t *ctx, uint64_t r12_at_insn);
+bool rv64_host_has_sha2(void);
 int64_t rv64_jit_sha256_rounds(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_count);
 int64_t rv64_jit_sha256_schedule(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_count);
 int64_t rv64_jit_sha256_loadswap(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_count, uint64_t tb_pc);

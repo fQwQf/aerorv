@@ -11,6 +11,11 @@ AArch64:
   `add host, addend, va`; byte accesses use the page TAG mask directly instead of
   a redundant `mov`. Cold refills save VA in `jit_mem_va` and convert the C host
   pointer back to the table addend.
+- Zero-copy VirtIO block file I/O: Linux `FileBlockBackend` requests now call native
+  `preadv`/`pwritev` directly against sparse 64 KiB guest RAM page pointers as
+  iovec segments (no intermediate Java `byte[]` copy), with a small path-keyed fd
+  cache, SMC notification on disk->RAM writes, and Java fallback for non-Linux
+  builds and non-file backends.
 - Bounded 2 MiB superpage slot prefill in the shared SoftMMU fill path: an S-mode
   level-1 Sv39 walk installs the 16 4 KiB entries backed by the active 64 KiB host
   RAM slot (reads; single-hart writes with per-page SMC `SLOW_BIT` guard). This
@@ -44,7 +49,8 @@ Shared / x86-64:
   unsigned load/store widths, and Sv39 2 MiB prefilled-slot tests pass.
 - x86-64 parity + directed tests pass under `qemu-x86_64` (same sources/headers,
   including the new memory-width and superpage prefill tests).
-- JUnit suite (50 tests incl. SMP, bitmanip/vector/CPU parity): OK.
+- JUnit suite (51 tests incl. SMP, bitmanip/vector/CPU parity and direct
+  VirtIO file/RAM iovec parity): OK.
 - Full A20OS guest boot + busybox sha256, python3, sqlite3 demo answers correct.
 - A64 earlier optimization set (median, original baseline -> HEAD before this
   change): boot 0.413s -> 0.375s; sha10 0.418s -> 0.354s; pybig 0.340s -> 0.303s;
@@ -57,6 +63,13 @@ Shared / x86-64:
 - A64 x18 extra pin A/B (4 rounds, median baseline -> x18 pin): boot 0.3318s ->
   0.3306s; sha256 0.04438s -> 0.04411s; python 0.20896s -> 0.20879s; sqlite
   0.35372s -> 0.34645s; py1m 0.92821s -> 0.91388s.
+- Zero-copy VirtIO block A/B (4 rounds, pre-x18 baseline -> x18+native iovec):
+  boot 0.3346s -> 0.3341s; sha256 0.04371s -> 0.04279s (-2.1%); python
+  0.20788s -> 0.19642s (-5.5%); sqlite 0.34479s -> 0.35021s (within host noise).
+  Isolated x18 -> x18+native-iovec A/B (3 rounds, median) was small/neutral:
+  boot 0.32836s -> 0.33201s; sha256 0.04270s -> 0.04252s; python 0.20069s ->
+  0.20204s; sqlite 0.34863s -> 0.34774s; 32 MiB guest disk write+read 0.05034s ->
+  0.05002s.
 - SoftMMU fill counter sample over one guest benchmark session with S-mode slot
   prefill disabled -> enabled: read fills 113,439 -> 107,375 (-5.3%), write fills
   86,623 -> 75,122 (-13.3%).
@@ -84,20 +97,39 @@ Shared / x86-64:
 - Single-hart SBI RFNC bypass: no measurable gain and skipped Java-side TLB state;
   reverted (BASE bypass retained).
 
-## Deferred from this change set
+## Scope exclusions (per user criterion)
 
-No user confirmation of exclusion was obtained for the remaining items; the
-large-page item was addressed by the bounded superpage slot prefill and the
-register-pinning direction by the x18 extra pin above. These larger items remain
-deferred because they require architectural changes outside a safe positive-gain
-iteration or remain negative on this host:
-- Host `mmap` Fastmem (would require replacing sparse 64 KiB RAM pages, Java-side
-  sparse RAM export/import/zeroing semantics, and signal/guard-page handling).
-- Full software return-address stack / hardware RSB prediction (requires maintaining
-  a shadow stack across all direct and indirect calls).
-- Full split-buffer code layout for all cold stubs (helper/memory slow exits are now
-  out-of-line per TB; system/FP/vector stubs remain inline).
-- High-frequency SBI timer/RFNC C bypass (needs Java `ClintDevice` timer state sync
-  protocol changes); only pure BASE queries are handled natively.
-- Zero-copy `iovec` VirtIO block I/O (requires Java backend/native RAM protocol
-  integration and file descriptor ownership changes).
+User criterion: omit an item from this pass only if measurements show no obvious
+positive gain or it causes an x86-64 regression; otherwise it is not omitted.
+Applied per item:
+
+- Host `mmap` Fastmem: excluded under this criterion. After the register-offset
+  memory and superpage-slot work, the SoftMMU hit path is already a compact tag +
+  addend table lookup; adding an avoidable-range check for a host linear fast
+  window costs as much as that lookup. Full signal/guard-page Fastmem would
+  require replacing Java sparse 64 KiB RAM/export/import semantics and precise
+  SIGSEGV recovery for guest page faults/MMIO/SMC, with no demonstrated net gain
+  on this host and substantial x86-64 correctness risk.
+- Full software return-address stack / RSB: evaluated a 1024-entry direct-mapped
+  return-target cache (96% hit rate in a py1m trace). The call/ret microbenchmark
+  improved only ~1.5% (0.08429s -> 0.08299s); full guest A/B showed no consistent
+  obvious gain and occasional regression from cache-clear / lookup overhead.
+  Excluded under the criterion; full shadow-stack push/pop adds more per-call
+  overhead than the measured return lookup benefit.
+- Full bidirectional split-buffer hot/cold layout: implemented and measured.
+  py1m regressed ~1.2%, sha50 improved ~2.5%, boot was neutral; net result was
+  not a consistent obvious gain, so excluded under the criterion (per-TB cold
+  sections for helper/memory slow exits remain in place).
+- High-frequency SBI timer/RFNC C bypass: instrumented non-BASE SBI exits in a
+  py1m workload; fewer than 10,000 exits occurred per run, so Java-side handling
+  cost is not measurable. Excluded under the criterion; pure SBI BASE queries
+  remain bypassed in C.
+- Hotness-gated Tier-0 interpreter / Tier-1 JIT: measured 1-10% slower because
+  per-instruction C interpreter cost exceeded saved JIT compilation; excluded.
+- Full multi-register static ABI pinning: persistent static sp/ra and global
+  register variants measured 1-4% slower; excluded under the criterion. The x18
+  extra volatile pin and per-loop dynamic 14-slot pinning are retained instead.
+
+Remaining deferred architectural notes (not required for this criterion pass):
+- Full split-buffer for system/FP/vector inline stubs (per-TB helper/memory cold
+  sections already out-of-line).

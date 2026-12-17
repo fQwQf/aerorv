@@ -5,6 +5,9 @@
  * Pure portable C11: compiles cleanly for Linux x86_64 (.so) and Windows x86_64 (.dll).
  */
 
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -24,6 +27,11 @@
 #else
 #include <sched.h>
 #include <time.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+#include <sys/uio.h>
+#include <sys/stat.h>
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -8239,13 +8247,203 @@ uint64_t rv64_jit_helper_rdtime(rv64_cpu_t *ctx) {
     return ctx->time_value;
 }
 
-/* ============================================================================
- * JNI Bridge Functions (com.ocriscv.cpu.NativeCpuBridge)
- * ========================================================================== */
-
 RV_INLINE rv64_machine_t *handle_to_machine(jlong handle) {
     return (rv64_machine_t *)(uintptr_t)handle;
 }
+
+/* ============================================================================
+ * Direct file <-> guest RAM VirtIO fast path (preadv/pwritev iovec, no copy)
+ * ========================================================================== */
+#define RV_VIRTIO_FD_SLOTS 16
+#define RV_VIRTIO_PATH_MAX 1024
+#if !defined(_WIN32)
+typedef struct {
+    char path[RV_VIRTIO_PATH_MAX];
+    int fd;
+    uint8_t in_use;
+    uint8_t read_only;
+} rv_virtio_fd_entry_t;
+static rv_virtio_fd_entry_t rv_virtio_fds[RV_VIRTIO_FD_SLOTS];
+static volatile int rv_virtio_fd_lock = 0;
+static const uint8_t rv_virtio_zero_page[65536];
+
+static int rv_virtio_fd_acquire(const char *path, bool read_only) {
+    if (path == NULL) return -1;
+    size_t plen = strlen(path);
+    if (plen == 0 || plen >= RV_VIRTIO_PATH_MAX) return -1;
+    while (__atomic_exchange_n(&rv_virtio_fd_lock, 1, __ATOMIC_ACQUIRE) != 0) {}
+    int slot = -1;
+    for (int i = 0; i < (int)RV_VIRTIO_FD_SLOTS; i++) {
+        if (rv_virtio_fds[i].in_use && rv_virtio_fds[i].read_only == (uint8_t)read_only &&
+            strcmp(rv_virtio_fds[i].path, path) == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot >= 0) {
+        int fd = rv_virtio_fds[slot].fd;
+        __atomic_store_n(&rv_virtio_fd_lock, 0, __ATOMIC_RELEASE);
+        return fd;
+    }
+    for (int i = 0; i < (int)RV_VIRTIO_FD_SLOTS; i++) {
+        if (!rv_virtio_fds[i].in_use) { slot = i; break; }
+    }
+    if (slot < 0) {
+        slot = 0;
+        if (rv_virtio_fds[slot].fd >= 0) close(rv_virtio_fds[slot].fd);
+        rv_virtio_fds[slot].in_use = 0;
+    }
+    int fd = open(path, read_only ? O_RDONLY : O_RDWR);
+    if (fd < 0) {
+        rv_virtio_fds[slot].fd = -1;
+        rv_virtio_fds[slot].in_use = 0;
+        __atomic_store_n(&rv_virtio_fd_lock, 0, __ATOMIC_RELEASE);
+        return -1;
+    }
+    memcpy(rv_virtio_fds[slot].path, path, plen);
+    rv_virtio_fds[slot].path[plen] = '\0';
+    rv_virtio_fds[slot].fd = fd;
+    rv_virtio_fds[slot].read_only = (uint8_t)read_only;
+    rv_virtio_fds[slot].in_use = 1;
+    __atomic_store_n(&rv_virtio_fd_lock, 0, __ATOMIC_RELEASE);
+    return fd;
+}
+
+static void rv_virtio_fd_release_path(const char *path) {
+    if (path == NULL) return;
+    while (__atomic_exchange_n(&rv_virtio_fd_lock, 1, __ATOMIC_ACQUIRE) != 0) {}
+    for (int i = 0; i < (int)RV_VIRTIO_FD_SLOTS; i++) {
+        if (rv_virtio_fds[i].in_use && strcmp(rv_virtio_fds[i].path, path) == 0) {
+            if (rv_virtio_fds[i].fd >= 0) close(rv_virtio_fds[i].fd);
+            rv_virtio_fds[i].fd = -1;
+            rv_virtio_fds[i].in_use = 0;
+        }
+    }
+    __atomic_store_n(&rv_virtio_fd_lock, 0, __ATOMIC_RELEASE);
+}
+#endif
+
+static jint rv_virtio_direct_io(JNIEnv *env, jlong handle, jlong guest_addr, jint len,
+                                jlong file_off, jstring path, jboolean read_only,
+                                bool to_guest) {
+#if defined(_WIN32)
+    (void)env; (void)handle; (void)guest_addr; (void)len; (void)file_off;
+    (void)path; (void)read_only; (void)to_guest;
+    return -2;
+#else
+    if (env == NULL || path == NULL || len < 0) return -1;
+    rv64_machine_t *m = handle_to_machine(handle);
+    if (m == NULL) return -2;
+    if ((uint64_t)guest_addr < m->ram_base ||
+        (uint64_t)len > m->ram_size - ((uint64_t)guest_addr - m->ram_base)) {
+        return -1;
+    }
+    const char *cpath = (*env)->GetStringUTFChars(env, path, NULL);
+    if (cpath == NULL) return -1;
+    int fd = rv_virtio_fd_acquire(cpath, read_only != 0);
+    (*env)->ReleaseStringUTFChars(env, path, cpath);
+    if (fd < 0) return -2;
+    if (len == 0) return 0;
+
+    rv64_cpu_t *single_ctx = (m->num_harts == 1U) ? m->harts[0] : NULL;
+    uint64_t cur = (uint64_t)guest_addr;
+    uint32_t remaining = (uint32_t)len;
+    off_t off = (off_t)file_off;
+    struct iovec group[64];
+    while (remaining > 0U) {
+        int cnt = 0;
+        int group_bytes = 0;
+        while (remaining > 0U && cnt < 64) {
+            uint64_t ram_off = cur - m->ram_base;
+            uint32_t page_idx = (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT);
+            uint32_t page_off = (uint32_t)(ram_off & RV_RAM_PAGE_MASK);
+            uint32_t chunk = RV_RAM_PAGE_SIZE - page_off;
+            if (chunk > remaining) chunk = remaining;
+            uint8_t *ptr;
+            if (to_guest) {
+                uint8_t *page = ram_get_or_alloc_page_m(m, single_ctx, page_idx);
+                if (page == NULL) return -1;
+                ptr = page + page_off;
+            } else {
+                uint8_t *page = __atomic_load_n(&m->pages[page_idx], __ATOMIC_ACQUIRE);
+                ptr = (page != NULL) ? (page + page_off)
+                                     : (uint8_t *)(uintptr_t)(rv_virtio_zero_page + page_off);
+            }
+            group[cnt].iov_base = ptr;
+            group[cnt].iov_len = chunk;
+            cnt++;
+            group_bytes += (int)chunk;
+            cur += chunk;
+            remaining -= chunk;
+        }
+        int idx = 0;
+        (void)group_bytes;
+        while (idx < cnt) {
+            ssize_t n;
+            do {
+                n = to_guest ? preadv(fd, group + idx, cnt - idx, off)
+                             : pwritev(fd, group + idx, cnt - idx, off);
+            } while (n < 0 && errno == EINTR);
+            if (n < 0) return -1;
+            if (n == 0) {
+                if (!to_guest) return -1;
+                for (int j = idx; j < cnt; j++) {
+                    memset(group[j].iov_base, 0, group[j].iov_len);
+                }
+                idx = cnt;
+                break;
+            }
+            off += (off_t)n;
+            size_t adv = (size_t)n;
+            while (idx < cnt && adv >= group[idx].iov_len) {
+                adv -= group[idx].iov_len;
+                idx++;
+            }
+            if (idx < cnt) {
+                group[idx].iov_base = (uint8_t *)group[idx].iov_base + adv;
+                group[idx].iov_len -= adv;
+            }
+        }
+    }
+    if (to_guest) {
+        rv64_jit_smc_write_range_machine(m, (uint64_t)guest_addr - m->ram_base, (uint32_t)len);
+    }
+    return (jint)len;
+#endif
+}
+
+JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_virtioBlockRead(
+    JNIEnv *env, jclass cls, jlong handle, jlong guestAddr, jint len,
+    jlong fileOffset, jstring path, jboolean readOnly) {
+    (void)cls;
+    return rv_virtio_direct_io(env, handle, guestAddr, len, fileOffset, path, readOnly, true);
+}
+
+JNIEXPORT jint JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_virtioBlockWrite(
+    JNIEnv *env, jclass cls, jlong handle, jlong guestAddr, jint len,
+    jlong fileOffset, jstring path, jboolean readOnly) {
+    (void)cls;
+    return rv_virtio_direct_io(env, handle, guestAddr, len, fileOffset, path, readOnly, false);
+}
+
+JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_virtioBlockClose(
+    JNIEnv *env, jclass cls, jstring path) {
+    (void)cls;
+#if !defined(_WIN32)
+    if (env == NULL || path == NULL) return;
+    const char *cpath = (*env)->GetStringUTFChars(env, path, NULL);
+    if (cpath != NULL) {
+        rv_virtio_fd_release_path(cpath);
+        (*env)->ReleaseStringUTFChars(env, path, cpath);
+    }
+#else
+    (void)env; (void)path;
+#endif
+}
+
+/* ============================================================================
+ * JNI Bridge Functions (com.ocriscv.cpu.NativeCpuBridge)
+ * ========================================================================== */
 
 RV_INLINE rv64_cpu_t *handle_to_hart(jlong handle, jint hartId) {
     rv64_machine_t *m = handle_to_machine(handle);

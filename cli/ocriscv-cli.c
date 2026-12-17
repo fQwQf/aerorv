@@ -2,8 +2,8 @@
  * Standalone pure-C RV64GC emulator CLI backed by libocriscv.
  *
  * Loads a flat binary or ELF64 RISC-V executable into sparse guest RAM and runs
- * it with the optimizing JIT enabled by default. Minimal UART16550 MMIO at
- * 0x10000000 by default prints console output; M-mode ECALL exits with x10.
+ * it through the libocriscv platform control loop (UART16550, PLIC dispatch,
+ * CLINT time, SBI console, ECALL exit). Also builds FDT v17 blobs via libocriscv.
  */
 #include "ocriscv.h"
 
@@ -31,6 +31,11 @@ typedef struct {
     bool ram_explicit;
     bool entry_explicit;
     const char *path;
+    const char *dtb_path;
+    const char *bootargs;
+    uint32_t num_harts;
+    uint32_t fdt_flags;
+    int32_t virtio_blk_count;
 } cli_opts_t;
 
 static void usage(FILE *out, const char *prog) {
@@ -44,7 +49,12 @@ static void usage(FILE *out, const char *prog) {
         "  --max-steps N   maximum retired steps (default 100000000)\n"
         "  --uart ADDR     UART16550 base address, 0 to disable (default 0x10000000)\n"
         "  --no-jit        disable the JIT and use the C interpreter\n"
-        "  --trace         print slice/MMIO/trap diagnostics to stderr\n",
+        "  --trace         print slice/MMIO/trap diagnostics to stderr\n"
+        "  --dtb PATH      write a libocriscv-built FDT v17 blob (may run without input)\n"
+        "  --bootargs S    bootargs string for --dtb\n"
+        "  --harts N       hart count 1..8 (default 1)\n"
+        "  --virtio-blk N  number of VirtIO block nodes for --dtb\n"
+        "  --fdt-flags HEX OCRISCV_FDT_* feature bitmask for --dtb\n",
         prog);
 }
 
@@ -215,6 +225,11 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
         .ram_explicit = false,
         .entry_explicit = false,
         .path = NULL,
+        .dtb_path = NULL,
+        .bootargs = "",
+        .num_harts = 1U,
+        .fdt_flags = 0U,
+        .virtio_blk_count = 0,
     };
     for (int i = 1; i < argc; ++i) {
         const char *a = argv[i];
@@ -229,7 +244,9 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
             exit(0);
         } else if (strcmp(a, "--base") == 0 || strcmp(a, "--entry") == 0 ||
                    strcmp(a, "--ram") == 0 || strcmp(a, "--max-steps") == 0 ||
-                   strcmp(a, "--uart") == 0) {
+                   strcmp(a, "--uart") == 0 || strcmp(a, "--dtb") == 0 ||
+                   strcmp(a, "--bootargs") == 0 || strcmp(a, "--harts") == 0 ||
+                   strcmp(a, "--virtio-blk") == 0 || strcmp(a, "--fdt-flags") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "ocriscv-cli: missing value for %s\n", a);
                 return false;
@@ -248,6 +265,22 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
                 if (!parse_i64(v, &o->max_steps)) return false;
             } else if (strcmp(a, "--uart") == 0) {
                 if (!parse_u64(v, &o->uart_base)) return false;
+            } else if (strcmp(a, "--dtb") == 0) {
+                o->dtb_path = v;
+            } else if (strcmp(a, "--bootargs") == 0) {
+                o->bootargs = v;
+            } else if (strcmp(a, "--harts") == 0) {
+                uint64_t hv = 0;
+                if (!parse_u64(v, &hv) || hv < 1ULL || hv > 8ULL) return false;
+                o->num_harts = (uint32_t)hv;
+            } else if (strcmp(a, "--virtio-blk") == 0) {
+                uint64_t bv = 0;
+                if (!parse_u64(v, &bv) || bv > 16ULL) return false;
+                o->virtio_blk_count = (int32_t)bv;
+            } else if (strcmp(a, "--fdt-flags") == 0) {
+                uint64_t fv = 0;
+                if (!parse_u64(v, &fv) || fv > 0xFFFFFFFFULL) return false;
+                o->fdt_flags = (uint32_t)fv;
             }
         } else if (a[0] == '-' && a[1] != '\0') {
             fprintf(stderr, "ocriscv-cli: unknown option %s\n", a);
@@ -259,7 +292,7 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
             return false;
         }
     }
-    if (o->path == NULL) {
+    if (o->path == NULL && o->dtb_path == NULL) {
         fprintf(stderr, "ocriscv-cli: missing input file\n");
         return false;
     }
@@ -274,31 +307,43 @@ static void print_regs(const ocriscv_machine_t *m) {
     fprintf(stderr, "pc =%016" PRIx64 "\n", ocriscv_get_pc(m, 0));
 }
 
-static uint64_t handle_uart_mmio(const cli_opts_t *opts, const ocriscv_slice_result_t *res,
-                                 bool is_read) {
-    uint64_t value = 0ULL;
-    if (opts->uart_base != 0ULL && res->mmio_phys_addr >= opts->uart_base &&
-        res->mmio_phys_addr < opts->uart_base + 8ULL) {
-        uint32_t off = (uint32_t)(res->mmio_phys_addr - opts->uart_base);
-        if (is_read) {
-            if (off == 5U) {
-                value = 0x60ULL; /* LSR: THRE | TEMT */
-            } else if (off == 2U) {
-                value = 0x01ULL; /* IIR: no pending interrupt */
-            }
-        } else if (off == 0U) {
-            int ch = (int)(res->mmio_write_val & 0xFFULL);
-            fputc(ch, stdout);
-            if (ch == '\n' || ch == '\r') {
-                fflush(stdout);
-            }
-        }
-    } else if (opts->trace) {
-        fprintf(stderr, "ocriscv-cli: %s mmio addr=%016" PRIx64 " width=%u val=%016" PRIx64 "\n",
-                is_read ? "read" : "write", res->mmio_phys_addr, res->mmio_width,
-                res->mmio_write_val);
+static void cli_uart_tx(void *user, uint8_t ch) {
+    (void)user;
+    fputc((int)ch, stdout);
+    if (ch == '\n' || ch == '\r') {
+        fflush(stdout);
     }
-    return value;
+}
+
+static bool write_dtb_file(const cli_opts_t *opts) {
+    ocriscv_fdt_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.ram_base = opts->base;
+    cfg.ram_size = opts->ram_size;
+    cfg.bootargs = opts->bootargs;
+    cfg.virtio_blk_count = opts->virtio_blk_count;
+    cfg.flags = opts->fdt_flags;
+    cfg.num_harts = opts->num_harts;
+    size_t len = 0U;
+    uint8_t *blob = ocriscv_fdt_build(&cfg, &len);
+    if (blob == NULL) {
+        fprintf(stderr, "ocriscv-cli: failed to build FDT\n");
+        return false;
+    }
+    FILE *f = fopen(opts->dtb_path, "wb");
+    if (f == NULL) {
+        fprintf(stderr, "ocriscv-cli: cannot write %s: %s\n", opts->dtb_path, strerror(errno));
+        free(blob);
+        return false;
+    }
+    bool ok = (len == 0U || fwrite(blob, 1U, len, f) == len);
+    if (fclose(f) != 0) ok = false;
+    free(blob);
+    if (!ok) {
+        fprintf(stderr, "ocriscv-cli: failed writing FDT to %s\n", opts->dtb_path);
+        return false;
+    }
+    return true;
 }
 
 int main(int argc, char **argv) {
@@ -306,6 +351,12 @@ int main(int argc, char **argv) {
     if (!parse_args(argc, argv, &opts)) {
         usage(stderr, argv[0]);
         return 2;
+    }
+    if (opts.dtb_path != NULL && !write_dtb_file(&opts)) {
+        return 2;
+    }
+    if (opts.path == NULL) {
+        return 0;
     }
     size_t file_len = 0U;
     uint8_t *file = read_file(opts.path, &file_len);
@@ -347,7 +398,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    ocriscv_machine_t *m = ocriscv_create(opts.base, opts.ram_size, 1U);
+    ocriscv_machine_t *m = ocriscv_create(opts.base, opts.ram_size, opts.num_harts);
     if (m == NULL) {
         fprintf(stderr, "ocriscv-cli: failed to allocate guest RAM (base=%016" PRIx64 " size=%" PRIu64 ")\n",
                 opts.base, opts.ram_size);
@@ -391,101 +442,43 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    ocriscv_reset(m, 0U, opts.entry);
-    ocriscv_clint_t clint = {
-        .mtime = 0ULL,
-        .mtimecmp = UINT64_MAX,
-        .stimecmp = UINT64_MAX,
-        .sbi_timer_armed = 0,
-        .msip = 0,
-        .ticks_per_256_insns = 256,
-    };
-
-    int64_t total_steps = 0;
-    int exit_status = 0;
-    for (;;) {
-        int64_t remain = opts.max_steps - total_steps;
-        if (remain <= 0) {
-            if (opts.trace) {
-                fprintf(stderr, "ocriscv-cli: max-steps reached (%" PRId64 ")\n", total_steps);
-            }
-            exit_status = 0;
-            break;
-        }
-        int32_t chunk = (remain > 1048576LL) ? 1048576 : (int32_t)remain;
-        ocriscv_slice_result_t res;
-        int rc = ocriscv_run_slice(m, 0U, chunk, &clint, &res);
-        total_steps += res.steps_executed;
-        if (res.new_mtime > clint.mtime) {
-            clint.mtime = res.new_mtime;
-        }
-        if (rc == OCRISCV_EXIT_BUDGET) {
-            if (res.steps_executed <= 0) {
-                if (opts.trace) {
-                    fprintf(stderr, "ocriscv-cli: no forward progress at pc=%016" PRIx64 "\n",
-                            ocriscv_get_pc(m, 0U));
-                }
-                exit_status = 3;
-                break;
-            }
-            continue;
-        }
-        if (rc == OCRISCV_EXIT_MMIO_READ || rc == OCRISCV_EXIT_MMIO_WRITE) {
-            bool is_read = (rc == OCRISCV_EXIT_MMIO_READ);
-            uint64_t value = handle_uart_mmio(&opts, &res, is_read);
-            if (is_read && !(opts.uart_base != 0ULL && res.mmio_phys_addr >= opts.uart_base &&
-                             res.mmio_phys_addr < opts.uart_base + 8ULL)) {
-                value = 0ULL;
-            }
-            bool unhandled = ocriscv_complete_mmio(m, 0U, value, false, 0ULL, 0ULL);
-            total_steps++;
-            if (unhandled) {
-                exit_status = 3;
-                break;
-            }
-            continue;
-        }
-        if (rc == OCRISCV_EXIT_ECALL) {
-            exit_status = (int)(ocriscv_get_reg(m, 0U, 10U) & 0xFFULL);
-            if (opts.trace) {
-                fprintf(stderr, "ocriscv-cli: ecall exit code=%d steps=%" PRId64 "\n",
-                        exit_status, total_steps);
-            }
-            break;
-        }
-        if (rc == OCRISCV_EXIT_SBI_ECALL) {
-            uint64_t eid = ocriscv_get_reg(m, 0U, 17U);
-            uint64_t a0 = ocriscv_get_reg(m, 0U, 10U);
-            if (eid == 1ULL) {
-                fputc((int)(a0 & 0xFFULL), stdout);
-                if ((a0 & 0xFFULL) == '\n') fflush(stdout);
-                ocriscv_advance_pc_after_ecall(m, 0U);
-                total_steps++;
-                continue;
-            }
-            if (eid == 0ULL) { /* legacy set_timer */
-                ocriscv_set_reg(m, 0U, 10U, 0ULL);
-                ocriscv_advance_pc_after_ecall(m, 0U);
-                total_steps++;
-                continue;
-            }
-            exit_status = (int)(a0 & 0xFFULL);
-            break;
-        }
-        if (rc == OCRISCV_EXIT_WFI) {
-            exit_status = 0;
-            break;
-        }
-        /* OCRISCV_EXIT_UNHANDLED_TRAP */
+    ocriscv_control_options_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.uart_base = opts.uart_base;
+    copts.plic_base = OCRISCV_PLIC_BASE_ADDR;
+    copts.max_steps = opts.max_steps;
+    copts.chunk_steps = OCRISCV_CONTROL_DEFAULT_CHUNK;
+    copts.enable_uart = (opts.uart_base != 0ULL);
+    copts.enable_plic = true;
+    copts.uart_tx = cli_uart_tx;
+    ocriscv_control_t *ctl = ocriscv_control_create(m, &copts);
+    if (ctl == NULL) {
+        fprintf(stderr, "ocriscv-cli: failed to initialize control loop\n");
+        ocriscv_destroy(m);
+        return 2;
+    }
+    ocriscv_control_reset(ctl, opts.entry);
+    ocriscv_control_result_t result;
+    int exit_status = ocriscv_control_run(ctl, &result);
+    if (result.max_steps_reached && opts.trace) {
+        fprintf(stderr, "ocriscv-cli: max-steps reached (%" PRId64 ")\n", result.steps_executed);
+    }
+    if (result.unhandled_mmio) {
+        fprintf(stderr, "ocriscv-cli: unhandled MMIO access addr=%016" PRIx64 "\n", result.trap_tval);
+        exit_status = 3;
+    } else if (result.unhandled_trap) {
         fprintf(stderr, "ocriscv-cli: unhandled trap cause=%" PRIu64 " tval=%016" PRIx64
                 " pc=%016" PRIx64 " steps=%" PRId64 "\n",
-                res.trap_cause, res.trap_tval, ocriscv_get_pc(m, 0U), total_steps);
+                result.trap_cause, result.trap_tval, result.trap_pc, result.steps_executed);
         if (opts.trace) {
             print_regs(m);
         }
         exit_status = 3;
-        break;
+    } else if (opts.trace) {
+        fprintf(stderr, "ocriscv-cli: exit code=%d steps=%" PRId64 " wfi=%d\n",
+                exit_status, result.steps_executed, result.wfi ? 1 : 0);
     }
+    ocriscv_control_destroy(ctl);
     fflush(stdout);
     ocriscv_destroy(m);
     return exit_status;

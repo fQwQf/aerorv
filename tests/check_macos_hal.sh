@@ -1,0 +1,39 @@
+#!/bin/sh
+# Cross-compile the real AArch64 JIT + native runtime for Apple Silicon (Mach-O arm64)
+# using clang's arm64-apple-macos11 target and minimal system-header stubs, then
+# verify that the MAP_JIT / pthread_jit_write_protect_np / sys_icache_invalidate /
+# sysctlbyname code paths were actually emitted.
+set -eu
+cd "$(dirname "$0")/.."
+CC=${MACOS_CC:-clang}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+res_inc="$("$CC" -print-resource-dir)/include"
+COMMON="--target=arm64-apple-macos11 -O2 -std=c11 -ffreestanding -nostdinc -isystem tests/macos_stub_include -isystem $res_inc -Isrc -Iinclude"
+# shellcheck disable=SC2086
+"$CC" $COMMON -c src/ocriscv_jit.c -o "$tmp/jit.o"
+# shellcheck disable=SC2086
+"$CC" $COMMON -DOCRISCV_NO_JNI -c src/ocriscv_native.c -o "$tmp/native.o"
+
+cc_path=$(readlink -f "$(command -v "$CC")")
+cc_dir=$(dirname "$cc_path")
+OBJDUMP=$(command -v llvm-objdump || true)
+NM=$(command -v llvm-nm || true)
+if [ -z "$NM" ] && [ -x "$cc_dir/llvm-nm" ]; then NM="$cc_dir/llvm-nm"; fi
+if [ -z "$OBJDUMP" ] && [ -x "$cc_dir/llvm-objdump" ]; then OBJDUMP="$cc_dir/llvm-objdump"; fi
+[ -n "$NM" ] && [ -n "$OBJDUMP" ] || { echo "llvm-nm/llvm-objdump required for macOS HAL check" >&2; exit 2; }
+
+"$OBJDUMP" -f "$tmp/jit.o" 2>/dev/null | grep -q 'file format mach-o arm64' || { echo "jit.o is not Mach-O arm64" >&2; exit 1; }
+"$OBJDUMP" -f "$tmp/native.o" 2>/dev/null | grep -q 'file format mach-o arm64' || { echo "native.o is not Mach-O arm64" >&2; exit 1; }
+"$NM" -u "$tmp/jit.o" > "$tmp/jit.undef"
+"$NM" -u "$tmp/native.o" > "$tmp/native.undef"
+grep -q '^_mmap$' "$tmp/jit.undef"
+grep -q '^_pthread_jit_write_protect_np$' "$tmp/jit.undef"
+grep -q '^_sys_icache_invalidate$' "$tmp/jit.undef"
+if grep -q '^_memfd_create$' "$tmp/jit.undef"; then
+    echo "ERROR: Linux memfd_create path emitted for macOS target" >&2
+    exit 1
+fi
+grep -q '^_sysctlbyname$' "$tmp/native.undef"
+"$NM" --defined-only "$tmp/native.o" | grep -q ' _rv64_host_has_sha2$'
+echo "MACOS_HAL_CROSS_COMPILE_OK (Mach-O arm64: MAP_JIT + W^X + icache + SHA2 detect)"

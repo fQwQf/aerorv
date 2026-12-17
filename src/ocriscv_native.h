@@ -562,6 +562,8 @@ typedef struct rv64_cpu {
 
     /* Contiguous CSR snapshot backing JNI DirectByteBuffer state views (single native source). */
     uint64_t jni_csrs[RV_CSR_ARRAY_LEN];
+    uint8_t  jni_state_views_active; /* Java holds live DirectByteBuffers into this ctx */
+    uint8_t  _jni_views_pad[7];
 } rv64_cpu_t;
 
 /* Shared internal helpers exported from ocriscv_native.c for ocriscv_jit.c */

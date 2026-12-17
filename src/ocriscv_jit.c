@@ -1756,6 +1756,52 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
     emit_jmp_to(&b, jit->exit_epilogue_off);
 
+    /* Shared call-site IC miss/fill trampoline (inline JALR call sites jump here with
+     * RDX = ctx->jit_icache slot pointer, RAX = target VA, R8D = expected flags).
+     * Performs the SATP-tagged L1 lookup, populates the per-site IC entry on hit,
+     * and tails directly to the resolved TB. R9 is scratch at TB boundaries. */
+    while ((b.pos & 15U) != 0U) {
+        emit_u8(&b, 0x90U);
+    }
+    jit->ic_miss_off = b.pos;
+    emit_mov_r64_r64(&b, X64_R9, X64_RDX);
+    emit_mov_r64_r64(&b, X64_RDX, X64_RAX);
+    emit_shift_r64_imm(&b, SH_EXT_SHR, X64_RDX, 1U);
+    emit_mov_r64_r64(&b, X64_RCX, X64_RAX);
+    emit_shift_r64_imm(&b, SH_EXT_SHR, X64_RCX, 15U);
+    emit_alu_r32_r32(&b, 0x33U, X64_RDX, X64_RCX);
+    emit_mov_r64_r64(&b, X64_RCX, X64_RAX);
+    emit_shift_r64_imm(&b, SH_EXT_SHR, X64_RCX, 29U);
+    emit_alu_r32_r32(&b, 0x33U, X64_RDX, X64_RCX);
+    emit_mov_r64_m64(&b, X64_RCX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_l1_tag));
+    emit_alu_r32_r32(&b, 0x33U, X64_RDX, X64_RCX);
+    emit_alu_r32_imm(&b, ALU_EXT_AND, X64_RDX, (int32_t)RV_JIT_L1_MASK);
+    emit_shift_r64_imm(&b, SH_EXT_SHL, X64_RDX, 5U);
+    emit_alu_r64_m64(&b, 0x03U, X64_RDX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_l1_cache));
+    emit_alu_r64_m64(&b, 0x3BU, X64_RCX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, tag));
+    uint32_t lic1 = emit_jcc_rel32_placeholder(&b, X64_CC_NE);
+    emit_alu_r64_m64(&b, 0x3BU, X64_RAX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, va_pc));
+    uint32_t lic2 = emit_jcc_rel32_placeholder(&b, X64_CC_NE);
+    emit_alu_r32_m32(&b, 0x3BU, X64_R8, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, flags));
+    uint32_t lic3 = emit_jcc_rel32_placeholder(&b, X64_CC_NE);
+    emit_mov_m64_r64(&b, X64_R9, (int32_t)offsetof(rv64_l1_entry_t, va_pc), X64_RAX);
+    emit_mov_r64_m64(&b, X64_RCX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, code));
+    emit_mov_m64_r64(&b, X64_R9, (int32_t)offsetof(rv64_l1_entry_t, code), X64_RCX);
+    emit_mov_r64_m64(&b, X64_RCX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, tag));
+    emit_mov_m64_r64(&b, X64_R9, (int32_t)offsetof(rv64_l1_entry_t, tag), X64_RCX);
+    emit_mov_r32_m32(&b, X64_RCX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, flags));
+    emit_mov_m32_r32(&b, X64_R9, (int32_t)offsetof(rv64_l1_entry_t, flags), X64_RCX);
+    emit_alu_r64_imm(&b, ALU_EXT_AND, X64_RAX, -4096);
+    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page), X64_RAX);
+    emit_jmp_m64(&b, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, code));
+    if (JIT_LIKELY(!b.overflow)) {
+        patch_rel32(b.buf, lic1, b.pos);
+        patch_rel32(b.buf, lic2, b.pos);
+        patch_rel32(b.buf, lic3, b.pos);
+    }
+    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
+    emit_jmp_to(&b, jit->exit_epilogue_off);
+
     /* Shared SysV AMD64 + Win64 ABI-Safe Typed C-Helper Trampoline (<= 4 scalar integer args!).
      * Entry after CALL: RSP%16==8; 5 pushes (40B) -> RSP%16==0; sub rsp, 96 -> RSP%16==0!
      * Preserves R9, R10, R11, RSI, RDI, XMM3..XMM5, MXCSR (loads canonical 0x1F80 for C call),
@@ -3151,6 +3197,74 @@ static void jit_emit_abs_exit(jit_ctx_t *jc, uint64_t target_va, bool sub_budget
     }
     emit_mov_r32_imm32(b, X64_R8, jc->tb_flags);
     emit_jmp_to(b, jc->jit->l1_lookup_off);
+}
+
+/* Emit an inline SATP-tagged L1 VA jump-cache lookup for dynamic JALR/RET.
+ * Input: RAX = target_va (aligned & ~1), R8D = expected tb_flags, RBX = ctx.
+ * ic_slot >= 0 enables a per-site monomorphic call-site cache in ctx->jit_icache
+ * (misses fill it from the shared L1 lookup). Clobbers only RAX, RCX, RDX, R8.
+ * On L1 miss it stores pc and exits to the dispatcher exactly like the shared
+ * l1_lookup_off trampoline. */
+static void jit_emit_l1_lookup_inline(jit_ctx_t *jc, int ic_slot) {
+    jit_buf_t *b = &jc->b;
+    if (ic_slot >= 0) {
+        /* Compact per-site monomorphic IC check: hit -> direct TB jump;
+         * miss -> shared trampoline performs L1 lookup and fills this slot. */
+        uint32_t ic_miss[3];
+        unsigned ic_n = 0U;
+        emit_mov_r64_m64(b, X64_RDX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_icache));
+        int32_t off = (int32_t)((uint32_t)ic_slot * (uint32_t)sizeof(rv64_l1_entry_t));
+        if (off != 0) {
+            emit_lea_disp(b, X64_RDX, X64_RDX, off);
+        }
+        emit_mov_r64_m64(b, X64_RCX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_l1_tag));
+        emit_alu_r64_m64(b, 0x3BU, X64_RCX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, tag));
+        ic_miss[ic_n++] = emit_jcc_rel32_placeholder(b, X64_CC_NE);
+        emit_alu_r64_m64(b, 0x3BU, X64_RAX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, va_pc));
+        ic_miss[ic_n++] = emit_jcc_rel32_placeholder(b, X64_CC_NE);
+        emit_alu_r32_m32(b, 0x3BU, X64_R8, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, flags));
+        ic_miss[ic_n++] = emit_jcc_rel32_placeholder(b, X64_CC_NE);
+        emit_alu_r64_imm(b, ALU_EXT_AND, X64_RAX, -4096);
+        emit_mov_m64_r64(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page), X64_RAX);
+        emit_jmp_m64(b, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, code));
+        if (JIT_LIKELY(!b->overflow)) {
+            for (unsigned k = 0; k < ic_n; ++k) {
+                patch_rel32(b->buf, ic_miss[k], b->pos);
+            }
+        }
+        emit_jmp_to(b, jc->jit->ic_miss_off);
+        return;
+    }
+    uint32_t ic_dummy[1]; (void)ic_dummy;
+    emit_mov_r64_r64(b, X64_RDX, X64_RAX);
+    emit_shift_r64_imm(b, SH_EXT_SHR, X64_RDX, 1U);
+    emit_mov_r64_r64(b, X64_RCX, X64_RAX);
+    emit_shift_r64_imm(b, SH_EXT_SHR, X64_RCX, 15U);
+    emit_alu_r32_r32(b, 0x33U, X64_RDX, X64_RCX);
+    emit_mov_r64_r64(b, X64_RCX, X64_RAX);
+    emit_shift_r64_imm(b, SH_EXT_SHR, X64_RCX, 29U);
+    emit_alu_r32_r32(b, 0x33U, X64_RDX, X64_RCX);
+    emit_mov_r64_m64(b, X64_RCX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_l1_tag));
+    emit_alu_r32_r32(b, 0x33U, X64_RDX, X64_RCX);
+    emit_alu_r32_imm(b, ALU_EXT_AND, X64_RDX, (int32_t)RV_JIT_L1_MASK);
+    emit_shift_r64_imm(b, SH_EXT_SHL, X64_RDX, 5U);
+    emit_alu_r64_m64(b, 0x03U, X64_RDX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_l1_cache));
+    emit_alu_r64_m64(b, 0x3BU, X64_RCX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, tag));
+    uint32_t lm1 = emit_jcc_rel32_placeholder(b, X64_CC_NE);
+    emit_alu_r64_m64(b, 0x3BU, X64_RAX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, va_pc));
+    uint32_t lm2 = emit_jcc_rel32_placeholder(b, X64_CC_NE);
+    emit_alu_r32_m32(b, 0x3BU, X64_R8, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, flags));
+    uint32_t lm3 = emit_jcc_rel32_placeholder(b, X64_CC_NE);
+    emit_alu_r64_imm(b, ALU_EXT_AND, X64_RAX, -4096);
+    emit_mov_m64_r64(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page), X64_RAX);
+    emit_jmp_m64(b, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, code));
+    if (JIT_LIKELY(!b->overflow)) {
+        patch_rel32(b->buf, lm1, b->pos);
+        patch_rel32(b->buf, lm2, b->pos);
+        patch_rel32(b->buf, lm3, b->pos);
+    }
+    emit_mov_m64_r64(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
+    emit_jmp_to(b, jc->jit->exit_epilogue_off);
 }
 
 /* ============================================================================
@@ -8463,9 +8577,20 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
                     break;
                 }
 
-                /* Shared O(1) SATP-tagged L1 VA Jump Cache dispatcher (RAX = target_va, R8D = flags) */
+                /* Inline SATP-tagged L1 VA Jump Cache lookup: RET sites inline the L1
+                 * probe (independent host PC per return site for ITTAGE), call-like JALR
+                 * sites add a monomorphic per-site Ic entry; indirect jumps keep the
+                 * compact shared dispatcher. */
                 emit_mov_r32_imm32(b, X64_R8, flags);
-                emit_jmp_to(b, jit->l1_lookup_off);
+                bool is_ret = (rd == 0U && rs1 == 1U && imm == 0);
+                if (is_ret) {
+                    jit_emit_l1_lookup_inline(&jc, -1);
+                } else if (rd != 0U && jit->ic_used < RV_JIT_IC_SIZE) {
+                    int slot = (int)jit->ic_used++;
+                    jit_emit_l1_lookup_inline(&jc, slot);
+                } else {
+                    emit_jmp_to(b, jit->l1_lookup_off);
+                }
                 break;
             }
 

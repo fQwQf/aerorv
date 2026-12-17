@@ -39,6 +39,34 @@ x86-64 (verified on a real AMD Ryzen 7 7840H host and under `qemu-x86_64`):
   (-5.5%), loop50 1493.5ms -> 1482.6ms (-0.7%), py1m 806.1ms -> 801.9ms,
   boot 257.9ms -> 255.4ms, direct50 neutral. No x86-64 regression.
 
+- x86-64 dynamic return/indirect-call acceleration + A64 FENCE tuning:
+  - Dynamic `RET` (`jalr x0,0(ra)`) sites on x86-64 now emit an inline
+    SATP-tagged L1 VA-cache probe (each return site gets its own host PC instead
+    of all returns sharing the dispatcher indirect branch), while non-call
+    indirect JALR jumps keep the compact shared dispatcher.
+  - Call-like dynamic JALR sites (`rd != 0`) use a per-site monomorphic inline
+    cache in `ctx->jit_icache`: inline tag/VA/flags check + direct TB jump on
+    hit; misses jump to a new shared `ic_miss_off` trampoline that performs the
+    L1 lookup, fills the slot, updates `cur_va_page` and tails to the TB. This
+    mirrors the A64 per-site IC while keeping per-TB code growth small.
+  - AArch64 `FENCE` now emits the matching `dmb ishld` for pure
+    `fence r,r`, `dmb ishst` for pure `fence w,w`, full `dmb ish` for
+    mixed/IO ordering, and no data barrier for single-hart coherent `FENCE.I`;
+    x86 TSO still emits `mfence` only for SMP store->load fences.
+  - Native directed `jit_parity` now runs a dynamic guest function-pointer
+    call/ret loop across budget chunks 1/3/7/64/full with a target-switch
+    (IC miss/fill), plus FENCE pred/succ variants, on both A64 and x86 hosts.
+  - Real x86-64 DiskBoot 6-round alternating A/B (`control` -> final build,
+    medians): boot 249.0ms -> 252.7ms; single 30.8ms -> 31.1ms; direct50
+    865.1ms -> 862.5ms; loop50 1036.9ms -> 1033.8ms; true50 162.3ms -> 161.4ms;
+    py1m 803.9ms -> 771.9ms (-4.0%, consistent in every round). Boot/single
+    deltas are within this host's run-to-run noise range (earlier 4-round
+    alternating run was boot 252.4->251.2ms, single 32.1->32.5ms); the return/
+    call-heavy Python workload shows a clear positive gain with no consistent
+    regression elsewhere.
+  - Verification: A64/x86 `make test-jit` parity + dynamic call/ret/fence tests
+    pass; A64 and x86 48-test JUnit sets pass; 132-symbol Linux JNI parity OK.
+
 - x86-64 read SoftMMU base moved out of the permanent R13 pin: load paths load
   `ctx->softmmu_r_active` into scratch R8 (the shared refill trampoline already
   returns the direct host pointer on refill), freeing R13 as an 8th dynamic GPR
@@ -66,6 +94,56 @@ x86-64 (verified on a real AMD Ryzen 7 7840H host and under `qemu-x86_64`):
   802.5ms -> 787.8ms (-1.8%). Guest digests and fallback=0 verified.
 
 Core / tooling architecture:
+- FDT construction, PLIC dispatch and the main control loop are now pure C in
+  `libocriscv`:
+  - `native/src/ocriscv_fdt.c` implements the complete QEMU-virt FDT v17
+    builder (all legacy/EDK2/PCI/VirtIO/Sound/SB16/framebuffer/CPU-map nodes,
+    64-byte rng-seed, ISA string including `_zicboz`, coherent
+    `riscv,cboz-block-size=64`) behind `ocriscv_fdt_build()`; `ocriscv-cli
+    --dtb PATH` emits it directly. Java `DeviceTreeBuilder.build(Config)`
+    delegates to the thin `NativeCpuBridge.buildFdt` binding when the native
+    library is available (pure-Java builder retained as fallback). Fixed-seed
+    C and Java outputs are byte-length/header identical and tree-identical
+    ignoring only `rng-seed`.
+  - `native/src/ocriscv_plic.c` implements the full 63-source, 2-context-per-hart
+    QEMU-virt PLIC core (priorities/enables/thresholds, unsigned priority
+    arbitration, pending/claimed/level semantics, byte/word/dword MMIO,
+    claim/complete re-assert, state version, export/import/NBT-compatible
+    snapshot, reset) behind `ocriscv_plic_*` APIs. Java `PlicDevice` is a thin
+    JNI binding that only synchronizes `MEIP`/`SEIP` into attached `CsrFile`s
+    and invokes `HartWakeListener`s, with the pure-Java implementation retained
+    as fallback when no native library is loaded.
+  - `native/src/ocriscv_control.c` provides the pure C platform control loop
+    (`ocriscv_control_create/reset/run`) covering reset initialization, sparse
+    CLINT time, UART16550 MMIO/TX callback, PLIC MMIO and pending-MIP dispatch,
+    Syscon finisher shutdown, SBI console/legacy timer ecalls, M-mode ECALL exit
+    codes and unhandled-trap reporting. `ocriscv-cli` now parses/loads ELF/flat
+    images and then runs entirely through this C control loop, with no duplicate
+    loop/device logic in the CLI.
+  - Tests: `make test-core` (`core_api_test.c` + `run_core_cli_test.sh`) covers
+    C FDT headers/nodes/properties, multi-hart PLIC arbitration/claim/complete/
+    save-restore/MMIO merge semantics, control-loop PLIC->MIP dispatch plus UART
+    capture, and CLI `--dtb` output; JUnit `NativeControlPlaneTest` verifies
+    C-vs-Java FDT tree equality, native PLIC dispatch/MIP sync/listener/NBT
+    restore, and `VirtPlatformTest` (12 FDT/PLIC/end-to-end tests) passes.
+    Combined local AArch64 JUnit run of NativeControlPlaneTest +
+    VirtPlatformTest + NativeCpuParityTest + MttcgSmpTest: 48/48 pass.
+    Real x86_64 host: NativeControlPlaneTest + MttcgSmpTest pass (3/3);
+    JNI export parity between Linux AArch64 and x86_64: 132 symbols OK.
+  - x86_64 `DiskBoot` A/B (`views` -> `control`, 1 alternating round after the
+    change): boot 259.7ms -> 250.0ms; single 33.7ms -> 30.7ms; direct50
+    838.8ms -> 878.0ms; loop50 1009.7ms -> 1048.3ms; true50 160.4ms -> 164.3ms;
+    py1m 804.9ms -> 806.7ms. Workloads are within host noise (control-plane
+    changes run outside guest JIT loops); boot did not regress.
+  - macOS MAP_JIT compile verification: `make check-macos-hal` actually
+    cross-compiles `src/ocriscv_jit.c` and `src/ocriscv_native.c`
+    (`-DOCRISCV_NO_JNI`) with `clang --target=arm64-apple-macos11` against
+    minimal system-header stubs (`tests/macos_stub_include`) into Mach-O arm64
+    objects, and asserts the emitted undefined symbols include `_mmap`,
+    `_pthread_jit_write_protect_np`, `_sys_icache_invalidate`, `_sysctlbyname`,
+    defined `_rv64_host_has_sha2`, and no Linux `_memfd_create`. Runtime
+    execution on physical Apple Silicon remains dependent on macOS/CI hardware,
+    but the actual Apple compile path is now build-verified.
 - Pure C core library split (`make core` builds `native/build/libocriscv.a` and
   `libocriscv.so` with `-DOCRISCV_NO_JNI`; no JVM/JNI dependency, verified zero
   `Java_*` exports) and a standalone `ocriscv-cli` (`make cli`) that loads
@@ -80,6 +158,26 @@ Core / tooling architecture:
   existing Java/JNI behavior is unchanged.
 
 JNI / Java session:
+- Lightweight Java state views: `NativeExecutionSession` now binds each hart's
+  `RiscVCpu`, `FpUnit`, `VectorUnit`, and `CsrFile` directly to the native
+  `rv64_cpu_t` register/FPR/vector arrays and contiguous `jni_csrs` shadow via
+  `LongBuffer` views. Register/FP/vector getters/setters (`getReg`, `setReg`,
+  `FpUnit.getRawReg`, `VectorUnit.getRawLong`, etc.) and CSR readers/writers
+  operate on native memory in direct mode; boot-only initial attach copies Java
+  fallback state once, then `runHartBatch` performs no register/CSR array or
+  `LongBuffer.put/get` transfers and no `packCpuState`/`setRegsFromNative`/
+  `CsrFile.setFromNative` copies. Native wrappers now apply Java CSR shadow
+  edits at direct slice entry, pack native CSR fields after every slice and
+  after every state-mutating JNI helper (MMIO completion, ECALL PC advance,
+  MIP updates, reset), and keep CLINT/outMeta direct buffers zero-copy. The
+  legacy array fallback was removed from the session (views are required; a
+  missing-view native binary fails cleanly at construction). Added a JUnit
+  consistency test and standalone equivalent covering push -> native run ->
+  direct Java view read/write without pull/push copies, NBT serialization via
+  views, and native JTAG/shadow refresh; x86_64 A/B vs pre-view build:
+  boot 253.5ms -> 248.2ms, single 31.3 -> 31.0ms, direct50 876.3 -> 850.1ms,
+  loop50 1053.7 -> 1033.0ms, true50 161.0 -> 155.9ms, py1m 804.6 -> 803.6ms.
+  A64/x86 parity, core/CLI, and 50 JUnit tests pass on both hosts.
 - Zero-copy DirectByteBuffer state and slice handoff: native hart state is the
   single source of truth (`rv64_cpu_t.regs/fregs/vregs` plus a contiguous
   `jni_csrs[33]` CSR mirror). `NativeExecutionSession` binds DirectByteBuffers
@@ -87,9 +185,10 @@ JNI / Java session:
   directly into native memory before a slice, and reads native memory directly
   after a slice; `runHartSliceDirect`/`runSliceDirect` accept direct ByteBuffers
   for the 6-long CLINT parameters and 14-long out-meta result so those per-slice
-  JNI array copies are removed too. Legacy array methods remain for older
-  binary fallback and tests. A new JUnit test cross-checks direct views against
-  the legacy snapshot and runs a slice through the direct path. Real x86-64
+  JNI array copies are removed too. Low-level legacy array JNI methods remain
+  importable for compatibility, while `NativeExecutionSession` requires direct
+  views. A new JUnit test cross-checks direct views against the legacy snapshot
+  and runs a slice through the direct path. Real x86-64
   host A/B (4 rounds, medians, prior build -> direct-buffer build): single
   33.3ms -> 31.1ms (-6.6%), direct50 865.9ms -> 852.4ms (-1.6%), loop50
   1039.2ms -> 1037.0ms, py1m 778.3ms -> 777.4ms, true50 unchanged; boot-only

@@ -175,6 +175,7 @@ typedef struct rv64_jit_state {
     uint32_t chain_exit_same_off;
     uint32_t chain_exit_cross_off;
     uint32_t l1_lookup_off;
+    uint32_t ic_miss_off;
     uint32_t helper_call_off;
     uint32_t slow_mem_exit_off;
     rv64_jit_enter_fn enter_fn;

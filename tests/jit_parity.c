@@ -352,6 +352,108 @@ static void check_cross_hart_reservation(void) {
     destroy_machine(m);
 }
 
+/* Dynamic call/return driven by a function pointer loaded from guest RAM:
+ * exercises inline RET L1 lookup, the per-site call-like JALR IC (hit, target
+ * change miss/fill), and return-site chaining on both JIT backends. */
+static int run_dynamic_call_trial(unsigned chunk) {
+    const uint64_t base = 0x80000000ULL;
+    const uint32_t funA = 0x80U, funB = 0x90U;
+    rv64_machine_t *rm = create_machine(base, 1ULL << 20, 1U);
+    rv64_machine_t *jm = create_machine(base, 1ULL << 20, 1U);
+    if (rm == NULL || jm == NULL) return 1;
+    rv64_cpu_t *ref = rm->harts[0], *jit = jm->harts[0];
+    uint32_t prog[0x40 / 4];
+    memset(prog, 0, sizeof(prog));
+    prog[0x00 / 4] = enc_u(0x17, 20, 0);                  /* auipc x20,0 */
+    prog[0x04 / 4] = enc_i(0x13, 20, 0, 20, 0x100);       /* addi x20,x20,0x100 */
+    prog[0x08 / 4] = enc_i(0x13, 12, 0, 0, 0);            /* x12 = 0 */
+    prog[0x0c / 4] = enc_i(0x13, 13, 0, 0, 50);           /* x13 = 50 */
+    prog[0x10 / 4] = enc_i(0x03, 5, 3, 20, 0);            /* ld x5,0(x20) */
+    prog[0x14 / 4] = enc_i(0x67, 1, 0, 5, 0);             /* jalr x1,0(x5) */
+    prog[0x18 / 4] = enc_i(0x13, 13, 0, 13, -1);          /* x13-- */
+    prog[0x1c / 4] = enc_b(0x63, 1, 13, 0, -12);          /* bne x13,x0,0x10 */
+    prog[0x20 / 4] = enc_i(0x03, 6, 3, 20, 8);            /* ld x6,8(x20) */
+    prog[0x24 / 4] = enc_s(0x23, 3, 20, 6, 0);            /* sd x6,0(x20) */
+    prog[0x28 / 4] = enc_i(0x13, 13, 0, 0, 50);           /* x13 = 50 */
+    prog[0x2c / 4] = enc_i(0x03, 5, 3, 20, 0);            /* ld x5,0(x20) */
+    prog[0x30 / 4] = enc_i(0x67, 1, 0, 5, 0);             /* jalr x1,0(x5) */
+    prog[0x34 / 4] = enc_i(0x13, 13, 0, 13, -1);          /* x13-- */
+    prog[0x38 / 4] = enc_b(0x63, 1, 13, 0, -12);          /* bne x13,x0,0x2c */
+    for (unsigned i = 0; i < sizeof(prog) / 4; ++i) {
+        ram_write_u32_off(ref, i * 4U, prog[i]);
+        ram_write_u32_off(jit, i * 4U, prog[i]);
+    }
+    const uint32_t fnA[2] = { enc_i(0x13, 12, 0, 12, 1), enc_i(0x67, 0, 0, 1, 0) };
+    const uint32_t fnB[2] = { enc_i(0x13, 12, 0, 12, 3), enc_i(0x67, 0, 0, 1, 0) };
+    for (unsigned i = 0; i < 2; ++i) {
+        ram_write_u32_off(ref, funA + i * 4U, fnA[i]);
+        ram_write_u32_off(jit, funA + i * 4U, fnA[i]);
+        ram_write_u32_off(ref, funB + i * 4U, fnB[i]);
+        ram_write_u32_off(jit, funB + i * 4U, fnB[i]);
+    }
+    ram_write_u64_off(ref, 0x100U, base + funA);
+    ram_write_u64_off(jit, 0x100U, base + funA);
+    ram_write_u64_off(ref, 0x108U, base + funB);
+    ram_write_u64_off(jit, 0x108U, base + funB);
+    for (unsigned g = 1; g < 32; ++g) {
+        ref->regs[g] = jit->regs[g] = 0;
+    }
+    ref->pc = jit->pc = base;
+    ref->mstatus = jit->mstatus = RV_DEFAULT_MSTATUS;
+    ref->privilege = jit->privilege = RV_PRIV_M;
+    /* 4 setup + 50*6 + 3 setup + 50*6 = 607 retired instructions. */
+    const unsigned total = 607;
+    for (unsigned i = 0; i < total; ++i) {
+        uint32_t insn = ram_read_u32_off(ref, (uint32_t)(ref->pc - base));
+        uint64_t npc = 0, tc = 0, tv = 0;
+        if (execute_insn32(ref, insn, 4, &npc, &tc, &tv) != STEP_OK) {
+            fprintf(stderr, "dynamic_call_ret ref failed at step %u pc=%#" PRIx64 "\n", i, ref->pc);
+            destroy_machine(rm); destroy_machine(jm);
+            return 1;
+        }
+        ref->pc = npc;
+    }
+    unsigned done = 0;
+    while (done < total) {
+        int64_t budget = (int64_t)(chunk == 0U ? (total - done) : chunk);
+        if (budget > (int64_t)(total - done)) budget = (int64_t)(total - done);
+        rv64_clint_live_t clint = { .jit_budget_base = budget };
+        int64_t left = rv64_jit_run(jit, budget, &clint);
+        if (left != 0) {
+            fprintf(stderr, "dynamic_call_ret jit budget left=%" PRId64 " chunk=%u done=%u pc=%#" PRIx64 "\n",
+                    left, chunk, done, jit->pc);
+            destroy_machine(rm); destroy_machine(jm);
+            return 1;
+        }
+        done += (unsigned)budget;
+    }
+    if (jit->pc != ref->pc || memcmp(ref->regs, jit->regs, sizeof(ref->regs)) != 0 ||
+        jit->regs[12] != 200ULL) {
+        fprintf(stderr, "dynamic_call_ret FAIL chunk=%u pc=%#" PRIx64 "/%#" PRIx64 " x12=%" PRIu64 "/%" PRIu64 "\n",
+                chunk, jit->pc, ref->pc, jit->regs[12], ref->regs[12]);
+        for (unsigned g = 1; g < 32; ++g) {
+            if (ref->regs[g] != jit->regs[g]) {
+                fprintf(stderr, "  x%u=%#" PRIx64 "/%#" PRIx64 "\n", g, jit->regs[g], ref->regs[g]);
+            }
+        }
+        destroy_machine(rm); destroy_machine(jm);
+        return 1;
+    }
+    destroy_machine(rm);
+    destroy_machine(jm);
+    return 0;
+}
+
+static void check_dynamic_call_ret(void) {
+    static const unsigned chunks[] = { 0U, 1U, 3U, 7U, 64U };
+    for (unsigned i = 0; i < sizeof(chunks) / sizeof(chunks[0]); ++i) {
+        if (run_dynamic_call_trial(chunks[i]) != 0) {
+            fprintf(stderr, "check_dynamic_call_ret failed (chunk=%u)\n", chunks[i]);
+            exit(1);
+        }
+    }
+}
+
 static void directed_tests(rv64_machine_t *m) {
     /* LUI + ADDI / ADDIW constant pairs (including 32-bit sign-wrap). */
     const uint32_t luipairs[] = {
@@ -542,6 +644,21 @@ static void directed_tests(rv64_machine_t *m) {
         enc_i(0x67, 0, 0, 1, 0),
     };
     check_control_program(m, "retloop", retloop, sizeof(retloop)/4, 60);
+    /* FENCE pred/succ variants (A64 selects dmb ishld/ishst/ish; x86 TSO mfence). */
+    const uint32_t fence_variants[] = {
+        t_enc_i(0x13, 12, 0, 0, 0),
+        0x0220000fu, /* fence r,r */
+        t_enc_i(0x13, 12, 0, 12, 1),
+        0x0110000fu, /* fence w,w */
+        t_enc_i(0x13, 12, 0, 12, 1),
+        0x0210000fu, /* fence r,w */
+        t_enc_i(0x13, 12, 0, 12, 1),
+        0x0120000fu, /* fence w,r */
+        t_enc_i(0x13, 12, 0, 12, 1),
+        0x0ff0000fu, /* fence iorw,iorw */
+        t_enc_i(0x13, 12, 0, 12, 1),
+    };
+    check_control_program(m, "fence_variants", fence_variants, sizeof(fence_variants)/4, 11);
 }
 
 static void setup_sv39_superpage(rv64_cpu_t *ctx) {
@@ -1366,6 +1483,7 @@ int main(void) {
     check_cross_hart_reservation();
     check_lazy_memory_loops();
     check_mem_widths();
+    check_dynamic_call_ret();
     check_cbo_zero();
     check_mem_loop_accel();
     check_qsbr_reclaim();

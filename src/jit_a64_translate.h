@@ -1492,16 +1492,31 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx, const jit_in
                 system_exit(b, in, i);
                 goto done;
             }
-            word(b, 0xd5033bbf); /* dmb ish */
-            if (in->f3 == 1U && jit->is_smp) {
-                /* SMP FENCE.I: exit the TB without chain-patching so the
-                 * dispatcher drains pending cross-hart SMC invalidation. */
-                sync_regs(b);
-                addi(b, BUD, BUD, -(int)(i + 1U));
-                addi(b, PC, PC, (int64_t)(next - b->start));
-                st(b, PC, CPU_OFF(pc));
-                leave(b);
-                goto done;
+            if (in->f3 == 1U) {
+                if (jit->is_smp) {
+                    /* SMP FENCE.I: exit the TB without chain-patching so the
+                     * dispatcher drains pending cross-hart SMC invalidation. */
+                    sync_regs(b);
+                    addi(b, BUD, BUD, -(int)(i + 1U));
+                    addi(b, PC, PC, (int64_t)(next - b->start));
+                    st(b, PC, CPU_OFF(pc));
+                    leave(b);
+                    goto done;
+                }
+                break; /* single-hart inline coherent FENCE.I */
+            }
+            if (in->f3 == 0U) {
+                uint32_t pred = (in->insn >> 24) & 0xFU;
+                uint32_t succ = (in->insn >> 20) & 0xFU;
+                if (pred != 0U && succ != 0U) {
+                    if ((pred & ~0x2U) == 0U && (succ & ~0x2U) == 0U) {
+                        word(b, 0xd50339bfu); /* dmb ishld: load->load */
+                    } else if ((pred & ~0x1U) == 0U && (succ & ~0x1U) == 0U) {
+                        word(b, 0xd5033abfu); /* dmb ishst: store->store */
+                    } else {
+                        word(b, 0xd5033bbfu); /* dmb ish: full/mixed/IO */
+                    }
+                }
             }
             break;
         case 0x2f:

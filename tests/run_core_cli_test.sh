@@ -42,4 +42,20 @@ rc=$?
 set -e
 printf '%s' "$out" | grep -q '^CLI-OK$' || { echo "CLI ELF output mismatch: $out" >&2; exit 1; }
 [ "$rc" -eq 7 ] || { echo "CLI ELF exit mismatch: $rc" >&2; exit 1; }
+# Verify the pure-C FDT builder path exposed by ocriscv-cli.
+"$cli" --dtb "$tmp/control.dtb" --harts 4 --virtio-blk 2 --bootargs "console=ttyS0" --fdt-flags 0x3fff
+python3 - "$tmp/control.dtb" <<'PY'
+import struct, sys
+b = open(sys.argv[1], 'rb').read()
+magic, total, off_struct, off_strings, off_mem, ver, last, boot, strsz, structsz = struct.unpack('>10I', b[:40])
+assert magic == 0xd00dfeed, hex(magic)
+assert total == len(b) and total % 8 == 0
+assert off_mem == 40 and off_struct == 56 and ver == 17 and last == 16
+assert off_strings == off_struct + structsz
+strings = b[off_strings:off_strings + strsz]
+for needle in (b'riscv-virtio,ocriscv', b'riscv,cboz-block-size', b'pci@30000000', b'cpu@3', b'riscv,isa'):
+    assert needle in b, needle
+assert b'_zicboz' in b
+print('CLI_DTB_TEST_OK')
+PY
 echo "CLI_SMOKE_TEST_OK"

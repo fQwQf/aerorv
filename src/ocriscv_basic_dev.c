@@ -900,3 +900,12 @@ void ocriscv_fwcfg_remove_file(ocriscv_fwcfg_t *f, const char *name) {
         pp = &(*pp)->next;
     }
 }
+uint16_t ocriscv_fwcfg_selector(const ocriscv_fwcfg_t *f) { return f ? f->selector : 0; }
+uint64_t ocriscv_fwcfg_data_offset(const ocriscv_fwcfg_t *f) { return f ? f->data_offset : 0; }
+uint64_t ocriscv_fwcfg_dma_addr_high(const ocriscv_fwcfg_t *f) { return f ? f->dma_addr_high : 0; }
+int ocriscv_fwcfg_boot_menu_wait(const ocriscv_fwcfg_t *f) { return f ? f->boot_menu_wait_ms : 0; }
+bool ocriscv_fwcfg_nographic(const ocriscv_fwcfg_t *f) { return f && f->nographic; }
+uint32_t ocriscv_fwcfg_num_harts(const ocriscv_fwcfg_t *f) { return f ? f->num_harts : 0; }
+void ocriscv_fwcfg_set_selector(ocriscv_fwcfg_t *f, uint16_t selector) { if (f) { f->selector = selector; f->data_offset = 0; f->pending_selector_hi = -1; } }
+void ocriscv_fwcfg_set_data_offset(ocriscv_fwcfg_t *f, uint64_t offset) { if (f) f->data_offset = offset; }
+void ocriscv_fwcfg_set_dma_addr_high(ocriscv_fwcfg_t *f, uint64_t high) { if (f) f->dma_addr_high = high; }

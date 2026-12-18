@@ -41,6 +41,7 @@ struct ocriscv_uart {
     bool tx_irq_pending;
     int tx_esc_state;
     bool tx_osc_has_query;
+    bool query_event;
     uint64_t state_version;
     ocriscv_uart_tx_fn tx_fn;
     void *tx_user;
@@ -270,6 +271,7 @@ static void uart_write_op(void *ctx, uint64_t offset, uint32_t width, uint64_t v
     void *query_user = u->query_user;
     uart_unlock(u);
     if (have_tx && tx_fn != NULL) tx_fn(tx_user, tx_ch);
+    if (query_triggered) { uart_lock(u); u->query_event = true; uart_unlock(u); }
     if (query_triggered && query_fn != NULL) query_fn(query_user);
 }
 
@@ -485,4 +487,53 @@ void ocriscv_uart_sbi_putchar(ocriscv_uart_t *uart, uint8_t ch) {
 
 int ocriscv_uart_sbi_getchar(ocriscv_uart_t *uart) {
     return ocriscv_uart_poll_rx(uart);
+}
+bool ocriscv_uart_is_rx_irq_enabled(const ocriscv_uart_t *uart) { return uart && (uart->ier & UART_IER_RX_AVAILABLE) != 0; }
+bool ocriscv_uart_host_write(ocriscv_uart_t *u, const void *data, size_t len) {
+    if (!u || (!data && len)) return false;
+    const uint8_t *p = (const uint8_t *)data; bool query = false;
+    uart_lock(u);
+    for (size_t i = 0; i < len; ++i) if (uart_enqueue_tx_locked(u, p[i])) query = true;
+    if (query) u->query_event = true;
+    uart_unlock(u);
+    return query;
+}
+bool ocriscv_uart_take_query_event(ocriscv_uart_t *u) {
+    if (!u) return false; uart_lock(u); bool v = u->query_event; u->query_event = false; uart_unlock(u); return v;
+}
+bool ocriscv_uart_export_state(const ocriscv_uart_t *cu, ocriscv_uart_state_t *out) {
+    if (!cu || !out) return false;
+    ocriscv_uart_t *u = (ocriscv_uart_t *)cu;
+    memset(out, 0, sizeof(*out));
+    uart_lock(u);
+    out->ier = u->ier; out->lcr = u->lcr; out->mcr = u->mcr; out->scr = u->scr; out->dll = u->dll; out->dlm = u->dlm;
+    out->fifo_enabled = u->fifo_enabled; out->tx_irq_pending = u->tx_irq_pending;
+    out->rx_len = u->rx_count; out->rx_data = u->rx_count ? (uint8_t *)malloc(u->rx_count) : NULL;
+    out->tx_len = u->tx_count; out->tx_data = u->tx_count ? (uint8_t *)malloc(u->tx_count) : NULL;
+    if ((u->rx_count && !out->rx_data) || (u->tx_count && !out->tx_data)) { uart_unlock(u); ocriscv_uart_state_free(out); return false; }
+    for (uint32_t i = 0; i < u->rx_count; ++i) out->rx_data[i] = u->rx_buf[(u->rx_head + i) % UART_RX_BUFFER_SIZE];
+    for (uint32_t i = 0; i < u->tx_count; ++i) out->tx_data[i] = u->tx_buf[(u->tx_head + i) % UART_TX_BUFFER_SIZE];
+    uart_unlock(u);
+    return true;
+}
+void ocriscv_uart_state_free(ocriscv_uart_state_t *state) { if (!state) return; free(state->rx_data); free(state->tx_data); memset(state, 0, sizeof(*state)); }
+bool ocriscv_uart_import_state(ocriscv_uart_t *u, const ocriscv_uart_state_t *state) {
+    if (!u || !state) return false;
+    uart_lock(u);
+    u->rx_head = u->rx_tail = u->rx_count = 0;
+    u->tx_head = u->tx_tail = u->tx_count = 0;
+    u->ier = state->ier & 0x0F; u->lcr = state->lcr & 0xFF; u->mcr = state->mcr & 0x1F; u->scr = state->scr & 0xFF;
+    u->dll = state->dll & 0xFF; u->dlm = state->dlm & 0xFF; u->fifo_enabled = state->fifo_enabled; u->tx_irq_pending = state->tx_irq_pending;
+    u->tx_esc_state = 0; u->tx_osc_has_query = false;
+    if (state->rx_data) for (size_t i = 0; i < state->rx_len && i < UART_RX_BUFFER_SIZE; ++i) {
+        u->rx_buf[u->rx_tail] = state->rx_data[i]; u->rx_tail = (u->rx_tail + 1U) % UART_RX_BUFFER_SIZE; u->rx_count++;
+    }
+    if (state->tx_data) for (size_t i = 0; i < state->tx_len && i < UART_TX_BUFFER_SIZE; ++i) {
+        u->tx_buf[u->tx_tail] = state->tx_data[i]; u->tx_tail = (u->tx_tail + 1U) % UART_TX_BUFFER_SIZE; u->tx_count++;
+    }
+    u->query_event = false;
+    u->state_version++;
+    uart_update_irq_locked(u);
+    uart_unlock(u);
+    return true;
 }

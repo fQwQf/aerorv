@@ -797,6 +797,46 @@ static void check_lazy_memory_loops(void) {
         destroy_machine(rm);
     }
 }
+/* Linux reuses a single fixmap VA for writes to different physical code pages.
+ * Keep both fences in one slice so a new dispatch cannot hide a stale bank. */
+static void check_sfence_fixmap_remap(void) {
+    rv64_machine_t *m = create_machine(0x80000000ULL, 4ULL << 20, 1U);
+    assert(m);
+    rv64_cpu_t *ctx = m->harts[0];
+    setup_sv39_superpage(ctx);
+    /* Adjacent to the code superpage, map 0x40200000 via a level-0 PTE.
+     * The guest edits that PTE through the original linear mapping. */
+    const uint64_t pte_off = 0x1f0000;
+    ram_write_u64_off(ctx, 0x201008, (0x801f0ULL << 10) | 1);
+    ram_write_u64_off(ctx, pte_off, (0x80210ULL << 10) | 0xc7);
+    ram_write_u32_off(ctx, 0x220000, 0x222);
+    ctx->regs[5] = 0x40200000;
+    ctx->regs[6] = 0x111;
+    ctx->regs[8] = 0x40000000 + pte_off;
+    ctx->regs[9] = (0x80220ULL << 10) | 0xc7;
+    ctx->regs[11] = 0x333;
+    const uint32_t prog[] = {
+        0x12000073,                      /* sfence.vma zero,zero */
+        enc_s(0x23, 2, 5, 6, 0),         /* populate write bank */
+        enc_i(0x03, 7, 2, 5, 0),         /* populate read bank */
+        enc_s(0x23, 3, 8, 9, 0),         /* replace PTE */
+        0x12028073,                      /* sfence.vma x5,zero */
+        enc_i(0x03, 10, 2, 5, 0),
+        enc_s(0x23, 2, 5, 11, 0),
+        0x0000006f,                      /* jal zero,0 */
+    };
+    for (unsigned i = 0; i < sizeof(prog) / sizeof(prog[0]); ++i)
+        ram_write_u32_off(ctx, i * 4, prog[i]);
+    jlong raw[14];
+    ctx->jit_enabled = 1;
+    jint rc = run_hart_slice_core_raw(ctx, 256, NULL, raw);
+    assert(rc == OCRISCV_EXIT_BUDGET && ctx->jit != NULL);
+    assert(ctx->regs[7] == 0x111 && ctx->regs[10] == 0x222);
+    assert(ram_read_u32_off(ctx, 0x210000) == 0x111);
+    assert(ram_read_u32_off(ctx, 0x220000) == 0x333);
+    destroy_machine(m);
+}
+
 static void check_superpage_refill(uint32_t num_harts) {
     const uint64_t base = 0x80000000ULL;
     const uint64_t size = 4ULL << 20;
@@ -1496,6 +1536,7 @@ int main(void) {
 #if RV_JIT_A64 || (defined(__x86_64__) && defined(__linux__))
     if (rv64_host_has_sha2()) check_sha_helpers();
 #endif
+    check_sfence_fixmap_remap();
     check_superpage_refill(1U);
     check_superpage_refill(2U);
 #if RV_JIT_A64

@@ -51,6 +51,7 @@ typedef struct ocriscv_pflash {
     bool dirty;
     uint64_t dirty_generation;
     uint64_t last_dirty_ns;
+    ocriscv_pflash_observer_t obs;
 } ocriscv_pflash_t;
 
 static inline uint32_t pf_le32(const uint8_t *p) {
@@ -104,8 +105,9 @@ static void pf_mark_dirty(ocriscv_pflash_t *pf) {
 }
 static void pf_notify_mode(ocriscv_pflash_t *pf, bool was_array) {
     bool now_array = pf_is_array_mode(pf);
-    if (was_array != now_array && pf->machine != NULL) {
-        ocriscv_machine_pflash_set_array(pf->machine, pf->slot, now_array);
+    if (was_array != now_array) {
+        if (pf->machine != NULL) ocriscv_machine_pflash_set_array(pf->machine, pf->slot, now_array);
+        if (pf->obs.on_mode) pf->obs.on_mode(pf->obs.user, now_array);
     }
 }
 static uint8_t pf_raw_byte(const ocriscv_pflash_t *pf, uint32_t off) {
@@ -149,32 +151,65 @@ static int pf_apply_nor(ocriscv_pflash_t *pf, uint64_t offset, uint32_t width, u
     return changed ? 1 : 0;
 }
 static void pf_program(ocriscv_pflash_t *pf, uint64_t offset, uint32_t width, uint64_t value) {
-    if (!pf->read_only) {
-        uint8_t result[8];
-        bool changed = false;
-        if (width > 8U) width = 8U;
-        int rc = pf_apply_nor(pf, offset, width, value, result, &changed);
-        if (rc > 0) {
-            if (pf->machine != NULL) ocriscv_machine_pflash_patch(pf->machine, pf->slot, offset, result, width);
-            pf_mark_dirty(pf);
-        }
-    }
+    if (pf->read_only || width == 0U) return;
+    if (width > 8U) width = 8U;
+    uint8_t result[8];
+    bool changed = false;
+    memset(result, 0xFF, sizeof(result));
+    int rc = pf_apply_nor(pf, offset, width, value, result, &changed);
+    if (rc > 0 && pf->machine != NULL) ocriscv_machine_pflash_patch(pf->machine, pf->slot, offset, result, width);
+    pf_mark_dirty(pf);
+    if (pf->obs.on_bytes) pf->obs.on_bytes(pf->obs.user, offset, result, width);
 }
 static void pf_commit_write_buffer(ocriscv_pflash_t *pf) {
     if (pf->wbuf_count <= 0 || pf->read_only) return;
-    bool any = false;
-    for (int32_t i = 0; i < pf->wbuf_count; ++i) {
+    int32_t count = pf->wbuf_count;
+    if (count > (int32_t)PF_WBUF_MAX_WORDS) count = (int32_t)PF_WBUF_MAX_WORDS;
+    bool contiguous = true;
+    size_t total = 0;
+    uint64_t expected = pf->wbuf_offsets[0];
+    for (int32_t i = 0; i < count; ++i) {
+        uint32_t w = pf->wbuf_widths[i] & 0xFFU;
+        if (pf->wbuf_offsets[i] != expected) contiguous = false;
+        expected += w;
+        total += w;
+    }
+    if (contiguous && total > 0) {
+        uint8_t *combined = (uint8_t *)malloc(total);
+        if (combined) {
+            size_t cursor = 0;
+            for (int32_t i = 0; i < count; ++i) {
+                uint32_t w = pf->wbuf_widths[i] & 0xFFU;
+                if (w > 8U) w = 8U;
+                uint8_t result[8];
+                memset(result, 0xFF, sizeof(result));
+                bool changed = false;
+                int rc = pf_apply_nor(pf, pf->wbuf_offsets[i], w, pf->wbuf_values[i], result, &changed);
+                if (rc > 0 && pf->machine != NULL) {
+                    ocriscv_machine_pflash_patch(pf->machine, pf->slot, pf->wbuf_offsets[i], result, w);
+                }
+                if (cursor + w <= total) memcpy(combined + cursor, result, w);
+                cursor += w;
+            }
+            pf_mark_dirty(pf);
+            if (pf->obs.on_bytes) pf->obs.on_bytes(pf->obs.user, pf->wbuf_offsets[0], combined, total);
+            free(combined);
+            return;
+        }
+    }
+    pf_mark_dirty(pf);
+    for (int32_t i = 0; i < count; ++i) {
         uint32_t w = pf->wbuf_widths[i] & 0xFFU;
         if (w == 0U || w > 8U) continue;
         uint8_t result[8];
+        memset(result, 0xFF, sizeof(result));
         bool changed = false;
         int rc = pf_apply_nor(pf, pf->wbuf_offsets[i], w, pf->wbuf_values[i], result, &changed);
-        if (rc > 0) {
-            if (pf->machine != NULL) ocriscv_machine_pflash_patch(pf->machine, pf->slot, pf->wbuf_offsets[i], result, w);
-            any = true;
+        if (rc > 0 && pf->machine != NULL) {
+            ocriscv_machine_pflash_patch(pf->machine, pf->slot, pf->wbuf_offsets[i], result, w);
         }
+        if (pf->obs.on_bytes) pf->obs.on_bytes(pf->obs.user, pf->wbuf_offsets[i], result, w);
     }
-    if (any) pf_mark_dirty(pf);
 }
 static void pf_erase_sector(ocriscv_pflash_t *pf, uint64_t sector_offset) {
     if (sector_offset + PF_SECTOR_SIZE > pf->size) return;
@@ -189,6 +224,7 @@ static void pf_erase_sector(ocriscv_pflash_t *pf, uint64_t sector_offset) {
     }
     if (pf->machine != NULL) ocriscv_machine_pflash_fill_range(pf->machine, pf->slot, sector_offset, PF_SECTOR_SIZE, 0xFFU);
     pf_mark_dirty(pf);
+    if (pf->obs.on_fill) pf->obs.on_fill(pf->obs.user, sector_offset, PF_SECTOR_SIZE, 0xFFU);
 }
 static uint64_t pf_read8_impl(const ocriscv_pflash_t *pf, uint64_t offset);
 static uint32_t pf_nonarray_word32(const ocriscv_pflash_t *pf, uint64_t aligned_offset) {
@@ -550,5 +586,149 @@ bool ocriscv_pflash_load_page(ocriscv_pflash_t *pf, uint32_t page_index, const u
         if (pf->pages[page_index] != NULL) ocriscv_machine_pflash_patch(pf->machine, pf->slot, off, pf->pages[page_index], PF_PAGE_SIZE);
     }
     pf_mark_dirty(pf);
+    return true;
+}
+
+void ocriscv_pflash_set_observer(ocriscv_pflash_t *pf, const ocriscv_pflash_observer_t *observer) {
+    if (!pf) return;
+    if (observer) pf->obs = *observer;
+    else memset(&pf->obs, 0, sizeof(pf->obs));
+}
+uint64_t ocriscv_pflash_last_dirty_ns(const ocriscv_pflash_t *pf) { return pf ? pf->last_dirty_ns : 0ULL; }
+void ocriscv_pflash_mark_dirty(ocriscv_pflash_t *pf) { if (pf) pf_mark_dirty(pf); }
+bool ocriscv_pflash_clear_dirty_if_generation_matches(ocriscv_pflash_t *pf, uint64_t expected_generation) {
+    if (!pf) return false;
+    if (pf->dirty_generation == expected_generation) {
+        pf->dirty = false;
+        return true;
+    }
+    return false;
+}
+int ocriscv_pflash_classify_page(const ocriscv_pflash_t *pf, uint32_t page_index) {
+    if (!pf || page_index >= pf->page_count) return -1;
+    const uint8_t *pg = pf->pages[page_index];
+    if (pg == NULL) {
+        uint8_t fill = pf->default_fill[page_index];
+        return fill == 0x00U ? 0 : (fill == 0xFFU ? 1 : 2);
+    }
+    bool all0 = true, allFF = true;
+    for (uint32_t i = 0; i < PF_PAGE_SIZE; ++i) {
+        if (pg[i] != 0x00U) all0 = false;
+        if (pg[i] != 0xFFU) allFF = false;
+        if (!all0 && !allFF) break;
+    }
+    return all0 ? 0 : (allFF ? 1 : 2);
+}
+void ocriscv_pflash_export_state(const ocriscv_pflash_t *pf, ocriscv_pflash_state_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!pf) return;
+    out->mode = pf->mode; out->wcycle = pf->wcycle; out->active_cmd = pf->active_cmd; out->status = pf->status;
+    out->wbuf_remaining = pf->wbuf_remaining; out->wbuf_count = pf->wbuf_count;
+    for (uint32_t i = 0; i < OCRISCV_PFLASH_WBUF_WORDS; ++i) {
+        out->wbuf_offsets[i] = pf->wbuf_offsets[i];
+        out->wbuf_values[i] = pf->wbuf_values[i];
+        out->wbuf_widths[i] = pf->wbuf_widths[i];
+    }
+    out->dirty = pf->dirty;
+}
+void ocriscv_pflash_import_state(ocriscv_pflash_t *pf, const ocriscv_pflash_state_t *state) {
+    if (!pf || !state) return;
+    bool prev_array = pf_is_array_mode(pf);
+    pf->mode = state->mode <= OCRISCV_PFLASH_MODE_READ_STATUS ? state->mode : OCRISCV_PFLASH_MODE_READ_ARRAY;
+    pf->wcycle = state->wcycle <= 3U ? state->wcycle : 0U;
+    pf->active_cmd = state->active_cmd & 0xFFU;
+    pf->status = (uint8_t)(state->status & 0xFFU);
+    pf->wbuf_remaining = state->wbuf_remaining > 0 ? state->wbuf_remaining : 0;
+    int32_t cnt = state->wbuf_count;
+    if (cnt < 0) cnt = 0;
+    if (cnt > (int32_t)PF_WBUF_MAX_WORDS) cnt = (int32_t)PF_WBUF_MAX_WORDS;
+    pf->wbuf_count = cnt;
+    for (uint32_t i = 0; i < PF_WBUF_MAX_WORDS; ++i) {
+        pf->wbuf_offsets[i] = i < (uint32_t)cnt ? state->wbuf_offsets[i] : 0ULL;
+        pf->wbuf_values[i] = i < (uint32_t)cnt ? state->wbuf_values[i] : 0ULL;
+        pf->wbuf_widths[i] = i < (uint32_t)cnt ? state->wbuf_widths[i] : 0U;
+    }
+    pf->dirty = !pf->read_only && state->dirty;
+    if (pf->dirty) {
+        pf->last_dirty_ns = ocriscv_host_monotonic_ns();
+        pf->dirty_generation++;
+    }
+    pf_notify_mode(pf, prev_array);
+}
+bool ocriscv_pflash_import_sparse(ocriscv_pflash_t *pf, uint32_t page_count,
+                                  const uint8_t *const *pages, const uint8_t *fills,
+                                  bool clear_dirty, bool allow_read_only) {
+    if (!pf || (pf->read_only && !allow_read_only) || !fills || page_count != pf->page_count) return false;
+    uint8_t **new_pages = (uint8_t **)calloc(pf->page_count, sizeof(uint8_t *));
+    uint8_t *new_fills = (uint8_t *)calloc(pf->page_count, 1U);
+    if (!new_pages || !new_fills) { free(new_pages); free(new_fills); return false; }
+    for (uint32_t p = 0; p < pf->page_count; ++p) {
+        const uint8_t *src = pages ? pages[p] : NULL;
+        if (!src) {
+            new_fills[p] = fills[p];
+            continue;
+        }
+        bool all0 = true, allFF = true;
+        for (uint32_t i = 0; i < PF_PAGE_SIZE; ++i) {
+            if (src[i] != 0x00U) all0 = false;
+            if (src[i] != 0xFFU) allFF = false;
+            if (!all0 && !allFF) break;
+        }
+        if (all0) { new_fills[p] = 0x00U; continue; }
+        if (allFF) { new_fills[p] = 0xFFU; continue; }
+        uint8_t *copy = (uint8_t *)malloc(PF_PAGE_SIZE);
+        if (!copy) {
+            for (uint32_t q = 0; q < p; ++q) free(new_pages[q]);
+            free(new_pages); free(new_fills); return false;
+        }
+        memcpy(copy, src, PF_PAGE_SIZE);
+        new_pages[p] = copy;
+        new_fills[p] = fills[p];
+    }
+    for (uint32_t p = 0; p < pf->page_count; ++p) free(pf->pages[p]);
+    free(pf->pages); free(pf->default_fill);
+    pf->pages = new_pages; pf->default_fill = new_fills;
+    pf->dirty_generation++;
+    if (clear_dirty) pf->dirty = false;
+    else { pf->dirty = true; pf->last_dirty_ns = ocriscv_host_monotonic_ns(); }
+    /* Update machine mirror if attached. */
+    if (pf->machine != NULL && pf->slot >= 0) {
+        uint32_t p = 0;
+        while (p < pf->page_count) {
+            if (pf->pages[p] == NULL) {
+                uint8_t fill = pf->default_fill[p];
+                uint32_t start = p;
+                p++;
+                while (p < pf->page_count && pf->pages[p] == NULL && pf->default_fill[p] == fill) p++;
+                ocriscv_machine_pflash_fill_range(pf->machine, pf->slot, (uint64_t)start << PF_PAGE_SHIFT,
+                                                  (uint64_t)(p - start) << PF_PAGE_SHIFT, fill);
+            } else {
+                ocriscv_machine_pflash_patch(pf->machine, pf->slot, (uint64_t)p << PF_PAGE_SHIFT,
+                                             pf->pages[p], PF_PAGE_SIZE);
+                p++;
+            }
+        }
+    }
+    if (pf->obs.on_fill || pf->obs.on_bytes) {
+        uint32_t p = 0;
+        while (p < pf->page_count) {
+            if (pf->pages[p] == NULL) {
+                uint8_t fill = pf->default_fill[p];
+                uint32_t start = p;
+                p++;
+                while (p < pf->page_count && pf->pages[p] == NULL && pf->default_fill[p] == fill) p++;
+                if (pf->obs.on_fill) {
+                    pf->obs.on_fill(pf->obs.user, (uint64_t)start << PF_PAGE_SHIFT,
+                                    (uint64_t)(p - start) << PF_PAGE_SHIFT, fill);
+                }
+            } else {
+                if (pf->obs.on_bytes) {
+                    pf->obs.on_bytes(pf->obs.user, (uint64_t)p << PF_PAGE_SHIFT, pf->pages[p], PF_PAGE_SIZE);
+                }
+                p++;
+            }
+        }
+    }
     return true;
 }

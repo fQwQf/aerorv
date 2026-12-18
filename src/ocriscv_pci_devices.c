@@ -337,7 +337,7 @@ static bool bochs_write_dispi(ocriscv_bochs_display_t *b, int idx, int val) {
                 b->vbe_bank = 0; b->x_off = 0; b->y_off = 0;
                 b->virt_w = b->vbe_xres; b->virt_h = b->vbe_yres;
                 bool clear = (val & BOCHS_VBE_NOCLEARMEM) == 0;
-                ocriscv_framebuffer_configure(b->fb, b->vbe_xres, b->vbe_yres, clear);
+                if (b->fb) ocriscv_framebuffer_configure(b->fb, b->vbe_xres, b->vbe_yres, clear);
                 b->mode_set_count++;
                 return true;
             }
@@ -366,7 +366,7 @@ static bool bochs_write_dispi(ocriscv_bochs_display_t *b, int idx, int val) {
 }
 static uint64_t bochs_read_bar(void *ctx, int bar, uint64_t off, uint32_t width) {
     ocriscv_bochs_display_t *b = (ocriscv_bochs_display_t *)ctx;
-    if (bar == BOCHS_BAR_VRAM) return ocriscv_framebuffer_mmio_read(b->fb, off, width);
+    if (bar == BOCHS_BAR_VRAM) return b->fb ? ocriscv_framebuffer_mmio_read(b->fb, off, width) : 0ULL;
     if (bar != BOCHS_BAR_MMIO || off + width > BOCHS_MMIO_SIZE) return (1ULL << (width * 8U)) - 1ULL;
     uint64_t v = 0;
     if (off < 128U) {
@@ -397,7 +397,7 @@ static uint64_t bochs_read_bar(void *ctx, int bar, uint64_t off, uint32_t width)
 }
 static void bochs_write_bar(void *ctx, int bar, uint64_t off, uint32_t width, uint64_t value) {
     ocriscv_bochs_display_t *b = (ocriscv_bochs_display_t *)ctx;
-    if (bar == BOCHS_BAR_VRAM) { ocriscv_framebuffer_mmio_write(b->fb, off, width, value); return; }
+    if (bar == BOCHS_BAR_VRAM) { if (b->fb) ocriscv_framebuffer_mmio_write(b->fb, off, width, value); return; }
     if (bar != BOCHS_BAR_MMIO || off + width > BOCHS_MMIO_SIZE) return;
     if (off == 0x400U) { b->unblanked = (value & 0x20) != 0; return; }
     if (off >= 0x500U && off < 0x520U) {
@@ -419,12 +419,12 @@ static void bochs_reset(void *ctx) {
     b->vbe_id = BOCHS_VBE_ID5; b->vbe_xres = b->preferred_w; b->vbe_yres = b->preferred_h; b->vbe_bpp = 32;
     b->vbe_enable = 0; b->vbe_bank = 0; b->virt_w = b->preferred_w; b->virt_h = b->preferred_h;
     b->x_off = b->y_off = 0; b->unblanked = true; b->qext_endian = BOCHS_QEXT_ENDIAN_LITTLE;
+    b->mode_set_count = 0; b->os_mode_set = false;
 }
 static const ocriscv_pci_device_ops_t k_bochs_ops = { .read_bar = bochs_read_bar, .write_bar = bochs_write_bar, .reset = bochs_reset };
 ocriscv_bochs_display_t *ocriscv_bochs_display_create(ocriscv_pci_bus_t *bus, int slot,
                                                        ocriscv_framebuffer_t *framebuffer,
                                                        int preferred_width, int preferred_height) {
-    if (!bus || !framebuffer) return NULL;
     ocriscv_bochs_display_t *b = (ocriscv_bochs_display_t *)calloc(1, sizeof(*b));
     if (!b) return NULL;
     b->fb = framebuffer;
@@ -434,11 +434,14 @@ ocriscv_bochs_display_t *ocriscv_bochs_display_create(ocriscv_pci_bus_t *bus, in
     if (!b->pci) { free(b); return NULL; }
     ocriscv_pci_device_define_memory_bar(b->pci, BOCHS_BAR_VRAM, BOCHS_VRAM_SIZE);
     ocriscv_pci_device_define_memory_bar(b->pci, BOCHS_BAR_MMIO, BOCHS_MMIO_SIZE);
-    if (!ocriscv_pci_bus_attach(bus, slot, b->pci)) {
+    if (bus && !ocriscv_pci_bus_attach(bus, slot, b->pci)) {
         ocriscv_pci_device_destroy(b->pci); free(b); return NULL;
     }
-    b->bus = bus; b->slot = slot;
+    b->bus = bus; b->slot = bus ? slot : -1;
     return b;
+}
+ocriscv_bochs_display_t *ocriscv_bochs_display_create_standalone(int preferred_width, int preferred_height) {
+    return ocriscv_bochs_display_create(NULL, -1, NULL, preferred_width, preferred_height);
 }
 void ocriscv_bochs_display_destroy(ocriscv_bochs_display_t *b) {
     if (!b) return;
@@ -461,3 +464,51 @@ int ocriscv_bochs_display_active_height(const ocriscv_bochs_display_t *b) { retu
 int ocriscv_bochs_display_active_bpp(const ocriscv_bochs_display_t *b) { return b ? b->vbe_bpp : 0; }
 int ocriscv_bochs_display_mode_set_count(const ocriscv_bochs_display_t *b) { return b ? b->mode_set_count : 0; }
 void ocriscv_bochs_display_copy_edid(const ocriscv_bochs_display_t *b, uint8_t out[128]) { if (b && out) memcpy(out, b->edid, 128); }
+void ocriscv_bochs_display_set_preferred_resolution(ocriscv_bochs_display_t *b, int width, int height) {
+    if (b) bochs_set_preferred(b, width, height);
+}
+uint64_t ocriscv_bochs_display_mmio_read(ocriscv_bochs_display_t *b, uint64_t offset, uint32_t width) {
+    if (!b || width == 0U || width > 8U || offset + width > BOCHS_MMIO_SIZE) return 0ULL;
+    return bochs_read_bar(b, BOCHS_BAR_MMIO, offset, width);
+}
+void ocriscv_bochs_display_mmio_write(ocriscv_bochs_display_t *b, uint64_t offset, uint32_t width, uint64_t value) {
+    if (!b || width == 0U || width > 8U || offset + width > BOCHS_MMIO_SIZE) return;
+    bochs_write_bar(b, BOCHS_BAR_MMIO, offset, width, value);
+}
+void ocriscv_bochs_display_reset_registers(ocriscv_bochs_display_t *b) { bochs_reset(b); }
+void ocriscv_bochs_display_get_state(const ocriscv_bochs_display_t *b, ocriscv_bochs_state_t *out) {
+    if (!b || !out) return;
+    memset(out, 0, sizeof(*out));
+    out->preferred_w = b->preferred_w; out->preferred_h = b->preferred_h;
+    out->vbe_id = b->vbe_id; out->vbe_xres = b->vbe_xres; out->vbe_yres = b->vbe_yres; out->vbe_bpp = b->vbe_bpp;
+    out->vbe_enable = b->vbe_enable; out->vbe_bank = b->vbe_bank;
+    out->virt_w = b->virt_w; out->virt_h = b->virt_h; out->x_off = b->x_off; out->y_off = b->y_off;
+    out->unblanked = b->unblanked ? 1 : 0; out->qext_endian = b->qext_endian;
+    out->mode_set_count = b->mode_set_count; out->os_mode_set = b->os_mode_set;
+}
+void ocriscv_bochs_display_set_state(ocriscv_bochs_display_t *b, const ocriscv_bochs_state_t *state) {
+    if (!b || !state) return;
+    bochs_set_preferred(b, state->preferred_w, state->preferred_h);
+    b->vbe_id = bochs_clamp(state->vbe_id, 0xB0C0, BOCHS_VBE_ID5);
+    b->vbe_xres = bochs_clamp(state->vbe_xres, BOCHS_MIN_DIM, BOCHS_MAX_XRES);
+    b->vbe_yres = bochs_clamp(state->vbe_yres, BOCHS_MIN_DIM, BOCHS_MAX_YRES);
+    int bpp = state->vbe_bpp;
+    b->vbe_bpp = (bpp == 8 || bpp == 15 || bpp == 16 || bpp == 24 || bpp == 32) ? bpp : 32;
+    b->vbe_enable = state->vbe_enable & 0xFFFF;
+    b->vbe_bank = bochs_clamp(state->vbe_bank, 0, (int)(BOCHS_VRAM_SIZE >> 16) - 1);
+    int bpp_bytes = b->vbe_bpp / 8; if (bpp_bytes < 1) bpp_bytes = 1;
+    int max_virt_w = b->vbe_xres > (int)(BOCHS_VRAM_SIZE / ((uint64_t)(b->vbe_yres ? b->vbe_yres : 1) * (uint64_t)bpp_bytes))
+                         ? b->vbe_xres
+                         : (int)(BOCHS_VRAM_SIZE / ((uint64_t)(b->vbe_yres ? b->vbe_yres : 1) * (uint64_t)bpp_bytes));
+    b->virt_w = bochs_clamp(state->virt_w, b->vbe_xres, max_virt_w);
+    int max_virt_h = b->vbe_yres > (int)(BOCHS_VRAM_SIZE / ((uint64_t)(b->virt_w ? b->virt_w : 1) * (uint64_t)bpp_bytes))
+                         ? b->vbe_yres
+                         : (int)(BOCHS_VRAM_SIZE / ((uint64_t)(b->virt_w ? b->virt_w : 1) * (uint64_t)bpp_bytes));
+    b->virt_h = bochs_clamp(state->virt_h, b->vbe_yres, max_virt_h);
+    b->x_off = bochs_clamp(state->x_off, 0, b->virt_w > b->vbe_xres ? b->virt_w - b->vbe_xres : 0);
+    b->y_off = bochs_clamp(state->y_off, 0, b->virt_h > b->vbe_yres ? b->virt_h - b->vbe_yres : 0);
+    b->unblanked = state->unblanked != 0;
+    b->qext_endian = state->qext_endian;
+    b->mode_set_count = state->mode_set_count < 0 ? 0 : state->mode_set_count;
+    b->os_mode_set = state->os_mode_set;
+}

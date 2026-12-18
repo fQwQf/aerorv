@@ -690,3 +690,160 @@ Verification (no JIT translation or hot-path code changed in this pass):
 - Verification: AArch64 `test-core` and x86-64 remote clean `test-core`/`test-jit` pass; JNI symbol
   parity verified across both Linux `.so` files; standalone Java JNI harness verified expanded
   bridge methods (ADPCM, disk image handle, Syscon, terminal, ScreenT4 stream, zlib, network stack state).
+
+### Third parity pass (SMP, UART/fw_cfg/RTC/PE Java routing)
+
+- Pure-C control loop now schedules up to 8 harts round-robin with per-hart CLINT
+  timer/IPI views, WFI-aware idle selection, per-hart MMIO completion/SBI handling, and
+  Host SBI HSM start into Supervisor mode (a0=hartid, a1=opaque), verified by a 2-hart
+  spin-loop test and an SBI HSM start test.
+- Added block-backend ISO9660 list/read API, C UART host-TX/query/state export-import APIs,
+  and fw_cfg state accessors.
+- Java thin routing extended to `Uart16550Device`, `QemuFwCfgMmioDevice`, `GoldfishRtcDevice`,
+  `SysconDevice`, `Pe32PlusLoader`, `ImaAdpcmCodec`, and disk image factory/readers; all keep
+  Java fallbacks when native is unavailable.
+- Validation: AArch64 `test-core` passes; x86-64 clean rebuild `test-core` + `test-jit` pass;
+  Linux JNI symbol parity OK (232 symbols); standalone Java harness verifies UART, RTC, ADPCM,
+  disk image and Syscon native paths.
+
+### Fourth parity pass (pure-C DEFLATE compressor + UEFI NVRAM Java routing)
+
+- Added `ocriscv_zlib_compress()`: a pure-C fixed-Huffman LZ77 DEFLATE compressor
+  (hash-chain matcher, lazy stored-block fallback for incompressible payloads), paired
+  with the existing stored/fixed/dynamic RFC1951 inflater. `ocriscv_zlib_compress_stored()`
+  remains unchanged for callers/tests that expect raw stored streams.
+- Added `ocriscv_uefi_nvram_encode_sparse()` / `ocriscv_uefi_nvram_decode_sparse()` so
+  independent C clients and JNI share the exact tri-state sparse NVRAM format without
+  materializing a 32 MiB flash image. `ocriscv_uefi_nvram_encode()` now uses the pure-C
+  compressed encoder; decode validates header/geometry/CRC32/DEFLATE/sentinel/`_FVH`
+  before atomically loading pages.
+- Added JNI `nativeNvramEncode`/`nativeNvramDecode` in `NativePlatformBridge`.
+  `UefiNvramStore.encodeSparseBytes`/`decodeSparseBytes` now route through the pure-C
+  codec when native is available, retaining the Java codec as fallback and preserving
+  async/atomic file writes and corrupt-file quarantine recovery in Java.
+- Verification:
+  - AArch64 Linux: `make -C native test-core` -> `PLATFORM_TEST_OK`, `CLI_DTB_TEST_OK`,
+    `CLI_SMOKE_TEST_OK`, `Core/CLI tests OK`; `make -C native test-jit` -> reflect/JIT
+    differential parity + directed tests OK (including the SFENCE fixmap remap test).
+  - x86-64 Linux (tailscale host): clean rebuild of tests; `test-core` and `test-jit` pass.
+  - Linux JNI symbol parity OK (234 symbols across both `.so` files).
+  - Standalone Java JNI harness on AArch64 verified native->Java and Java->native
+    DEFLATE/NVRAM interoperability (native 683 B vs Java 700 B on the fixture), sparse
+    round-trip CRC equality, atomic save/load, and corrupt-file quarantine recovery.
+
+### Fifth parity pass (pure-C Linux Image/ELF/initrd/FDT boot routing)
+
+- Added JNI `nativeBootLinux` in `NativePlatformBridge`, exposing the pure-C
+  `ocriscv_boot_linux_image()` core to the Java mod. The C loader validates RISC-V
+  ELF64 machine/segments (now rejecting non-RV64 ELF and out-of-RAM PT_LOAD segments),
+  loads Linux `Image` or ELF64 kernels, places optional initrd and generated FDT,
+  applies an optional 64-byte `/chosen/rng-seed`, and resets hart 0 into Supervisor
+  mode with Host SBI state (`a0=0`, `a1=dtb`).
+- Added `DeviceTreeBuilder.buildLinuxBootConfig()` / `nativeFlags()` and a `Config.rngSeed`
+  field so the legacy thread-default Linux boot configuration maps identically to the
+  native FDT flags and passes a fresh random seed through the C boot path.
+- `LinuxBootLoader.loadLinux()` now routes kernel/initrd/FDT loading through the pure-C
+  core whenever guest RAM is native-backed, retaining the original Java loader as the
+  fallback for pure-Java mode and retrying Java on native rejection.
+- Verification:
+  - Added C `test_linux_boot()` covering Linux `Image` + initrd + FDT bootargs/rng-seed,
+    ELF64 PT_LOAD entry translation/BSS zeroing, and malformed ELF rejection.
+  - AArch64 `make -C native test-core` and `test-jit` pass; x86-64 remote clean
+    `test-core` and `test-jit` pass; Linux JNI symbol parity OK (235 symbols).
+  - Standalone Java JNI harness on both AArch64 and x86-64 verified the actual
+    `LinuxBootLoader` native path (thread-default FDT flags, initrd/FDT placement,
+    native kernel/initrd RAM contents, Supervisor CSRs/registers, and DTB nodes).
+
+### Sixth parity pass (GPT repair Mode A Java routing)
+
+- Added JNI `nativeGptRepairBackend` with a synchronous Java `BlockBackend` callback
+  adapter invoking the pure-C `ocriscv_gpt_repair_after_download()` core directly on
+  the live backend (no full-disk copy), and a `NativePlatformBridge.gptRepairBackend()`
+  wrapper. C GPT parsing now also rejects oversized partition-entry tables before
+  unsigned LBA subtraction.
+- `GptImageRepair.repairAfterDownload()` (Mode A) routes through the C core when native
+  is available and maps the result fields/summary back to `RepairResult`; it falls back
+  to the original Java implementation on unavailable native or pure-Java mode. Mode B
+  (`autoHealIfSafeOnOpen`) kept its Java non-destructive guard in that pass (routed to
+  pure C in the Mode B extension below).
+- Verification:
+  - Local AArch64 and remote x86-64 `test-core` / `test-jit` pass; JNI symbol parity OK
+    (236 symbols).
+  - Standalone Java differential harness on both AArch64 and x86-64 ran identical disk
+    fixtures with native enabled vs disabled and verified identical `RepairResult`
+    flags/geometry and byte-for-byte written sectors for 128-entry and 8-entry GPT
+    relocation, corrupt-Primary backup recovery, missing-PMBR synthesis, and MBR-only
+    no-op cases.
+
+
+### GPT repair Mode B extension
+
+- Added pure-C `ocriscv_gpt_auto_heal_on_open()` implementing the non-destructive open-time
+  guard: O(1) healthy fast path, power-of-two backup probing, pre-write all-zero check on
+  `[newBackupTblLba .. diskLastLba]`, primary-only repair preserving a valid smaller Backup
+  `LastUsableLBA`, and protective-MBR update/synthesis. Added JNI
+  `nativeGptAutoHealBackend` + `NativePlatformBridge.gptAutoHealBackend()`.
+- `GptImageRepair.autoHealIfSafeOnOpen()` now routes through the C core when native is
+  available, preserves the `SparseDiskBlockBackend.flushAsync()`/`flush()` behavior, and
+  falls back to Java otherwise.
+- Verification: local AArch64 and remote x86-64 `test-core`/`test-jit` pass; standalone Java
+  differential harness passes Mode A + Mode B cases (4G-in-8G heal, corrupt-primary 4G
+  power-of-two recovery, dirty-EOF refusal, PMBR-only synthesis, healthy no-op, MBR-only
+  no-op) with byte-identical disk output vs the Java fallback on both architectures.
+
+### Seventh parity pass (FAT ESP reader + firmware media scanner Java routing)
+
+- Fixed pure-C FAT parity gaps: FAT32 root directory cluster lookup, VFAT LFN
+  UTF-8/surrogate decoding and sequence clearing, NTRes short-name lowercase flags,
+  and added public `ocriscv_fat_stat()`.
+- Added callback-backed JNI FAT APIs (`nativeFatProbeBackend`, `nativeFatStatBackend`,
+  `nativeFatListBackend`, `nativeFatReadFileBackend`) that open the live Java
+  `BlockBackend` transiently through the pure-C `ocriscv_fat_*` core with no native
+  handle leak. `FatEspReader.open/exists/listDirectory/readFile` route through C when
+  available and preserve the exact Java limit/error/fallback behavior.
+- Fixed pure-C firmware scanner parity: bounds-checked El Torito FAT size probe,
+  boot-entry numbering across BIOS/EFI catalog sections, and GPT-ESP fallback image
+  length. Added JNI `nativeFirmwareScanBackend` + `NativePlatformBridge.firmwareScanBackend()`;
+  `ElToritoGptScanner.scan()` maps full partition/ESP/GUID/signature metadata from C,
+  deduplicates duplicate-range El Torito/GPT entries like Java, and keeps Java fallback.
+- Verification:
+  - Local AArch64 and remote x86-64 `test-core` / `test-jit` pass; Linux JNI symbol
+    parity verified across both `.so` files.
+  - Standalone Java differential harness on both AArch64 and x86-64 verified native vs
+    Java fallback equivalence for FAT12/16/32 with nested directories/LFN/binary files,
+    max-size errors, and scanner fixtures (hybrid ISO+GPT+El Torito, BIOS section before
+    EFI section, 5 GiB GPT/MBR partition offsets, empty disk, multi-entry GPT).
+
+### Eighth parity pass (Bochs/VBE PCI display device Java routing)
+
+- Extended the pure-C Bochs display core for standalone (bus/framebuffer-optional)
+  use with public MMIO read/write, preferred-resolution update, reset, EDID copy, and
+  full register-state export/import APIs (`ocriscv_bochs_state_t`), preserving the
+  attached PCI-bus/framebuffer behavior used by the CLI.
+- Added JNI Bochs APIs in `NativePlatformBridge`; `BochsDisplayPciDevice` now delegates
+  its EDID/DISPI/VGA/QEXT BAR2 register state, mode-set detection, EDID generation,
+  clamping, reset and snapshot state to the pure-C core while Java retains PCI config
+  space, framebuffer/native-VRAM sync, and mode-listener orchestration (with fallback).
+- Verification: local AArch64 and remote x86-64 `test-core`/`test-jit` pass; standalone
+  Java differential harness on both architectures matched native vs Java fallback across
+  PCI identity/EDID checksum, GETCAPS readback, 16 MiB VRAM/64K bank, QEXT registers,
+  800x600 mode-set + listener + framebuffer update, VGA blanking, virtual-size/offset
+  clamping, NBT save/load round-trip, preferred EDID update and reset.
+
+### Ninth parity pass (PFlash CFI01 Java device routing)
+
+- Extended pure-C PFlash core with observer callbacks (`on_mode`/`on_bytes`/`on_fill`),
+  full CFI state export/import (`ocriscv_pflash_state_t`), sparse page import, dirty
+  generation helpers, raw byte read, and page classification; write-buffer commits coalesce
+  contiguous entries exactly like the Java listener contract.
+- Added JNI PFlash APIs and routed `PFlashCfi01Device` read/write CFI01 state machine,
+  raw/page access, sparse load/template load, mirror listener callbacks, CRC32, dirty
+  tracking, export/visit chunk traversal, reset and NBT state through the pure-C core,
+  retaining the Java implementation as fallback. Native resources are released on
+  EDK2 detach / finalization.
+- Verification: local AArch64 and remote x86-64 `test-core`/`test-jit` pass; standalone
+  Java differential harness on both architectures matched native vs Java fallback across
+  CFI01 ID/CFI/read-array/status, lock/program/bitwise-AND, contiguous 32-word buffered
+  write + coalesced listener callback, sector erase/fill event, 64 KiB export/visit,
+  mid-buffer NBT save/load completion, tri-state sparse load/classify/CRC, read-only
+  protection, SharedReadOnlyImage template devices, dirty generation guards and markDirty.

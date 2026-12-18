@@ -32,17 +32,18 @@ bool ocriscv_boot_linux_image(ocriscv_machine_t *machine, uint32_t hart,
     bool is_elf = (cfg->kernel_len >= 64 &&
                    kernel[0] == 0x7f && kernel[1] == 'E' && kernel[2] == 'L' && kernel[3] == 'F');
     if (is_elf) {
-        if (kernel[4] != 2 || kernel[5] != 1) return false;
+        if (kernel[4] != 2 || kernel[5] != 1 || rd16(kernel + 18) != 243U) return false;
         uint64_t e_entry = rd64(kernel + 24);
         uint64_t phoff = rd64(kernel + 32);
         uint16_t phentsize = rd16(kernel + 54);
         uint16_t phnum = rd16(kernel + 56);
-        if (phentsize < 56) return false;
+        if (phentsize < 56 || phnum == 0) return false;
         entry_pc = e_entry;
         kernel_end = ram_base;
+        bool loaded_any = false;
         for (uint16_t i = 0; i < phnum; ++i) {
             uint64_t pos = phoff + (uint64_t)i * phentsize;
-            if (pos + 56 > cfg->kernel_len) break;
+            if (pos > cfg->kernel_len || cfg->kernel_len - pos < 56) return false;
             const uint8_t *ph = kernel + pos;
             if (rd32(ph) != 1) continue; /* PT_LOAD */
             uint64_t off = rd64(ph + 8);
@@ -52,14 +53,16 @@ bool ocriscv_boot_linux_image(ocriscv_machine_t *machine, uint32_t hart,
             uint64_t memsz = rd64(ph + 40);
             if (memsz < filesz || off > cfg->kernel_len || filesz > cfg->kernel_len - off) return false;
             uint64_t target = paddr != 0 ? paddr : vaddr;
-            if (target < ram_base || target + memsz > ram_end) continue;
+            if (target < ram_base || target > ram_end || memsz > ram_end - target) return false;
             if (filesz > 0 && !ocriscv_ram_write(machine, target, kernel + off, (size_t)filesz)) return false;
             if (memsz > filesz && !ocriscv_ram_zero(machine, target + filesz, (size_t)(memsz - filesz))) return false;
             if (target + memsz > kernel_end) kernel_end = target + memsz;
-            if (paddr != 0 && e_entry >= vaddr && e_entry < vaddr + memsz) {
+            if (paddr != 0 && e_entry >= vaddr && memsz > 0 && e_entry - vaddr < memsz) {
                 entry_pc = paddr + (e_entry - vaddr);
             }
+            loaded_any = true;
         }
+        if (!loaded_any) return false;
         if (entry_pc < ram_base || entry_pc >= ram_end) {
             uint64_t masked = ram_base + (e_entry & 0x3FFFFFFFULL);
             entry_pc = (masked >= ram_base && masked < ram_end) ? masked : e_entry;
@@ -100,6 +103,7 @@ bool ocriscv_boot_linux_image(ocriscv_machine_t *machine, uint32_t hart,
     fdt.framebuffer_width = cfg->framebuffer_width;
     fdt.framebuffer_height = cfg->framebuffer_height;
     fdt.num_harts = num_harts;
+    fdt.rng_seed = cfg->rng_seed;
     size_t probe_len = 0;
     uint8_t *probe = ocriscv_fdt_build(&fdt, &probe_len);
     if (probe == NULL) return false;

@@ -2569,6 +2569,22 @@ static int test_zlib_and_nvram(void) {
     size_t zdlen=0; uint8_t *zd=ocriscv_zlib_decompress(zc,zclen,&zdlen,sizeof(zout));
     if(!zd||zdlen!=sizeof(zin)||memcmp(zd,zin,sizeof(zin))!=0) { free(zc); free(zd); return 1; }
     free(zc); free(zd);
+    /* fixed-Huffman LZ77 deflate roundtrip and size check */
+    static uint8_t rpt[200000];
+    for (size_t i=0;i<sizeof(rpt);++i) rpt[i]=(uint8_t)(i%7U);
+    size_t rclen=0; uint8_t *rc=ocriscv_zlib_compress(rpt,sizeof(rpt),&rclen);
+    if(!rc||rclen>4096) { free(rc); return 1; }
+    size_t rdlen=0; uint8_t *rd=ocriscv_zlib_decompress(rc,rclen,&rdlen,sizeof(rpt));
+    if(!rd||rdlen!=sizeof(rpt)||memcmp(rd,rpt,sizeof(rpt))!=0) { free(rc); free(rd); return 1; }
+    free(rc); free(rd);
+    /* incompressible fallback to stored also roundtrips */
+    uint8_t noise[4096]; uint32_t lcg=0x12345678U;
+    for (size_t i=0;i<sizeof(noise);++i) { lcg=lcg*1664525U+1013904223U; noise[i]=(uint8_t)(lcg>>24); }
+    size_t nclen=0; uint8_t *nc=ocriscv_zlib_compress(noise,sizeof(noise),&nclen);
+    if(!nc) return 1;
+    size_t ndlen=0; uint8_t *nd=ocriscv_zlib_decompress(nc,nclen,&ndlen,sizeof(noise));
+    if(!nd||ndlen!=sizeof(noise)||memcmp(nd,noise,sizeof(noise))!=0) { free(nc); free(nd); return 1; }
+    free(nc); free(nd);
     /* UEFI NVRAM sparse encode/decode */
     const uint64_t base=0x80000000ULL;
     ocriscv_machine_t *m=ocriscv_create(base,1ULL<<20,1); if(!m) return 1;
@@ -2592,6 +2608,18 @@ static int test_zlib_and_nvram(void) {
     if(!ocriscv_pflash_get_page(pf,2,got,NULL,NULL)) return 1;
     for(int i=0;i<4096;++i) if(got[i]!=0xFF) { free(nbuf); ocriscv_pflash_destroy(pf); ocriscv_destroy(m); fprintf(stderr,"nvram page2 %x\n",got[i]); return 1; }
     if(!ocriscv_pflash_get_page(pf,3,got,NULL,NULL)||memcmp(got,page3,4096)!=0) { free(nbuf); ocriscv_pflash_destroy(pf); ocriscv_destroy(m); fprintf(stderr,"nvram page3\n"); return 1; }
+    /* sparse API encode/decode roundtrip (independent client path) */
+    uint8_t sp_tags[16]; memset(sp_tags,0,16);
+    for (int i=0;i<16;++i) sp_tags[i]=0x55; /* tag1 (all 0xFF) for pages 4..63 */
+    sp_tags[0]=146; /* page0=literal, page1=zero, page2=FF, page3=literal */
+    uint8_t sp_lits[8192]; memcpy(sp_lits,page,4096); memcpy(sp_lits+4096,page3,4096);
+    size_t sp_len=0; uint8_t *sp=ocriscv_uefi_nvram_encode_sparse(256U*1024U,4096U,sp_tags,16,sp_lits,sizeof(sp_lits),&sp_len);
+    if(!sp||sp_len>=1024) { free(sp); free(nbuf); ocriscv_pflash_destroy(pf); ocriscv_destroy(m); fprintf(stderr,"nvram sparse encode %zu\n",sp_len); return 1; }
+    size_t sp_olen=0; uint8_t *sp_dec=ocriscv_uefi_nvram_decode_sparse(sp,sp_len,256U*1024U,4096U,true,&sp_olen);
+    if(!sp_dec||sp_olen!=16+8192||memcmp(sp_dec,sp_tags,16)!=0||memcmp(sp_dec+16,sp_lits,8192)!=0) {
+        free(sp_dec); free(sp); free(nbuf); ocriscv_pflash_destroy(pf); ocriscv_destroy(m); fprintf(stderr,"nvram sparse decode\n"); return 1;
+    }
+    free(sp_dec); free(sp);
     /* corruption checks */
     uint8_t *bad=(uint8_t*)malloc(nlen); if(!bad) return 1;
     memcpy(bad,nbuf,nlen); bad[30]^=0x01;
@@ -2842,6 +2870,81 @@ static int test_sbi_hsm_start(void) {
     return 0;
 }
 
+static void lb_w16(uint8_t *p, uint16_t v) { p[0]=(uint8_t)v; p[1]=(uint8_t)(v>>8); }
+static void lb_w32(uint8_t *p, uint32_t v) { p[0]=(uint8_t)v; p[1]=(uint8_t)(v>>8); p[2]=(uint8_t)(v>>16); p[3]=(uint8_t)(v>>24); }
+static void lb_w64(uint8_t *p, uint64_t v) { lb_w32(p,(uint32_t)v); lb_w32(p+4,(uint32_t)(v>>32)); }
+static int test_linux_boot(void) {
+    const uint64_t base = 0x80000000ULL, size = 16ULL << 20;
+    ocriscv_machine_t *m = ocriscv_create(base, size, 1U);
+    if (!m) return 1;
+    uint8_t kernel[4096]; memset(kernel, 0, sizeof(kernel));
+    lb_w64(kernel + 0x08, 0x200000ULL);
+    lb_w64(kernel + 0x10, sizeof(kernel));
+    memcpy(kernel + 0x30, "RISCV\0\0\0", 8);
+    for (size_t i = 64; i < sizeof(kernel); ++i) kernel[i] = (uint8_t)(i * 7U + 3U);
+    uint8_t initrd[3000];
+    for (size_t i = 0; i < sizeof(initrd); ++i) initrd[i] = (uint8_t)(i * 13U + 1U);
+    uint8_t seed[64];
+    for (size_t i = 0; i < sizeof(seed); ++i) seed[i] = (uint8_t)(i * 29U + 5U);
+    ocriscv_linux_boot_config_t bcfg; memset(&bcfg, 0, sizeof(bcfg));
+    bcfg.kernel = kernel; bcfg.kernel_len = sizeof(kernel);
+    bcfg.initrd = initrd; bcfg.initrd_len = sizeof(initrd);
+    bcfg.bootargs = "console=ttyS0 ocriscv-test";
+    bcfg.virtio_blk_count = 2;
+    bcfg.fdt_flags = OCRISCV_FDT_VIRTIO_NET | OCRISCV_FDT_VIRTIO_CONSOLE;
+    bcfg.num_harts = 1;
+    bcfg.clear_ram = true;
+    bcfg.rng_seed = seed;
+    ocriscv_linux_boot_result_t res; memset(&res, 0, sizeof(res));
+    if (!ocriscv_boot_linux_image(m, 0U, &bcfg, &res)) { ocriscv_destroy(m); fprintf(stderr, "boot image failed\n"); return 1; }
+    if (res.entry_pc != base + 0x200000ULL || res.kernel_end != res.entry_pc + sizeof(kernel)) { ocriscv_destroy(m); fprintf(stderr, "boot image layout\n"); return 1; }
+    if (res.initrd_start == 0 || res.initrd_end - res.initrd_start != sizeof(initrd) || res.dtb_addr <= res.initrd_end) { ocriscv_destroy(m); fprintf(stderr, "boot initrd/fdt layout\n"); return 1; }
+    uint8_t got[4096];
+    if (!ocriscv_ram_read(m, res.entry_pc, got, sizeof(got)) || memcmp(got, kernel, sizeof(got)) != 0) { ocriscv_destroy(m); fprintf(stderr, "boot kernel mem\n"); return 1; }
+    if (!ocriscv_ram_read(m, res.initrd_start, got, sizeof(initrd)) || memcmp(got, initrd, sizeof(initrd)) != 0) { ocriscv_destroy(m); fprintf(stderr, "boot initrd mem\n"); return 1; }
+    if (ocriscv_get_pc(m, 0U) != res.entry_pc || ocriscv_get_reg(m, 0U, 11U) != res.dtb_addr || ocriscv_get_reg(m, 0U, 10U) != 0U) { ocriscv_destroy(m); fprintf(stderr, "boot supervisor state\n"); return 1; }
+    size_t dtb_cap = (size_t)(base + size - res.dtb_addr);
+    if (dtb_cap > 65536U) dtb_cap = 65536U;
+    uint8_t *dtb = (uint8_t *)malloc(dtb_cap);
+    if (!dtb || !ocriscv_ram_read(m, res.dtb_addr, dtb, dtb_cap)) { free(dtb); ocriscv_destroy(m); return 1; }
+    bool found_args = false, found_seed = false;
+    for (size_t i = 0; i + strlen(bcfg.bootargs) <= dtb_cap; ++i)
+        if (memcmp(dtb + i, bcfg.bootargs, strlen(bcfg.bootargs)) == 0) { found_args = true; break; }
+    for (size_t i = 0; i + sizeof(seed) <= dtb_cap; ++i)
+        if (memcmp(dtb + i, seed, sizeof(seed)) == 0) { found_seed = true; break; }
+    free(dtb);
+    if (!found_args || !found_seed) { ocriscv_destroy(m); fprintf(stderr, "boot dtb props %d/%d\n", found_args, found_seed); return 1; }
+
+    /* ELF64 PT_LOAD + entry translation + zero-fill + malformed machine rejection. */
+    uint8_t elf[512]; memset(elf, 0, sizeof(elf));
+    elf[0]=0x7f; elf[1]='E'; elf[2]='L'; elf[3]='F'; elf[4]=2; elf[5]=1;
+    lb_w16(elf + 18, 243U);
+    lb_w64(elf + 24, 0x1010ULL);
+    lb_w64(elf + 32, 64ULL);
+    lb_w16(elf + 54, 56U);
+    lb_w16(elf + 56, 1U);
+    lb_w32(elf + 64, 1U);
+    lb_w64(elf + 64 + 8, 0x100ULL);
+    lb_w64(elf + 64 + 16, 0x1000ULL);
+    lb_w64(elf + 64 + 24, base + 0x100000ULL);
+    lb_w64(elf + 64 + 32, 0x20ULL);
+    lb_w64(elf + 64 + 40, 0x40ULL);
+    for (size_t i = 0; i < 0x20; ++i) elf[0x100 + i] = (uint8_t)(0xA0U + i);
+    memset(&bcfg, 0, sizeof(bcfg));
+    bcfg.kernel = elf; bcfg.kernel_len = sizeof(elf);
+    bcfg.bootargs = "rdinit=/init";
+    bcfg.clear_ram = true;
+    if (!ocriscv_boot_linux_image(m, 0U, &bcfg, &res)) { ocriscv_destroy(m); fprintf(stderr, "boot elf failed\n"); return 1; }
+    if (res.entry_pc != base + 0x100010ULL || res.kernel_end != base + 0x100040ULL) { ocriscv_destroy(m); fprintf(stderr, "boot elf entry\n"); return 1; }
+    memset(got, 0xCC, 0x40);
+    if (!ocriscv_ram_read(m, base + 0x100000ULL, got, 0x40) || memcmp(got, elf + 0x100, 0x20) != 0) { ocriscv_destroy(m); fprintf(stderr, "boot elf payload\n"); return 1; }
+    for (size_t i = 0x20; i < 0x40; ++i) if (got[i] != 0) { ocriscv_destroy(m); fprintf(stderr, "boot elf bss %zu\n", i); return 1; }
+    lb_w16(elf + 18, 0U);
+    if (ocriscv_boot_linux_image(m, 0U, &bcfg, &res)) { ocriscv_destroy(m); fprintf(stderr, "boot bad elf accepted\n"); return 1; }
+    ocriscv_destroy(m);
+    return 0;
+}
+
 int main(void) {
     if (test_basic_devices() != 0 || test_virtio_block() != 0 ||
         test_virtio_console() != 0 || test_virtio_net() != 0 ||
@@ -2850,7 +2953,7 @@ int main(void) {
         test_net_stack_host_network() != 0 ||
 #endif
          test_uefi_helpers() != 0 || test_terminal() != 0 || test_zlib_and_nvram() != 0 || test_optical_archive() != 0 || test_screen_stream_codec() != 0 || test_gpt_repair() != 0 || test_control_smp() != 0 || test_sbi_hsm_start() != 0 ||
-        test_codecs() != 0) return 1;
+        test_linux_boot() != 0 || test_codecs() != 0) return 1;
     printf("PLATFORM_TEST_OK\n");
     return 0;
 }

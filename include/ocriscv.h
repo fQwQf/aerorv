@@ -188,6 +188,18 @@ bool ocriscv_uart_irq_asserted(const ocriscv_uart_t *uart);
 uint64_t ocriscv_uart_state_version(const ocriscv_uart_t *uart);
 void ocriscv_uart_sbi_putchar(ocriscv_uart_t *uart, uint8_t ch);
 int ocriscv_uart_sbi_getchar(ocriscv_uart_t *uart);
+typedef struct ocriscv_uart_state {
+    int ier, lcr, mcr, scr, dll, dlm;
+    bool fifo_enabled, tx_irq_pending;
+    uint8_t *rx_data; size_t rx_len;
+    uint8_t *tx_data; size_t tx_len;
+} ocriscv_uart_state_t;
+bool ocriscv_uart_is_rx_irq_enabled(const ocriscv_uart_t *uart);
+bool ocriscv_uart_host_write(ocriscv_uart_t *uart, const void *data, size_t len);
+bool ocriscv_uart_take_query_event(ocriscv_uart_t *uart);
+bool ocriscv_uart_export_state(const ocriscv_uart_t *uart, ocriscv_uart_state_t *out);
+void ocriscv_uart_state_free(ocriscv_uart_state_t *state);
+bool ocriscv_uart_import_state(ocriscv_uart_t *uart, const ocriscv_uart_state_t *state);
 
 /* SiFive test / Syscon finisher (0x100000) */
 #define OCRISCV_SYSCON_BASE_ADDR 0x00100000ULL
@@ -261,6 +273,15 @@ void ocriscv_fwcfg_set_nographic(ocriscv_fwcfg_t *fwcfg, bool nographic);
 void ocriscv_fwcfg_set_num_harts(ocriscv_fwcfg_t *fwcfg, uint32_t num_harts);
 int ocriscv_fwcfg_put_file(ocriscv_fwcfg_t *fwcfg, const char *name, const void *data, size_t len);
 void ocriscv_fwcfg_remove_file(ocriscv_fwcfg_t *fwcfg, const char *name);
+uint16_t ocriscv_fwcfg_selector(const ocriscv_fwcfg_t *fwcfg);
+uint64_t ocriscv_fwcfg_data_offset(const ocriscv_fwcfg_t *fwcfg);
+uint64_t ocriscv_fwcfg_dma_addr_high(const ocriscv_fwcfg_t *fwcfg);
+int ocriscv_fwcfg_boot_menu_wait(const ocriscv_fwcfg_t *fwcfg);
+bool ocriscv_fwcfg_nographic(const ocriscv_fwcfg_t *fwcfg);
+uint32_t ocriscv_fwcfg_num_harts(const ocriscv_fwcfg_t *fwcfg);
+void ocriscv_fwcfg_set_selector(ocriscv_fwcfg_t *fwcfg, uint16_t selector);
+void ocriscv_fwcfg_set_data_offset(ocriscv_fwcfg_t *fwcfg, uint64_t offset);
+void ocriscv_fwcfg_set_dma_addr_high(ocriscv_fwcfg_t *fwcfg, uint64_t high);
 
 /* Linear 32bpp framebuffer MMIO (0x50000000, 16 MiB) */
 #define OCRISCV_FB_BASE_ADDR 0x50000000ULL
@@ -305,6 +326,21 @@ void ocriscv_framebuffer_mmio_write(ocriscv_framebuffer_t *fb, uint64_t offset, 
 #define OCRISCV_PFLASH_MODE_CFI_QUERY 2
 #define OCRISCV_PFLASH_MODE_READ_STATUS 3
 typedef struct ocriscv_pflash ocriscv_pflash_t;
+#define OCRISCV_PFLASH_WBUF_WORDS 32U
+typedef struct ocriscv_pflash_observer {
+    void *user;
+    void (*on_mode)(void *user, bool array_mode);
+    void (*on_bytes)(void *user, uint64_t offset, const uint8_t *data, size_t len);
+    void (*on_fill)(void *user, uint64_t offset, uint64_t len, uint8_t fill);
+} ocriscv_pflash_observer_t;
+typedef struct ocriscv_pflash_state {
+    uint32_t mode, wcycle, active_cmd, status;
+    int32_t wbuf_remaining, wbuf_count;
+    uint64_t wbuf_offsets[OCRISCV_PFLASH_WBUF_WORDS];
+    uint64_t wbuf_values[OCRISCV_PFLASH_WBUF_WORDS];
+    uint8_t wbuf_widths[OCRISCV_PFLASH_WBUF_WORDS];
+    bool dirty;
+} ocriscv_pflash_state_t;
 ocriscv_pflash_t *ocriscv_pflash_create(ocriscv_machine_t *machine, int slot, uint64_t base_addr,
                                         uint32_t size_bytes, bool read_only, uint8_t initial_fill);
 void ocriscv_pflash_destroy(ocriscv_pflash_t *pf);
@@ -325,6 +361,16 @@ bool ocriscv_pflash_erase_sector(ocriscv_pflash_t *pf, uint64_t sector_index);
 uint32_t ocriscv_pflash_crc32(ocriscv_pflash_t *pf);
 bool ocriscv_pflash_get_page(const ocriscv_pflash_t *pf, uint32_t page_index, uint8_t *dst, uint8_t *out_fill, bool *out_allocated);
 bool ocriscv_pflash_load_page(ocriscv_pflash_t *pf, uint32_t page_index, const uint8_t *src);
+void ocriscv_pflash_set_observer(ocriscv_pflash_t *pf, const ocriscv_pflash_observer_t *observer);
+uint64_t ocriscv_pflash_last_dirty_ns(const ocriscv_pflash_t *pf);
+void ocriscv_pflash_mark_dirty(ocriscv_pflash_t *pf);
+bool ocriscv_pflash_clear_dirty_if_generation_matches(ocriscv_pflash_t *pf, uint64_t expected_generation);
+int ocriscv_pflash_classify_page(const ocriscv_pflash_t *pf, uint32_t page_index);
+void ocriscv_pflash_export_state(const ocriscv_pflash_t *pf, ocriscv_pflash_state_t *out);
+void ocriscv_pflash_import_state(ocriscv_pflash_t *pf, const ocriscv_pflash_state_t *state);
+bool ocriscv_pflash_import_sparse(ocriscv_pflash_t *pf, uint32_t page_count,
+                                  const uint8_t *const *pages, const uint8_t *fills,
+                                  bool clear_dirty, bool allow_read_only);
 
 /* --- VirtIO-MMIO block device + host block backends --- */
 #define OCRISCV_VIRTIO_BLK_BASE_ADDR 0x10001000ULL
@@ -819,10 +865,20 @@ ocriscv_virtio_block_t *ocriscv_virtio_pci_block_core(ocriscv_virtio_pci_block_t
 
 /* --- Bochs VGA/VBE PCI display controller (1234:1111, BAR0 VRAM + BAR2 MMIO) --- */
 typedef struct ocriscv_bochs_display ocriscv_bochs_display_t;
+typedef struct ocriscv_bochs_state {
+    int preferred_w, preferred_h;
+    int vbe_id, vbe_xres, vbe_yres, vbe_bpp, vbe_enable, vbe_bank;
+    int virt_w, virt_h, x_off, y_off;
+    int unblanked;
+    uint32_t qext_endian;
+    int mode_set_count;
+    bool os_mode_set;
+} ocriscv_bochs_state_t;
 typedef void (*ocriscv_bochs_mode_fn)(void *user, int width, int height, int bpp);
 ocriscv_bochs_display_t *ocriscv_bochs_display_create(ocriscv_pci_bus_t *bus, int slot,
                                                        ocriscv_framebuffer_t *framebuffer,
                                                        int preferred_width, int preferred_height);
+ocriscv_bochs_display_t *ocriscv_bochs_display_create_standalone(int preferred_width, int preferred_height);
 void ocriscv_bochs_display_destroy(ocriscv_bochs_display_t *b);
 ocriscv_pci_device_t *ocriscv_bochs_display_pci_device(ocriscv_bochs_display_t *b);
 void ocriscv_bochs_display_set_mode_callback(ocriscv_bochs_display_t *b, ocriscv_bochs_mode_fn fn, void *user);
@@ -835,6 +891,12 @@ int ocriscv_bochs_display_active_height(const ocriscv_bochs_display_t *b);
 int ocriscv_bochs_display_active_bpp(const ocriscv_bochs_display_t *b);
 int ocriscv_bochs_display_mode_set_count(const ocriscv_bochs_display_t *b);
 void ocriscv_bochs_display_copy_edid(const ocriscv_bochs_display_t *b, uint8_t out[128]);
+void ocriscv_bochs_display_set_preferred_resolution(ocriscv_bochs_display_t *b, int width, int height);
+uint64_t ocriscv_bochs_display_mmio_read(ocriscv_bochs_display_t *b, uint64_t offset, uint32_t width);
+void ocriscv_bochs_display_mmio_write(ocriscv_bochs_display_t *b, uint64_t offset, uint32_t width, uint64_t value);
+void ocriscv_bochs_display_reset_registers(ocriscv_bochs_display_t *b);
+void ocriscv_bochs_display_get_state(const ocriscv_bochs_display_t *b, ocriscv_bochs_state_t *out);
+void ocriscv_bochs_display_set_state(ocriscv_bochs_display_t *b, const ocriscv_bochs_state_t *state);
 
 /* --- Intel AC'97 PCI audio controller (8086:2415, slot 11) --- */
 #define OCRISCV_PCI_AC97_VENDOR_ID 0x8086U
@@ -1011,6 +1073,7 @@ typedef struct ocriscv_linux_boot_config {
     uint32_t framebuffer_height;
     uint32_t num_harts;          /* 0 => machine hart count */
     bool clear_ram;
+    const uint8_t *rng_seed;     /* optional 64-byte /chosen/rng-seed, or NULL for default */
 } ocriscv_linux_boot_config_t;
 
 typedef struct ocriscv_linux_boot_result {
@@ -1047,6 +1110,7 @@ typedef struct ocriscv_gpt_repair_result {
 } ocriscv_gpt_repair_result_t;
 bool ocriscv_gpt_repair_after_download(ocriscv_block_backend_t *backend, uint64_t source_virtual_size_bytes,
                                        ocriscv_gpt_repair_result_t *out);
+bool ocriscv_gpt_auto_heal_on_open(ocriscv_block_backend_t *backend, ocriscv_gpt_repair_result_t *out);
 
 /* --- Pure-C ScreenT4 Stream V3 tile codec (zlib-wrapped 32x32 tiles) --- */
 #define OCRISCV_SCREEN_TILE_SIZE 32
@@ -1169,6 +1233,7 @@ ocriscv_fat_fs_t *ocriscv_fat_open_range(ocriscv_block_backend_t *backend, uint6
 void ocriscv_fat_close(ocriscv_fat_fs_t *fs);
 int ocriscv_fat_type(const ocriscv_fat_fs_t *fs);
 bool ocriscv_fat_exists(ocriscv_fat_fs_t *fs, const char *path);
+bool ocriscv_fat_stat(ocriscv_fat_fs_t *fs, const char *path, ocriscv_fat_entry_t *out);
 int ocriscv_fat_list(ocriscv_fat_fs_t *fs, const char *path, ocriscv_fat_entry_t *out, int max);
 uint8_t *ocriscv_fat_read_file(ocriscv_fat_fs_t *fs, const char *path, uint64_t max_bytes, size_t *out_len);
 typedef struct ocriscv_firmware_partition {
@@ -1195,6 +1260,12 @@ bool ocriscv_uefi_load_from_disk(ocriscv_machine_t *machine, ocriscv_block_backe
                                  const char *efi_path, ocriscv_uefi_boot_result_t *out);
 uint8_t *ocriscv_uefi_nvram_encode(const ocriscv_pflash_t *flash, size_t *out_len);
 bool ocriscv_uefi_nvram_decode(const uint8_t *data, size_t len, ocriscv_pflash_t *flash, bool require_fvh);
+uint8_t *ocriscv_uefi_nvram_encode_sparse(uint32_t flash_size, uint32_t page_size,
+                                          const uint8_t *tag_table, size_t tag_len,
+                                          const uint8_t *literal_pages, size_t literal_len,
+                                          size_t *out_len);
+uint8_t *ocriscv_uefi_nvram_decode_sparse(const uint8_t *data, size_t len, uint32_t flash_size,
+                                          uint32_t page_size, bool require_fvh, size_t *out_len);
 bool ocriscv_uefi_nvram_save_file(const char *path, const ocriscv_pflash_t *flash);
 bool ocriscv_uefi_nvram_load_file(const char *path, ocriscv_pflash_t *flash, bool require_fvh);
 
@@ -1238,9 +1309,10 @@ void ocriscv_net_stack_get_stats(const ocriscv_net_stack_t *s, ocriscv_net_stack
  * Returns false on platforms without host socket support. */
 bool ocriscv_net_stack_attach_host_network(ocriscv_net_stack_t *stack);
 
-/* --- Pure-C zlib/DEFLATE helpers (stored-block compress + full inflate) --- */
+/* --- Pure-C zlib/DEFLATE helpers (stored/fixed-Huffman compress + full inflate) --- */
 uint32_t ocriscv_crc32(const void *data, size_t len);
 uint8_t *ocriscv_zlib_compress_stored(const void *src, size_t len, size_t *out_len);
+uint8_t *ocriscv_zlib_compress(const void *src, size_t len, size_t *out_len);
 uint8_t *ocriscv_zlib_decompress(const void *data, size_t len, size_t *out_len, size_t max_out);
 
 /* --- Pure-C virtual disk image probe/open (raw, gzip, svhd, qcow2, vhd, vhdx, vmdk, vdi) --- */

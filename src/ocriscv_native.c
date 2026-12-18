@@ -15,6 +15,7 @@
 #include "ocriscv_native.h"
 #include "ocriscv_jit.h"
 #include "../include/ocriscv.h"
+#include "ocriscv_block_internal.h"
 
 static void jni_views_pack_csrs(rv64_cpu_t *ctx);
 static void jni_views_apply_csrs(rv64_cpu_t *ctx);
@@ -453,6 +454,10 @@ void rv64_softmmu_flush_all(rv64_cpu_t *ctx) {
         ctx->softmmu_ctx[c].valid = 0U;
         ctx->softmmu_ctx[c].satp = UINT64_MAX;
     }
+    /* A JIT slice can refill immediately after SFENCE.VMA, before the next
+     * entry sync. Keep the active bank valid so a later per-VA fence sees
+     * those refills when the guest reuses the same VA for another page. */
+    rv64_softmmu_sync_active(ctx);
 }
 
 static void tlb_flush_c_only(rv64_cpu_t *ctx) {
@@ -14118,6 +14123,717 @@ JNIEXPORT jbyteArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nati
     free(out);
     return arr;
 }
+JNIEXPORT jbyteArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeNvramEncode(
+        JNIEnv *env, jclass cls, jint flash_size, jbyteArray jtags, jbyteArray jliterals) {
+    (void)cls;
+    if (!jtags || flash_size <= 0) return NULL;
+    jsize tag_len = (*env)->GetArrayLength(env, jtags);
+    jbyte *tags = (*env)->GetByteArrayElements(env, jtags, NULL);
+    if (!tags) return NULL;
+    jsize lit_len = jliterals ? (*env)->GetArrayLength(env, jliterals) : 0;
+    jbyte *lits = jliterals ? (*env)->GetByteArrayElements(env, jliterals, NULL) : NULL;
+    if (jliterals && !lits) {
+        (*env)->ReleaseByteArrayElements(env, jtags, tags, JNI_ABORT);
+        return NULL;
+    }
+    size_t olen = 0;
+    uint8_t *out = ocriscv_uefi_nvram_encode_sparse((uint32_t)flash_size, 4096U,
+        (const uint8_t *)tags, (size_t)tag_len, (const uint8_t *)lits, (size_t)lit_len, &olen);
+    (*env)->ReleaseByteArrayElements(env, jtags, tags, JNI_ABORT);
+    if (lits) (*env)->ReleaseByteArrayElements(env, jliterals, lits, JNI_ABORT);
+    if (!out) return NULL;
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)olen);
+    if (arr && olen) (*env)->SetByteArrayRegion(env, arr, 0, (jsize)olen, (const jbyte *)out);
+    free(out);
+    return arr;
+}
+JNIEXPORT jbyteArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeNvramDecode(
+        JNIEnv *env, jclass cls, jbyteArray jencoded, jint flash_size, jboolean require_fvh) {
+    (void)cls;
+    if (!jencoded || flash_size <= 0) return NULL;
+    jsize len = (*env)->GetArrayLength(env, jencoded);
+    jbyte *buf = (*env)->GetByteArrayElements(env, jencoded, NULL);
+    if (!buf) return NULL;
+    size_t olen = 0;
+    uint8_t *out = ocriscv_uefi_nvram_decode_sparse((const uint8_t *)buf, (size_t)len,
+        (uint32_t)flash_size, 4096U, require_fvh != 0, &olen);
+    (*env)->ReleaseByteArrayElements(env, jencoded, buf, JNI_ABORT);
+    if (!out) return NULL;
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)olen);
+    if (arr && olen) (*env)->SetByteArrayRegion(env, arr, 0, (jsize)olen, (const jbyte *)out);
+    free(out);
+    return arr;
+}
+typedef struct npb_jblock {
+    JNIEnv *env;
+    jobject obj;
+    jmethodID read_mid;
+    jmethodID write_mid;
+} npb_jblock_t;
+static bool npb_jblock_read(void *user, uint64_t offset, void *dst, size_t len) {
+    npb_jblock_t *b = (npb_jblock_t *)user;
+    if (len == 0) return true;
+    if (len > 0x7FFFFFFFU) return false;
+    JNIEnv *env = b->env;
+    if ((*env)->ExceptionCheck(env)) return false;
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
+    if (!arr) return false;
+    (*env)->CallVoidMethod(env, b->obj, b->read_mid, (jlong)offset, arr, 0, (jint)len);
+    bool ok = !(*env)->ExceptionCheck(env);
+    if (ok) {
+        (*env)->GetByteArrayRegion(env, arr, 0, (jint)len, (jbyte *)dst);
+        ok = !(*env)->ExceptionCheck(env);
+    }
+    (*env)->DeleteLocalRef(env, arr);
+    return ok;
+}
+static bool npb_jblock_write(void *user, uint64_t offset, const void *src, size_t len) {
+    npb_jblock_t *b = (npb_jblock_t *)user;
+    if (len == 0) return true;
+    if (len > 0x7FFFFFFFU) return false;
+    JNIEnv *env = b->env;
+    if ((*env)->ExceptionCheck(env)) return false;
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
+    if (!arr) return false;
+    (*env)->SetByteArrayRegion(env, arr, 0, (jint)len, (const jbyte *)src);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->DeleteLocalRef(env, arr);
+        return false;
+    }
+    (*env)->CallVoidMethod(env, b->obj, b->write_mid, (jlong)offset, arr, 0, (jint)len);
+    bool ok = !(*env)->ExceptionCheck(env);
+    (*env)->DeleteLocalRef(env, arr);
+    return ok;
+}
+static jlongArray npb_gpt_result_array(JNIEnv *env, const ocriscv_gpt_repair_result_t *rr) {
+    jlong vals[10] = { 1, rr->repaired ? 1 : 0, rr->recovered_primary_from_backup ? 1 : 0,
+                       rr->updated_tables ? 1 : 0, rr->updated_protective_mbr ? 1 : 0,
+                       rr->synthesized_protective_mbr ? 1 : 0, (jlong)rr->old_alternate_lba,
+                       (jlong)rr->new_alternate_lba, (jlong)rr->new_last_usable_lba,
+                       (jlong)rr->partition_entries };
+    jlongArray out = (*env)->NewLongArray(env, 10);
+    if (out) (*env)->SetLongArrayRegion(env, out, 0, 10, vals);
+    return out;
+}
+static bool npb_jblock_init(JNIEnv *env, jobject obj, npb_jblock_t *jb) {
+    if (!obj || !jb) return false;
+    jclass cls = (*env)->GetObjectClass(env, obj);
+    if (!cls) return false;
+    jmethodID read_mid = (*env)->GetMethodID(env, cls, "read", "(J[BII)V");
+    if (!read_mid) { (*env)->ExceptionClear(env); (*env)->DeleteLocalRef(env, cls); return false; }
+    jmethodID write_mid = (*env)->GetMethodID(env, cls, "write", "(J[BII)V");
+    (*env)->DeleteLocalRef(env, cls);
+    if (!write_mid) { (*env)->ExceptionClear(env); return false; }
+    jb->env = env; jb->obj = obj; jb->read_mid = read_mid; jb->write_mid = write_mid;
+    return true;
+}
+static bool npb_jbackend_setup(JNIEnv *env, jobject jbackend, jlong disk_bytes, jboolean read_only,
+                               npb_jblock_t *jb, ocriscv_block_backend_t *be) {
+    if (!jbackend || disk_bytes < 0 || !npb_jblock_init(env, jbackend, jb)) return false;
+    memset(be, 0, sizeof(*be));
+    be->user = jb; be->size_bytes = (uint64_t)disk_bytes; be->read_only = read_only != 0;
+    be->read = npb_jblock_read; be->write = npb_jblock_write;
+    return true;
+}
+JNIEXPORT jint JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFatProbeBackend(
+        JNIEnv *env, jclass cls, jobject jbackend, jlong disk_bytes, jboolean read_only) {
+    (void)cls;
+    if (disk_bytes < 512) return 0;
+    npb_jblock_t jb; ocriscv_block_backend_t be;
+    if (!npb_jbackend_setup(env, jbackend, disk_bytes, read_only, &jb, &be)) return -1;
+    ocriscv_fat_fs_t *fs = ocriscv_fat_open_backend(&be);
+    if ((*env)->ExceptionCheck(env)) { if (fs) ocriscv_fat_close(fs); return -1; }
+    if (!fs) return 0;
+    int type = ocriscv_fat_type(fs);
+    ocriscv_fat_close(fs);
+    return (jint)type;
+}
+JNIEXPORT jlongArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFatStatBackend(
+        JNIEnv *env, jclass cls, jobject jbackend, jlong disk_bytes, jboolean read_only, jstring jpath) {
+    (void)cls;
+    char *path = npb_utf(env, jpath);
+    if (!path) return NULL;
+    npb_jblock_t jb; ocriscv_block_backend_t be;
+    if (!npb_jbackend_setup(env, jbackend, disk_bytes, read_only, &jb, &be)) { free(path); return NULL; }
+    ocriscv_fat_fs_t *fs = ocriscv_fat_open_backend(&be);
+    if ((*env)->ExceptionCheck(env)) { if (fs) ocriscv_fat_close(fs); free(path); return NULL; }
+    if (!fs) { free(path); return NULL; }
+    ocriscv_fat_entry_t e; memset(&e, 0, sizeof(e));
+    bool found = ocriscv_fat_stat(fs, path, &e);
+    ocriscv_fat_close(fs); free(path);
+    if ((*env)->ExceptionCheck(env)) return NULL;
+    jlong vals[5] = { 1, found ? 1 : 0, (found && e.directory) ? 1 : 0,
+                      found ? (jlong)e.first_cluster : 0, found ? (jlong)e.size : 0 };
+    jlongArray out = (*env)->NewLongArray(env, 5);
+    if (out) (*env)->SetLongArrayRegion(env, out, 0, 5, vals);
+    return out;
+}
+JNIEXPORT jobjectArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFatListBackend(
+        JNIEnv *env, jclass cls, jobject jbackend, jlong disk_bytes, jboolean read_only, jstring jpath) {
+    (void)cls;
+    char *path = npb_utf(env, jpath);
+    if (!path) return NULL;
+    npb_jblock_t jb; ocriscv_block_backend_t be;
+    if (!npb_jbackend_setup(env, jbackend, disk_bytes, read_only, &jb, &be)) { free(path); return NULL; }
+    ocriscv_fat_fs_t *fs = ocriscv_fat_open_backend(&be);
+    if ((*env)->ExceptionCheck(env)) { if (fs) ocriscv_fat_close(fs); free(path); return NULL; }
+    if (!fs) { free(path); return NULL; }
+    const int cap = 4096;
+    ocriscv_fat_entry_t *ents = (ocriscv_fat_entry_t *)malloc((size_t)cap * sizeof(*ents));
+    int n = ents ? ocriscv_fat_list(fs, path, ents, cap) : -1;
+    ocriscv_fat_close(fs); free(path);
+    if ((*env)->ExceptionCheck(env)) { free(ents); return NULL; }
+    if (n < 0) { free(ents); return NULL; }
+    if (n > cap) n = cap;
+    jclass str_cls = (*env)->FindClass(env, "java/lang/String");
+    if (!str_cls) { free(ents); return NULL; }
+    jobjectArray out = (*env)->NewObjectArray(env, n, str_cls, NULL);
+    if (!out) { free(ents); return NULL; }
+    for (int i = 0; i < n; ++i) {
+        char line[400];
+        snprintf(line, sizeof(line), "%c|%u|%u|%s", ents[i].directory ? 'd' : '-',
+                 ents[i].first_cluster, ents[i].size, ents[i].name);
+        jstring js = (*env)->NewStringUTF(env, line);
+        if (!js) { free(ents); return NULL; }
+        (*env)->SetObjectArrayElement(env, out, i, js);
+        (*env)->DeleteLocalRef(env, js);
+    }
+    free(ents);
+    return out;
+}
+JNIEXPORT jbyteArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFatReadFileBackend(
+        JNIEnv *env, jclass cls, jobject jbackend, jlong disk_bytes, jboolean read_only, jstring jpath,
+        jlong max_bytes) {
+    (void)cls;
+    if (max_bytes < 0) return NULL;
+    char *path = npb_utf(env, jpath);
+    if (!path) return NULL;
+    npb_jblock_t jb; ocriscv_block_backend_t be;
+    if (!npb_jbackend_setup(env, jbackend, disk_bytes, read_only, &jb, &be)) { free(path); return NULL; }
+    ocriscv_fat_fs_t *fs = ocriscv_fat_open_backend(&be);
+    if ((*env)->ExceptionCheck(env)) { if (fs) ocriscv_fat_close(fs); free(path); return NULL; }
+    if (!fs) { free(path); return NULL; }
+    size_t len = 0;
+    uint8_t *buf = ocriscv_fat_read_file(fs, path, (uint64_t)max_bytes, &len);
+    ocriscv_fat_close(fs); free(path);
+    if ((*env)->ExceptionCheck(env)) { free(buf); return NULL; }
+    if (!buf) return NULL;
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
+    if (arr && len) (*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte *)buf);
+    free(buf);
+    return arr;
+}
+JNIEXPORT jobjectArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFirmwareScanBackend(
+        JNIEnv *env, jclass cls, jobject jbackend, jlong disk_bytes, jboolean read_only) {
+    (void)cls;
+    if (disk_bytes < 512) return NULL;
+    npb_jblock_t jb; ocriscv_block_backend_t be;
+    if (!npb_jbackend_setup(env, jbackend, disk_bytes, read_only, &jb, &be)) return NULL;
+    ocriscv_firmware_scan_t sc;
+    bool ok = ocriscv_firmware_scan_backend(&be, &sc);
+    if ((*env)->ExceptionCheck(env)) return NULL;
+    if (!ok) return NULL;
+    jclass str_cls = (*env)->FindClass(env, "java/lang/String");
+    if (!str_cls) return NULL;
+    jobjectArray out = (*env)->NewObjectArray(env, sc.partition_count + 1, str_cls, NULL);
+    if (!out) return NULL;
+    char head[160];
+    snprintf(head, sizeof(head), "F|%d|%d|%d|%d|%d|%d|%d|%d",
+             sc.has_iso9660 ? 1 : 0, sc.has_gpt ? 1 : 0, sc.has_mbr ? 1 : 0,
+             sc.eltorito_esp, sc.gpt_esp, sc.mbr_esp, sc.preferred_esp, sc.partition_count);
+    jstring hs = (*env)->NewStringUTF(env, head);
+    if (!hs) return NULL;
+    (*env)->SetObjectArrayElement(env, out, 0, hs); (*env)->DeleteLocalRef(env, hs);
+    static const char hx[] = "0123456789abcdef";
+    for (int i = 0; i < sc.partition_count; ++i) {
+        const ocriscv_firmware_partition_t *p = &sc.partitions[i];
+        char guid[33];
+        for (int k = 0; k < 16; ++k) { guid[k * 2] = hx[(p->unique_guid[k] >> 4) & 0xF]; guid[k * 2 + 1] = hx[p->unique_guid[k] & 0xF]; }
+        guid[32] = 0;
+        char line[512];
+        snprintf(line, sizeof(line), "%d|%d|%llu|%llu|%u|%llu|%llu|%d|%s|%d",
+                 p->number, p->scheme, (unsigned long long)p->start_lba, (unsigned long long)p->lba_count,
+                 p->lba_size, (unsigned long long)p->byte_offset, (unsigned long long)p->byte_length,
+                 p->esp ? 1 : 0, guid, p->mbr_signature);
+        jstring js = (*env)->NewStringUTF(env, line);
+        if (!js) return NULL;
+        (*env)->SetObjectArrayElement(env, out, i + 1, js);
+        (*env)->DeleteLocalRef(env, js);
+    }
+    return out;
+}
+typedef struct npb_pflash_obs_ctx {
+    JNIEnv *env;
+    jobject listener;
+    jmethodID mode_mid;
+    jmethodID bytes_mid;
+    jmethodID fill_mid;
+} npb_pflash_obs_ctx_t;
+static void npb_pflash_obs_mode(void *user, bool array_mode) {
+    npb_pflash_obs_ctx_t *c = (npb_pflash_obs_ctx_t *)user;
+    if (!c || !c->listener || !c->mode_mid) return;
+    (*c->env)->CallVoidMethod(c->env, c->listener, c->mode_mid, array_mode ? JNI_TRUE : JNI_FALSE);
+}
+static void npb_pflash_obs_bytes(void *user, uint64_t offset, const uint8_t *data, size_t len) {
+    npb_pflash_obs_ctx_t *c = (npb_pflash_obs_ctx_t *)user;
+    if (!c || !c->listener || !c->bytes_mid || !data || len == 0 || len > 0x7FFFFFFFU) return;
+    JNIEnv *env = c->env;
+    if ((*env)->ExceptionCheck(env)) return;
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
+    if (!arr) return;
+    (*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte *)data);
+    if (!(*env)->ExceptionCheck(env)) {
+        (*env)->CallVoidMethod(env, c->listener, c->bytes_mid, (jint)offset, arr);
+    }
+    (*env)->DeleteLocalRef(env, arr);
+}
+static void npb_pflash_obs_fill(void *user, uint64_t offset, uint64_t len, uint8_t fill) {
+    npb_pflash_obs_ctx_t *c = (npb_pflash_obs_ctx_t *)user;
+    if (!c || !c->listener || !c->fill_mid) return;
+    JNIEnv *env = c->env;
+    if ((*env)->ExceptionCheck(env)) return;
+    (*env)->CallVoidMethod(env, c->listener, c->fill_mid, (jint)offset, (jint)len, (jbyte)fill);
+}
+static bool npb_pflash_obs_init(JNIEnv *env, jobject listener, npb_pflash_obs_ctx_t *ctx,
+                                ocriscv_pflash_observer_t *obs) {
+    memset(ctx, 0, sizeof(*ctx));
+    memset(obs, 0, sizeof(*obs));
+    if (!listener) return true;
+    jclass cls = (*env)->GetObjectClass(env, listener);
+    if (!cls) return false;
+    jmethodID mode_mid = (*env)->GetMethodID(env, cls, "onArrayModeChanged", "(Z)V");
+    jmethodID bytes_mid = (*env)->GetMethodID(env, cls, "onBytesModified", "(I[B)V");
+    jmethodID fill_mid = (*env)->GetMethodID(env, cls, "onRangeFilled", "(IIB)V");
+    (*env)->DeleteLocalRef(env, cls);
+    if (!mode_mid || !bytes_mid || !fill_mid) {
+        (*env)->ExceptionClear(env);
+        return false;
+    }
+    ctx->env = env; ctx->listener = listener;
+    ctx->mode_mid = mode_mid; ctx->bytes_mid = bytes_mid; ctx->fill_mid = fill_mid;
+    obs->user = ctx;
+    obs->on_mode = npb_pflash_obs_mode;
+    obs->on_bytes = npb_pflash_obs_bytes;
+    obs->on_fill = npb_pflash_obs_fill;
+    return true;
+}
+JNIEXPORT jlong JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePflashCreate(
+        JNIEnv *env, jclass cls, jlong base_addr, jint size_bytes, jboolean read_only, jint initial_fill) {
+    (void)env; (void)cls;
+    return (jlong)(intptr_t)ocriscv_pflash_create(NULL, -1, (uint64_t)base_addr, (uint32_t)size_bytes,
+                                                  read_only != 0, (uint8_t)(initial_fill & 0xFF));
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePflashDestroy(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    ocriscv_pflash_destroy((ocriscv_pflash_t *)(intptr_t)handle);
+}
+JNIEXPORT jlong JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePflashRead(
+        JNIEnv *env, jclass cls, jlong handle, jlong offset, jint width) {
+    (void)env; (void)cls;
+    ocriscv_pflash_t *pf = (ocriscv_pflash_t *)(intptr_t)handle;
+    ocriscv_device_t *d = ocriscv_pflash_device(pf);
+    if (!d || !d->ops || !d->ops->read) return 0;
+    return (jlong)d->ops->read(d->ctx, (uint64_t)offset, (uint32_t)width);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePflashWrite(
+        JNIEnv *env, jclass cls, jlong handle, jlong offset, jint width, jlong value, jobject jlistener) {
+    (void)cls;
+    ocriscv_pflash_t *pf = (ocriscv_pflash_t *)(intptr_t)handle;
+    if (!pf) return;
+    npb_pflash_obs_ctx_t ctx; ocriscv_pflash_observer_t obs;
+    bool obs_ok = npb_pflash_obs_init(env, jlistener, &ctx, &obs);
+    if (jlistener && !obs_ok) return;
+    if (jlistener) ocriscv_pflash_set_observer(pf, &obs);
+    ocriscv_device_t *d = ocriscv_pflash_device(pf);
+    if (d && d->ops && d->ops->write) d->ops->write(d->ctx, (uint64_t)offset, (uint32_t)width, (uint64_t)value);
+    ocriscv_pflash_set_observer(pf, NULL);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePflashReset(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    ocriscv_device_t *d = ocriscv_pflash_device((ocriscv_pflash_t *)(intptr_t)handle);
+    if (d && d->ops && d->ops->reset) d->ops->reset(d->ctx);
+}
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePflashIsArrayMode(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    return ocriscv_pflash_is_array_mode((const ocriscv_pflash_t *)(intptr_t)handle) ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT jint JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePflashCfiMode(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    return (jint)ocriscv_pflash_cfi_mode((const ocriscv_pflash_t *)(intptr_t)handle);
+}
+JNIEXPORT jint JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePflashStatusRegister(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    return (jint)ocriscv_pflash_status_register((const ocriscv_pflash_t *)(intptr_t)handle);
+}
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePflashIsDirty(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    return ocriscv_pflash_is_dirty((const ocriscv_pflash_t *)(intptr_t)handle) ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT jlong JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePflashLastDirtyNanos(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    return (jlong)ocriscv_pflash_last_dirty_ns((const ocriscv_pflash_t *)(intptr_t)handle);
+}
+JNIEXPORT jlong JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePflashDirtyGeneration(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    return (jlong)ocriscv_pflash_dirty_generation((const ocriscv_pflash_t *)(intptr_t)handle);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePflashClearDirty(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    ocriscv_pflash_clear_dirty((ocriscv_pflash_t *)(intptr_t)handle);
+}
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePflashClearDirtyIfGenerationMatches(
+        JNIEnv *env, jclass cls, jlong handle, jlong generation) {
+    (void)env; (void)cls;
+    return ocriscv_pflash_clear_dirty_if_generation_matches((ocriscv_pflash_t *)(intptr_t)handle,
+                                                             (uint64_t)generation) ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePflashMarkDirty(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    ocriscv_pflash_mark_dirty((ocriscv_pflash_t *)(intptr_t)handle);
+}
+JNIEXPORT jint JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePflashAllocatedPageCount(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    return (jint)ocriscv_pflash_allocated_page_count((const ocriscv_pflash_t *)(intptr_t)handle);
+}
+JNIEXPORT jlong JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePflashCrc32(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    return (jlong)(uint64_t)ocriscv_pflash_crc32((ocriscv_pflash_t *)(intptr_t)handle);
+}
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePflashIsPageUniform(
+        JNIEnv *env, jclass cls, jlong handle, jint page_index) {
+    (void)env; (void)cls;
+    bool allocated = false;
+    if (!ocriscv_pflash_get_page((const ocriscv_pflash_t *)(intptr_t)handle, (uint32_t)page_index, NULL, NULL, &allocated)) return JNI_FALSE;
+    return allocated ? JNI_FALSE : JNI_TRUE;
+}
+JNIEXPORT jint JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePflashClassifyPage(
+        JNIEnv *env, jclass cls, jlong handle, jint page_index) {
+    (void)env; (void)cls;
+    return (jint)ocriscv_pflash_classify_page((const ocriscv_pflash_t *)(intptr_t)handle, (uint32_t)page_index);
+}
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePflashReadRaw(
+        JNIEnv *env, jclass cls, jlong handle, jlong offset, jbyteArray jdst, jint dst_off, jint len) {
+    (void)cls;
+    ocriscv_pflash_t *pf = (ocriscv_pflash_t *)(intptr_t)handle;
+    if (!pf || !jdst || dst_off < 0 || len < 0) return JNI_FALSE;
+    jsize alen = (*env)->GetArrayLength(env, jdst);
+    if ((jlong)dst_off + len > alen) return JNI_FALSE;
+    if (len == 0) return JNI_TRUE;
+    jbyte *dst = (*env)->GetByteArrayElements(env, jdst, NULL);
+    if (!dst) return JNI_FALSE;
+    bool ok = ocriscv_pflash_read_raw(pf, (uint64_t)offset, dst + dst_off, (size_t)len);
+    (*env)->ReleaseByteArrayElements(env, jdst, dst, ok ? 0 : JNI_ABORT);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePflashPageMeta(
+        JNIEnv *env, jclass cls, jlong handle, jbyteArray jfills, jbyteArray jalloc) {
+    (void)cls;
+    ocriscv_pflash_t *pf = (ocriscv_pflash_t *)(intptr_t)handle;
+    if (!pf || !jfills || !jalloc) return JNI_FALSE;
+    uint32_t pages = ocriscv_pflash_size(pf) >> 12;
+    if ((uint32_t)(*env)->GetArrayLength(env, jfills) < pages ||
+        (uint32_t)(*env)->GetArrayLength(env, jalloc) < pages) return JNI_FALSE;
+    jbyte *fills = (*env)->GetByteArrayElements(env, jfills, NULL);
+    jbyte *alloc = (*env)->GetByteArrayElements(env, jalloc, NULL);
+    if (!fills || !alloc) {
+        if (fills) (*env)->ReleaseByteArrayElements(env, jfills, fills, JNI_ABORT);
+        if (alloc) (*env)->ReleaseByteArrayElements(env, jalloc, alloc, JNI_ABORT);
+        return JNI_FALSE;
+    }
+    for (uint32_t p = 0; p < pages; ++p) {
+        uint8_t fill = 0; bool a = false;
+        if (!ocriscv_pflash_get_page(pf, p, NULL, &fill, &a)) { fills[p] = 0; alloc[p] = 0; continue; }
+        fills[p] = (jbyte)fill;
+        alloc[p] = a ? 1 : 0;
+    }
+    (*env)->ReleaseByteArrayElements(env, jfills, fills, 0);
+    (*env)->ReleaseByteArrayElements(env, jalloc, alloc, 0);
+    return JNI_TRUE;
+}
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePflashImportSparse(
+        JNIEnv *env, jclass cls, jlong handle, jobjectArray jpages, jbyteArray jfills,
+        jboolean clear_dirty, jboolean allow_read_only, jobject jlistener) {
+    (void)cls;
+    ocriscv_pflash_t *pf = (ocriscv_pflash_t *)(intptr_t)handle;
+    if (!pf || !jpages || !jfills) return JNI_FALSE;
+    uint32_t pages = ocriscv_pflash_size(pf) >> 12;
+    if ((uint32_t)(*env)->GetArrayLength(env, jpages) != pages ||
+        (uint32_t)(*env)->GetArrayLength(env, jfills) != pages) return JNI_FALSE;
+    if ((*env)->EnsureLocalCapacity(env, (jint)(pages + 64)) != 0) return JNI_FALSE;
+    const uint8_t **ptrs = (const uint8_t **)calloc(pages, sizeof(*ptrs));
+    jbyte **elems = (jbyte **)calloc(pages, sizeof(*elems));
+    jbyteArray *refs = (jbyteArray *)calloc(pages, sizeof(*refs));
+    if (!ptrs || !elems || !refs) { free(ptrs); free(elems); free(refs); return JNI_FALSE; }
+    bool ok = true;
+    for (uint32_t p = 0; p < pages && ok; ++p) {
+        jobject page = (*env)->GetObjectArrayElement(env, jpages, (jsize)p);
+        if (!page) continue;
+        if ((*env)->ExceptionCheck(env)) { ok = false; break; }
+        jbyteArray arr = (jbyteArray)page;
+        refs[p] = arr;
+        if ((*env)->GetArrayLength(env, arr) != 4096) { ok = false; break; }
+        elems[p] = (*env)->GetByteArrayElements(env, arr, NULL);
+        if (!elems[p]) { ok = false; break; }
+        ptrs[p] = (const uint8_t *)elems[p];
+    }
+    jbyte *fills = ok ? (*env)->GetByteArrayElements(env, jfills, NULL) : NULL;
+    if (ok && !fills) ok = false;
+    npb_pflash_obs_ctx_t ctx; ocriscv_pflash_observer_t obs;
+    if (ok && jlistener && !npb_pflash_obs_init(env, jlistener, &ctx, &obs)) ok = false;
+    if (ok) {
+        if (jlistener) ocriscv_pflash_set_observer(pf, &obs);
+        ok = ocriscv_pflash_import_sparse(pf, pages, ptrs, (const uint8_t *)fills,
+                                          clear_dirty != 0, allow_read_only != 0);
+        if (jlistener) ocriscv_pflash_set_observer(pf, NULL);
+    }
+    if (fills) (*env)->ReleaseByteArrayElements(env, jfills, fills, JNI_ABORT);
+    for (uint32_t p = 0; p < pages; ++p) {
+        if (elems[p]) (*env)->ReleaseByteArrayElements(env, refs[p], elems[p], JNI_ABORT);
+        if (refs[p]) (*env)->DeleteLocalRef(env, refs[p]);
+    }
+    free(ptrs); free(elems); free(refs);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT jlongArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePflashGetState(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)cls;
+    ocriscv_pflash_t *pf = (ocriscv_pflash_t *)(intptr_t)handle;
+    if (!pf) return NULL;
+    ocriscv_pflash_state_t st;
+    ocriscv_pflash_export_state(pf, &st);
+    jlong vals[8 + OCRISCV_PFLASH_WBUF_WORDS * 3];
+    memset(vals, 0, sizeof(vals));
+    vals[0] = st.mode; vals[1] = st.wcycle; vals[2] = st.active_cmd; vals[3] = st.status;
+    vals[4] = st.wbuf_remaining; vals[5] = st.wbuf_count; vals[6] = st.dirty ? 1 : 0;
+    for (uint32_t i = 0; i < OCRISCV_PFLASH_WBUF_WORDS; ++i) {
+        vals[8 + i] = (jlong)st.wbuf_offsets[i];
+        vals[8 + OCRISCV_PFLASH_WBUF_WORDS + i] = (jlong)st.wbuf_values[i];
+        vals[8 + OCRISCV_PFLASH_WBUF_WORDS * 2 + i] = (jlong)st.wbuf_widths[i];
+    }
+    jsize n = (jsize)(8 + OCRISCV_PFLASH_WBUF_WORDS * 3);
+    jlongArray out = (*env)->NewLongArray(env, n);
+    if (out) (*env)->SetLongArrayRegion(env, out, 0, n, vals);
+    return out;
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePflashSetState(
+        JNIEnv *env, jclass cls, jlong handle, jlongArray jstate) {
+    (void)cls;
+    ocriscv_pflash_t *pf = (ocriscv_pflash_t *)(intptr_t)handle;
+    if (!pf || !jstate) return;
+    jsize n = (jsize)(8 + OCRISCV_PFLASH_WBUF_WORDS * 3);
+    if ((*env)->GetArrayLength(env, jstate) < n) return;
+    jlong *v = (jlong *)malloc(sizeof(jlong) * (size_t)n);
+    if (!v) return;
+    (*env)->GetLongArrayRegion(env, jstate, 0, n, v);
+    ocriscv_pflash_state_t st;
+    memset(&st, 0, sizeof(st));
+    st.mode = (uint32_t)v[0]; st.wcycle = (uint32_t)v[1]; st.active_cmd = (uint32_t)v[2];
+    st.status = (uint32_t)v[3]; st.wbuf_remaining = (int32_t)v[4]; st.wbuf_count = (int32_t)v[5];
+    st.dirty = v[6] != 0;
+    for (uint32_t i = 0; i < OCRISCV_PFLASH_WBUF_WORDS; ++i) {
+        st.wbuf_offsets[i] = (uint64_t)v[8 + i];
+        st.wbuf_values[i] = (uint64_t)v[8 + OCRISCV_PFLASH_WBUF_WORDS + i];
+        st.wbuf_widths[i] = (uint8_t)v[8 + OCRISCV_PFLASH_WBUF_WORDS * 2 + i];
+    }
+    free(v);
+    ocriscv_pflash_import_state(pf, &st);
+}
+JNIEXPORT jlong JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeBochsCreate(
+        JNIEnv *env, jclass cls, jint preferred_w, jint preferred_h) {
+    (void)env; (void)cls;
+    return (jlong)(intptr_t)ocriscv_bochs_display_create_standalone(preferred_w, preferred_h);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeBochsDestroy(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    ocriscv_bochs_display_destroy((ocriscv_bochs_display_t *)(intptr_t)handle);
+}
+JNIEXPORT jlong JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeBochsMmioRead(
+        JNIEnv *env, jclass cls, jlong handle, jlong offset, jint width) {
+    (void)env; (void)cls;
+    return (jlong)ocriscv_bochs_display_mmio_read((ocriscv_bochs_display_t *)(intptr_t)handle,
+                                                  (uint64_t)offset, (uint32_t)width);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeBochsMmioWrite(
+        JNIEnv *env, jclass cls, jlong handle, jlong offset, jint width, jlong value) {
+    (void)env; (void)cls;
+    ocriscv_bochs_display_mmio_write((ocriscv_bochs_display_t *)(intptr_t)handle, (uint64_t)offset,
+                                     (uint32_t)width, (uint64_t)value);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeBochsSetPreferredResolution(
+        JNIEnv *env, jclass cls, jlong handle, jint width, jint height) {
+    (void)env; (void)cls;
+    ocriscv_bochs_display_set_preferred_resolution((ocriscv_bochs_display_t *)(intptr_t)handle, width, height);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeBochsReset(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    ocriscv_bochs_display_reset_registers((ocriscv_bochs_display_t *)(intptr_t)handle);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeBochsSetOsModeSet(
+        JNIEnv *env, jclass cls, jlong handle, jboolean set) {
+    (void)env; (void)cls;
+    ocriscv_bochs_display_set_os_mode_set((ocriscv_bochs_display_t *)(intptr_t)handle, set != 0);
+}
+JNIEXPORT jbyteArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeBochsCopyEdid(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)cls;
+    uint8_t edid[128];
+    ocriscv_bochs_display_copy_edid((const ocriscv_bochs_display_t *)(intptr_t)handle, edid);
+    jbyteArray out = (*env)->NewByteArray(env, 128);
+    if (out) (*env)->SetByteArrayRegion(env, out, 0, 128, (const jbyte *)edid);
+    return out;
+}
+JNIEXPORT jlongArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeBochsGetState(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)cls;
+    ocriscv_bochs_display_t *b = (ocriscv_bochs_display_t *)(intptr_t)handle;
+    if (!b) return NULL;
+    ocriscv_bochs_state_t st;
+    ocriscv_bochs_display_get_state(b, &st);
+    jlong vals[16] = { st.preferred_w, st.preferred_h, st.vbe_id, st.vbe_xres, st.vbe_yres, st.vbe_bpp,
+                       st.vbe_enable, st.vbe_bank, st.virt_w, st.virt_h, st.x_off, st.y_off,
+                       st.unblanked ? 1 : 0, (jlong)st.qext_endian, st.mode_set_count, st.os_mode_set ? 1 : 0 };
+    jlongArray out = (*env)->NewLongArray(env, 16);
+    if (out) (*env)->SetLongArrayRegion(env, out, 0, 16, vals);
+    return out;
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeBochsSetState(
+        JNIEnv *env, jclass cls, jlong handle, jlongArray jstate) {
+    (void)cls;
+    ocriscv_bochs_display_t *b = (ocriscv_bochs_display_t *)(intptr_t)handle;
+    if (!b || !jstate || (*env)->GetArrayLength(env, jstate) < 16) return;
+    jlong v[16];
+    (*env)->GetLongArrayRegion(env, jstate, 0, 16, v);
+    ocriscv_bochs_state_t st;
+    st.preferred_w = (int)v[0]; st.preferred_h = (int)v[1]; st.vbe_id = (int)v[2];
+    st.vbe_xres = (int)v[3]; st.vbe_yres = (int)v[4]; st.vbe_bpp = (int)v[5];
+    st.vbe_enable = (int)v[6]; st.vbe_bank = (int)v[7]; st.virt_w = (int)v[8]; st.virt_h = (int)v[9];
+    st.x_off = (int)v[10]; st.y_off = (int)v[11]; st.unblanked = (int)v[12];
+    st.qext_endian = (uint32_t)v[13]; st.mode_set_count = (int)v[14]; st.os_mode_set = v[15] != 0;
+    ocriscv_bochs_display_set_state(b, &st);
+}
+JNIEXPORT jlongArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeGptRepairBackend(
+        JNIEnv *env, jclass cls, jobject jbackend, jlong disk_bytes, jboolean read_only, jlong source_size) {
+    (void)cls;
+    if (!jbackend || disk_bytes < 0 || source_size < 0) return NULL;
+    jclass jcls = (*env)->GetObjectClass(env, jbackend);
+    if (!jcls) return NULL;
+    jmethodID read_mid = (*env)->GetMethodID(env, jcls, "read", "(J[BII)V");
+    if (!read_mid) { (*env)->ExceptionClear(env); (*env)->DeleteLocalRef(env, jcls); return NULL; }
+    jmethodID write_mid = (*env)->GetMethodID(env, jcls, "write", "(J[BII)V");
+    (*env)->DeleteLocalRef(env, jcls);
+    if (!write_mid) { (*env)->ExceptionClear(env); return NULL; }
+    npb_jblock_t jb = { env, jbackend, read_mid, write_mid };
+    ocriscv_block_backend_t be;
+    memset(&be, 0, sizeof(be));
+    be.user = &jb;
+    be.size_bytes = (uint64_t)disk_bytes;
+    be.read_only = read_only != 0;
+    be.read = npb_jblock_read;
+    be.write = npb_jblock_write;
+    ocriscv_gpt_repair_result_t rr;
+    bool ok = ocriscv_gpt_repair_after_download(&be, (uint64_t)source_size, &rr);
+    if ((*env)->ExceptionCheck(env)) return NULL;
+    if (!ok) return NULL;
+    return npb_gpt_result_array(env, &rr);
+}
+JNIEXPORT jlongArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeGptAutoHealBackend(
+        JNIEnv *env, jclass cls, jobject jbackend, jlong disk_bytes, jboolean read_only) {
+    (void)cls;
+    if (!jbackend || disk_bytes < 0) return NULL;
+    jclass jcls = (*env)->GetObjectClass(env, jbackend);
+    if (!jcls) return NULL;
+    jmethodID read_mid = (*env)->GetMethodID(env, jcls, "read", "(J[BII)V");
+    if (!read_mid) { (*env)->ExceptionClear(env); (*env)->DeleteLocalRef(env, jcls); return NULL; }
+    jmethodID write_mid = (*env)->GetMethodID(env, jcls, "write", "(J[BII)V");
+    (*env)->DeleteLocalRef(env, jcls);
+    if (!write_mid) { (*env)->ExceptionClear(env); return NULL; }
+    npb_jblock_t jb = { env, jbackend, read_mid, write_mid };
+    ocriscv_block_backend_t be;
+    memset(&be, 0, sizeof(be));
+    be.user = &jb;
+    be.size_bytes = (uint64_t)disk_bytes;
+    be.read_only = read_only != 0;
+    be.read = npb_jblock_read;
+    be.write = npb_jblock_write;
+    ocriscv_gpt_repair_result_t rr;
+    bool ok = ocriscv_gpt_auto_heal_on_open(&be, &rr);
+    if ((*env)->ExceptionCheck(env)) return NULL;
+    if (!ok) return NULL;
+    return npb_gpt_result_array(env, &rr);
+}
+JNIEXPORT jlongArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeBootLinux(
+        JNIEnv *env, jclass cls, jlong machine_handle, jbyteArray jkernel, jbyteArray jinitrd,
+        jstring jbootargs, jint virtio_blk_count, jint fdt_flags, jlong framebuffer_base,
+        jint framebuffer_width, jint framebuffer_height, jint num_harts, jbyteArray jrng_seed) {
+    (void)cls;
+    ocriscv_machine_t *machine = (ocriscv_machine_t *)(uintptr_t)machine_handle;
+    if (!machine || !jkernel) return NULL;
+    jsize klen = (*env)->GetArrayLength(env, jkernel);
+    if (klen <= 0) return NULL;
+    jbyte *kbuf = (*env)->GetByteArrayElements(env, jkernel, NULL);
+    if (!kbuf) return NULL;
+    jbyte *ibuf = NULL;
+    jsize ilen = 0;
+    if (jinitrd) {
+        ilen = (*env)->GetArrayLength(env, jinitrd);
+        if (ilen > 0) {
+            ibuf = (*env)->GetByteArrayElements(env, jinitrd, NULL);
+            if (!ibuf) {
+                (*env)->ReleaseByteArrayElements(env, jkernel, kbuf, JNI_ABORT);
+                return NULL;
+            }
+        }
+    }
+    const char *bootargs = NULL;
+    if (jbootargs) bootargs = (*env)->GetStringUTFChars(env, jbootargs, NULL);
+    uint8_t seed[64];
+    bool has_seed = false;
+    if (jrng_seed && (*env)->GetArrayLength(env, jrng_seed) >= 64) {
+        (*env)->GetByteArrayRegion(env, jrng_seed, 0, 64, (jbyte *)seed);
+        has_seed = true;
+    }
+    ocriscv_linux_boot_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.kernel = (const void *)kbuf;
+    cfg.kernel_len = (size_t)klen;
+    cfg.initrd = (const void *)ibuf;
+    cfg.initrd_len = (size_t)ilen;
+    cfg.bootargs = bootargs;
+    cfg.virtio_blk_count = (int32_t)virtio_blk_count;
+    cfg.fdt_flags = (uint32_t)fdt_flags;
+    cfg.framebuffer_base = (uint64_t)framebuffer_base;
+    cfg.framebuffer_width = (uint32_t)framebuffer_width;
+    cfg.framebuffer_height = (uint32_t)framebuffer_height;
+    cfg.num_harts = (uint32_t)num_harts;
+    cfg.clear_ram = true;
+    cfg.rng_seed = has_seed ? seed : NULL;
+    ocriscv_linux_boot_result_t out;
+    memset(&out, 0, sizeof(out));
+    bool ok = ocriscv_boot_linux_image(machine, 0U, &cfg, &out);
+    if (bootargs) (*env)->ReleaseStringUTFChars(env, jbootargs, bootargs);
+    if (ibuf) (*env)->ReleaseByteArrayElements(env, jinitrd, ibuf, JNI_ABORT);
+    (*env)->ReleaseByteArrayElements(env, jkernel, kbuf, JNI_ABORT);
+    if (!ok) return NULL;
+    jlong vals[5] = { (jlong)out.entry_pc, (jlong)out.dtb_addr, (jlong)out.initrd_start,
+                      (jlong)out.initrd_end, (jlong)out.kernel_end };
+    jlongArray arr = (*env)->NewLongArray(env, 5);
+    if (arr) (*env)->SetLongArrayRegion(env, arr, 0, 5, vals);
+    return arr;
+}
 JNIEXPORT jlong JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeTerminalCreate(
         JNIEnv *env, jclass cls, jint width, jint height) {
     (void)env; (void)cls;
@@ -14431,5 +15147,238 @@ JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeRtcS
     st.time_offset_ns = (uint64_t)v[0]; st.latched_high = (uint32_t)v[1]; st.alarm_next_ns = (uint64_t)v[2];
     st.alarm_running = v[3] != 0; st.irq_enabled = v[4] != 0; st.irq_pending = v[5] != 0;
     ocriscv_rtc_set_state(r, &st);
+}
+JNIEXPORT jlong JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFwcfgCreate(
+        JNIEnv *env, jclass cls, jlong machine_handle, jint wait_ms, jboolean nographic, jint num_harts) {
+    (void)env; (void)cls;
+    ocriscv_machine_t *machine = (ocriscv_machine_t *)(uintptr_t)machine_handle;
+    if (!machine) return 0;
+    return (jlong)(intptr_t)ocriscv_fwcfg_create(machine, wait_ms, nographic != 0, (uint32_t)num_harts);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFwcfgDestroy(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    ocriscv_fwcfg_destroy((ocriscv_fwcfg_t *)(intptr_t)handle);
+}
+JNIEXPORT jlong JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFwcfgRead(
+        JNIEnv *env, jclass cls, jlong handle, jlong offset, jint width) {
+    (void)env; (void)cls;
+    ocriscv_device_t *d = ocriscv_fwcfg_device((ocriscv_fwcfg_t *)(intptr_t)handle);
+    return (d && d->ops && d->ops->read) ? (jlong)d->ops->read(d->ctx, (uint64_t)offset, (uint32_t)width) : 0;
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFwcfgWrite(
+        JNIEnv *env, jclass cls, jlong handle, jlong offset, jint width, jlong value) {
+    (void)env; (void)cls;
+    ocriscv_device_t *d = ocriscv_fwcfg_device((ocriscv_fwcfg_t *)(intptr_t)handle);
+    if (d && d->ops && d->ops->write) d->ops->write(d->ctx, (uint64_t)offset, (uint32_t)width, (uint64_t)value);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFwcfgReset(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    ocriscv_device_t *d = ocriscv_fwcfg_device((ocriscv_fwcfg_t *)(intptr_t)handle);
+    if (d && d->ops && d->ops->reset) d->ops->reset(d->ctx);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFwcfgSetBootMenuWait(
+        JNIEnv *env, jclass cls, jlong handle, jint wait_ms) {
+    (void)env; (void)cls; ocriscv_fwcfg_set_boot_menu_wait((ocriscv_fwcfg_t *)(intptr_t)handle, wait_ms);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFwcfgSetNographic(
+        JNIEnv *env, jclass cls, jlong handle, jboolean nographic) {
+    (void)env; (void)cls; ocriscv_fwcfg_set_nographic((ocriscv_fwcfg_t *)(intptr_t)handle, nographic != 0);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFwcfgSetNumHarts(
+        JNIEnv *env, jclass cls, jlong handle, jint num_harts) {
+    (void)env; (void)cls; ocriscv_fwcfg_set_num_harts((ocriscv_fwcfg_t *)(intptr_t)handle, (uint32_t)num_harts);
+}
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFwcfgPutFile(
+        JNIEnv *env, jclass cls, jlong handle, jstring jname, jbyteArray jdata) {
+    (void)cls;
+    ocriscv_fwcfg_t *f = (ocriscv_fwcfg_t *)(intptr_t)handle;
+    if (!f || !jname) return JNI_FALSE;
+    char *name = npb_utf(env, jname); if (!name) return JNI_FALSE;
+    jsize len = jdata ? (*env)->GetArrayLength(env, jdata) : 0;
+    jbyte *data = jdata ? (*env)->GetByteArrayElements(env, jdata, NULL) : NULL;
+    int rc = ocriscv_fwcfg_put_file(f, name, data, (size_t)len);
+    if (data) (*env)->ReleaseByteArrayElements(env, jdata, data, JNI_ABORT);
+    free(name);
+    return rc == 0 ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFwcfgRemoveFile(
+        JNIEnv *env, jclass cls, jlong handle, jstring jname) {
+    (void)cls;
+    ocriscv_fwcfg_t *f = (ocriscv_fwcfg_t *)(intptr_t)handle;
+    char *name = npb_utf(env, jname);
+    if (f && name) ocriscv_fwcfg_remove_file(f, name);
+    free(name);
+}
+JNIEXPORT jint JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFwcfgSelector(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls; return ocriscv_fwcfg_selector((const ocriscv_fwcfg_t *)(intptr_t)handle);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFwcfgSetSelector(
+        JNIEnv *env, jclass cls, jlong handle, jint selector) {
+    (void)env; (void)cls; ocriscv_fwcfg_set_selector((ocriscv_fwcfg_t *)(intptr_t)handle, (uint16_t)selector);
+}
+JNIEXPORT jlong JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFwcfgDataOffset(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls; return (jlong)ocriscv_fwcfg_data_offset((const ocriscv_fwcfg_t *)(intptr_t)handle);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFwcfgSetDataOffset(
+        JNIEnv *env, jclass cls, jlong handle, jlong offset) {
+    (void)env; (void)cls; ocriscv_fwcfg_set_data_offset((ocriscv_fwcfg_t *)(intptr_t)handle, (uint64_t)offset);
+}
+JNIEXPORT jlong JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFwcfgDmaHigh(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls; return (jlong)ocriscv_fwcfg_dma_addr_high((const ocriscv_fwcfg_t *)(intptr_t)handle);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFwcfgSetDmaHigh(
+        JNIEnv *env, jclass cls, jlong handle, jlong high) {
+    (void)env; (void)cls; ocriscv_fwcfg_set_dma_addr_high((ocriscv_fwcfg_t *)(intptr_t)handle, (uint64_t)high);
+}
+JNIEXPORT jlong JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeUartCreate(
+        JNIEnv *env, jclass cls, jlong base_addr) {
+    (void)env; (void)cls;
+    return (jlong)(intptr_t)ocriscv_uart_create(NULL, OCRISCV_UART_IRQ, (uint64_t)base_addr);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeUartDestroy(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    ocriscv_uart_destroy((ocriscv_uart_t *)(intptr_t)handle);
+}
+JNIEXPORT jlong JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeUartRead(
+        JNIEnv *env, jclass cls, jlong handle, jlong offset, jint width) {
+    (void)env; (void)cls;
+    ocriscv_device_t *d = ocriscv_uart_device((ocriscv_uart_t *)(intptr_t)handle);
+    return (d && d->ops && d->ops->read) ? (jlong)d->ops->read(d->ctx, (uint64_t)offset, (uint32_t)width) : 0;
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeUartWrite(
+        JNIEnv *env, jclass cls, jlong handle, jlong offset, jint width, jlong value) {
+    (void)env; (void)cls;
+    ocriscv_device_t *d = ocriscv_uart_device((ocriscv_uart_t *)(intptr_t)handle);
+    if (d && d->ops && d->ops->write) d->ops->write(d->ctx, (uint64_t)offset, (uint32_t)width, (uint64_t)value);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeUartReset(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    ocriscv_device_t *d = ocriscv_uart_device((ocriscv_uart_t *)(intptr_t)handle);
+    if (d && d->ops && d->ops->reset) d->ops->reset(d->ctx);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeUartPushRxByte(
+        JNIEnv *env, jclass cls, jlong handle, jint value) {
+    (void)env; (void)cls; ocriscv_uart_push_rx((ocriscv_uart_t *)(intptr_t)handle, (uint32_t)value & 0xFFU);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeUartPushRxBytes(
+        JNIEnv *env, jclass cls, jlong handle, jbyteArray jdata, jint off, jint len) {
+    (void)cls; ocriscv_uart_t *u = (ocriscv_uart_t *)(intptr_t)handle;
+    if (!u || !jdata || off < 0 || len <= 0) return;
+    jsize alen = (*env)->GetArrayLength(env, jdata); if ((jlong)off + len > alen) return;
+    jbyte *data = (*env)->GetByteArrayElements(env, jdata, NULL); if (!data) return;
+    ocriscv_uart_push_rx_bytes(u, data + off, (size_t)len);
+    (*env)->ReleaseByteArrayElements(env, jdata, data, JNI_ABORT);
+}
+JNIEXPORT jint JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeUartPollRx(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls; return (jint)ocriscv_uart_poll_rx((ocriscv_uart_t *)(intptr_t)handle);
+}
+JNIEXPORT jbyteArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeUartDrainTx(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)cls; ocriscv_uart_t *u = (ocriscv_uart_t *)(intptr_t)handle;
+    size_t n = ocriscv_uart_tx_count(u);
+    uint8_t *tmp = (uint8_t *)malloc(n ? n : 1U); if (!tmp) return NULL;
+    size_t got = n ? ocriscv_uart_drain_tx(u, tmp, n) : 0;
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)got);
+    if (arr && got) (*env)->SetByteArrayRegion(env, arr, 0, (jsize)got, (const jbyte *)tmp);
+    free(tmp); return arr;
+}
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeUartHostWrite(
+        JNIEnv *env, jclass cls, jlong handle, jbyteArray jdata, jint off, jint len) {
+    (void)cls; ocriscv_uart_t *u = (ocriscv_uart_t *)(intptr_t)handle;
+    if (!u || !jdata || off < 0 || len <= 0) return JNI_FALSE;
+    jsize alen = (*env)->GetArrayLength(env, jdata); if ((jlong)off + len > alen) return JNI_FALSE;
+    jbyte *data = (*env)->GetByteArrayElements(env, jdata, NULL); if (!data) return JNI_FALSE;
+    bool q = ocriscv_uart_host_write(u, data + off, (size_t)len);
+    (*env)->ReleaseByteArrayElements(env, jdata, data, JNI_ABORT);
+    return q ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeUartTakeQuery(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls; return ocriscv_uart_take_query_event((ocriscv_uart_t *)(intptr_t)handle) ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT jlong JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeUartStateVersion(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls; return (jlong)ocriscv_uart_state_version((const ocriscv_uart_t *)(intptr_t)handle);
+}
+JNIEXPORT jint JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeUartTxCount(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls; return (jint)ocriscv_uart_tx_count((const ocriscv_uart_t *)(intptr_t)handle);
+}
+JNIEXPORT jint JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeUartRxCount(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls; return (jint)ocriscv_uart_rx_count((const ocriscv_uart_t *)(intptr_t)handle);
+}
+JNIEXPORT jint JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeUartAvailableRxSpace(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls; return (jint)ocriscv_uart_available_rx_space((const ocriscv_uart_t *)(intptr_t)handle);
+}
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeUartFastTxSafe(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    return ocriscv_uart_is_fast_tx_safe((const ocriscv_uart_t *)(intptr_t)handle) ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeUartIrqAsserted(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    return ocriscv_uart_irq_asserted((const ocriscv_uart_t *)(intptr_t)handle) ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeUartRxIrqEnabled(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    return ocriscv_uart_is_rx_irq_enabled((const ocriscv_uart_t *)(intptr_t)handle) ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT jintArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeUartStateRegs(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)cls;
+    ocriscv_uart_state_t st;
+    if (!ocriscv_uart_export_state((const ocriscv_uart_t *)(intptr_t)handle, &st)) return NULL;
+    jint vals[8] = { st.ier, st.lcr, st.mcr, st.scr, st.dll, st.dlm, st.fifo_enabled ? 1 : 0, st.tx_irq_pending ? 1 : 0 };
+    ocriscv_uart_state_free(&st);
+    jintArray out = (*env)->NewIntArray(env, 8);
+    if (out) (*env)->SetIntArrayRegion(env, out, 0, 8, vals);
+    return out;
+}
+JNIEXPORT jbyteArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeUartCopyRx(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)cls; ocriscv_uart_state_t st;
+    if (!ocriscv_uart_export_state((const ocriscv_uart_t *)(intptr_t)handle, &st)) return NULL;
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)st.rx_len);
+    if (arr && st.rx_len) (*env)->SetByteArrayRegion(env, arr, 0, (jsize)st.rx_len, (const jbyte *)st.rx_data);
+    ocriscv_uart_state_free(&st); return arr;
+}
+JNIEXPORT jbyteArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeUartCopyTx(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)cls; ocriscv_uart_state_t st;
+    if (!ocriscv_uart_export_state((const ocriscv_uart_t *)(intptr_t)handle, &st)) return NULL;
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)st.tx_len);
+    if (arr && st.tx_len) (*env)->SetByteArrayRegion(env, arr, 0, (jsize)st.tx_len, (const jbyte *)st.tx_data);
+    ocriscv_uart_state_free(&st); return arr;
+}
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeUartImportState(
+        JNIEnv *env, jclass cls, jlong handle, jintArray jregs, jbyteArray jrx, jbyteArray jtx) {
+    (void)cls; ocriscv_uart_t *u = (ocriscv_uart_t *)(intptr_t)handle;
+    if (!u) return JNI_FALSE;
+    ocriscv_uart_state_t st; memset(&st, 0, sizeof(st));
+    if (jregs && (*env)->GetArrayLength(env, jregs) >= 8) {
+        jint vals[8]; (*env)->GetIntArrayRegion(env, jregs, 0, 8, vals);
+        st.ier = vals[0]; st.lcr = vals[1]; st.mcr = vals[2]; st.scr = vals[3]; st.dll = vals[4]; st.dlm = vals[5];
+        st.fifo_enabled = vals[6] != 0; st.tx_irq_pending = vals[7] != 0;
+    }
+    jbyte *rptr = jrx ? (*env)->GetByteArrayElements(env, jrx, NULL) : NULL;
+    jbyte *tptr = jtx ? (*env)->GetByteArrayElements(env, jtx, NULL) : NULL;
+    if (jrx) { st.rx_data = (uint8_t *)rptr; st.rx_len = (size_t)(*env)->GetArrayLength(env, jrx); }
+    if (jtx) { st.tx_data = (uint8_t *)tptr; st.tx_len = (size_t)(*env)->GetArrayLength(env, jtx); }
+    bool ok = ocriscv_uart_import_state(u, &st);
+    if (rptr) (*env)->ReleaseByteArrayElements(env, jrx, rptr, JNI_ABORT);
+    if (tptr) (*env)->ReleaseByteArrayElements(env, jtx, tptr, JNI_ABORT);
+    return ok ? JNI_TRUE : JNI_FALSE;
 }
 #endif /* !OCRISCV_NO_JNI */

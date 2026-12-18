@@ -1080,14 +1080,14 @@ static void check_sfence_fixmap_remap(unsigned rs2, bool split) {
     };
     for (unsigned i = 0; i < sizeof(prog) / sizeof(prog[0]); ++i)
         ram_write_u32_off(ctx, i * 4, prog[i]);
-    jlong raw[14];
+    int64_t raw[14];
     ctx->jit_enabled = 1;
     if (split) {
-        jint first = run_hart_slice_core_raw(ctx, 6, NULL, raw);
+        int32_t first = run_hart_slice_core_raw(ctx, 6, NULL, raw);
         assert(first == OCRISCV_EXIT_BUDGET && ctx->jit_sfence_pending == 0);
         assert(ctx->pc == 0x40000018ULL);
     }
-    jint rc = run_hart_slice_core_raw(ctx, 256, NULL, raw);
+    int32_t rc = run_hart_slice_core_raw(ctx, 256, NULL, raw);
     assert(rc == OCRISCV_EXIT_BUDGET && ctx->jit != NULL);
     assert(ctx->regs[7] == 0x111 && ctx->regs[10] == 0x222);
     assert(ram_read_u32_off(ctx, 0x210000) == 0x111);

@@ -239,6 +239,17 @@ void ocriscv_clint_dev_set_msip(ocriscv_clint_dev_t *clint, uint32_t hart, int v
 void ocriscv_clint_dev_set_sbi_ipi(ocriscv_clint_dev_t *clint, uint32_t hart, bool pending);
 bool ocriscv_clint_dev_sbi_ipi_pending(const ocriscv_clint_dev_t *clint, uint32_t hart);
 void ocriscv_clint_dev_tick(ocriscv_clint_dev_t *clint, uint64_t delta_ticks);
+typedef struct ocriscv_clint_state {
+    uint64_t mtime;
+    uint32_t num_harts;
+    uint64_t mtimecmp[8];
+    uint64_t stimecmp[8];
+    uint8_t sbi_timer_armed[8];
+    uint8_t msip[8];
+    uint8_t sbi_ipi[8];
+} ocriscv_clint_state_t;
+void ocriscv_clint_dev_export_state(const ocriscv_clint_dev_t *clint, ocriscv_clint_state_t *out);
+bool ocriscv_clint_dev_import_state(ocriscv_clint_dev_t *clint, const ocriscv_clint_state_t *st);
 
 /* Goldfish RTC (0x101000, IRQ 19) */
 #define OCRISCV_RTC_BASE_ADDR 0x00101000ULL
@@ -1537,7 +1548,16 @@ int ocriscv_get_hart_state(const ocriscv_machine_t *machine, uint32_t hart);
 void ocriscv_boot_supervisor(ocriscv_machine_t *machine, uint32_t hart, uint64_t entry_pc,
                              uint64_t dtb_pa);
 
-/* --- Pure-C VM snapshot export/import (OCRSNAP1 container) --- */
+/* --- Pure-C VM snapshot export/import (OCRSNAP1 container, version 2) --- */
+typedef bool (*ocriscv_snapshot_save_fn)(void *user, uint8_t **out_data, size_t *out_len);
+typedef bool (*ocriscv_snapshot_load_fn)(void *user, const uint8_t *data, size_t len);
+/* Register a named device-state codec stored in every OCRSNAP1 v2 snapshot. */
+bool ocriscv_snapshot_register(ocriscv_machine_t *machine, const char *name, void *user,
+                               ocriscv_snapshot_save_fn save, ocriscv_snapshot_load_fn load);
+bool ocriscv_snapshot_register_platform_devices(ocriscv_machine_t *machine, ocriscv_plic_t *plic,
+                                                ocriscv_uart_t *uart, ocriscv_clint_dev_t *clint,
+                                                ocriscv_rtc_t *rtc, ocriscv_bochs_display_t *bochs,
+                                                ocriscv_framebuffer_t *fb);
 uint8_t *ocriscv_snapshot_export(ocriscv_machine_t *machine, size_t *out_len);
 bool ocriscv_snapshot_import(ocriscv_machine_t *machine, const uint8_t *data, size_t len);
 bool ocriscv_snapshot_save_file(ocriscv_machine_t *machine, const char *path);

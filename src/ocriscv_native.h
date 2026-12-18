@@ -402,6 +402,11 @@ typedef struct rv64_machine {
     uint32_t jit_qsbr_active;
     uint64_t jit_qsbr_epoch;
     uint64_t jit_qs_epoch[RV_MAX_HARTS];
+
+    /* Optional copy-on-write file-backed RAM mapping installed by fast snapshot load.
+     * Mapped pages are never passed to free(); ram_resize_m materializes them first. */
+    uint8_t *ram_cow_base;
+    size_t ram_cow_len;
 } rv64_machine_t;
 
 #define RV_FAST_UART_RING_SIZE 131072U

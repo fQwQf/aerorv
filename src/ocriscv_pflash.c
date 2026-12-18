@@ -1,5 +1,7 @@
 /* Pure-C Intel StrataFlash CFI01 parallel NOR flash with sparse 4 KiB pages. */
 #include "ocriscv_platform_internal.h"
+#include "ocriscv_snap_codec.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -403,6 +405,80 @@ static void pf_reset_op(void *ctx) {
 }
 static const ocriscv_device_ops_t k_pf_ops = { .read = pf_read_op, .write = pf_write_op, .reset = pf_reset_op, .tick = NULL };
 
+static bool pf_snap_save(void *user, uint8_t **out, size_t *out_len) {
+    ocriscv_pflash_t *pf = (ocriscv_pflash_t *)user;
+    if (pf == NULL || out == NULL) return false;
+    snapw_t w; memset(&w, 0, sizeof(w));
+    snapw_u32(&w, 0x50465331U); /* "PFS1" */
+    snapw_u32(&w, pf->size);
+    snapw_u32(&w, pf->page_count);
+    uint8_t *tmp = (uint8_t *)malloc(PF_PAGE_SIZE);
+    if (tmp == NULL) return false;
+    for (uint32_t p = 0U; p < pf->page_count; ++p) {
+        uint8_t fill = 0U; bool alloc = false;
+        if (!ocriscv_pflash_get_page(pf, p, tmp, &fill, &alloc)) { free(tmp); free(w.data); return false; }
+        snapw_u8(&w, alloc ? 1U : 0U);
+        snapw_u8(&w, fill);
+        if (alloc) snapw_put(&w, tmp, PF_PAGE_SIZE);
+        if (w.fail) break;
+    }
+    free(tmp);
+    ocriscv_pflash_state_t st;
+    memset(&st, 0, sizeof(st));
+    ocriscv_pflash_export_state(pf, &st);
+    snapw_u32(&w, st.mode); snapw_u32(&w, st.wcycle); snapw_u32(&w, st.active_cmd);
+    snapw_u32(&w, st.status); snapw_u32(&w, (uint32_t)st.wbuf_remaining);
+    snapw_u32(&w, (uint32_t)st.wbuf_count); snapw_u8(&w, st.dirty ? 1U : 0U);
+    for (uint32_t i = 0U; i < OCRISCV_PFLASH_WBUF_WORDS; ++i) {
+        snapw_u64(&w, st.wbuf_offsets[i]);
+        snapw_u64(&w, st.wbuf_values[i]);
+        snapw_u8(&w, st.wbuf_widths[i]);
+    }
+    return snapw_finish(&w, out, out_len);
+}
+static bool pf_snap_load(void *user, const uint8_t *data, size_t len) {
+    ocriscv_pflash_t *pf = (ocriscv_pflash_t *)user;
+    if (pf == NULL || data == NULL) return false;
+    snapr_t r; snapr_init(&r, data, len);
+    if (snapr_u32(&r) != 0x50465331U) return false;
+    uint32_t size = snapr_u32(&r), page_count = snapr_u32(&r);
+    if (r.fail || size != pf->size || page_count != pf->page_count) return false;
+    const uint8_t **pages = (const uint8_t **)calloc(page_count, sizeof(*pages));
+    uint8_t **owned = (uint8_t **)calloc(page_count, sizeof(*owned));
+    uint8_t *fills = (uint8_t *)malloc(page_count ? page_count : 1U);
+    if (pages == NULL || owned == NULL || fills == NULL) {
+        free(pages); free(owned); free(fills); return false;
+    }
+    bool ok = true;
+    for (uint32_t p = 0U; p < page_count; ++p) {
+        uint8_t marker = snapr_u8(&r), fill = snapr_u8(&r);
+        fills[p] = fill;
+        if (r.fail) { ok = false; break; }
+        if (marker != 0U) {
+            uint8_t *pg = (uint8_t *)malloc(PF_PAGE_SIZE);
+            if (pg == NULL || !snapr_get(&r, pg, PF_PAGE_SIZE)) { free(pg); ok = false; break; }
+            owned[p] = pg; pages[p] = pg;
+        }
+    }
+    if (ok) {
+        ocriscv_pflash_state_t st;
+        memset(&st, 0, sizeof(st));
+        st.mode = snapr_u32(&r); st.wcycle = snapr_u32(&r); st.active_cmd = snapr_u32(&r);
+        st.status = snapr_u32(&r); st.wbuf_remaining = (int32_t)snapr_u32(&r);
+        st.wbuf_count = (int32_t)snapr_u32(&r); st.dirty = snapr_u8(&r) != 0U;
+        for (uint32_t i = 0U; i < OCRISCV_PFLASH_WBUF_WORDS; ++i) {
+            st.wbuf_offsets[i] = snapr_u64(&r);
+            st.wbuf_values[i] = snapr_u64(&r);
+            st.wbuf_widths[i] = snapr_u8(&r);
+        }
+        if (r.fail || !ocriscv_pflash_import_sparse(pf, page_count, pages, fills, false, true)) ok = false;
+        if (ok) ocriscv_pflash_import_state(pf, &st);
+    }
+    for (uint32_t p = 0U; p < page_count; ++p) free(owned[p]);
+    free(owned); free(pages); free(fills);
+    return ok;
+}
+
 ocriscv_pflash_t *ocriscv_pflash_create(ocriscv_machine_t *machine, int slot, uint64_t base_addr,
                                         uint32_t size_bytes, bool read_only, uint8_t initial_fill) {
     if (!pf_validate_geometry(size_bytes)) return NULL;
@@ -441,6 +517,11 @@ ocriscv_pflash_t *ocriscv_pflash_create(ocriscv_machine_t *machine, int slot, ui
                 free(fills);
             }
         }
+    }
+    if (machine != NULL && slot >= 0) {
+        char snap_name[32];
+        snprintf(snap_name, sizeof(snap_name), "pflash%d", slot);
+        (void)ocriscv_snapshot_register(machine, snap_name, pf, pf_snap_save, pf_snap_load);
     }
     return pf;
 }

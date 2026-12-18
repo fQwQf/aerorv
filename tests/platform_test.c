@@ -1735,7 +1735,32 @@ static int test_host_services(void) {
     if (!m3 || !ocriscv_snapshot_load_file(m3, spath)) return 1;
     ocriscv_ram_read(m3, 0x80000000ULL + 0x4000ULL, got, 32);
     if (memcmp(got, rpat, 32) != 0 || ocriscv_get_reg(m3, 0, 5) != 0x123456789ABCDEF0ULL) return 1;
-    ocriscv_destroy(m3); ocriscv_destroy(m2); ocriscv_destroy(m1); remove(spath);
+    /* v3 sparse snapshot is mmap(Map_PRIVATE): writes must CoW without touching file. */
+    uint8_t modpat[32]; for (int i = 0; i < 32; ++i) modpat[i] = (uint8_t)(0xE0 + i);
+    if (!ocriscv_ram_write(m3, 0x80000000ULL + 0x4000ULL, modpat, 32)) return 1;
+    uint8_t got3[32]; ocriscv_ram_read(m3, 0x80000000ULL + 0x4000ULL, got3, 32);
+    if (memcmp(got3, modpat, 32) != 0) { fprintf(stderr, "snap v3: cow write failed\n"); return 1; }
+    ocriscv_machine_t *m4 = ocriscv_create(0x80000000ULL, 1ULL << 20, 1U);
+    if (!m4 || !ocriscv_snapshot_load_file(m4, spath)) return 1;
+    ocriscv_ram_read(m4, 0x80000000ULL + 0x4000ULL, got, 32);
+    if (memcmp(got, rpat, 32) != 0) { fprintf(stderr, "snap v3: cow leaked into file\n"); return 1; }
+    ocriscv_ram_read(m3, 0x80000000ULL + 0x4000ULL, got3, 32);
+    if (memcmp(got3, modpat, 32) != 0) { fprintf(stderr, "snap v3: cow changed after second map\n"); return 1; }
+    /* Reloading over an active CoW mapping releases the old map and restores original bytes. */
+    if (!ocriscv_snapshot_load_file(m3, spath)) return 1;
+    ocriscv_ram_read(m3, 0x80000000ULL + 0x4000ULL, got, 32);
+    if (memcmp(got, rpat, 32) != 0) { fprintf(stderr, "snap v3: reload over cow failed\n"); return 1; }
+    /* Zeroing a mapped page must not free a pointer inside the mmap, and reload works after it. */
+    if (!ocriscv_ram_zero(m3, 0x80000000ULL + 0x4000ULL, 32)) return 1;
+    memset(got, 0x55, 32); ocriscv_ram_read(m3, 0x80000000ULL + 0x4000ULL, got, 32);
+    for (int i = 0; i < 32; ++i) if (got[i] != 0) { fprintf(stderr, "snap v3: zero failed\n"); return 1; }
+    if (!ocriscv_snapshot_load_file(m3, spath)) return 1;
+    ocriscv_ram_read(m3, 0x80000000ULL + 0x4000ULL, got, 32);
+    if (memcmp(got, rpat, 32) != 0) { fprintf(stderr, "snap v3: reload after zero failed\n"); return 1; }
+    /* Unmapped zero pages stay sparse across v3 file round-trip. */
+    uint8_t zgot[64]; ocriscv_ram_read(m3, 0x80000000ULL + 0x30000ULL, zgot, 64);
+    for (int i = 0; i < 64; ++i) if (zgot[i] != 0) { fprintf(stderr, "snap v3: sparse zero mismatch\n"); return 1; }
+    ocriscv_destroy(m4); ocriscv_destroy(m3); ocriscv_destroy(m2); ocriscv_destroy(m1); remove(spath);
     return 0;
 }
 
@@ -1767,6 +1792,177 @@ static int xh_send_ctrl_no_data(ocriscv_machine_t *m, uint64_t bar, uint64_t rin
     if (!xh_ev_pop(m,0x80004000ULL,ev_idx,&p,&st,&ct)) return 0;
     return ((st>>24)&0xFFU)==1U;
 }
+static int test_snapshot_device_state(void) {
+    const uint64_t base = 0x80000000ULL;
+    const uint32_t fsize = 256U * 1024U;
+    ocriscv_machine_t *m1 = ocriscv_create(base, 1ULL << 20, 1U);
+    ocriscv_machine_t *m2 = ocriscv_create(base, 1ULL << 20, 1U);
+    if (!m1 || !m2) return 1;
+    if (!ocriscv_ram_write(m1, base, "SNAP-DEV", 8U)) return 1;
+    ocriscv_set_reg(m1, 0, 5, 0x1234ULL);
+    ocriscv_set_pc(m1, 0, base + 0x40ULL);
+
+    ocriscv_plic_t *p1 = ocriscv_plic_create(1), *p2 = ocriscv_plic_create(1);
+    ocriscv_uart_t *u1 = ocriscv_uart_create(p1, OCRISCV_UART_IRQ, OCRISCV_UART_BASE_ADDR);
+    ocriscv_uart_t *u2 = ocriscv_uart_create(p2, OCRISCV_UART_IRQ, OCRISCV_UART_BASE_ADDR);
+    ocriscv_clint_dev_t *c1 = ocriscv_clint_dev_create(1), *c2 = ocriscv_clint_dev_create(1);
+    ocriscv_rtc_t *r1 = ocriscv_rtc_create(p1, OCRISCV_RTC_IRQ, NULL, NULL);
+    ocriscv_rtc_t *r2 = ocriscv_rtc_create(p2, OCRISCV_RTC_IRQ, NULL, NULL);
+    ocriscv_pflash_t *pf10 = ocriscv_pflash_create(m1, 0, OCRISCV_PFLASH0_BASE_ADDR, 256U * 1024U, false, 0xFF);
+    ocriscv_pflash_t *pf20 = ocriscv_pflash_create(m2, 0, OCRISCV_PFLASH0_BASE_ADDR, 256U * 1024U, true, 0x00);
+    ocriscv_pflash_t *pf11 = ocriscv_pflash_create(m1, 1, OCRISCV_PFLASH1_BASE_ADDR, fsize, false, 0xFF);
+    ocriscv_pflash_t *pf21 = ocriscv_pflash_create(m2, 1, OCRISCV_PFLASH1_BASE_ADDR, fsize, false, 0xFF);
+    ocriscv_framebuffer_t *fb1 = ocriscv_framebuffer_create(m1, 0x70000000ULL, 64, 64, 0);
+    ocriscv_framebuffer_t *fb2 = ocriscv_framebuffer_create(m2, 0x70000000ULL, 64, 64, 0);
+    ocriscv_bochs_display_t *b1 = ocriscv_bochs_display_create_standalone(1024, 768);
+    ocriscv_bochs_display_t *b2 = ocriscv_bochs_display_create_standalone(1024, 768);
+    if (!p1 || !p2 || !u1 || !u2 || !c1 || !c2 || !r1 || !r2 ||
+        !pf10 || !pf20 || !pf11 || !pf21 || !fb1 || !fb2 || !b1 || !b2) {
+        fprintf(stderr, "snapshot-dev: alloc failed\n"); return 1;
+    }
+    /* Populate distinct device state on m1. */
+    uint8_t p1pri[64 * 4]; memset(p1pri, 0, sizeof(p1pri));
+    for (int i = 0; i < 64; ++i) { uint32_t v = (uint32_t)(i * 3 + 1); memcpy(p1pri + i * 4, &v, 4); ocriscv_plic_write32(p1, 4U * (uint64_t)i, v); }
+    ocriscv_plic_write32(p1, 0x2080ULL, (1U << 5) | (1U << 6));
+    ocriscv_plic_set_irq_level(p1, 5, true);
+    ocriscv_plic_set_irq_level(p1, 6, true);
+    (void)ocriscv_uart_push_rx_bytes(u1, "AB\x03", 3U);
+    ocriscv_clint_dev_set_mtime(c1, 0x123456789ULL);
+    ocriscv_clint_dev_set_mtimecmp(c1, 0, 0x1111222233334444ULL);
+    ocriscv_clint_dev_set_sbi_timer(c1, 0, 0x5555666677778888ULL);
+    ocriscv_clint_dev_set_msip(c1, 0, 1);
+    ocriscv_clint_dev_set_sbi_ipi(c1, 0, true);
+    ocriscv_rtc_state_t rst; memset(&rst, 0, sizeof(rst));
+    rst.time_offset_ns = 0xABCDEF0123ULL; rst.alarm_next_ns = 0x1234567890ULL;
+    rst.latched_high = 0x55AAU; rst.alarm_running = true; rst.irq_enabled = true; rst.irq_pending = true;
+    ocriscv_rtc_set_state(r1, &rst);
+    uint8_t pg[4096]; memset(pg, 0xA5, sizeof(pg));
+    if (!ocriscv_pflash_load_page(pf11, 2, pg)) { fprintf(stderr, "snapshot-dev: pflash load page\n"); return 1; }
+    memset(pg, 0x5A, sizeof(pg));
+    if (!ocriscv_pflash_load_page(pf10, 0, pg)) { fprintf(stderr, "snapshot-dev: pflash0 load page\n"); return 1; }
+    if (!ocriscv_pflash_fill(pf11, 0x4000ULL, 0x1000ULL, 0x00)) { fprintf(stderr, "snapshot-dev: pflash fill\n"); return 1; }
+    uint32_t *fbpx = ocriscv_framebuffer_pixels_mut(fb1);
+    if (!fbpx) return 1;
+    for (int i = 0; i < 64 * 64; ++i) fbpx[i] = (uint32_t)(0x00102030U + (uint32_t)i * 7U);
+    ocriscv_bochs_state_t bst; memset(&bst, 0, sizeof(bst));
+    bst.preferred_w = 800; bst.preferred_h = 600; bst.vbe_id = 0xB0C5;
+    bst.vbe_xres = 640; bst.vbe_yres = 480; bst.vbe_bpp = 32; bst.vbe_enable = 1;
+    bst.virt_w = 640; bst.virt_h = 480; bst.unblanked = 1; bst.qext_endian = 0x1E1E1E1E;
+    bst.mode_set_count = 7; bst.os_mode_set = true;
+    ocriscv_bochs_display_set_state(b1, &bst);
+    ocriscv_bochs_display_get_state(b1, &bst);
+    /* VirtIO block queue state. */
+    uint8_t disk1[4096], disk2[4096]; memset(disk1, 0x11, sizeof(disk1)); memset(disk2, 0x22, sizeof(disk2));
+    ocriscv_block_backend_t *be1 = ocriscv_block_backend_memory_create(disk1, sizeof(disk1), false, false);
+    ocriscv_block_backend_t *be2 = ocriscv_block_backend_memory_create(disk2, sizeof(disk2), false, false);
+    ocriscv_virtio_block_t *vb1 = ocriscv_virtio_block_create(m1, p1, 0, OCRISCV_VIRTIO_BLK_BASE_ADDR, OCRISCV_VIRTIO_BLK_BASE_IRQ, be1);
+    ocriscv_virtio_block_t *vb2 = ocriscv_virtio_block_create(m2, p2, 0, OCRISCV_VIRTIO_BLK_BASE_ADDR, OCRISCV_VIRTIO_BLK_BASE_IRQ, be2);
+    if (!vb1 || !vb2) return 1;
+    ocriscv_machine_add_device(m1, ocriscv_virtio_block_device(vb1));
+    ocriscv_machine_add_device(m2, ocriscv_virtio_block_device(vb2));
+    uint64_t qbase = OCRISCV_VIRTIO_BLK_BASE_ADDR;
+    ocriscv_machine_mmio_write(m1, qbase + 0x030ULL, 4, 0);    /* queue_sel */
+    ocriscv_machine_mmio_write(m1, qbase + 0x038ULL, 4, 8);    /* queue_num */
+    ocriscv_machine_mmio_write(m1, qbase + 0x080ULL, 4, 0x10000);
+    ocriscv_machine_mmio_write(m1, qbase + 0x084ULL, 4, 0x0);
+    ocriscv_machine_mmio_write(m1, qbase + 0x090ULL, 4, 0x11000);
+    ocriscv_machine_mmio_write(m1, qbase + 0x0A0ULL, 4, 0x12000);
+    ocriscv_machine_mmio_write(m1, qbase + 0x044ULL, 4, 1);    /* ready */
+    ocriscv_machine_mmio_write(m1, qbase + 0x070ULL, 4, 4);    /* DRIVER_OK */
+    if (!ocriscv_snapshot_register_platform_devices(m1, p1, u1, c1, r1, b1, fb1) ||
+        !ocriscv_snapshot_register_platform_devices(m2, p2, u2, c2, r2, b2, fb2)) {
+        fprintf(stderr, "snapshot-dev: register failed\n"); return 1;
+    }
+    size_t slen = 0U;
+    uint8_t *snap = ocriscv_snapshot_export(m1, &slen);
+    if (!snap || slen < 128U) { fprintf(stderr, "snapshot-dev: export failed\n"); return 1; }
+    if (!ocriscv_snapshot_import(m2, snap, slen)) {
+        fprintf(stderr, "snapshot-dev: import failed len=%zu\n", slen); free(snap); return 1;
+    }
+    free(snap);
+    /* Verify CPU/RAM + PLIC/UART/CLINT/RTC/PFlash/FB/Bochs/VirtIO block. */
+    uint8_t rb[8]; ocriscv_ram_read(m2, base, rb, 8);
+    if (memcmp(rb, "SNAP-DEV", 8) != 0 || ocriscv_get_reg(m2, 0, 5) != 0x1234ULL ||
+        ocriscv_get_pc(m2, 0) != base + 0x40ULL) { fprintf(stderr, "snapshot-dev: cpu/ram\n"); return 1; }
+    uint32_t pri1[64], pri2[64], th1[16], th2[16]; uint64_t en1[16], en2[16], lv1, lv2, pd1, pd2, cl1, cl2;
+    ocriscv_plic_export_state(p1, pri1, en1, th1, &lv1, &pd1, &cl1);
+    ocriscv_plic_export_state(p2, pri2, en2, th2, &lv2, &pd2, &cl2);
+    if (memcmp(pri1, pri2, sizeof(pri1)) || memcmp(en1, en2, sizeof(en1)) || memcmp(th1, th2, sizeof(th1)) ||
+        lv1 != lv2 || pd1 != pd2 || cl1 != cl2) { fprintf(stderr, "snapshot-dev: plic\n"); return 1; }
+    ocriscv_uart_state_t us1, us2; memset(&us1, 0, sizeof(us1)); memset(&us2, 0, sizeof(us2));
+    if (!ocriscv_uart_export_state(u1, &us1) || !ocriscv_uart_export_state(u2, &us2)) return 1;
+    bool uart_ok = us1.ier == us2.ier && us1.lcr == us2.lcr && us1.mcr == us2.mcr && us1.scr == us2.scr &&
+                   us1.dll == us2.dll && us1.dlm == us2.dlm && us1.fifo_enabled == us2.fifo_enabled &&
+                   us1.tx_irq_pending == us2.tx_irq_pending && us1.rx_len == us2.rx_len && us1.tx_len == us2.tx_len &&
+                   (us1.rx_len == 0 || memcmp(us1.rx_data, us2.rx_data, us1.rx_len) == 0) &&
+                   (us1.tx_len == 0 || memcmp(us1.tx_data, us2.tx_data, us1.tx_len) == 0);
+    ocriscv_uart_state_free(&us1); ocriscv_uart_state_free(&us2);
+    if (!uart_ok || ocriscv_uart_rx_count(u2) != 3U) { fprintf(stderr, "snapshot-dev: uart\n"); return 1; }
+    ocriscv_clint_state_t cs1, cs2; memset(&cs1, 0, sizeof(cs1)); memset(&cs2, 0, sizeof(cs2));
+    ocriscv_clint_dev_export_state(c1, &cs1); ocriscv_clint_dev_export_state(c2, &cs2);
+    if (memcmp(&cs1, &cs2, sizeof(cs1)) != 0) { fprintf(stderr, "snapshot-dev: clint\n"); return 1; }
+    ocriscv_rtc_state_t rs1, rs2; memset(&rs1, 0, sizeof(rs1)); memset(&rs2, 0, sizeof(rs2));
+    ocriscv_rtc_get_state(r1, &rs1); ocriscv_rtc_get_state(r2, &rs2);
+    if (memcmp(&rs1, &rs2, sizeof(rs1)) != 0) { fprintf(stderr, "snapshot-dev: rtc\n"); return 1; }
+    for (uint32_t pgidx = 0U; pgidx < 2U; ++pgidx) {
+        uint8_t pa[4096], pb[4096];
+        if (pgidx == 0U) {
+            uint8_t p1a[4096], p1b[4096];
+            bool a1 = false, a2 = false; uint8_t f1 = 0, f2 = 0;
+            ocriscv_pflash_get_page(pf10, 0, p1a, &f1, &a1); ocriscv_pflash_get_page(pf20, 0, p1b, &f2, &a2);
+            if (f1 != f2 || a1 != a2 || memcmp(p1a, p1b, 4096) != 0) { fprintf(stderr, "snapshot-dev: pflash0 ro\n"); return 1; }
+        } else {
+            for (uint32_t p = 0U; p < 4U; ++p) {
+                (void)pa; (void)pb;
+                uint8_t q1[4096], q2[4096]; bool a1 = false, a2 = false; uint8_t f1 = 0, f2 = 0;
+                ocriscv_pflash_get_page(pf11, p, q1, &f1, &a1); ocriscv_pflash_get_page(pf21, p, q2, &f2, &a2);
+                if (f1 != f2 || a1 != a2 || memcmp(q1, q2, 4096) != 0) { fprintf(stderr, "snapshot-dev: pflash1 page %u\n", p); return 1; }
+            }
+        }
+    }
+    ocriscv_bochs_state_t b1s, b2s; memset(&b1s, 0, sizeof(b1s)); memset(&b2s, 0, sizeof(b2s));
+    ocriscv_bochs_display_get_state(b1, &b1s); ocriscv_bochs_display_get_state(b2, &b2s);
+    if (memcmp(&b1s, &b2s, sizeof(b1s)) != 0) { fprintf(stderr, "snapshot-dev: bochs\n"); return 1; }
+    if (memcmp(ocriscv_framebuffer_pixels(fb1), ocriscv_framebuffer_pixels(fb2), 64U * 64U * 4U) != 0) {
+        fprintf(stderr, "snapshot-dev: framebuffer\n"); return 1;
+    }
+    uint64_t v;
+    ocriscv_machine_mmio_read(m2, qbase + 0x038ULL, 4, &v); if (v != 8ULL) { fprintf(stderr, "snapshot-dev: vblk qnum %llu\n", (unsigned long long)v); return 1; }
+    ocriscv_machine_mmio_read(m2, qbase + 0x044ULL, 4, &v); if (v != 1ULL) { fprintf(stderr, "snapshot-dev: vblk ready %llu\n", (unsigned long long)v); return 1; }
+    ocriscv_machine_mmio_read(m2, qbase + 0x080ULL, 4, &v); if (v != 0x10000ULL) { fprintf(stderr, "snapshot-dev: vblk desc %llu\n", (unsigned long long)v); return 1; }
+    ocriscv_machine_mmio_read(m2, qbase + 0x090ULL, 4, &v); if (v != 0x11000ULL) { fprintf(stderr, "snapshot-dev: vblk avail %llu\n", (unsigned long long)v); return 1; }
+    ocriscv_machine_mmio_read(m2, qbase + 0x0A0ULL, 4, &v); if (v != 0x12000ULL) { fprintf(stderr, "snapshot-dev: vblk used %llu\n", (unsigned long long)v); return 1; }
+    ocriscv_machine_mmio_read(m2, qbase + 0x070ULL, 4, &v); if (v != 4ULL) { fprintf(stderr, "snapshot-dev: vblk status %llu\n", (unsigned long long)v); return 1; }
+    /* Also exercise OCRSNAP1 v3 sparse-file save/load with all device sections. */
+    const char *sdev_path = "/tmp/ocriscv_snap_dev_test.bin";
+    if (!ocriscv_snapshot_save_file(m1, sdev_path) || !ocriscv_snapshot_load_file(m2, sdev_path)) {
+        fprintf(stderr, "snapshot-dev: v3 file save/load failed\n"); remove(sdev_path); return 1;
+    }
+    remove(sdev_path);
+    if (ocriscv_uart_rx_count(u2) != 3U) { fprintf(stderr, "snapshot-dev: v3 uart count\n"); return 1; }
+    ocriscv_rtc_get_state(r2, &rs2);
+    if (memcmp(&rs1, &rs2, sizeof(rs1)) != 0) { fprintf(stderr, "snapshot-dev: v3 rtc\n"); return 1; }
+    {
+        uint8_t q1[4096], q2[4096]; bool a1 = false, a2 = false; uint8_t f1 = 0, f2 = 0;
+        ocriscv_pflash_get_page(pf11, 2, q1, &f1, &a1); ocriscv_pflash_get_page(pf21, 2, q2, &f2, &a2);
+        if (f1 != f2 || a1 != a2 || memcmp(q1, q2, 4096) != 0) { fprintf(stderr, "snapshot-dev: v3 pflash\n"); return 1; }
+    }
+    ocriscv_machine_mmio_read(m2, qbase + 0x038ULL, 4, &v); if (v != 8ULL) { fprintf(stderr, "snapshot-dev: v3 vblk\n"); return 1; }
+
+    ocriscv_virtio_block_destroy(vb1); ocriscv_virtio_block_destroy(vb2);
+    ocriscv_block_backend_destroy(be1); ocriscv_block_backend_destroy(be2);
+    ocriscv_bochs_display_destroy(b1); ocriscv_bochs_display_destroy(b2);
+    ocriscv_framebuffer_destroy(fb1); ocriscv_framebuffer_destroy(fb2);
+    ocriscv_pflash_destroy(pf10); ocriscv_pflash_destroy(pf20);
+    ocriscv_pflash_destroy(pf11); ocriscv_pflash_destroy(pf21);
+    ocriscv_rtc_destroy(r1); ocriscv_rtc_destroy(r2);
+    ocriscv_clint_dev_destroy(c1); ocriscv_clint_dev_destroy(c2);
+    ocriscv_uart_destroy(u1); ocriscv_uart_destroy(u2);
+    ocriscv_plic_destroy(p1); ocriscv_plic_destroy(p2);
+    ocriscv_destroy(m1); ocriscv_destroy(m2);
+    return 0;
+}
+
 static int test_usb_and_xhci(void) {
     const uint64_t base=0x80000000ULL;
     ocriscv_machine_t *m=ocriscv_create(base, 512ULL<<10, 1U);
@@ -3113,7 +3309,7 @@ static int test_linux_boot(void) {
 int main(void) {
     if (test_basic_devices() != 0 || test_virtio_block() != 0 ||
         test_virtio_console() != 0 || test_virtio_net() != 0 ||
-        test_virtio_input() != 0 || test_virtio_gpu() != 0 || test_virtio_sound() != 0 || test_virtio_scsi() != 0 || test_gfx_device_and_channel() != 0 || test_oc_value_codec_api() != 0 || test_oc_bridge() != 0 || test_pci_bus_and_devices() != 0 || test_audio_pci_devices() != 0 || test_host_services() != 0 || test_pflash() != 0 || test_usb_and_xhci() != 0 || test_disk_image_formats() != 0 || test_net_stack() != 0 ||
+        test_virtio_input() != 0 || test_virtio_gpu() != 0 || test_virtio_sound() != 0 || test_virtio_scsi() != 0 || test_gfx_device_and_channel() != 0 || test_oc_value_codec_api() != 0 || test_oc_bridge() != 0 || test_pci_bus_and_devices() != 0 || test_audio_pci_devices() != 0 || test_host_services() != 0 || test_pflash() != 0 || test_snapshot_device_state() != 0 || test_usb_and_xhci() != 0 || test_disk_image_formats() != 0 || test_net_stack() != 0 ||
 #if !defined(_WIN32)
         test_net_stack_host_network() != 0 ||
 #endif

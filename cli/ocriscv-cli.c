@@ -1208,6 +1208,7 @@ int main(int argc, char **argv) {
         ocriscv_machine_add_device(m, ocriscv_sb16_device(sb16_dev));
         if (pci != NULL) (void)ocriscv_sb16_register_legacy_io(sb16_dev, pci);
     }
+    (void)ocriscv_snapshot_register_platform_devices(m, plic, uart, clint, rtc, bochs, fb);
     ocriscv_clint_t *clint_params = ocriscv_clint_dev_hart_params(clint, 0);
 
     ocriscv_control_options_t copts;

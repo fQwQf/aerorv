@@ -258,6 +258,33 @@ void ocriscv_clint_dev_tick(ocriscv_clint_dev_t *c, uint64_t delta_ticks) {
     uint64_t v = c->params[0].mtime + delta_ticks;
     clint_set_shared_mtime(c, v);
 }
+void ocriscv_clint_dev_export_state(const ocriscv_clint_dev_t *c, ocriscv_clint_state_t *out) {
+    if (out == NULL) return;
+    memset(out, 0, sizeof(*out));
+    if (c == NULL) return;
+    out->num_harts = c->num_harts;
+    out->mtime = c->params[0].mtime;
+    for (uint32_t h = 0U; h < c->num_harts && h < 8U; ++h) {
+        out->mtimecmp[h] = c->params[h].mtimecmp;
+        out->stimecmp[h] = c->params[h].stimecmp;
+        out->sbi_timer_armed[h] = c->params[h].sbi_timer_armed ? 1U : 0U;
+        out->msip[h] = (uint8_t)(c->params[h].msip & 1);
+        out->sbi_ipi[h] = c->sbi_ipi[h] ? 1U : 0U;
+    }
+}
+bool ocriscv_clint_dev_import_state(ocriscv_clint_dev_t *c, const ocriscv_clint_state_t *st) {
+    if (c == NULL || st == NULL || st->num_harts != c->num_harts) return false;
+    clint_set_shared_mtime(c, st->mtime);
+    for (uint32_t h = 0U; h < c->num_harts && h < 8U; ++h) {
+        c->params[h].mtimecmp = st->mtimecmp[h];
+        c->params[h].stimecmp = st->stimecmp[h];
+        c->params[h].sbi_timer_armed = st->sbi_timer_armed[h] ? 1 : 0;
+        c->params[h].msip = st->msip[h] ? 1 : 0;
+        c->sbi_ipi[h] = st->sbi_ipi[h] ? 1 : 0;
+    }
+    c->state_version++;
+    return true;
+}
 
 /* ========================================================================== */
 /* Goldfish RTC                                                               */

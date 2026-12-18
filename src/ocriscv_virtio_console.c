@@ -1,5 +1,7 @@
 /* Pure-C VirtIO-MMIO v2 console device core. */
 #include "ocriscv_virtio_common.h"
+#include "ocriscv_snap_codec.h"
+#include <stdio.h>
 #include <stdlib.h>
 
 #define VCON_MAGIC 0x74726976U
@@ -255,6 +257,70 @@ static void vcon_tick_op(void *ctx, uint64_t now_ns) { (void)now_ns; vcon_flush_
 static const ocriscv_device_ops_t k_vcon_ops = {
     .read = vcon_read, .write = vcon_write, .reset = vcon_reset_op, .tick = vcon_tick_op
 };
+static bool vcon_snap_save(void *user, uint8_t **out, size_t *out_len) {
+    ocriscv_virtio_console_t *c = (ocriscv_virtio_console_t *)user;
+    if (c == NULL) return false;
+    snapw_t w; memset(&w, 0, sizeof(w));
+    snapw_u32(&w, 0x56434F31U); /* "VCO1" */
+    snapw_u32(&w, c->cols);
+    snapw_u32(&w, c->rows);
+    snapw_u32(&w, c->status);
+    snapw_u32(&w, c->dev_feat_sel);
+    snapw_u32(&w, c->drv_feat_sel);
+    snapw_u64(&w, c->drv_feat);
+    snapw_u32(&w, c->queue_sel);
+    snapw_u32(&w, c->irq_status);
+    snapw_u32(&w, c->cfg_gen);
+    snapw_u8(&w, c->tx_activity ? 1U : 0U);
+    for (unsigned q = 0U; q < VCON_NUM_QUEUES; ++q) {
+        snapw_u32(&w, c->queues[q].num);
+        snapw_u8(&w, c->queues[q].ready ? 1U : 0U);
+        snapw_u64(&w, c->queues[q].desc_addr);
+        snapw_u64(&w, c->queues[q].avail_addr);
+        snapw_u64(&w, c->queues[q].used_addr);
+        snapw_u32(&w, c->queues[q].last_avail_idx);
+        snapw_u32(&w, c->queues[q].last_used_idx);
+    }
+    snapw_u32(&w, c->rx_head);
+    snapw_u32(&w, c->rx_tail);
+    snapw_u32(&w, c->rx_count);
+    snapw_put(&w, c->rx_buf, VCON_RX_BUF_SIZE);
+    return snapw_finish(&w, out, out_len);
+}
+static bool vcon_snap_load(void *user, const uint8_t *data, size_t len) {
+    ocriscv_virtio_console_t *c = (ocriscv_virtio_console_t *)user;
+    if (c == NULL || data == NULL) return false;
+    snapr_t r; snapr_init(&r, data, len);
+    if (snapr_u32(&r) != 0x56434F31U) return false;
+    c->cols = snapr_u32(&r);
+    c->rows = snapr_u32(&r);
+    c->status = snapr_u32(&r);
+    c->dev_feat_sel = snapr_u32(&r);
+    c->drv_feat_sel = snapr_u32(&r);
+    c->drv_feat = snapr_u64(&r);
+    c->queue_sel = snapr_u32(&r);
+    c->irq_status = snapr_u32(&r);
+    c->cfg_gen = snapr_u32(&r);
+    c->tx_activity = snapr_u8(&r) != 0U;
+    for (unsigned q = 0U; q < VCON_NUM_QUEUES; ++q) {
+        c->queues[q].num = snapr_u32(&r);
+        c->queues[q].ready = snapr_u8(&r) != 0U;
+        c->queues[q].desc_addr = snapr_u64(&r);
+        c->queues[q].avail_addr = snapr_u64(&r);
+        c->queues[q].used_addr = snapr_u64(&r);
+        c->queues[q].last_avail_idx = (uint16_t)snapr_u32(&r);
+        c->queues[q].last_used_idx = (uint16_t)snapr_u32(&r);
+    }
+    c->rx_head = snapr_u32(&r);
+    c->rx_tail = snapr_u32(&r);
+    c->rx_count = snapr_u32(&r);
+    if (r.fail || c->rx_head >= VCON_RX_BUF_SIZE || c->rx_tail >= VCON_RX_BUF_SIZE ||
+        c->rx_count > VCON_RX_BUF_SIZE) return false;
+    if (!snapr_get(&r, c->rx_buf, VCON_RX_BUF_SIZE)) return false;
+    vcon_update_irq(c);
+    return true;
+}
+
 ocriscv_virtio_console_t *ocriscv_virtio_console_create(ocriscv_machine_t *machine, ocriscv_plic_t *plic,
                                                          int irq, uint64_t base_addr,
                                                          uint32_t cols, uint32_t rows) {
@@ -266,6 +332,9 @@ ocriscv_virtio_console_t *ocriscv_virtio_console_create(ocriscv_machine_t *machi
     c->cols = cols ? cols : 80; c->rows = rows ? rows : 24;
     c->dev.ops = &k_vcon_ops; c->dev.ctx = c; c->dev.base = base_addr;
     c->dev.size = 0x1000ULL; c->dev.name = "virtio-console";
+    if (machine != NULL) {
+        (void)ocriscv_snapshot_register(machine, "virtio-console", c, vcon_snap_save, vcon_snap_load);
+    }
     return c;
 }
 void ocriscv_virtio_console_destroy(ocriscv_virtio_console_t *c) { if (c) { free(c->rx_buf); free(c); } }

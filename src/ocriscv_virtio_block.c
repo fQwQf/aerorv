@@ -3,6 +3,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "ocriscv_block_internal.h"
+#include "ocriscv_snap_codec.h"
 
 #include <stdio.h>
 #include <stdint.h>
@@ -531,6 +532,58 @@ static const ocriscv_device_ops_t k_vblk_ops = {
     .read = vblk_dev_read, .write = vblk_dev_write, .reset = vblk_dev_reset, .tick = NULL
 };
 
+static bool vblk_snap_save(void *user, uint8_t **out, size_t *out_len) {
+    ocriscv_virtio_block_t *d = (ocriscv_virtio_block_t *)user;
+    if (d == NULL) return false;
+    snapw_t w; memset(&w, 0, sizeof(w));
+    snapw_u32(&w, 0x56424B31U); /* "VBK1" */
+    snapw_u32(&w, (uint32_t)d->slot_index);
+    snapw_u8(&w, d->detached ? 1U : 0U);
+    snapw_u32(&w, d->status);
+    snapw_u32(&w, d->device_features_sel);
+    snapw_u64(&w, d->driver_features);
+    snapw_u32(&w, d->driver_features_sel);
+    snapw_u32(&w, d->queue_sel);
+    snapw_u32(&w, d->queue_num);
+    snapw_u8(&w, d->queue_ready ? 1U : 0U);
+    snapw_u64(&w, d->queue_desc);
+    snapw_u64(&w, d->queue_avail);
+    snapw_u64(&w, d->queue_used);
+    snapw_u32(&w, d->last_avail_idx);
+    snapw_u32(&w, d->last_used_idx);
+    snapw_u32(&w, d->interrupt_status);
+    snapw_u32(&w, d->config_generation);
+    snapw_u64(&w, d->completed_requests);
+    return snapw_finish(&w, out, out_len);
+}
+static bool vblk_snap_load(void *user, const uint8_t *data, size_t len) {
+    ocriscv_virtio_block_t *d = (ocriscv_virtio_block_t *)user;
+    if (d == NULL || data == NULL) return false;
+    snapr_t r; snapr_init(&r, data, len);
+    if (snapr_u32(&r) != 0x56424B31U) return false;
+    uint32_t slot = snapr_u32(&r);
+    if (slot != (uint32_t)d->slot_index) return false;
+    d->detached = snapr_u8(&r) != 0U;
+    d->status = snapr_u32(&r);
+    d->device_features_sel = snapr_u32(&r);
+    d->driver_features = snapr_u64(&r);
+    d->driver_features_sel = snapr_u32(&r);
+    d->queue_sel = snapr_u32(&r);
+    d->queue_num = snapr_u32(&r);
+    d->queue_ready = snapr_u8(&r) != 0U;
+    d->queue_desc = snapr_u64(&r);
+    d->queue_avail = snapr_u64(&r);
+    d->queue_used = snapr_u64(&r);
+    d->last_avail_idx = (uint16_t)snapr_u32(&r);
+    d->last_used_idx = (uint16_t)snapr_u32(&r);
+    d->interrupt_status = snapr_u32(&r);
+    d->config_generation = snapr_u32(&r);
+    d->completed_requests = snapr_u64(&r);
+    if (r.fail) return false;
+    vblk_update_irq(d);
+    return true;
+}
+
 ocriscv_virtio_block_t *ocriscv_virtio_block_create(ocriscv_machine_t *machine, ocriscv_plic_t *plic,
                                                      int slot_index, uint64_t base_addr, int irq,
                                                      ocriscv_block_backend_t *backend) {
@@ -549,6 +602,11 @@ ocriscv_virtio_block_t *ocriscv_virtio_block_create(ocriscv_machine_t *machine, 
     d->dev.base = base_addr;
     d->dev.size = 4096ULL;
     d->dev.name = "virtio-blk";
+    if (machine != NULL) {
+        char section[32];
+        snprintf(section, sizeof(section), "virtio-blk-%d", slot_index);
+        (void)ocriscv_snapshot_register(machine, section, d, vblk_snap_save, vblk_snap_load);
+    }
     return d;
 }
 void ocriscv_virtio_block_destroy(ocriscv_virtio_block_t *dev) { free(dev); }

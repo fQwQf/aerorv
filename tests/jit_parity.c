@@ -2242,6 +2242,187 @@ static void check_pass15_superops(rv64_machine_t *m) {
     check_directed(m, "pass15_upper32_narrow", prog_upper32, sizeof(prog_upper32) / sizeof(prog_upper32[0]));
 }
 
+
+static bool test_custom0_handler(ocriscv_machine_t *vm, uint32_t hart_id,
+                                 uint32_t insn, void *user, uint64_t *io_next_pc) {
+    (void)io_next_pc;
+    uint32_t *calls = (uint32_t *)user;
+    if (calls) (*calls)++;
+    uint32_t rd  = (insn >> 7) & 0x1FU;
+    uint32_t f3  = (insn >> 12) & 0x7U;
+    uint32_t rs1 = (insn >> 15) & 0x1FU;
+    uint32_t rs2 = (insn >> 20) & 0x1FU;
+    if (f3 != 0U) return false;
+    rv64_cpu_t *c = vm->m->harts[hart_id];
+    uint64_t a = c->regs[rs1];
+    uint64_t b = c->regs[rs2];
+    if (rd != 0U) {
+        c->regs[rd] = (a * 3ULL) ^ (b + 0x9E3779B97F4A7C15ULL);
+    }
+    return true;
+}
+
+static bool test_custom_csr_read(ocriscv_machine_t *vm, uint32_t hart_id,
+                                 uint32_t csr, int priv, void *user, uint64_t *out_value) {
+    (void)vm;
+    (void)hart_id;
+    (void)priv;
+    uint64_t *reg = (uint64_t *)user;
+    if (csr != 0x800U) return false;
+    *out_value = *reg;
+    return true;
+}
+
+static bool test_custom_csr_write(ocriscv_machine_t *vm, uint32_t hart_id,
+                                  uint32_t csr, int priv, uint64_t value, void *user) {
+    (void)vm;
+    (void)hart_id;
+    (void)priv;
+    uint64_t *reg = (uint64_t *)user;
+    if (csr != 0x800U) return false;
+    *reg = (value & 0xFFFFFFFFULL) | 0xCAFE000000000000ULL;
+    return true;
+}
+
+static void check_isa_zicond_and_custom_parity(void) {
+    const uint64_t base = 0x80000000ULL;
+    ocriscv_machine_t *vm = ocriscv_create(base, 1ULL << 20, 2U);
+    assert(vm != NULL);
+    rv64_machine_t *m = vm->m;
+    rv64_cpu_t *ref = m->harts[0];
+    rv64_cpu_t *jit = m->harts[1];
+    ref->jit_enabled = 0;
+    jit->jit_enabled = 1;
+    assert(rv64_jit_is_active(jit));
+
+    ocriscv_clint_t clint_api;
+    memset(&clint_api, 0, sizeof(clint_api));
+    clint_api.mtimecmp = ~0ULL;
+    clint_api.stimecmp = ~0ULL;
+    ocriscv_slice_result_t sr_ref, sr_jit;
+
+    /* 1. Zicond (czero.eqz / czero.nez) differential parity */
+    assert(ocriscv_set_cpu_profile(vm, "max"));
+    ref->jit_enabled = 0;
+    jit->jit_enabled = 1;
+
+    const uint32_t zicond_prog[] = {
+        t_enc_i(0x13, 5, 0, 0, 123),                 /* li x5, 123 */
+        t_enc_i(0x13, 6, 0, 0, 0),                   /* li x6, 0 */
+        t_enc_i(0x13, 7, 0, 0, 9),                   /* li x7, 9 */
+        enc_r(0x33, 8,  5, 5, 6, 0x07),              /* czero.eqz x8, x5, x6 -> 0 */
+        enc_r(0x33, 9,  5, 5, 7, 0x07),              /* czero.eqz x9, x5, x7 -> 123 */
+        enc_r(0x33, 10, 7, 5, 6, 0x07),              /* czero.nez x10, x5, x6 -> 123 */
+        enc_r(0x33, 11, 7, 5, 7, 0x07),              /* czero.nez x11, x5, x7 -> 0 */
+        enc_r(0x33, 12, 5, 1, 2, 0x07),              /* czero.eqz x12, x1, x2 */
+        enc_r(0x33, 13, 7, 1, 2, 0x07),              /* czero.nez x13, x1, x2 */
+        enc_r(0x33, 14, 5, 3, 0, 0x07),              /* czero.eqz x14, x3, x0 -> 0 */
+        enc_r(0x33, 15, 7, 3, 0, 0x07),              /* czero.nez x15, x3, x0 -> x3 */
+        enc_r(0x33, 16, 5, 0, 4, 0x07),              /* czero.eqz x16, x0, x4 -> 0 */
+        enc_r(0x33, 17, 7, 0, 4, 0x07),              /* czero.nez x17, x0, x4 -> 0 */
+        enc_r(0x33, 1,  5, 1, 3, 0x07),              /* czero.eqz x1, x1, x3 (rd==rs1) */
+        enc_r(0x33, 2,  7, 4, 2, 0x07),              /* czero.nez x2, x4, x2 (rd==rs2) */
+        enc_r(0x33, 0,  5, 3, 4, 0x07),              /* czero.eqz x0, x3, x4 (rd==0) */
+    };
+    const unsigned zn = (unsigned)(sizeof(zicond_prog) / sizeof(zicond_prog[0]));
+    for (unsigned trial = 0; trial < 64; ++trial) {
+        ref->regs[0] = jit->regs[0] = 0ULL;
+        for (unsigned g = 1; g < 32; ++g) {
+            uint64_t v = ((trial + g) % 3U == 0U) ? 0ULL : random64();
+            ref->regs[g] = jit->regs[g] = v;
+        }
+        ref->pc = jit->pc = base;
+        for (unsigned i = 0; i < zn; ++i) {
+            ram_write_u32_off(jit, i * 4U, zicond_prog[i]);
+        }
+        rv64_jit_flush(jit);
+
+        assert(ocriscv_run_slice(vm, 0U, (int32_t)zn, &clint_api, &sr_ref) == OCRISCV_EXIT_BUDGET);
+        assert(ocriscv_run_slice(vm, 1U, (int32_t)zn, &clint_api, &sr_jit) == OCRISCV_EXIT_BUDGET);
+        assert(sr_ref.steps_executed == (int64_t)zn && sr_jit.steps_executed == (int64_t)zn);
+        assert(ref->pc == jit->pc);
+        assert(memcmp(ref->regs, jit->regs, sizeof(ref->regs)) == 0);
+    }
+
+    /* 2. ISA extension gating parity (trap to mtvec on disabled extensions) */
+    const uint64_t trap_vec = base + 0x2000ULL;
+    ram_write_u32_off(jit, 0x2000U, 0x00000013U); /* nop at trap handler */
+
+    struct {
+        const char *isa_str;
+        uint32_t insn_word;
+    } gate_cases[] = {
+        { "max,-zicond", enc_r(0x33, 8, 5, 1, 2, 0x07) }, /* czero.eqz */
+        { "rv64imac,-m", enc_r(0x33, 8, 0, 1, 2, 0x01) }, /* mul */
+        { "rv64imac",    enc_r(0x33, 8, 7, 1, 2, 0x20) }, /* andn (Zbb) */
+        { "rv64imac",    0x0020F453U                   }, /* fadd.s */
+        { "rv64ima",     0x00130285U                   }, /* c.addi x5, 1 */
+    };
+    for (unsigned ci = 0; ci < sizeof(gate_cases) / sizeof(gate_cases[0]); ++ci) {
+        assert(ocriscv_set_cpu_profile(vm, gate_cases[ci].isa_str));
+        ref->jit_enabled = 0;
+        jit->jit_enabled = 1;
+        ref->mtvec = jit->mtvec = trap_vec;
+        ref->privilege = jit->privilege = RV_PRIV_M;
+        ref->mstatus = jit->mstatus = RV_DEFAULT_MSTATUS;
+        csr_set_mstatus(ref, ref->mstatus);
+        csr_set_mstatus(jit, jit->mstatus);
+        ref->pc = jit->pc = base + 0x400ULL;
+        ref->mcause = jit->mcause = 0ULL;
+        ref->mepc = jit->mepc = 0ULL;
+        ref->mtval = jit->mtval = 0ULL;
+        ram_write_u32_off(jit, 0x400U, gate_cases[ci].insn_word);
+        rv64_jit_flush(jit);
+
+        assert(ocriscv_run_slice(vm, 0U, 1, &clint_api, &sr_ref) == OCRISCV_EXIT_BUDGET);
+        assert(ocriscv_run_slice(vm, 1U, 1, &clint_api, &sr_jit) == OCRISCV_EXIT_BUDGET);
+
+        assert(ref->mcause == RV_CAUSE_ILLEGAL_INSN);
+        assert(jit->mcause == ref->mcause);
+        assert(jit->mepc == ref->mepc);
+        assert(jit->mtval == ref->mtval);
+        assert(jit->pc == ref->pc && jit->pc == trap_vec);
+    }
+
+    /* 3. Custom opcode (0x0B) & Custom CSR (0x800) differential parity */
+    assert(ocriscv_set_cpu_profile(vm, "rv64gcv"));
+    ref->jit_enabled = 0;
+    jit->jit_enabled = 1;
+    uint32_t cust_calls = 0U;
+    uint64_t cust_csr_val = 0x12345678ULL;
+    assert(ocriscv_register_custom_insn(vm, 0U, test_custom0_handler, &cust_calls));
+    assert(ocriscv_register_custom_csr(vm, test_custom_csr_read, test_custom_csr_write, &cust_csr_val));
+
+    const uint32_t cust_prog[] = {
+        t_enc_i(0x13, 5, 0, 0, 42),                  /* li x5, 42 */
+        t_enc_i(0x13, 6, 0, 0, 99),                  /* li x6, 99 */
+        enc_r(0x0B, 7, 0, 5, 6, 0x00),               /* custom0 x7, x5, x6 */
+        t_enc_i(0x73, 8, 1, 7, (int32_t)0x800),      /* csrrw x8, 0x800, x7 */
+        t_enc_i(0x73, 9, 2, 0, (int32_t)0x800),      /* csrr  x9, 0x800 */
+    };
+    const unsigned cn = (unsigned)(sizeof(cust_prog) / sizeof(cust_prog[0]));
+    for (unsigned i = 0; i < cn; ++i) {
+        ram_write_u32_off(jit, 0x800U + i * 4U, cust_prog[i]);
+    }
+    rv64_jit_flush(jit);
+
+    cust_csr_val = 0x12345678ULL;
+    memset(ref->regs, 0, sizeof(ref->regs));
+    ref->pc = base + 0x800ULL;
+    assert(ocriscv_run_slice(vm, 0U, (int32_t)cn, &clint_api, &sr_ref) == OCRISCV_EXIT_BUDGET);
+
+    cust_csr_val = 0x12345678ULL;
+    memset(jit->regs, 0, sizeof(jit->regs));
+    jit->pc = base + 0x800ULL;
+    assert(ocriscv_run_slice(vm, 1U, (int32_t)cn, &clint_api, &sr_jit) == OCRISCV_EXIT_BUDGET);
+
+    assert(ref->pc == jit->pc);
+    assert(memcmp(ref->regs, jit->regs, sizeof(ref->regs)) == 0);
+    assert(cust_calls == 2U);
+
+    ocriscv_destroy(vm);
+}
+
 int main(void) {
     const uint64_t base = 0x80000000;
     rv64_machine_t *m = create_machine(base, 1u << 20, 2);
@@ -2323,6 +2504,7 @@ int main(void) {
 #if RV_JIT_A64
     check_tier_upgrade();
 #endif
+    check_isa_zicond_and_custom_parity();
     printf("JIT directed fusion/SXTW/mem-widths + superpage prefill + SHA helpers OK\n");
     destroy_machine(m);
     return 0;

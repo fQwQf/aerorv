@@ -105,7 +105,7 @@ bool ocriscv_boot_linux_image(ocriscv_machine_t *machine, uint32_t hart,
     fdt.num_harts = num_harts;
     fdt.rng_seed = cfg->rng_seed;
     size_t probe_len = 0;
-    uint8_t *probe = ocriscv_fdt_build(&fdt, &probe_len);
+    uint8_t *probe = ocriscv_fdt_build_for_machine(machine, &fdt, &probe_len);
     if (probe == NULL) return false;
     uint64_t dtb_reserve = align_up(probe_len, PAGE_SIZE);
     uint64_t dtb_addr = align_down(ram_end - dtb_reserve, PAGE_SIZE);
@@ -121,7 +121,7 @@ bool ocriscv_boot_linux_image(ocriscv_machine_t *machine, uint32_t hart,
         fdt.initrd_end = initrd_end;
     } else if (dtb_addr < kernel_end) return false;
     size_t dtb_len = 0;
-    uint8_t *dtb = ocriscv_fdt_build(&fdt, &dtb_len);
+    uint8_t *dtb = ocriscv_fdt_build_for_machine(machine, &fdt, &dtb_len);
     if (dtb == NULL) return false;
     if ((uint64_t)dtb_len > ram_end - dtb_addr) { free(dtb); return false; }
     if (has_initrd && !ocriscv_ram_write(machine, initrd_start, cfg->initrd, cfg->initrd_len)) { free(dtb); return false; }

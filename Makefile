@@ -1,11 +1,36 @@
-# OC-RISC-V Native RV64GCV JNI Engine Makefile
-# Linux x86-64 / AArch64 (.so) and Windows x86-64 (.dll).
+# OC-RISC-V Native RV64GCV Engine & Standalone Core Makefile
+# Linux x86-64 / AArch64 (.so), Windows x86-64 (.dll), libocriscv.{a,so}, and ocriscv-cli.
 
-PLATFORM_SRC := src/ocriscv_snapshot_devices.c src/ocriscv_platform.c src/ocriscv_uart.c src/ocriscv_basic_dev.c src/ocriscv_framebuffer.c src/ocriscv_pflash.c src/ocriscv_virtio_block.c src/ocriscv_virtio_console.c src/ocriscv_virtio_net.c src/ocriscv_virtio_input.c src/ocriscv_virtio_gpu.c src/ocriscv_virtio_sound.c src/ocriscv_virtio_scsi.c src/ocriscv_multiport.c src/ocriscv_gfx.c src/ocriscv_oc_value.c src/ocriscv_oc_bridge.c src/ocriscv_pci.c src/ocriscv_pci_devices.c src/ocriscv_ac97.c src/ocriscv_sb16.c src/ocriscv_hda.c src/ocriscv_storage_extra.c src/ocriscv_iso_backend.c src/ocriscv_zlib.c src/ocriscv_disk_images.c src/ocriscv_net_stack.c src/ocriscv_net_posix.c src/ocriscv_uefi.c src/ocriscv_terminal.c src/ocriscv_optical_archive.c src/ocriscv_screen_stream.c src/ocriscv_gpt.c src/ocriscv_audio_channel.c src/ocriscv_usb.c src/ocriscv_xhci.c src/ocriscv_boot.c
-SRC := src/ocriscv_native.c src/ocriscv_jit.c src/ocriscv_fdt.c src/ocriscv_plic.c src/ocriscv_control.c $(PLATFORM_SRC) src/ocriscv_h264.c src/ocriscv_opus.c
+INC_DIRS := -Iinclude -Isrc -Isrc/core -Isrc/bus -Isrc/boards \
+	-Isrc/devices/virtio -Isrc/devices/pci -Isrc/devices/soc -Isrc/devices/oc -Isrc/backends
+
+BUS_SRC := src/bus/ocriscv_platform.c src/bus/ocriscv_plic.c src/bus/ocriscv_pci.c
+BOARDS_SRC := src/boards/ocriscv_fdt.c src/boards/ocriscv_boot.c src/boards/ocriscv_uefi.c \
+	src/boards/ocriscv_control.c src/boards/ocriscv_snapshot_devices.c
+VIRTIO_SRC := src/devices/virtio/ocriscv_virtio_block.c src/devices/virtio/ocriscv_virtio_console.c \
+	src/devices/virtio/ocriscv_virtio_net.c src/devices/virtio/ocriscv_virtio_input.c \
+	src/devices/virtio/ocriscv_virtio_gpu.c src/devices/virtio/ocriscv_virtio_sound.c \
+	src/devices/virtio/ocriscv_virtio_scsi.c src/devices/virtio/ocriscv_multiport.c
+PCI_DEV_SRC := src/devices/pci/ocriscv_pci_devices.c src/devices/pci/ocriscv_xhci.c \
+	src/devices/pci/ocriscv_usb.c src/devices/pci/ocriscv_hda.c src/devices/pci/ocriscv_ac97.c
+SOC_DEV_SRC := src/devices/soc/ocriscv_uart.c src/devices/soc/ocriscv_basic_dev.c \
+	src/devices/soc/ocriscv_pflash.c src/devices/soc/ocriscv_framebuffer.c src/devices/soc/ocriscv_sb16.c src/devices/soc/ocriscv_soc_dma.c
+OC_DEV_SRC := src/devices/oc/ocriscv_oc_bridge.c src/devices/oc/ocriscv_oc_value.c \
+	src/devices/oc/ocriscv_gfx.c src/devices/oc/ocriscv_terminal.c src/devices/oc/ocriscv_screen_stream.c
+BACKEND_SRC := src/backends/ocriscv_disk_images.c src/backends/ocriscv_storage_extra.c \
+	src/backends/ocriscv_iso_backend.c src/backends/ocriscv_optical_archive.c \
+	src/backends/ocriscv_gpt.c src/backends/ocriscv_zlib.c src/backends/ocriscv_net_stack.c \
+	src/backends/ocriscv_net_posix.c src/backends/ocriscv_audio_channel.c
+MEDIA_SRC := src/backends/ocriscv_h264.c src/backends/ocriscv_opus.c
+
+PLATFORM_SRC := $(BUS_SRC) $(BOARDS_SRC) $(VIRTIO_SRC) $(PCI_DEV_SRC) $(SOC_DEV_SRC) $(OC_DEV_SRC) $(BACKEND_SRC)
+SRC := src/ocriscv_native.c src/ocriscv_jit.c $(PLATFORM_SRC) $(MEDIA_SRC)
+
+CORE_MOD_HDR := $(wildcard src/core/*.h)
 JNI_HDR := $(wildcard src/jni/*.h)
 JIT_MOD_HDR := $(wildcard src/jit/*.h src/jit/batch/*.h src/jit/arch/*/*.h)
-HDR := src/ocriscv_native.h src/ocriscv_jit.h src/ocriscv_snap_codec.h src/ocriscv_h264.h src/ocriscv_opus.h include/ocriscv.h $(JNI_HDR) $(JIT_MOD_HDR)
+SUBSYS_HDR := $(wildcard src/bus/*.h src/boards/*.h src/devices/*/*.h src/backends/*.h)
+HDR := src/ocriscv_native.h src/ocriscv_jit.h include/ocriscv.h $(CORE_MOD_HDR) $(JNI_HDR) $(JIT_MOD_HDR) $(SUBSYS_HDR)
 
 LINUX_OUT := ../src/main/resources/assets/ocriscv/natives/linux-x86_64/libocriscv_native.so
 ARM_OUT   := ../src/main/resources/assets/ocriscv/natives/linux-aarch64/libocriscv_native.so
@@ -13,7 +38,7 @@ WIN_OUT   := ../src/main/resources/assets/ocriscv/natives/windows-x86_64/ocriscv
 
 JAVA_HOME_LINUX ?= $(if $(JAVA_HOME),$(JAVA_HOME),$(patsubst %/include/jni.h,%,$(firstword $(wildcard /usr/lib/jvm/*/include/jni.h) $(wildcard /usr/lib/jvm/*/*/include/jni.h))))
 CC_LINUX        ?= gcc
-CFLAGS_COMMON   := -O3 -fomit-frame-pointer -fno-math-errno -std=c11 -Wall -Wextra
+CFLAGS_COMMON   := -O3 -fomit-frame-pointer -fno-math-errno -std=c11 -Wall -Wextra $(INC_DIRS)
 
 WIN_GCC         ?= x86_64-w64-mingw32-gcc
 JAVA_HOME_WIN   ?= $(JAVA_HOME)
@@ -28,7 +53,7 @@ CC_AARCH64 ?= $(if $(filter aarch64 arm64,$(HOST_ARCH)),$(CC_LINUX),aarch64-linu
 .PHONY: linux-aarch64
 linux: $(if $(filter aarch64 arm64,$(HOST_ARCH)),$(ARM_OUT),$(LINUX_OUT))
 linux-aarch64: $(ARM_OUT)
-$(ARM_OUT): src/h264_neon.h $(SRC) $(HDR) Makefile
+$(ARM_OUT): src/backends/h264_neon.h $(SRC) $(HDR) Makefile
 	@mkdir -p $(dir $@)
 	$(CC_AARCH64) $(CFLAGS_COMMON) -pthread -march=armv8-a -fPIC -shared -Wl,-z,defs \
 		-I"$(JAVA_HOME_LINUX)/include" -I"$(JAVA_HOME_LINUX)/include/linux" \
@@ -92,7 +117,7 @@ CORE_LIB := $(CORE_DIR)/libocriscv.a
 CORE_SO  := $(CORE_DIR)/libocriscv.so
 CLI_BIN  := $(CORE_DIR)/ocriscv-cli
 CORE_CFLAGS := -O3 -fomit-frame-pointer -fno-math-errno -std=c11 -Wall -Wextra -pthread \
-	-DOCRISCV_NO_JNI -DOCRISCV_H264_NO_JNI -DOCRISCV_OPUS_NO_JNI -fPIC -Iinclude
+	-DOCRISCV_NO_JNI -DOCRISCV_H264_NO_JNI -DOCRISCV_OPUS_NO_JNI -fPIC $(INC_DIRS)
 
 .PHONY: core cli test-core check-macos-hal
 check-macos-hal:
@@ -101,31 +126,19 @@ core: $(CORE_LIB) $(CORE_SO)
 
 cli: $(CLI_BIN)
 
-$(CORE_DIR)/ocriscv_native.o: src/ocriscv_native.c src/ocriscv_native.h src/ocriscv_jit.h include/ocriscv.h $(JIT_MOD_HDR)
-	@mkdir -p $(CORE_DIR)
+$(CORE_DIR)/ocriscv_native.o: src/ocriscv_native.c src/ocriscv_native.h src/ocriscv_jit.h include/ocriscv.h $(CORE_MOD_HDR) $(JIT_MOD_HDR) $(SUBSYS_HDR)
+	@mkdir -p $(dir $@)
 	$(CC_LINUX) $(CORE_CFLAGS) -c $< -o $@
 
 $(CORE_DIR)/ocriscv_jit.o: src/ocriscv_jit.c src/ocriscv_jit.h src/ocriscv_native.h $(JIT_MOD_HDR)
-	@mkdir -p $(CORE_DIR)
+	@mkdir -p $(dir $@)
 	$(CC_LINUX) $(CORE_CFLAGS) $(if $(filter aarch64 arm64,$(HOST_ARCH)),-march=armv8-a,) -c $< -o $@
 
-$(CORE_DIR)/ocriscv_fdt.o: src/ocriscv_fdt.c include/ocriscv.h
-	@mkdir -p $(CORE_DIR)
-	$(CC_LINUX) $(CORE_CFLAGS) -c $< -o $@
+CORE_OBJS := $(CORE_DIR)/ocriscv_native.o $(CORE_DIR)/ocriscv_jit.o \
+	$(patsubst src/%.c,$(CORE_DIR)/%.o,$(PLATFORM_SRC) $(MEDIA_SRC))
 
-$(CORE_DIR)/ocriscv_plic.o: src/ocriscv_plic.c include/ocriscv.h
-	@mkdir -p $(CORE_DIR)
-	$(CC_LINUX) $(CORE_CFLAGS) -c $< -o $@
-
-$(CORE_DIR)/ocriscv_control.o: src/ocriscv_control.c include/ocriscv.h
-	@mkdir -p $(CORE_DIR)
-	$(CC_LINUX) $(CORE_CFLAGS) -c $< -o $@
-
-CORE_OBJS := $(CORE_DIR)/ocriscv_native.o $(CORE_DIR)/ocriscv_jit.o $(CORE_DIR)/ocriscv_fdt.o $(CORE_DIR)/ocriscv_plic.o $(CORE_DIR)/ocriscv_control.o \
-	$(patsubst src/%.c,$(CORE_DIR)/%.o,$(PLATFORM_SRC)) $(CORE_DIR)/ocriscv_h264.o $(CORE_DIR)/ocriscv_opus.o
-
-$(CORE_DIR)/%.o: src/%.c include/ocriscv.h src/ocriscv_h264.h src/ocriscv_opus.h
-	@mkdir -p $(CORE_DIR)
+$(CORE_DIR)/%.o: src/%.c include/ocriscv.h $(SUBSYS_HDR)
+	@mkdir -p $(dir $@)
 	$(CC_LINUX) $(CORE_CFLAGS) -c $< -o $@
 
 $(CORE_LIB): $(CORE_OBJS)
@@ -151,5 +164,5 @@ test-core: core cli
 .PHONY: test-jit
 test-jit:
 	@set -e; runner=$$(mktemp); trap 'rm -f "$$runner"' EXIT; \
-	$(CC_LINUX) $(CFLAGS_COMMON) -DOCRISCV_NO_JNI -DOCRISCV_H264_NO_JNI -DOCRISCV_OPUS_NO_JNI -Iinclude \
-		tests/jit_parity.c src/ocriscv_jit.c src/ocriscv_fdt.c src/ocriscv_plic.c src/ocriscv_control.c $(PLATFORM_SRC) -lm -pthread -o "$$runner"; "$$runner"
+	$(CC_LINUX) $(CFLAGS_COMMON) -DOCRISCV_NO_JNI -DOCRISCV_H264_NO_JNI -DOCRISCV_OPUS_NO_JNI \
+		tests/jit_parity.c src/ocriscv_jit.c $(PLATFORM_SRC) -lm -pthread -o "$$runner"; "$$runner"

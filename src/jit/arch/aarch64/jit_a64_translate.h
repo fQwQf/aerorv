@@ -205,6 +205,9 @@ static void alu(a64_t *b, const jit_insn_t *in) {
         } else if (k == 5) {
             cmp(b, x, y);
             select_reg(b, d, x, y, (f & 1 ? LO : LT) ^ ((f >> 1) & 1));
+        } else if (k == 7) { /* Zicond: CZERO.EQZ (f=5) / CZERO.NEZ (f=7) */
+            cmp(b, y, ZR);
+            select_reg(b, d, ZR, x, (f == 5) ? EQ : NE);
         } else if (k == 0x14 || k == 0x24 || k == 0x34) bitop(b, d, x, y, k, f == 5);
         else if (k == 0x30) {
             if (f == 1) { rrr(b, 0xcb000000, 3, ZR, y); y = 3; }
@@ -283,6 +286,11 @@ static void system_exit(a64_t *b, const jit_insn_t *in, unsigned i) {
         imm(b, 2, (i << 8) | in->len);
         mov(b, 3, BUD);
         exit_call(b, (uintptr_t)rv64_jit_helper_cbo_zero);
+    } else if (in->opcode == 0x0b || in->opcode == 0x2b || in->opcode == 0x5b || in->opcode == 0x7b) {
+        imm(b, 1, in->insn);
+        imm(b, 2, (i << 8) | in->len);
+        mov(b, 3, BUD);
+        exit_call(b, (uintptr_t)rv64_jit_helper_custom_insn);
     } else {
         imm(b, 1, in->insn);
         imm(b, 2, (i << 8) | in->len);

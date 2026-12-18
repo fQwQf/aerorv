@@ -1,5 +1,5 @@
 /* Pure-C modern VirtIO-PCI block and Bochs VBE/VGA PCI display devices. */
-#include "../include/ocriscv.h"
+#include "ocriscv.h"
 #include <stdlib.h>
 #include <string.h>
 

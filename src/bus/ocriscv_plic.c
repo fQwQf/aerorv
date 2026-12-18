@@ -1,5 +1,5 @@
 /* Pure C SiFive PLIC (QEMU virt compatible, 63 sources, 1..8 harts / 2 contexts per hart). */
-#include "../include/ocriscv.h"
+#include "ocriscv.h"
 
 #include <stdint.h>
 #include <stdlib.h>

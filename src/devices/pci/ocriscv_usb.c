@@ -1,5 +1,5 @@
 /* Pure-C USB device cores: UAC 1.0 full-duplex audio + USB Mass Storage BOT. */
-#include "../include/ocriscv.h"
+#include "ocriscv.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>

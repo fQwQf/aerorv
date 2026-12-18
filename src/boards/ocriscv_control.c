@@ -61,6 +61,9 @@ typedef struct control_mt_shared {
     int inflight;
     int budget_waiters;
     uint32_t wfi_mask;
+    uint32_t expected_workers;
+    uint32_t ready_count;
+    uint32_t pending_start_mask;
     bool wallclock;
 } control_mt_shared_t;
 
@@ -381,7 +384,7 @@ static void control_sync_clint_mtime(ocriscv_control_t *c, uint64_t mtime) {
     if (c->clint == &c->internal_harts[0]) { /* clint aliases internal_harts[0] */ }
 }
 static bool control_sbi_extension_supported(uint64_t eid) {
-    if (eid >= SBI_EID_LEGACY_SET_TIMER && eid <= SBI_EID_LEGACY_SHUTDOWN) return true;
+    if (eid <= SBI_EID_LEGACY_SHUTDOWN) return true;
     return eid == SBI_EID_BASE || eid == SBI_EID_TIME || eid == SBI_EID_SPI || eid == SBI_EID_RFNC ||
            eid == SBI_EID_HSM || eid == SBI_EID_SRST || eid == SBI_EID_DBCN ||
            eid == SBI_EID_PMU || eid == SBI_EID_SUSP;
@@ -481,8 +484,6 @@ static bool control_handle_sbi(ocriscv_control_t *c, uint32_t hart, ocriscv_cont
     uint64_t a0 = ocriscv_get_reg(c->machine, hart, 10U);
     uint64_t a1 = ocriscv_get_reg(c->machine, hart, 11U);
     uint64_t a2 = ocriscv_get_reg(c->machine, hart, 12U);
-    uint64_t a3 = ocriscv_get_reg(c->machine, hart, 13U);
-    uint64_t a4 = ocriscv_get_reg(c->machine, hart, 14U);
     uint64_t ret0 = SBI_SUCCESS, ret1 = 0ULL;
     bool advance = true;
     ocriscv_clint_t *clint = control_clint_for(c, hart);
@@ -589,7 +590,12 @@ static bool control_handle_sbi(ocriscv_control_t *c, uint32_t hart, ocriscv_cont
                 ocriscv_update_mip_bits(c->machine, target, 0ULL, MIP_SSIP | MIP_STIP | MIP_SEIP);
                 ocriscv_set_hart_state(c->machine, target, 2);
 #if !defined(_WIN32)
-                if (mt) pthread_cond_broadcast(&c->cv);
+                if (mt) {
+                    if (c->mt != NULL && c->max_steps < INT64_MAX) {
+                        c->mt->pending_start_mask |= (1U << target);
+                    }
+                    pthread_cond_broadcast(&c->cv);
+                }
 #endif
                 ret0 = SBI_SUCCESS;
             }
@@ -880,6 +886,17 @@ static void *control_mt_hart_main(void *arg) {
     ocriscv_machine_t *m = c->machine;
     uint32_t bit = 1U << hart;
 
+    pthread_mutex_lock(&c->mu);
+    sh->ready_count++;
+    if (sh->ready_count >= sh->expected_workers) {
+        pthread_cond_broadcast(&c->cv);
+    }
+    while (sh->ready_count < sh->expected_workers && !sh->stop &&
+           __atomic_load_n(&c->stop_flag, __ATOMIC_ACQUIRE) == 0) {
+        pthread_cond_wait(&c->cv, &c->mu);
+    }
+    pthread_mutex_unlock(&c->mu);
+
     for (;;) {
         pthread_mutex_lock(&c->mu);
         if (sh->stop || __atomic_load_n(&c->stop_flag, __ATOMIC_ACQUIRE) != 0) {
@@ -937,6 +954,19 @@ static void *control_mt_hart_main(void *arg) {
             control_mt_set_exit_locked(c, sh, 0, 0ULL, false, false, true);
             pthread_mutex_unlock(&c->mu);
             break;
+        }
+        sh->pending_start_mask &= ~bit;
+        if ((sh->pending_start_mask & ~bit) != 0U) {
+            uint32_t active_mask = control_mt_started_mask_locked(c);
+            sh->pending_start_mask &= active_mask;
+            int64_t floor_steps = (int64_t)c->chunk_steps * 2;
+            if (floor_steps < 2048) floor_steps = 2048;
+            if ((sh->pending_start_mask & ~bit) != 0U && sh->budget_remaining <= floor_steps) {
+                pthread_cond_broadcast(&c->cv);
+                control_mt_cond_wait_ns(c, 2000000ULL);
+                pthread_mutex_unlock(&c->mu);
+                continue;
+            }
         }
         int64_t reserve = sh->budget_remaining;
         if (reserve > (int64_t)c->chunk_steps) reserve = c->chunk_steps;
@@ -1172,6 +1202,10 @@ static int control_run_mt(ocriscv_control_t *control, ocriscv_control_result_t *
     control_mt_shared_t sh;
     memset(&sh, 0, sizeof(sh));
     sh.num_harts = nh;
+    sh.expected_workers = nh;
+    sh.pending_start_mask = (control->max_steps < INT64_MAX)
+                                ? control_mt_started_mask_locked(control)
+                                : 0U;
     sh.budget_remaining = control->max_steps;
     sh.result_set = false;
     sh.wallclock = control_wallclock_requested(control);
@@ -1194,7 +1228,9 @@ static int control_run_mt(ocriscv_control_t *control, ocriscv_control_result_t *
         workers[h].hart = h;
         if (pthread_create(&threads[h], NULL, control_mt_hart_main, &workers[h]) != 0) {
             pthread_mutex_lock(&control->mu);
+            sh.expected_workers = created;
             control_mt_stop_locked(control, &sh);
+            pthread_cond_broadcast(&control->cv);
             pthread_mutex_unlock(&control->mu);
             break;
         }
@@ -1220,7 +1256,7 @@ static int control_run_mt(ocriscv_control_t *control, ocriscv_control_result_t *
 #endif /* !_WIN32 */
 
 #if !defined(_WIN32)
-static void control_sleep_ticks(uint64_t ticks) {
+static __attribute__((unused)) void control_sleep_ticks(uint64_t ticks) {
     if (ticks == 0ULL) return;
     uint64_t ns = (ticks > (UINT64_MAX / 100ULL)) ? (UINT64_MAX / 100ULL) * 100ULL : ticks * 100ULL;
     struct timespec ts;
@@ -1229,7 +1265,7 @@ static void control_sleep_ticks(uint64_t ticks) {
     while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
 }
 #else
-static void control_sleep_ticks(uint64_t ticks) { (void)ticks; }
+static __attribute__((unused)) void control_sleep_ticks(uint64_t ticks) { (void)ticks; }
 #endif
 
 int ocriscv_control_run(ocriscv_control_t *control, ocriscv_control_result_t *out) {

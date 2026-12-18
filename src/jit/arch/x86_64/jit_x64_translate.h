@@ -2857,6 +2857,14 @@ static uint32_t x64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx,
                 int64_t (*p_cbo)(rv64_cpu_t *, uint64_t, uint64_t, uint64_t) = rv64_jit_helper_cbo_zero;
                 memcpy(&fn_cbo, &p_cbo, sizeof(fn_cbo));
                 jit_emit_call_c_helper(&jc, fn_cbo);
+            } else if (op == 0x0BU || op == 0x2BU || op == 0x5BU || op == 0x7BU) { /* Custom-0..3 */
+                emit_mov_r32_imm32(b, X64_RAX, insn);
+                emit_mov_r32_imm32(b, X64_RCX, (((uint32_t)i) << 8) | (uint32_t)in->len);
+                emit_mov_r64_r64(b, X64_RDX, X64_R12);
+                uint64_t fn_cust = 0ULL;
+                int64_t (*p_cust)(rv64_cpu_t *, uint64_t, uint64_t, uint64_t) = rv64_jit_helper_custom_insn;
+                memcpy(&fn_cust, &p_cust, sizeof(fn_cust));
+                jit_emit_call_c_helper(&jc, fn_cust);
             } else { /* Generic & trapping CSRs via execute_csr() with live counter/CLINT sync! */
                 emit_mov_r32_imm32(b, X64_RAX, insn);
                 emit_mov_r32_imm32(b, X64_RCX, (((uint32_t)i) << 8) | (uint32_t)in->len);
@@ -3403,6 +3411,35 @@ static uint32_t x64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx,
                     jit_load_gpr64(&jc, X64_RAX, rs1);
                     jit_load_gpr32(&jc, X64_RCX, rs2);
                     emit_shift_r64_cl(b, (f3 == 1U) ? SH_EXT_ROL : SH_EXT_ROR, X64_RAX);
+                    jit_store_gpr64(&jc, rd, X64_RAX);
+                    break;
+                }
+
+                /* Zicond: CZERO.EQZ (f3=5) / CZERO.NEZ (f3=7) */
+                if (f7 == 0x07U) {
+                    if (jit_is_abs_const(&jc, rs1) && jit_is_abs_const(&jc, rs2)) {
+                        uint64_t a = jc.const_val[rs1];
+                        uint64_t c = jc.const_val[rs2];
+                        uint64_t res = (f3 == 5U) ? ((c == 0ULL) ? 0ULL : a)
+                                                  : ((c != 0ULL) ? 0ULL : a);
+                        jit_set_gpr_const(&jc, rd, res);
+                        break;
+                    }
+                    if (rs1 == 0U || (f3 == 5U && rs2 == 0U)) {
+                        jit_set_gpr_const(&jc, rd, 0ULL);
+                        break;
+                    }
+                    if (f3 == 7U && rs2 == 0U) {
+                        jit_load_gpr64(&jc, X64_RAX, rs1);
+                        jit_store_gpr64(&jc, rd, X64_RAX);
+                        break;
+                    }
+                    jit_inval_zf(&jc);
+                    jit_load_gpr64(&jc, X64_RAX, rs1);
+                    jit_load_gpr64(&jc, X64_RCX, rs2);
+                    emit_xor_r32_r32(b, X64_RDX, X64_RDX);
+                    emit_test_r64_r64(b, X64_RCX, X64_RCX);
+                    emit_cmovcc_r64_r64(b, (f3 == 5U) ? X64_CC_E : X64_CC_NE, X64_RAX, X64_RDX);
                     jit_store_gpr64(&jc, rd, X64_RAX);
                     break;
                 }

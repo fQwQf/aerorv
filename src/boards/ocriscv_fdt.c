@@ -1,5 +1,5 @@
 /* Pure C FDT v17 builder for the QEMU-virt-compatible RV64GC platform. */
-#include "../include/ocriscv.h"
+#include "ocriscv.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -15,13 +15,14 @@
 #define FDT_MEM_RSVMAP_SIZE 16U
 #define FDT_RNG_SEED_BYTES 64U
 
-typedef struct {
+struct ocriscv_fdt_writer {
     uint8_t *struct_buf;
     size_t slen, scap;
     uint8_t *str_buf;
     size_t tlen, tcap;
     bool oom;
-} fdt_writer_t;
+};
+typedef struct ocriscv_fdt_writer fdt_writer_t;
 
 static void w_reserve(uint8_t **buf, size_t *cap, size_t need) {
     if (*cap >= need) return;
@@ -147,7 +148,49 @@ static void w_prop_string_list(fdt_writer_t *w, const char *name, const char *co
     free(b);
 }
 
-uint8_t *ocriscv_fdt_build(const ocriscv_fdt_config_t *c, size_t *out_len) {
+void ocriscv_fdt_begin_node(ocriscv_fdt_writer_t *w, const char *name) {
+    if (w != NULL) w_begin_node(w, name);
+}
+void ocriscv_fdt_end_node(ocriscv_fdt_writer_t *w) {
+    if (w != NULL) w_end_node(w);
+}
+void ocriscv_fdt_prop_empty(ocriscv_fdt_writer_t *w, const char *name) {
+    if (w != NULL && name != NULL) w_prop_empty(w, name);
+}
+void ocriscv_fdt_prop_u32(ocriscv_fdt_writer_t *w, const char *name, uint32_t value) {
+    if (w != NULL && name != NULL) w_prop_u32(w, name, value);
+}
+void ocriscv_fdt_prop_u64(ocriscv_fdt_writer_t *w, const char *name, uint64_t value) {
+    if (w != NULL && name != NULL) w_prop_u64(w, name, value);
+}
+void ocriscv_fdt_prop_u32_array(ocriscv_fdt_writer_t *w, const char *name,
+                                const uint32_t *vals, size_t count) {
+    if (w != NULL && name != NULL) w_prop_u32_arr(w, name, vals, count);
+}
+void ocriscv_fdt_prop_u64_array(ocriscv_fdt_writer_t *w, const char *name,
+                                const uint64_t *vals, size_t count) {
+    if (w != NULL && name != NULL) w_prop_u64_arr(w, name, vals, count);
+}
+void ocriscv_fdt_prop_reg(ocriscv_fdt_writer_t *w, uint64_t base, uint64_t size) {
+    if (w == NULL) return;
+    uint64_t reg[2] = { base, size };
+    w_prop_u64_arr(w, "reg", reg, 2U);
+}
+void ocriscv_fdt_prop_plic_irq(ocriscv_fdt_writer_t *w, uint32_t irq) {
+    if (w == NULL) return;
+    w_prop_u32(w, "interrupt-parent", 2U);
+    w_prop_u32(w, "interrupts", irq);
+}
+void ocriscv_fdt_prop_string(ocriscv_fdt_writer_t *w, const char *name, const char *value) {
+    if (w != NULL && name != NULL && value != NULL) w_prop_string(w, name, value);
+}
+void ocriscv_fdt_prop_string_list(ocriscv_fdt_writer_t *w, const char *name,
+                                  const char *const *vals, size_t count) {
+    if (w != NULL && name != NULL && vals != NULL) w_prop_string_list(w, name, vals, count);
+}
+
+uint8_t *ocriscv_fdt_build_for_machine(const ocriscv_machine_t *machine,
+                                       const ocriscv_fdt_config_t *c, size_t *out_len) {
     if (out_len != NULL) *out_len = 0U;
     if (c == NULL) return NULL;
     if (c->virtio_blk_count < 0) return NULL;
@@ -239,8 +282,31 @@ uint8_t *ocriscv_fdt_build(const ocriscv_fdt_config_t *c, size_t *out_len) {
     w_prop_u32(&w, "#address-cells", 1U);
     w_prop_u32(&w, "#size-cells", 0U);
     w_prop_u32(&w, "timebase-frequency", 10000000U);
-    w_prop_u32(&w, "riscv,cboz-block-size", 64U);
+    {
+        bool emit_cboz = true;
+        uint32_t cboz_bytes = 64U;
+        if (machine != NULL && ocriscv_is_hart_isa_customized(machine, 0U)) {
+            ocriscv_isa_config_t h0_isa;
+            if (ocriscv_get_hart_isa(machine, 0U, &h0_isa)) {
+                emit_cboz = (h0_isa.ext_mask & OCRISCV_EXT_ZICBOZ) != 0ULL;
+                if (h0_isa.cbom_bytes > 0U) cboz_bytes = h0_isa.cbom_bytes;
+            }
+        }
+        if (emit_cboz) w_prop_u32(&w, "riscv,cboz-block-size", cboz_bytes);
+    }
     for (uint32_t h = 0; h < num_harts; ++h) {
+        char hart_isa_buf[192];
+        const char *hart_isa = isa;
+        const char *hart_mmu = "riscv,sv39";
+        if (machine != NULL && h < ocriscv_num_harts(machine) &&
+            ocriscv_is_hart_isa_customized(machine, h)) {
+            ocriscv_isa_config_t hisa;
+            if (ocriscv_get_hart_isa(machine, h, &hisa)) {
+                (void)ocriscv_format_isa_string(&hisa, hart_isa_buf, sizeof(hart_isa_buf));
+                hart_isa = hart_isa_buf;
+                hart_mmu = ocriscv_format_mmu_type(hisa.mmu_modes);
+            }
+        }
         snprintf(node, sizeof(node), "cpu@%u", h);
         w_begin_node(&w, node);
         if (num_harts > 1U) w_prop_u32(&w, "phandle", 20U + h);
@@ -248,8 +314,8 @@ uint8_t *ocriscv_fdt_build(const ocriscv_fdt_config_t *c, size_t *out_len) {
         w_prop_u32(&w, "reg", h);
         w_prop_string(&w, "status", "okay");
         w_prop_string(&w, "compatible", "riscv");
-        w_prop_string(&w, "riscv,isa", isa);
-        w_prop_string(&w, "mmu-type", "riscv,sv39");
+        w_prop_string(&w, "riscv,isa", hart_isa);
+        w_prop_string(&w, "mmu-type", hart_mmu);
         w_begin_node(&w, "interrupt-controller");
         w_prop_u32(&w, "#interrupt-cells", 1U);
         w_prop_empty(&w, "interrupt-controller");
@@ -426,6 +492,15 @@ uint8_t *ocriscv_fdt_build(const ocriscv_fdt_config_t *c, size_t *out_len) {
         w_end_node(&w);
     }
 #undef EMIT_VIRTIO_NODE
+    if (machine != NULL) {
+        size_t dev_n = ocriscv_machine_device_count(machine);
+        for (size_t di = 0U; di < dev_n; ++di) {
+            const ocriscv_device_t *dev = ocriscv_machine_device_at(machine, di);
+            if (dev != NULL && dev->ops != NULL && dev->ops->emit_fdt != NULL) {
+                dev->ops->emit_fdt(dev->ctx, dev, &w);
+            }
+        }
+    }
     w_end_node(&w);
 
     w_begin_node(&w, "poweroff");
@@ -479,4 +554,8 @@ uint8_t *ocriscv_fdt_build(const ocriscv_fdt_config_t *c, size_t *out_len) {
     free(w.str_buf);
     if (out_len != NULL) *out_len = total;
     return out;
+}
+
+uint8_t *ocriscv_fdt_build(const ocriscv_fdt_config_t *c, size_t *out_len) {
+    return ocriscv_fdt_build_for_machine(NULL, c, out_len);
 }

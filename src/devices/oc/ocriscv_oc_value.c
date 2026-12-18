@@ -1,5 +1,5 @@
 /* Pure-C OpenComputers tagged value constructor and OCV1 tuple wire codec. */
-#include "../include/ocriscv.h"
+#include "ocriscv.h"
 #include <float.h>
 #include <stdlib.h>
 #include <string.h>

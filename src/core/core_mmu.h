@@ -1,0 +1,864 @@
+#ifndef OCRISCV_CORE_MMU_H
+#define OCRISCV_CORE_MMU_H
+
+/* ============================================================================
+ * Sv39 MMU & 1024-Entry Direct-Mapped TLB (Exact Mmu.java Parity)
+ * ========================================================================== */
+
+enum {
+    RV_ACC_FETCH = 0,
+    RV_ACC_LOAD  = 1,
+    RV_ACC_STORE = 2
+};
+
+RV_INLINE uint64_t mmu_page_fault_cause(int acc) {
+    if (acc == RV_ACC_FETCH) return RV_CAUSE_INSN_PAGE_FAULT;
+    if (acc == RV_ACC_LOAD)  return RV_CAUSE_LOAD_PAGE_FAULT;
+    return RV_CAUSE_STORE_PAGE_FAULT;
+}
+
+RV_INLINE uint64_t mmu_access_fault_cause(int acc) {
+    if (acc == RV_ACC_FETCH) return RV_CAUSE_INSN_ACCESS_FAULT;
+    if (acc == RV_ACC_LOAD)  return RV_CAUSE_LOAD_ACCESS_FAULT;
+    return RV_CAUSE_STORE_ACCESS_FAULT;
+}
+
+RV_INLINE bool mmu_check_perms(uint8_t flags, int acc, int eff_priv, uint64_t mstatus) {
+    bool is_user = (flags & RV_PTE_U) != 0;
+    if (eff_priv == RV_PRIV_U) {
+        if (!is_user) {
+            return false;
+        }
+    } else {
+        if (is_user) {
+            if (acc == RV_ACC_FETCH) {
+                return false;
+            }
+            if ((mstatus & RV_MSTATUS_SUM) == 0ULL) {
+                return false;
+            }
+        }
+    }
+
+    if ((flags & RV_PTE_A) == 0) {
+        return false;
+    }
+
+    if (acc == RV_ACC_FETCH) {
+        return (flags & RV_PTE_X) != 0;
+    }
+    if (acc == RV_ACC_LOAD) {
+        return (flags & RV_PTE_R) != 0 ||
+               ((mstatus & RV_MSTATUS_MXR) != 0ULL && (flags & RV_PTE_X) != 0);
+    }
+    return (flags & RV_PTE_W) != 0 && (flags & RV_PTE_D) != 0;
+}
+
+RV_INLINE uint8_t *mmu_resolve_host_page(rv64_cpu_t *ctx, uint64_t pa_page_base, bool alloc_on_write) {
+    rv64_machine_t *m = ctx->machine;
+    if (m->ram_size >= 4096ULL) {
+        uint64_t ram_off = pa_page_base - m->ram_base;
+        if (ram_off <= m->ram_size - 4096ULL) {
+            uint32_t page_idx = (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT);
+            uint8_t *backing = alloc_on_write
+                ? ram_get_or_alloc_page_m(m, ctx, page_idx)
+                : __atomic_load_n(&m->pages[page_idx], __ATOMIC_ACQUIRE);
+            if (backing != NULL) {
+                return backing + (ram_off & 0xF000ULL);
+            }
+        }
+    }
+    return NULL;
+}
+
+static bool mmu_walk_paged(rv64_cpu_t *ctx, uint64_t va, uint64_t vpn, uint32_t tlb_idx,
+                           uint64_t satp, int top_level, int acc, int eff_priv, uint64_t mstatus,
+                           uint64_t *out_pa, uint8_t **out_host_page,
+                           uint64_t *trap_cause, uint64_t *trap_tval) {
+    uint64_t table_base = (satp & RV_PPN_MASK) << 12;
+
+    for (int level = top_level; level >= 0; level--) {
+        uint64_t vpn_part = (va >> (12 + level * 9)) & 0x1FFULL;
+        uint64_t pte_addr = table_base + (vpn_part << 3);
+
+        if (RV_UNLIKELY(!ram_in_bounds(ctx, pte_addr, 8ULL))) {
+            *trap_cause = mmu_access_fault_cause(acc);
+            *trap_tval = va;
+            return false;
+        }
+        uint64_t pte = ram_read_u64_off(ctx, pte_addr - ctx->machine->ram_base);
+
+        if ((pte & RV_PTE_RESERVED_MASK) != 0ULL) {
+            *trap_cause = mmu_page_fault_cause(acc);
+            *trap_tval = va;
+            return false;
+        }
+        if ((pte & RV_PTE_V) == 0ULL || ((pte & RV_PTE_R) == 0ULL && (pte & RV_PTE_W) != 0ULL)) {
+            *trap_cause = mmu_page_fault_cause(acc);
+            *trap_tval = va;
+            return false;
+        }
+
+        bool is_leaf = (pte & (RV_PTE_R | RV_PTE_X)) != 0ULL;
+        if (!is_leaf) {
+            if (level == 0 || (pte & (RV_PTE_D | RV_PTE_A | RV_PTE_U)) != 0ULL) {
+                *trap_cause = mmu_page_fault_cause(acc);
+                *trap_tval = va;
+                return false;
+            }
+            table_base = ((pte >> 10) & RV_PPN_MASK) << 12;
+            continue;
+        }
+
+        /* Leaf PTE */
+        uint64_t ppn = (pte >> 10) & RV_PPN_MASK;
+        if (level > 0) {
+            uint64_t align_mask = (1ULL << (level * 9)) - 1ULL;
+            if ((ppn & align_mask) != 0ULL) {
+                *trap_cause = mmu_page_fault_cause(acc);
+                *trap_tval = va;
+                return false;
+            }
+        }
+
+        uint8_t flags = (uint8_t)(pte & 0xFFULL);
+        if (!mmu_check_perms(flags, acc, eff_priv, mstatus)) {
+            *trap_cause = mmu_page_fault_cause(acc);
+            *trap_tval = va;
+            return false;
+        }
+
+        uint64_t resolved_ppn;
+        if (level == 0) {
+            resolved_ppn = ppn;
+        } else {
+            uint64_t low_mask = (1ULL << (level * 9)) - 1ULL;
+            resolved_ppn = (ppn & ~low_mask) | (vpn & low_mask);
+        }
+
+        uint64_t pa_base = resolved_ppn << 12;
+        uint8_t *host_page = mmu_resolve_host_page(ctx, pa_base, acc == RV_ACC_STORE);
+
+        rv64_tlb_entry_t *ent = &ctx->tlb[tlb_idx];
+        ent->satp = satp;
+        ent->vpn = vpn;
+        ent->ppn = resolved_ppn;
+        ent->host_page = host_page;
+        ent->ram_page_4k = (host_page != NULL) ? (uint32_t)((pa_base - ctx->machine->ram_base) >> 12) : 0U;
+        ent->epoch = ctx->tlb_epoch;
+        ent->flags = flags;
+        ent->level = (uint8_t)level;
+        ent->asid_gen = ctx->tlb_asid_gen[tlb_asid_index(satp)];
+        if (RV_UNLIKELY(level > 0)) {
+            uint32_t sa = tlb_asid_index(satp);
+            ctx->tlb_super_asid_bits[sa >> 3] |= (uint8_t)(1U << (sa & 7U));
+            uint64_t smask = ~((1ULL << (level * 9)) - 1ULL);
+            uint64_t sbase = vpn & smask;
+            uint32_t scnt = ctx->tlb_super_cnt;
+            if (scnt <= RV_TLB_MAX_SUPER) {
+                bool found = false;
+                for (uint32_t si = 0U; si < scnt; si++) {
+                    if (ctx->tlb_super_base[si] == sbase && ctx->tlb_super_mask[si] == smask) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    if (scnt < RV_TLB_MAX_SUPER) {
+                        ctx->tlb_super_base[scnt] = sbase;
+                        ctx->tlb_super_mask[scnt] = smask;
+                        ctx->tlb_super_cnt = scnt + 1U;
+                    } else {
+                        ctx->tlb_super_cnt = RV_TLB_MAX_SUPER + 1U;
+                    }
+                }
+            }
+        }
+
+        *out_pa = pa_base | (va & 0xFFFULL);
+        if (out_host_page != NULL) {
+            *out_host_page = host_page;
+        }
+        return true;
+    }
+
+    *trap_cause = mmu_page_fault_cause(acc);
+    *trap_tval = va;
+    return false;
+}
+
+RV_INLINE bool mmu_translate(rv64_cpu_t *ctx, uint64_t va, int acc,
+                             uint64_t *out_pa, uint8_t **out_host_page,
+                             uint64_t *trap_cause, uint64_t *trap_tval) {
+    int eff_priv = ctx->privilege;
+    uint64_t mstatus = ctx->mstatus;
+    if (eff_priv == RV_PRIV_M && acc != RV_ACC_FETCH && (mstatus & RV_MSTATUS_MPRV) != 0ULL) {
+        eff_priv = (int)((mstatus & RV_MSTATUS_MPP_MASK) >> RV_MSTATUS_MPP_SHIFT);
+    }
+    if (eff_priv == RV_PRIV_M) {
+        *out_pa = va;
+        if (out_host_page != NULL) {
+            *out_host_page = NULL;
+        }
+        return true;
+    }
+
+    uint64_t satp = ctx->satp;
+    uint32_t mode = (uint32_t)((satp >> 60) & 0xFULL);
+    if (mode == RV_SATP_MODE_BARE) {
+        *out_pa = va;
+        if (out_host_page != NULL) {
+            *out_host_page = NULL;
+        }
+        return true;
+    }
+    int top_level;
+    uint32_t sign_shift;
+    if (RV_LIKELY(mode == RV_SATP_MODE_SV39)) {
+        top_level = 2;
+        sign_shift = 64U - 39U;
+    } else if (mode == RV_SATP_MODE_SV48 && (ctx->isa.mmu_modes & OCRISCV_MMU_SV48) != 0U) {
+        top_level = 3;
+        sign_shift = 64U - 48U;
+    } else if (mode == RV_SATP_MODE_SV57 && (ctx->isa.mmu_modes & OCRISCV_MMU_SV57) != 0U) {
+        top_level = 4;
+        sign_shift = 64U - 57U;
+    } else {
+        *trap_cause = mmu_page_fault_cause(acc);
+        *trap_tval = va;
+        return false;
+    }
+
+    /* Canonical Sv39/Sv48/Sv57 VA sign-extension check */
+    uint64_t canon_va = (uint64_t)(((int64_t)(va << sign_shift)) >> sign_shift);
+    if (RV_UNLIKELY(canon_va != va)) {
+        *trap_cause = mmu_page_fault_cause(acc);
+        *trap_tval = va;
+        return false;
+    }
+
+    uint64_t vpn = va >> 12;
+    uint32_t idx = (uint32_t)(vpn & RV_TLB_MASK);
+    rv64_tlb_entry_t *ent = &ctx->tlb[idx];
+    if (RV_LIKELY(tlb_entry_current(ctx, ent, vpn, satp))) {
+        if (RV_LIKELY(mmu_check_perms(ent->flags, acc, eff_priv, mstatus))) {
+            uint64_t pa_base = ent->ppn << 12;
+            uint8_t *hp = ent->host_page;
+            if (hp == NULL) {
+                hp = mmu_resolve_host_page(ctx, pa_base, acc == RV_ACC_STORE);
+                if (hp != NULL) {
+                    ent->host_page = hp;
+                    ent->ram_page_4k = (uint32_t)((pa_base - ctx->machine->ram_base) >> 12);
+                }
+            }
+            *out_pa = pa_base | (va & 0xFFFULL);
+            if (out_host_page != NULL) {
+                *out_host_page = hp;
+            }
+            return true;
+        }
+        /* Fall through to walk on permission/D-bit mismatch so PTE upgrades in RAM are seen */
+    }
+
+    return mmu_walk_paged(ctx, va, vpn, idx, satp, top_level, acc, eff_priv, mstatus,
+                         out_pa, out_host_page, trap_cause, trap_tval);
+}
+
+bool rv64_mmu_translate_fetch(rv64_cpu_t *ctx, uint64_t va, uint64_t *out_pa, uint8_t **out_host_page) {
+    uint64_t tc = 0ULL;
+    uint64_t tv = 0ULL;
+    return mmu_translate(ctx, va, RV_ACC_FETCH, out_pa, out_host_page, &tc, &tv);
+}
+
+bool rv64_mmu_translate_fetch_ex(rv64_cpu_t *ctx, uint64_t va, uint64_t *out_pa,
+                                 uint8_t **out_host_page, uint64_t *trap_cause, uint64_t *trap_tval) {
+    if (!mmu_translate(ctx, va, RV_ACC_FETCH, out_pa, out_host_page, trap_cause, trap_tval)) {
+        return false;
+    }
+    if (ctx->privilege != RV_PRIV_M && rv64_satp_mode_is_paged((uint32_t)((ctx->satp >> 60) & 0xFULL))) {
+        uint64_t vpn = va >> 12;
+        uint32_t idx = (uint32_t)(vpn & RV_TLB_MASK);
+        uint8_t lvl = tlb_entry_current(ctx, &ctx->tlb[idx], vpn, ctx->satp)
+                          ? ctx->tlb[idx].level : 0U;
+        if (RV_UNLIKELY(lvl > 0U)) {
+            rv64_jit_record_superpage(ctx, vpn, lvl);
+        }
+    }
+    return true;
+}
+
+/* Bounded 2 MiB superpage fast refill: when an S-mode level-1 leaf is walked,
+ * install all 16 4 KiB SoftMMU entries backed by the active 64 KiB host RAM
+ * slot. This avoids 15 subsequent Sv39 walks/C refills per sequential slot
+ * without touching the 512-entry superpage prefill that thrashes the 4K table.
+ * Write prefill is single-hart and marks executable pages SLOW_BIT. */
+static void softmmu_sp_prefill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t va_page,
+                                 uint64_t pa_page, uint32_t c, int bank, intptr_t addend) {
+    rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
+    rv64_machine_t *m = ctx->machine;
+    if (RV_UNLIKELY(m == NULL || m->ram_size < (1ULL << 16) ||
+                    (m->ram_base & 0xFFFFULL) != 0ULL || pa_page < m->ram_base ||
+                    pa_page - m->ram_base >= m->ram_size ||
+                    ctx->privilege != RV_PRIV_S)) {
+        return;
+    }
+    uint32_t satp_mode = (uint32_t)((ctx->satp >> 60) & 0xFULL);
+    if (!rv64_satp_mode_is_paged(satp_mode)) {
+        return;
+    }
+    uint64_t vpn = va >> 12;
+    rv64_tlb_entry_t *ent = &ctx->tlb[vpn & RV_TLB_MASK];
+    if (!tlb_entry_current(ctx, ent, vpn, ctx->satp) || ent->level != 1U) {
+        return;
+    }
+    uint64_t ram_off = pa_page - m->ram_base;
+    if (ram_off > m->ram_size || m->ram_size - ram_off < (1ULL << 16)) {
+        return;
+    }
+    uint32_t slot_idx = (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT);
+    if (slot_idx >= m->page_count) {
+        return;
+    }
+    uint8_t *backing = __atomic_load_n(&m->pages[slot_idx], __ATOMIC_ACQUIRE);
+    if (backing == NULL) {
+        return;
+    }
+    uint64_t va_slot = va_page & ~0xFFFFULL;
+    if ((intptr_t)((uintptr_t)backing - (uintptr_t)va_slot) != addend) {
+        return;
+    }
+    uint64_t pa_slot = pa_page - (va_page - va_slot);
+    uint64_t dirty = sc->r_dirty[bank];
+    for (uint32_t i = 0U; i < 16U; i++) {
+        uint64_t vs = va_slot + ((uint64_t)i << 12);
+        uint64_t ps = pa_slot + ((uint64_t)i << 12);
+        uint32_t idx_i = (uint32_t)((vs >> 12) & RV_SOFTMMU_MASK);
+        sc->r_pa[bank][idx_i] = ps;
+        sc->r[bank][idx_i].addend = addend;
+        __atomic_store_n(&sc->r[bank][idx_i].tag, vs, __ATOMIC_RELEASE);
+        dirty |= 1ULL << (idx_i >> 6);
+    }
+    __atomic_store_n(&sc->r_dirty[bank], dirty, __ATOMIC_RELEASE);
+}
+
+static void softmmu_sp_prefill_w(rv64_cpu_t *ctx, uint64_t va, uint64_t va_page,
+                                 uint64_t pa_page, uint32_t c, int bank, intptr_t addend) {
+    rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
+    rv64_machine_t *m = ctx->machine;
+    if (RV_UNLIKELY(m == NULL || m->num_harts > 1U || ctx->res_valid != 0 ||
+                    m->ram_size < (1ULL << 16) || (m->ram_base & 0xFFFFULL) != 0ULL ||
+                    pa_page < m->ram_base || pa_page - m->ram_base >= m->ram_size ||
+                    ctx->privilege != RV_PRIV_S)) {
+        return;
+    }
+    uint32_t satp_mode = (uint32_t)((ctx->satp >> 60) & 0xFULL);
+    if (!rv64_satp_mode_is_paged(satp_mode)) {
+        return;
+    }
+    uint64_t vpn = va >> 12;
+    rv64_tlb_entry_t *ent = &ctx->tlb[vpn & RV_TLB_MASK];
+    if (!tlb_entry_current(ctx, ent, vpn, ctx->satp) || ent->level != 1U) {
+        return;
+    }
+    uint64_t ram_off = pa_page - m->ram_base;
+    if (ram_off > m->ram_size || m->ram_size - ram_off < (1ULL << 16)) {
+        return;
+    }
+    uint32_t slot_idx = (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT);
+    if (slot_idx >= m->page_count) {
+        return;
+    }
+    uint8_t *backing = __atomic_load_n(&m->pages[slot_idx], __ATOMIC_ACQUIRE);
+    if (backing == NULL) {
+        return;
+    }
+    uint64_t va_slot = va_page & ~0xFFFFULL;
+    if ((intptr_t)((uintptr_t)backing - (uintptr_t)va_slot) != addend) {
+        return;
+    }
+    uint64_t pa_slot = pa_page - (va_page - va_slot);
+    uint8_t *smc = m->smc_code_page_4k;
+    uint32_t smc_len = m->smc_code_page_4k_len;
+    uint64_t dirty = sc->w_dirty[bank];
+    for (uint32_t i = 0U; i < 16U; i++) {
+        uint64_t vs = va_slot + ((uint64_t)i << 12);
+        uint64_t ps = pa_slot + ((uint64_t)i << 12);
+        uint32_t idx_i = (uint32_t)((vs >> 12) & RV_SOFTMMU_MASK);
+        uint32_t pa4k = (uint32_t)((ps - m->ram_base) >> 12);
+        bool code = (smc != NULL && pa4k < smc_len &&
+                     __atomic_load_n(&smc[pa4k], __ATOMIC_ACQUIRE) != 0U);
+        sc->w_pa[bank][idx_i] = ps;
+        sc->w[bank][idx_i].addend = code ? 0 : addend;
+        __atomic_store_n(&sc->w[bank][idx_i].tag,
+                         code ? (vs | RV_SOFTMMU_SLOW_BIT) : vs, __ATOMIC_RELEASE);
+        dirty |= 1ULL << (idx_i >> 6);
+    }
+    __atomic_store_n(&sc->w_dirty[bank], dirty, __ATOMIC_RELEASE);
+}
+
+uint8_t *rv64_softmmu_fill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag) {
+    ctx->softmmu_fault_pending = 0U;
+    uint64_t va_page = va & ~0xFFFULL;
+    if (RV_UNLIKELY(va_page != expected_tag || !ctx->softmmu_initialized)) {
+        return NULL;
+    }
+    if (RV_UNLIKELY(ctx->privilege == RV_PRIV_M && (ctx->mstatus & RV_MSTATUS_MPRV) != 0ULL)) {
+        return NULL;
+    }
+
+    uint32_t satp_mode = (uint32_t)((ctx->satp >> 60) & 0xFULL);
+    bool sv39 = (ctx->privilege != RV_PRIV_M) && rv64_satp_mode_is_paged(satp_mode);
+    if (RV_UNLIKELY(ctx->privilege != RV_PRIV_M && satp_mode != RV_SATP_MODE_BARE && !sv39)) {
+        return NULL;
+    }
+
+    uint32_t c = ctx->softmmu_ctx_cur;
+    rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
+    int bank = softmmu_bank_index(ctx);
+    uint32_t idx = (uint32_t)((va_page >> 12) & RV_SOFTMMU_MASK);
+    uint64_t pa_page = va_page;
+    uint8_t *hp = NULL;
+
+    rv64_machine_t *m = ctx->machine;
+    if (sv39) {
+        uint64_t pa = 0ULL;
+        uint64_t tc = 0ULL;
+        uint64_t tv = 0ULL;
+        if (RV_UNLIKELY(!mmu_translate(ctx, va, RV_ACC_LOAD, &pa, &hp, &tc, &tv))) {
+            ctx->softmmu_fault_pending = 1U;
+            ctx->softmmu_fault_cause = tc;
+            ctx->softmmu_fault_tval = tv;
+            return NULL;
+        }
+        pa_page = pa & ~0xFFFULL;
+        if (RV_UNLIKELY(hp == NULL)) {
+            /* Single-hart: map unallocated sparse page to zero page.
+             * Multi-hart SMP: allocate real backing page via lock-free CAS to guarantee release/acquire coherence! */
+            if (m->ram_size >= 4096ULL &&
+                (pa_page - m->ram_base) <= m->ram_size - 4096ULL) {
+                uint64_t ram_off = pa_page - m->ram_base;
+                uint32_t page_idx = (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT);
+                uint8_t *backing = (m->num_harts > 1U)
+                    ? ram_get_or_alloc_page_m(m, ctx, page_idx)
+                    : __atomic_load_n(&m->pages[page_idx], __ATOMIC_ACQUIRE);
+                if (backing != NULL) {
+                    hp = backing + (ram_off & 0xF000ULL);
+                } else {
+                    hp = (uint8_t *)(uintptr_t)k_zero_page_4k;
+                    sc->r_has_zero[bank] = 1U;
+                }
+            } else {
+                uint64_t vram_off = 0ULL;
+                if (vram_resolve_offset(ctx, pa_page, 4096ULL, &vram_off)) {
+                    hp = ((uint8_t *)m->vram_pixels) + vram_off;
+                } else {
+                    const uint8_t *pf_hp = pflash_resolve_read_page(ctx, pa_page);
+                    if (pf_hp != NULL) {
+                        hp = (uint8_t *)(uintptr_t)pf_hp;
+                    } else {
+                        return NULL;
+                    }
+                }
+            }
+        }
+    } else {
+        if (RV_LIKELY(m->ram_size >= 4096ULL &&
+                      (pa_page - m->ram_base) <= m->ram_size - 4096ULL)) {
+            uint64_t ram_off = pa_page - m->ram_base;
+            uint32_t page_idx = (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT);
+            uint8_t *backing = (m->num_harts > 1U)
+                ? ram_get_or_alloc_page_m(m, ctx, page_idx)
+                : __atomic_load_n(&m->pages[page_idx], __ATOMIC_ACQUIRE);
+            if (RV_LIKELY(backing != NULL)) {
+                hp = backing + (ram_off & 0xF000ULL);
+            } else {
+                hp = (uint8_t *)(uintptr_t)k_zero_page_4k;
+                sc->r_has_zero[bank] = 1U;
+            }
+        } else {
+            uint64_t vram_off = 0ULL;
+            if (vram_resolve_offset(ctx, pa_page, 4096ULL, &vram_off)) {
+                hp = ((uint8_t *)m->vram_pixels) + vram_off;
+            } else {
+                const uint8_t *pf_hp = pflash_resolve_read_page(ctx, pa_page);
+                if (pf_hp != NULL) {
+                    hp = (uint8_t *)(uintptr_t)pf_hp;
+                } else {
+                    return NULL;
+                }
+            }
+        }
+    }
+
+    intptr_t addend = (intptr_t)((uintptr_t)hp - (uintptr_t)va_page);
+    sc->r_pa[bank][idx] = pa_page;
+    sc->r[bank][idx].addend = addend;
+    __atomic_store_n(&sc->r[bank][idx].tag, va_page, __ATOMIC_RELEASE);
+    __atomic_store_n(&sc->r_dirty[bank], sc->r_dirty[bank] | (1ULL << (idx >> 6)), __ATOMIC_RELEASE);
+    if (RV_UNLIKELY(ctx->privilege == RV_PRIV_S)) {
+        softmmu_sp_prefill_r(ctx, va, va_page, pa_page, c, bank, addend);
+    }
+    return hp + (va & 0xFFFULL);
+}
+
+uint8_t *rv64_softmmu_fill_w(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag_and_flags) {
+    ctx->softmmu_fault_pending = 0U;
+    bool is_sc = (expected_tag_and_flags & 1ULL) != 0ULL;
+    uint64_t expected_tag = expected_tag_and_flags & ~1ULL;
+    uint64_t va_page = va & ~0xFFFULL;
+    if (RV_UNLIKELY(va_page != expected_tag || !ctx->softmmu_initialized)) {
+        return NULL;
+    }
+    if (RV_UNLIKELY(!is_sc &&
+                   (ctx->res_valid != 0 ||
+                    (ctx->machine != NULL && ctx->machine->num_harts > 1U &&
+                     __atomic_load_n(&ctx->machine->smp_res_mask, __ATOMIC_ACQUIRE) != 0U)))) {
+        return NULL;
+    }
+    if (RV_UNLIKELY(ctx->privilege == RV_PRIV_M && (ctx->mstatus & RV_MSTATUS_MPRV) != 0ULL)) {
+        return NULL;
+    }
+
+    uint32_t satp_mode = (uint32_t)((ctx->satp >> 60) & 0xFULL);
+    bool sv39 = (ctx->privilege != RV_PRIV_M) && rv64_satp_mode_is_paged(satp_mode);
+    if (RV_UNLIKELY(ctx->privilege != RV_PRIV_M && satp_mode != RV_SATP_MODE_BARE && !sv39)) {
+        return NULL;
+    }
+
+    uint32_t c = ctx->softmmu_ctx_cur;
+    rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
+    int bank = softmmu_bank_index(ctx);
+    uint32_t idx = (uint32_t)((va_page >> 12) & RV_SOFTMMU_MASK);
+    uint64_t pa_page = va_page;
+    uint8_t *hp = NULL;
+    bool mapped_vram = false;
+
+    rv64_machine_t *m = ctx->machine;
+    if (sv39) {
+        uint64_t pa = 0ULL;
+        uint64_t tc = 0ULL;
+        uint64_t tv = 0ULL;
+        if (RV_UNLIKELY(!mmu_translate(ctx, va, RV_ACC_STORE, &pa, &hp, &tc, &tv))) {
+            ctx->softmmu_fault_pending = 1U;
+            ctx->softmmu_fault_cause = tc;
+            ctx->softmmu_fault_tval = tv;
+            return NULL;
+        }
+        pa_page = pa & ~0xFFFULL;
+        if (RV_UNLIKELY(hp == NULL)) {
+            uint64_t vram_off = 0ULL;
+            if (!is_sc && vram_resolve_offset(ctx, pa_page, 4096ULL, &vram_off) && (vram_off & 0xFFFULL) == 0ULL) {
+                uint32_t vpage = (uint32_t)(vram_off >> 12);
+                if (RV_LIKELY(vpage < RV_VRAM_MAX_PAGES)) {
+                    uint32_t pw = vpage >> 6;
+                    uint64_t pbit = 1ULL << (vpage & 63U);
+                    if ((__atomic_load_n(&m->vram_dirty_pages[pw], __ATOMIC_RELAXED) & pbit) == 0ULL) {
+                        uint64_t prev = __atomic_fetch_or(&m->vram_dirty_pages[pw], pbit, __ATOMIC_SEQ_CST);
+                        if ((prev & pbit) == 0ULL) {
+                            __atomic_fetch_add(&m->vram_dirty_page_count, 1U, __ATOMIC_RELAXED);
+                        }
+                    }
+                    vram_mark_page_dirty_tiles_m(m, vpage);
+                    hp = ((uint8_t *)m->vram_pixels) + vram_off;
+                    mapped_vram = true;
+                }
+            }
+            if (hp == NULL) {
+                return NULL;
+            }
+        } else {
+            uint32_t p4k = (uint32_t)((pa_page - m->ram_base) >> 12);
+            if (RV_UNLIKELY(m->smc_code_page_4k != NULL && p4k < m->smc_code_page_4k_len &&
+                            __atomic_load_n(&m->smc_code_page_4k[p4k], __ATOMIC_ACQUIRE) != 0U)) {
+                sc->w_pa[bank][idx] = pa_page;
+                __atomic_store_n(&sc->w[bank][idx].tag, va_page | RV_SOFTMMU_SLOW_BIT, __ATOMIC_RELEASE);
+                __atomic_store_n(&sc->w_dirty[bank], sc->w_dirty[bank] | (1ULL << (idx >> 6)), __ATOMIC_RELEASE);
+                return NULL;
+            }
+        }
+    } else {
+        if (RV_LIKELY(m->ram_size >= 4096ULL &&
+                      (pa_page - m->ram_base) <= m->ram_size - 4096ULL)) {
+            uint64_t ram_off = pa_page - m->ram_base;
+            uint32_t p4k = (uint32_t)(ram_off >> 12);
+            if (RV_UNLIKELY(m->smc_code_page_4k != NULL && p4k < m->smc_code_page_4k_len &&
+                            __atomic_load_n(&m->smc_code_page_4k[p4k], __ATOMIC_ACQUIRE) != 0U)) {
+                sc->w_pa[bank][idx] = pa_page;
+                __atomic_store_n(&sc->w[bank][idx].tag, va_page | RV_SOFTMMU_SLOW_BIT, __ATOMIC_RELEASE);
+                __atomic_store_n(&sc->w_dirty[bank], sc->w_dirty[bank] | (1ULL << (idx >> 6)), __ATOMIC_RELEASE);
+                return NULL;
+            }
+            uint8_t *backing = ram_get_or_alloc_page_m(m, ctx, (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT));
+            if (RV_UNLIKELY(backing == NULL)) {
+                return NULL;
+            }
+            hp = backing + (ram_off & 0xF000ULL);
+        } else {
+            uint64_t vram_off = 0ULL;
+            if (!is_sc && vram_resolve_offset(ctx, pa_page, 4096ULL, &vram_off) && (vram_off & 0xFFFULL) == 0ULL) {
+                uint32_t vpage = (uint32_t)(vram_off >> 12);
+                if (RV_LIKELY(vpage < RV_VRAM_MAX_PAGES)) {
+                    uint32_t pw = vpage >> 6;
+                    uint64_t pbit = 1ULL << (vpage & 63U);
+                    if ((__atomic_load_n(&m->vram_dirty_pages[pw], __ATOMIC_RELAXED) & pbit) == 0ULL) {
+                        uint64_t prev = __atomic_fetch_or(&m->vram_dirty_pages[pw], pbit, __ATOMIC_SEQ_CST);
+                        if ((prev & pbit) == 0ULL) {
+                            __atomic_fetch_add(&m->vram_dirty_page_count, 1U, __ATOMIC_RELAXED);
+                        }
+                    }
+                    vram_mark_page_dirty_tiles_m(m, vpage);
+                    hp = ((uint8_t *)m->vram_pixels) + vram_off;
+                    mapped_vram = true;
+                }
+            }
+            if (hp == NULL) {
+                return NULL;
+            }
+        }
+    }
+
+    if (mapped_vram) {
+        /* Set vram_softmmu_mapped_w BEFORE installing softmmu_w with SEQ_CST so concurrent
+         * nativeDrainVramDirtyTiles cannot miss a freshly-mapped VRAM write entry! */
+        ctx->vram_w_seen_gen = __atomic_load_n(&m->vram_w_flush_gen, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&m->vram_softmmu_mapped_w, 1U, __ATOMIC_SEQ_CST);
+    }
+    intptr_t addend = (intptr_t)((uintptr_t)hp - (uintptr_t)va_page);
+    sc->w_pa[bank][idx] = pa_page;
+    sc->w[bank][idx].addend = addend;
+    __atomic_store_n(&sc->w[bank][idx].tag, va_page, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&sc->w_dirty[bank], sc->w_dirty[bank] | (1ULL << (idx >> 6)), __ATOMIC_SEQ_CST);
+    /* Dekker re-check for SMP cross-hart SMC: if another hart just marked this RAM page as code
+     * while we were installing softmmu_w, immediately mark SLOW_BIT so we never bypass SMC! */
+    if (!mapped_vram && m->num_harts > 1U && m->smc_code_page_4k != NULL &&
+        m->ram_size >= 4096ULL && (pa_page - m->ram_base) <= m->ram_size - 4096ULL) {
+        uint32_t p4k_chk = (uint32_t)((pa_page - m->ram_base) >> 12);
+        if (p4k_chk < m->smc_code_page_4k_len &&
+            __atomic_load_n(&m->smc_code_page_4k[p4k_chk], __ATOMIC_SEQ_CST) != 0U) {
+            __atomic_store_n(&sc->w[bank][idx].tag, va_page | RV_SOFTMMU_SLOW_BIT, __ATOMIC_SEQ_CST);
+            return NULL;
+        }
+    }
+    if (RV_UNLIKELY(ctx->privilege == RV_PRIV_S)) {
+        if (!is_sc) {
+            softmmu_sp_prefill_w(ctx, va, va_page, pa_page, c, bank, addend);
+        }
+    }
+    return hp + (va & 0xFFFULL);
+}
+
+RV_INLINE bool needs_data_translation(const rv64_cpu_t *ctx) {
+    if (ctx->satp == 0ULL) {
+        return false;
+    }
+    if (ctx->privilege != RV_PRIV_M) {
+        return true;
+    }
+    uint64_t mstatus = ctx->mstatus;
+    if ((mstatus & RV_MSTATUS_MPRV) == 0ULL) {
+        return false;
+    }
+    int mpp = (int)((mstatus & RV_MSTATUS_MPP_MASK) >> RV_MSTATUS_MPP_SHIFT);
+    return mpp != RV_PRIV_M;
+}
+
+RV_INLINE void smp_res_lock(rv64_machine_t *m) {
+    while (__atomic_exchange_n(&m->smp_res_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {
+        /* short critical section: spin */
+    }
+}
+RV_INLINE void smp_res_unlock(rv64_machine_t *m) {
+    __atomic_store_n(&m->smp_res_lock, 0U, __ATOMIC_RELEASE);
+}
+static void smp_res_refresh_fast_views(rv64_machine_t *m) {
+    uint32_t mask = __atomic_load_n(&m->smp_res_mask, __ATOMIC_ACQUIRE);
+    for (uint32_t h = 0U; h < m->num_harts; h++) {
+        rv64_cpu_t *hc = m->harts[h];
+        if (hc == NULL || !hc->softmmu_initialized || hc->softmmu_empty == NULL) {
+            continue;
+        }
+        rv64_softmmu_entry_t *fast = (mask != 0U)
+            ? (rv64_softmmu_entry_t *)hc->softmmu_empty
+            : hc->softmmu_w_active;
+        __atomic_store_n(&hc->softmmu_w_fast, fast, __ATOMIC_RELEASE);
+    }
+}
+
+RV_INLINE void set_reservation_valid(rv64_cpu_t *ctx, int valid) {
+    bool compute_fast = (ctx->softmmu_initialized && ctx->softmmu_w_active != NULL);
+    if (ctx->machine != NULL && ctx->machine->num_harts > 1U) {
+        rv64_machine_t *m = ctx->machine;
+        uint32_t bit = 1U << (ctx->hart_id & 31U);
+        smp_res_lock(m);
+        ctx->res_valid = valid ? 1 : 0;
+        uint32_t old_mask = __atomic_load_n(&m->smp_res_mask, __ATOMIC_RELAXED);
+        uint32_t new_mask = valid ? (old_mask | bit) : (old_mask & ~bit);
+        __atomic_store_n(&m->smp_res_mask, new_mask, __ATOMIC_RELEASE);
+        smp_res_refresh_fast_views(m);
+        smp_res_unlock(m);
+        return;
+    }
+    ctx->res_valid = valid ? 1 : 0;
+    if (compute_fast) {
+        ctx->softmmu_w_fast = valid ? (rv64_softmmu_entry_t *)ctx->softmmu_empty
+                                    : ctx->softmmu_w_active;
+    }
+}
+
+RV_INLINE void invalidate_reservation(rv64_cpu_t *ctx, uint64_t phys_addr, uint64_t width) {
+    if (RV_UNLIKELY(width == 0ULL)) {
+        return;
+    }
+    uint64_t first_granule = phys_addr & ~7ULL;
+    uint64_t last_granule = (phys_addr + width - 1ULL) & ~7ULL;
+    if (ctx->machine != NULL && ctx->machine->num_harts > 1U) {
+        rv64_machine_t *m = ctx->machine;
+        smp_res_lock(m);
+        uint32_t mask = __atomic_load_n(&m->smp_res_mask, __ATOMIC_RELAXED);
+        bool changed = false;
+        for (uint32_t h = 0U; h < m->num_harts; h++) {
+            rv64_cpu_t *hc = m->harts[h];
+            if (hc == NULL || hc->res_valid == 0) {
+                continue;
+            }
+            uint64_t res_granule = hc->res_addr & ~7ULL;
+            if (res_granule == first_granule || res_granule == last_granule) {
+                hc->res_valid = 0;
+                mask &= ~(1U << (h & 31U));
+                changed = true;
+            }
+        }
+        if (changed) {
+            __atomic_store_n(&m->smp_res_mask, mask, __ATOMIC_RELEASE);
+            smp_res_refresh_fast_views(m);
+        }
+        smp_res_unlock(m);
+        return;
+    }
+    if (RV_UNLIKELY(ctx->res_valid != 0)) {
+        uint64_t res_granule = ctx->res_addr & ~7ULL;
+        if (res_granule == first_granule || res_granule == last_granule) {
+            set_reservation_valid(ctx, 0);
+        }
+    }
+}
+
+/* ============================================================================
+ * Trap & Interrupt Delivery (Exact RiscVCpu.java Parity)
+ * ========================================================================== */
+
+static int handle_trap(rv64_cpu_t *ctx, uint64_t cause, uint64_t tval) {
+    set_reservation_valid(ctx, 0);
+    bool is_interrupt = (cause & RV_INTERRUPT_BIT) != 0ULL;
+    uint64_t cause_code = cause & ~RV_INTERRUPT_BIT;
+
+    bool delegate_to_s = false;
+    if (ctx->privilege <= RV_PRIV_S && cause_code < 64ULL) {
+        uint64_t deleg = is_interrupt ? ctx->mideleg : ctx->medeleg;
+        delegate_to_s = ((deleg >> cause_code) & 1ULL) != 0ULL;
+    }
+
+    if (delegate_to_s) {
+        uint64_t stvec = ctx->stvec;
+        if (stvec == 0ULL) {
+            ctx->last_trap_cause = cause;
+            ctx->last_trap_tval = tval;
+            return RV_EXIT_UNHANDLED_TRAP;
+        }
+
+        ctx->sepc = ctx->pc & ~1ULL;
+        ctx->scause = cause;
+        ctx->stval = tval;
+
+        uint64_t mstatus = ctx->mstatus;
+        bool sie = (mstatus & RV_MSTATUS_SIE) != 0ULL;
+        uint64_t next_mstatus = mstatus & ~(RV_MSTATUS_SIE | RV_MSTATUS_SPIE | RV_MSTATUS_SPP);
+        if (sie) {
+            next_mstatus |= RV_MSTATUS_SPIE;
+        }
+        if (ctx->privilege == RV_PRIV_S) {
+            next_mstatus |= RV_MSTATUS_SPP;
+        }
+        csr_set_mstatus(ctx, next_mstatus);
+        ctx->privilege = RV_PRIV_S;
+
+        uint64_t base = stvec & ~3ULL;
+        uint64_t mode = stvec & 3ULL;
+        ctx->pc = (is_interrupt && mode == 1ULL) ? (base + (cause_code << 2)) : base;
+        return RV_EXIT_BUDGET;
+    }
+
+    uint64_t mtvec = ctx->mtvec;
+    if (mtvec == 0ULL) {
+        ctx->last_trap_cause = cause;
+        ctx->last_trap_tval = tval;
+        return RV_EXIT_UNHANDLED_TRAP;
+    }
+
+    ctx->mepc = ctx->pc & ~1ULL;
+    ctx->mcause = cause;
+    ctx->mtval = tval;
+
+    uint64_t mstatus = ctx->mstatus;
+    bool mie = (mstatus & RV_MSTATUS_MIE) != 0ULL;
+    uint64_t next_mstatus = mstatus & ~(RV_MSTATUS_MIE | RV_MSTATUS_MPIE | RV_MSTATUS_MPP_MASK);
+    if (mie) {
+        next_mstatus |= RV_MSTATUS_MPIE;
+    }
+    next_mstatus |= ((uint64_t)(uint32_t)ctx->privilege) << RV_MSTATUS_MPP_SHIFT;
+    csr_set_mstatus(ctx, next_mstatus);
+    ctx->privilege = RV_PRIV_M;
+
+    uint64_t base = mtvec & ~3ULL;
+    uint64_t mode = mtvec & 3ULL;
+    ctx->pc = (is_interrupt && mode == 1ULL) ? (base + (cause_code << 2)) : base;
+    return RV_EXIT_BUDGET;
+}
+
+RV_INLINE int64_t select_highest_priority_irq(uint64_t pending_mask) {
+    if (pending_mask & RV_MIP_MEIP) return (int64_t)RV_IRQ_M_EXT;
+    if (pending_mask & RV_MIP_MSIP) return (int64_t)RV_IRQ_M_SOFT;
+    if (pending_mask & RV_MIP_MTIP) return (int64_t)RV_IRQ_M_TIMER;
+    if (pending_mask & RV_MIP_SEIP) return (int64_t)RV_IRQ_S_EXT;
+    if (pending_mask & RV_MIP_SSIP) return (int64_t)RV_IRQ_S_SOFT;
+    if (pending_mask & RV_MIP_STIP) return (int64_t)RV_IRQ_S_TIMER;
+    return -1;
+}
+
+/* Returns: 0 = no irq, 1 = irq handled (continue), 2 = unhandled trap */
+static int check_pending_interrupt(rv64_cpu_t *ctx) {
+    uint64_t pending = rv64_mip_load_atomic(ctx) & ctx->mie;
+    if (RV_LIKELY(pending == 0ULL)) {
+        return 0;
+    }
+
+    uint64_t mideleg = ctx->mideleg;
+    uint64_t mstatus = ctx->mstatus;
+
+    /* Machine-mode interrupts */
+    uint64_t m_pending = pending & ~mideleg;
+    bool m_enabled = (ctx->privilege < RV_PRIV_M) || ((mstatus & RV_MSTATUS_MIE) != 0ULL);
+    if (m_enabled && m_pending != 0ULL) {
+        int64_t irq = select_highest_priority_irq(m_pending);
+        if (irq >= 0) {
+            int res = handle_trap(ctx, RV_INTERRUPT_BIT | (uint64_t)irq, 0ULL);
+            return (res == RV_EXIT_UNHANDLED_TRAP) ? 2 : 1;
+        }
+    }
+
+    /* Supervisor-mode interrupts */
+    uint64_t s_pending = pending & mideleg;
+    bool s_enabled = (ctx->privilege < RV_PRIV_S) ||
+                     (ctx->privilege == RV_PRIV_S && (mstatus & RV_MSTATUS_SIE) != 0ULL);
+    if (s_enabled && s_pending != 0ULL) {
+        int64_t irq = select_highest_priority_irq(s_pending);
+        if (irq >= 0) {
+            int res = handle_trap(ctx, RV_INTERRUPT_BIT | (uint64_t)irq, 0ULL);
+            return (res == RV_EXIT_UNHANDLED_TRAP) ? 2 : 1;
+        }
+    }
+
+    return 0;
+}
+
+#endif /* OCRISCV_CORE_MMU_H */

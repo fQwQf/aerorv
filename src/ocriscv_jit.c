@@ -124,7 +124,7 @@ static void jit_unlink_cross_chains_va_page(rv64_jit_state_t *jit, uint64_t va_p
 }
 
 static uint32_t jit_get_satp_id(rv64_jit_state_t *jit, uint64_t satp) {
-    if (((satp >> 60) & 0xFULL) != RV_SATP_MODE_SV39) {
+    if (!rv64_satp_mode_is_paged((uint32_t)((satp >> 60) & 0xFULL))) {
         return 0U;
     }
     /* 16 sets x 4 ways set-associative SATP-to-ID cache (zero collision!) */
@@ -503,6 +503,13 @@ static void rv64_jit_flush_body(rv64_cpu_t *ctx) {
             }
         }
     }
+#if RV_JIT_A64 && defined(__linux__)
+    if (jit->code_used > jit->trampoline_end || jit->ss_code_used > 0U) {
+        size_t flen = (size_t)jit->code_alloc_size;
+        (void)mprotect(jit->code_buf, flen, PROT_READ);
+        (void)mprotect(jit->code_buf, flen, PROT_READ | PROT_EXEC);
+    }
+#endif
     jit->tb_alloc_used = 0U;
     jit->cross_chain_cnt = 0U;
     jit->code_used = jit->trampoline_end;
@@ -560,7 +567,7 @@ int32_t rv64_jit_compiled_blocks(const rv64_cpu_t *ctx) {
  * Pass 1: Instruction Classification, Decode, Trace-Inlining & Usage Analysis
  * ========================================================================== */
 
-static uint8_t jit_classify_system(uint32_t insn, uint32_t flags,
+static uint8_t jit_classify_system(const rv64_cpu_t *ctx, uint32_t insn, uint32_t flags,
                                    bool *out_is_term, bool *out_uses_slow,
                                    bool *out_is_status_csr) {
     uint32_t f3  = (insn >> 12) & 0x7U;
@@ -585,7 +592,7 @@ static uint8_t jit_classify_system(uint32_t insn, uint32_t flags,
         }
         if (insn == 0x10200073U) { /* SRET */
             *out_is_term = true;
-            if (priv < RV_PRIV_S || (priv == RV_PRIV_S && (flags & TB_FLAG_TSR) != 0U)) {
+            if ((ctx->isa.priv_mask & OCRISCV_PRIV_S) == 0U || priv < RV_PRIV_S || (priv == RV_PRIV_S && (flags & TB_FLAG_TSR) != 0U)) {
                 return IKIND_ILLEGAL;
             }
             return IKIND_INLINE;
@@ -606,7 +613,7 @@ static uint8_t jit_classify_system(uint32_t insn, uint32_t flags,
         }
         if (f7 == 0x09U && rd == 0U) { /* SFENCE.VMA */
             *out_is_term = true;
-            if (priv < RV_PRIV_S || (priv == RV_PRIV_S && (flags & TB_FLAG_TVM) != 0U)) {
+            if ((ctx->isa.priv_mask & OCRISCV_PRIV_S) == 0U || priv < RV_PRIV_S || (priv == RV_PRIV_S && (flags & TB_FLAG_TVM) != 0U)) {
                 return IKIND_ILLEGAL;
             }
             return IKIND_INLINE;
@@ -615,12 +622,16 @@ static uint8_t jit_classify_system(uint32_t insn, uint32_t flags,
         return IKIND_ILLEGAL;
     }
 
-    if (f3 == 4U) {
+    if (f3 == 4U || (ctx->isa.ext_mask & OCRISCV_EXT_ZICSR) == 0ULL) {
         *out_is_term = true;
         return IKIND_ILLEGAL;
     }
 
     uint32_t csr = (insn >> 20) & 0xFFFU;
+    if ((((csr >> 8) & 0x3U) == (uint32_t)RV_PRIV_S) && (ctx->isa.priv_mask & OCRISCV_PRIV_S) == 0U) {
+        *out_is_term = true;
+        return IKIND_SYS_HELPER;
+    }
     if (csr == RV_CSR_MSTATUS || csr == RV_CSR_SSTATUS ||
         csr == RV_CSR_FFLAGS || csr == RV_CSR_FRM || csr == RV_CSR_FCSR ||
         csr == RV_CSR_VSTART || csr == RV_CSR_VXSAT || csr == RV_CSR_VXRM ||
@@ -668,6 +679,9 @@ static uint8_t jit_classify_system(uint32_t insn, uint32_t flags,
             }
             if (!is_pure_read) {
                 *out_is_term = true;
+                if (ctx->isa.mmu_modes != (OCRISCV_MMU_BARE | OCRISCV_MMU_SV39)) {
+                    return IKIND_SYS_HELPER;
+                }
             }
             return IKIND_INLINE;
 
@@ -741,7 +755,7 @@ static uint8_t jit_classify_system(uint32_t insn, uint32_t flags,
 }
 
 
-static uint8_t jit_classify_insn(const rv64_jit_state_t *jit, uint32_t insn, uint32_t flags,
+static uint8_t jit_classify_insn(const rv64_cpu_t *ctx, const rv64_jit_state_t *jit, uint32_t insn, uint32_t flags,
                                  bool *out_is_term, bool *out_uses_slow,
                                  bool *out_uses_fp_flags, bool *out_writes_fp,
                                  bool *out_is_fp_op, bool *out_is_vec_op, bool *out_is_status_csr) {
@@ -751,8 +765,11 @@ static uint8_t jit_classify_insn(const rv64_jit_state_t *jit, uint32_t insn, uin
     uint32_t rs1 = (insn >> 15) & 0x1FU;
     uint32_t rs2 = (insn >> 20) & 0x1FU;
     uint32_t f7  = (insn >> 25) & 0x7FU;
-    bool fp_on   = (flags & TB_FLAG_FP_ON) != 0U;
-    bool vs_on   = (flags & TB_FLAG_VS_ON) != 0U;
+    uint64_t ext = ctx->isa.ext_mask;
+    bool has_f   = (ext & OCRISCV_EXT_F) != 0ULL;
+    bool has_d   = (ext & OCRISCV_EXT_D) != 0ULL;
+    bool fp_on   = has_f && ((flags & TB_FLAG_FP_ON) != 0U);
+    bool vs_on   = ((ext & OCRISCV_EXT_V) != 0ULL) && ((flags & TB_FLAG_VS_ON) != 0U);
 
     *out_is_term = false;
     *out_uses_slow = false;
@@ -772,16 +789,14 @@ static uint8_t jit_classify_insn(const rv64_jit_state_t *jit, uint32_t insn, uin
             uint32_t top6 = insn >> 26;
             uint32_t imm12 = (insn >> 20) & 0xFFFU;
             if (f3 == 1U) {
-                if (top6 == 0x00U || top6 == 0x0AU || top6 == 0x12U || top6 == 0x1AU ||
-                    imm12 == 0x600U || imm12 == 0x601U || imm12 == 0x602U ||
-                    imm12 == 0x604U || imm12 == 0x605U) {
-                    return IKIND_INLINE;
-                }
+                if (top6 == 0x00U) return IKIND_INLINE;
+                if ((ext & OCRISCV_EXT_ZBS) && (top6 == 0x0AU || top6 == 0x12U || top6 == 0x1AU)) return IKIND_INLINE;
+                if ((ext & OCRISCV_EXT_ZBB) && (imm12 == 0x600U || imm12 == 0x601U || imm12 == 0x602U ||
+                                                imm12 == 0x604U || imm12 == 0x605U)) return IKIND_INLINE;
             } else if (f3 == 5U) {
-                if (top6 == 0x00U || top6 == 0x10U || top6 == 0x18U || top6 == 0x12U ||
-                    imm12 == 0x287U || imm12 == 0x6B8U) {
-                    return IKIND_INLINE;
-                }
+                if (top6 == 0x00U || top6 == 0x10U) return IKIND_INLINE;
+                if ((ext & OCRISCV_EXT_ZBS) && top6 == 0x12U) return IKIND_INLINE;
+                if ((ext & OCRISCV_EXT_ZBB) && (top6 == 0x18U || imm12 == 0x287U || imm12 == 0x6B8U)) return IKIND_INLINE;
             }
             *out_is_term = true;
             return IKIND_ILLEGAL;
@@ -792,38 +807,39 @@ static uint8_t jit_classify_insn(const rv64_jit_state_t *jit, uint32_t insn, uin
             uint32_t top6 = insn >> 26;
             uint32_t imm12 = (insn >> 20) & 0xFFFU;
             if (f3 == 1U) {
-                if (f7 == 0x00U || top6 == 0x02U ||
-                    imm12 == 0x600U || imm12 == 0x601U || imm12 == 0x602U) {
-                    return IKIND_INLINE;
-                }
+                if (f7 == 0x00U) return IKIND_INLINE;
+                if ((ext & OCRISCV_EXT_ZBA) && top6 == 0x02U) return IKIND_INLINE;
+                if ((ext & OCRISCV_EXT_ZBB) && (imm12 == 0x600U || imm12 == 0x601U || imm12 == 0x602U)) return IKIND_INLINE;
             } else if (f3 == 5U) {
-                if (f7 == 0x00U || f7 == 0x20U || f7 == 0x30U) {
-                    return IKIND_INLINE;
-                }
+                if (f7 == 0x00U || f7 == 0x20U) return IKIND_INLINE;
+                if ((ext & OCRISCV_EXT_ZBB) && f7 == 0x30U) return IKIND_INLINE;
             }
             *out_is_term = true;
             return IKIND_ILLEGAL;
         }
 
-        case 0x33U: /* OP (+ RV64M + Zba/Zbb/Zbs) */
-            if (f7 == 0x01U || f7 == 0x00U) return IKIND_INLINE;
-            if (f7 == 0x20U && (f3 == 0U || f3 == 4U || f3 == 5U || f3 == 6U || f3 == 7U)) return IKIND_INLINE;
-            if (f7 == 0x10U && (f3 == 2U || f3 == 4U || f3 == 6U)) return IKIND_INLINE;
-            if (f7 == 0x05U && f3 >= 4U) return IKIND_INLINE;
-            if (f7 == 0x30U && (f3 == 1U || f3 == 5U)) return IKIND_INLINE;
-            if ((f7 == 0x14U || f7 == 0x24U || f7 == 0x34U) && f3 == 1U) return IKIND_INLINE;
-            if (f7 == 0x24U && f3 == 5U) return IKIND_INLINE;
+        case 0x33U: /* OP (+ RV64M + Zba/Zbb/Zbs + Zicond) */
+            if (f7 == 0x00U) return IKIND_INLINE;
+            if (f7 == 0x01U && (ext & OCRISCV_EXT_M)) return IKIND_INLINE;
+            if (f7 == 0x20U && (f3 == 0U || f3 == 5U)) return IKIND_INLINE;
+            if (f7 == 0x20U && (ext & OCRISCV_EXT_ZBB) && (f3 == 4U || f3 == 6U || f3 == 7U)) return IKIND_INLINE;
+            if (f7 == 0x10U && (ext & OCRISCV_EXT_ZBA) && (f3 == 2U || f3 == 4U || f3 == 6U)) return IKIND_INLINE;
+            if (f7 == 0x05U && (ext & OCRISCV_EXT_ZBB) && f3 >= 4U) return IKIND_INLINE;
+            if (f7 == 0x07U && (ext & OCRISCV_EXT_ZICOND) && (f3 == 5U || f3 == 7U)) return IKIND_INLINE;
+            if (f7 == 0x30U && (ext & OCRISCV_EXT_ZBB) && (f3 == 1U || f3 == 5U)) return IKIND_INLINE;
+            if ((ext & OCRISCV_EXT_ZBS) && (f7 == 0x14U || f7 == 0x24U || f7 == 0x34U) && f3 == 1U) return IKIND_INLINE;
+            if ((ext & OCRISCV_EXT_ZBS) && f7 == 0x24U && f3 == 5U) return IKIND_INLINE;
             *out_is_term = true;
             return IKIND_ILLEGAL;
 
         case 0x3BU: /* OP-32 (+ RV64M + Zba *.UW + Zbb ZEXT.H/ROLW/RORW) */
-            if (f7 == 0x01U && (f3 == 0U || f3 >= 4U)) return IKIND_INLINE;
-            if (f7 == 0x04U && f3 == 0U) return IKIND_INLINE;
-            if (f7 == 0x10U && (f3 == 2U || f3 == 4U || f3 == 6U)) return IKIND_INLINE;
-            if (f7 == 0x04U && f3 == 4U && rs2 == 0U) return IKIND_INLINE;
+            if (f7 == 0x01U && (ext & OCRISCV_EXT_M) && (f3 == 0U || f3 >= 4U)) return IKIND_INLINE;
+            if (f7 == 0x04U && f3 == 0U && (ext & OCRISCV_EXT_ZBA)) return IKIND_INLINE;
+            if (f7 == 0x10U && (ext & OCRISCV_EXT_ZBA) && (f3 == 2U || f3 == 4U || f3 == 6U)) return IKIND_INLINE;
+            if (f7 == 0x04U && f3 == 4U && rs2 == 0U && (ext & OCRISCV_EXT_ZBB)) return IKIND_INLINE;
             if ((f3 == 0U || f3 == 5U) && (f7 == 0x00U || f7 == 0x20U)) return IKIND_INLINE;
             if (f3 == 1U && f7 == 0x00U) return IKIND_INLINE;
-            if (f7 == 0x30U && (f3 == 1U || f3 == 5U)) return IKIND_INLINE;
+            if (f7 == 0x30U && (ext & OCRISCV_EXT_ZBB) && (f3 == 1U || f3 == 5U)) return IKIND_INLINE;
             *out_is_term = true;
             return IKIND_ILLEGAL;
 
@@ -845,7 +861,7 @@ static uint8_t jit_classify_insn(const rv64_jit_state_t *jit, uint32_t insn, uin
 
         case 0x07U: /* LOAD-FP (FLW, FLD) + Vector Load (RVV 1.0) */
             if (f3 == 2U || f3 == 3U) {
-                if (!fp_on) {
+                if (!fp_on || (f3 == 3U && !has_d)) {
                     *out_is_term = true;
                     return IKIND_ILLEGAL;
                 }
@@ -882,7 +898,7 @@ static uint8_t jit_classify_insn(const rv64_jit_state_t *jit, uint32_t insn, uin
 
         case 0x27U: /* STORE-FP (FSW, FSD) + Vector Store (RVV 1.0) */
             if (f3 == 2U || f3 == 3U) {
-                if (!fp_on) {
+                if (!fp_on || (f3 == 3U && !has_d)) {
                     *out_is_term = true;
                     return IKIND_ILLEGAL;
                 }
@@ -917,7 +933,7 @@ static uint8_t jit_classify_insn(const rv64_jit_state_t *jit, uint32_t insn, uin
             return IKIND_VEC_MID;
 
         case 0x2FU: { /* RV64A Atomics */
-            if (f3 != 2U && f3 != 3U) {
+            if ((ext & OCRISCV_EXT_A) == 0ULL || (f3 != 2U && f3 != 3U)) {
                 *out_is_term = true;
                 return IKIND_ILLEGAL;
             }
@@ -943,7 +959,7 @@ static uint8_t jit_classify_insn(const rv64_jit_state_t *jit, uint32_t insn, uin
         case 0x4FU: { /* FMADD / FMSUB / FNMSUB / FNMADD */
             uint32_t fmt = (insn >> 25) & 0x3U;
             uint32_t eff_rm = jit_eff_rm(f3, flags);
-            if (!fp_on || (fmt != 0U && fmt != 1U) || eff_rm > 4U) {
+            if (!fp_on || (fmt != 0U && fmt != 1U) || (fmt == 1U && !has_d) || eff_rm > 4U) {
                 *out_is_term = true;
                 return IKIND_ILLEGAL;
             }
@@ -957,7 +973,7 @@ static uint8_t jit_classify_insn(const rv64_jit_state_t *jit, uint32_t insn, uin
         }
 
         case 0x53U: { /* OP-FP */
-            if (!fp_on) {
+            if (!fp_on || (((f7 & 1U) != 0U || f7 == 0x20U) && !has_d)) {
                 *out_is_term = true;
                 return IKIND_ILLEGAL;
             }
@@ -1119,13 +1135,13 @@ static uint8_t jit_classify_insn(const rv64_jit_state_t *jit, uint32_t insn, uin
 
         case 0x0FU: /* FENCE, FENCE.I, Zicboz cbo.zero */
             if (f3 == 0U) return IKIND_INLINE;
-            if (f3 == 1U) {
+            if (f3 == 1U && (ext & OCRISCV_EXT_ZIFENCEI)) {
                 if (jit != NULL && jit->is_smp) {
                     *out_is_term = true;
                 }
                 return IKIND_INLINE;
             }
-            if (f3 == 2U && (insn & 0xFFF07F80U) == 0x00402000U) {
+            if (f3 == 2U && (ext & OCRISCV_EXT_ZICBOZ) && (insn & 0xFFF07F80U) == 0x00402000U) {
                 *out_is_term = true;
                 return IKIND_SYS_HELPER;
             }
@@ -1133,7 +1149,19 @@ static uint8_t jit_classify_insn(const rv64_jit_state_t *jit, uint32_t insn, uin
             return IKIND_ILLEGAL;
 
         case 0x73U: /* SYSTEM / CSRs */
-            return jit_classify_system(insn, flags, out_is_term, out_uses_slow, out_is_status_csr);
+            return jit_classify_system(ctx, insn, flags, out_is_term, out_uses_slow, out_is_status_csr);
+
+        case 0x0BU:
+        case 0x2BU:
+        case 0x5BU:
+        case 0x7BU: {
+            uint32_t slot = (op == 0x0BU) ? 0U : (op == 0x2BU) ? 1U : (op == 0x5BU) ? 2U : 3U;
+            *out_is_term = true;
+            if (ctx->machine != NULL && ((ctx->machine->custom_insn_mask >> slot) & 1U) != 0U) {
+                return IKIND_SYS_HELPER;
+            }
+            return IKIND_ILLEGAL;
+        }
 
         default:
             *out_is_term = true;
@@ -1375,7 +1403,7 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
 
         if ((low16 & 0x3U) != 0x3U) {
             insn_len = 2U;
-            if (!rv64_expand_compressed(low16, &insn)) {
+            if ((ctx->isa.ext_mask & OCRISCV_EXT_C) == 0ULL || !rv64_expand_compressed(low16, &insn)) {
                 insn = (uint32_t)low16;
                 compressed_illegal = true;
             }
@@ -1440,7 +1468,7 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
             ikind = IKIND_ILLEGAL;
             is_term = true;
         } else {
-            ikind = jit_classify_insn(jit, insn, flags, &is_term, &uses_slow,
+            ikind = jit_classify_insn(ctx, jit, insn, flags, &is_term, &uses_slow,
                                       &uses_fp_flags, &writes_fp, &is_fp_op, &is_vec_op, &is_status_csr_op);
         }
 
@@ -2160,7 +2188,7 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_l
 #endif
 
         uint64_t pc = ctx->pc;
-        if (JIT_UNLIKELY((pc & 1ULL) != 0ULL)) {
+        if (JIT_UNLIKELY((pc & (((ctx->isa.ext_mask & OCRISCV_EXT_C) != 0ULL) ? 1ULL : 3ULL)) != 0ULL)) {
             pending_patch_off = 0U;
             if (!jit_deliver_fetch_trap(ctx, RV_CAUSE_INSN_MISALIGNED, pc, &budget)) {
                 break;
@@ -2169,7 +2197,7 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_l
         }
         if (JIT_UNLIKELY(ctx->privilege != RV_PRIV_M)) {
             uint32_t sm = (uint32_t)((ctx->satp >> 60) & 0xFULL);
-            if (JIT_UNLIKELY(sm != RV_SATP_MODE_BARE && sm != RV_SATP_MODE_SV39)) {
+            if (JIT_UNLIKELY(sm != RV_SATP_MODE_BARE && !rv64_satp_mode_is_paged(sm))) {
                 pending_patch_off = 0U;
                 if (!jit_deliver_fetch_trap(ctx, RV_CAUSE_INSN_PAGE_FAULT, pc, &budget)) {
                     break;

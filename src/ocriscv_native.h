@@ -5,6 +5,75 @@
 #include <stddef.h>
 #include <stdbool.h>
 
+#ifndef OCRISCV_ISA_TYPES_DEFINED
+#define OCRISCV_ISA_TYPES_DEFINED
+
+/* Configurable RISC-V ISA extension bitmask (ocriscv_isa_config_t::ext_mask) */
+#define OCRISCV_EXT_I          (1ULL << 0)
+#define OCRISCV_EXT_M          (1ULL << 1)
+#define OCRISCV_EXT_A          (1ULL << 2)
+#define OCRISCV_EXT_F          (1ULL << 3)
+#define OCRISCV_EXT_D          (1ULL << 4)
+#define OCRISCV_EXT_C          (1ULL << 5)
+#define OCRISCV_EXT_V          (1ULL << 6)
+#define OCRISCV_EXT_ZICSR      (1ULL << 7)
+#define OCRISCV_EXT_ZIFENCEI   (1ULL << 8)
+#define OCRISCV_EXT_ZBA        (1ULL << 9)
+#define OCRISCV_EXT_ZBB        (1ULL << 10)
+#define OCRISCV_EXT_ZBS        (1ULL << 11)
+#define OCRISCV_EXT_ZICBOZ     (1ULL << 12)
+#define OCRISCV_EXT_ZICOND     (1ULL << 13)
+#define OCRISCV_EXT_SSTC       (1ULL << 14)
+#define OCRISCV_EXT_SVINVAL    (1ULL << 15)
+#define OCRISCV_EXT_XTHEAD     (1ULL << 16)
+
+#define OCRISCV_EXT_G (OCRISCV_EXT_I | OCRISCV_EXT_M | OCRISCV_EXT_A | OCRISCV_EXT_F | \
+                       OCRISCV_EXT_D | OCRISCV_EXT_ZICSR | OCRISCV_EXT_ZIFENCEI)
+#define OCRISCV_EXT_RV64GCV_DEFAULT (OCRISCV_EXT_G | OCRISCV_EXT_C | OCRISCV_EXT_V | \
+                                     OCRISCV_EXT_ZBA | OCRISCV_EXT_ZBB | OCRISCV_EXT_ZBS | \
+                                     OCRISCV_EXT_ZICBOZ | OCRISCV_EXT_ZICOND)
+#define OCRISCV_EXT_MAX (OCRISCV_EXT_RV64GCV_DEFAULT | OCRISCV_EXT_SSTC | OCRISCV_EXT_SVINVAL)
+
+/* Privilege mode flags (ocriscv_isa_config_t::priv_mask) */
+#define OCRISCV_PRIV_M   (1U << 0)
+#define OCRISCV_PRIV_S   (1U << 1)
+#define OCRISCV_PRIV_U   (1U << 2)
+#define OCRISCV_PRIV_MSU (OCRISCV_PRIV_M | OCRISCV_PRIV_S | OCRISCV_PRIV_U)
+
+/* Virtual-memory translation modes (ocriscv_isa_config_t::mmu_modes) */
+#define OCRISCV_MMU_BARE (1U << 0)
+#define OCRISCV_MMU_SV39 (1U << 1)
+#define OCRISCV_MMU_SV48 (1U << 2)
+#define OCRISCV_MMU_SV57 (1U << 3)
+
+typedef struct ocriscv_isa_config {
+    uint64_t ext_mask;
+    uint32_t priv_mask;
+    uint32_t mmu_modes;
+    uint16_t vlen_bits;
+    uint16_t cbom_bytes;
+    uint64_t mvendorid;
+    uint64_t marchid;
+    uint64_t mimpid;
+} ocriscv_isa_config_t;
+
+typedef struct ocriscv_cpu_profile {
+    const char *name;
+    const char *description;
+    ocriscv_isa_config_t isa;
+} ocriscv_cpu_profile_t;
+
+typedef struct ocriscv_machine ocriscv_machine_t;
+typedef bool (*ocriscv_custom_insn_fn)(ocriscv_machine_t *machine, uint32_t hart,
+                                       uint32_t insn, void *user, uint64_t *io_next_pc);
+typedef bool (*ocriscv_custom_csr_read_fn)(ocriscv_machine_t *machine, uint32_t hart,
+                                           uint32_t csr, int priv, void *user, uint64_t *out_value);
+typedef bool (*ocriscv_custom_csr_write_fn)(ocriscv_machine_t *machine, uint32_t hart,
+                                            uint32_t csr, int priv, uint64_t value, void *user);
+
+#endif /* OCRISCV_ISA_TYPES_DEFINED */
+
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -235,6 +304,13 @@ extern "C" {
 /* Sv39 PTE flags */
 #define RV_SATP_MODE_BARE 0
 #define RV_SATP_MODE_SV39 8
+#define RV_SATP_MODE_SV48 9
+#define RV_SATP_MODE_SV57 10
+#define RV_CSR_STIMECMP   0x14D
+
+static inline bool rv64_satp_mode_is_paged(uint32_t mode) {
+    return mode >= RV_SATP_MODE_SV39 && mode <= RV_SATP_MODE_SV57;
+}
 #define RV_PTE_V (1ULL << 0)
 #define RV_PTE_R (1ULL << 1)
 #define RV_PTE_W (1ULL << 2)
@@ -407,6 +483,15 @@ typedef struct rv64_machine {
      * Mapped pages are never passed to free(); ram_resize_m materializes them first. */
     uint8_t *ram_cow_base;
     size_t ram_cow_len;
+
+    /* Public wrapper handle & user-extensible custom opcode / CSR hooks */
+    ocriscv_machine_t *public_handle;
+    ocriscv_custom_insn_fn custom_insn[4];
+    void *custom_insn_user[4];
+    uint8_t custom_insn_mask;
+    ocriscv_custom_csr_read_fn custom_csr_read;
+    ocriscv_custom_csr_write_fn custom_csr_write;
+    void *custom_csr_user;
 } rv64_machine_t;
 
 #define RV_FAST_UART_RING_SIZE 131072U
@@ -577,6 +662,19 @@ typedef struct rv64_cpu {
      * superpage ASID presence bits (conservative full-flush fallback). */
     uint32_t tlb_asid_gen[RV_TLB_ASID_COUNT];
     uint8_t  tlb_super_asid_bits[RV_TLB_SUPER_ASID_BYTES];
+
+    /* Runtime configurable ISA profile & optional vendor CSR bank (kept at tail so hot JIT offsets stay disp8/compact!) */
+    ocriscv_isa_config_t isa;
+    uint8_t  isa_customized;
+    uint8_t  _isa_pad[7];
+    uint64_t thead_mxstatus;
+    uint64_t thead_mhcr;
+    uint64_t thead_mcor;
+    uint64_t thead_mhpmcr;
+    uint64_t thead_mhint;
+    uint64_t thead_sxstatus;
+    uint64_t thead_shcr;
+    uint64_t thead_scer;
 } rv64_cpu_t;
 
 /* Shared internal helpers exported from ocriscv_native.c for ocriscv_jit.c */
@@ -615,6 +713,7 @@ int64_t rv64_jit_helper_amo_slow(rv64_cpu_t *ctx, uint64_t insn, uint64_t insn_l
 int64_t rv64_jit_helper_trap(rv64_cpu_t *ctx, uint64_t cause, uint64_t tval, uint64_t retired_before);
 int64_t rv64_jit_helper_ecall(rv64_cpu_t *ctx, uint64_t insn_len, uint64_t retired_before, uint64_t r12_tb_start);
 int64_t rv64_jit_helper_wfi(rv64_cpu_t *ctx, uint64_t insn_len, uint64_t retired_before, uint64_t r12_tb_start);
+int64_t rv64_jit_helper_custom_insn(rv64_cpu_t *ctx, uint64_t insn64, uint64_t packed_len_ret, uint64_t r12_tb_start);
 #if defined(__aarch64__)
 int64_t rv64_jit_helper_priv(rv64_cpu_t *ctx, uint64_t insn, uint64_t len, uint64_t retired);
 #endif

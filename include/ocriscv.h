@@ -89,8 +89,28 @@ typedef struct ocriscv_fdt_config {
     const uint8_t *rng_seed;    /* 64 bytes, or NULL for built-in seed */
 } ocriscv_fdt_config_t;
 
-/* Build an FDT v17 blob. Returns a malloc'd buffer (caller frees) or NULL. */
+typedef struct ocriscv_machine ocriscv_machine_t;
+typedef struct ocriscv_fdt_writer ocriscv_fdt_writer_t;
+
+/* Public FDT v17 node/property writer helpers for self-describing device plugins. */
+void ocriscv_fdt_begin_node(ocriscv_fdt_writer_t *w, const char *name);
+void ocriscv_fdt_end_node(ocriscv_fdt_writer_t *w);
+void ocriscv_fdt_prop_empty(ocriscv_fdt_writer_t *w, const char *name);
+void ocriscv_fdt_prop_u32(ocriscv_fdt_writer_t *w, const char *name, uint32_t value);
+void ocriscv_fdt_prop_u64(ocriscv_fdt_writer_t *w, const char *name, uint64_t value);
+void ocriscv_fdt_prop_u32_array(ocriscv_fdt_writer_t *w, const char *name, const uint32_t *vals, size_t count);
+void ocriscv_fdt_prop_u64_array(ocriscv_fdt_writer_t *w, const char *name, const uint64_t *vals, size_t count);
+void ocriscv_fdt_prop_reg(ocriscv_fdt_writer_t *w, uint64_t base, uint64_t size);
+void ocriscv_fdt_prop_plic_irq(ocriscv_fdt_writer_t *w, uint32_t irq);
+void ocriscv_fdt_prop_string(ocriscv_fdt_writer_t *w, const char *name, const char *value);
+void ocriscv_fdt_prop_string_list(ocriscv_fdt_writer_t *w, const char *name, const char *const *vals, size_t count);
+
+/* Build an FDT v17 blob. Returns a malloc'd buffer (caller frees) or NULL.
+ * ocriscv_fdt_build_for_machine additionally emits per-hart ISA/MMU traits and
+ * invokes emit_fdt() on every attached plugin peripheral. */
 uint8_t *ocriscv_fdt_build(const ocriscv_fdt_config_t *config, size_t *out_len);
+uint8_t *ocriscv_fdt_build_for_machine(const ocriscv_machine_t *machine,
+                                       const ocriscv_fdt_config_t *config, size_t *out_len);
 
 /* Pure-C SiFive PLIC core (QEMU virt: 63 sources, 2 contexts per hart). */
 #define OCRISCV_PLIC_NUM_SOURCES 64
@@ -146,6 +166,10 @@ typedef struct ocriscv_device_ops {
     void (*write)(void *ctx, uint64_t offset, uint32_t width, uint64_t value);
     void (*reset)(void *ctx);
     void (*tick)(void *ctx, uint64_t now_ns);
+    /* Optional self-describing plugin hooks (leave NULL when unused): */
+    void (*emit_fdt)(void *ctx, const ocriscv_device_t *dev, ocriscv_fdt_writer_t *fdt);
+    bool (*save_state)(void *ctx, uint8_t **out_data, size_t *out_len);
+    bool (*load_state)(void *ctx, const uint8_t *data, size_t len);
 } ocriscv_device_ops_t;
 
 struct ocriscv_device {
@@ -166,6 +190,50 @@ bool ocriscv_machine_mmio_write(ocriscv_machine_t *machine, uint64_t phys_addr,
                                uint32_t width, uint64_t value);
 size_t ocriscv_machine_device_count(const ocriscv_machine_t *machine);
 ocriscv_device_t *ocriscv_machine_device_at(const ocriscv_machine_t *machine, size_t index);
+
+/* Generic host-backed MMIO memory/register window (allocates zeroed buffer if host_ptr == NULL). */
+typedef struct ocriscv_host_region ocriscv_host_region_t;
+ocriscv_host_region_t *ocriscv_host_region_create(void *host_ptr, uint64_t phys_base,
+                                                  uint64_t size, bool read_only,
+                                                  const char *name);
+void ocriscv_host_region_destroy(ocriscv_host_region_t *region);
+ocriscv_device_t *ocriscv_host_region_device(ocriscv_host_region_t *region);
+void *ocriscv_host_region_data(ocriscv_host_region_t *region);
+
+/* Canonical plugin peripheral reference: SoC DMA + IEEE-802.3 CRC32 engine (0x10014000, IRQ 22) */
+#define OCRISCV_SOC_DMA_BASE_ADDR       0x10014000ULL
+#define OCRISCV_SOC_DMA_SIZE            0x1000ULL
+#define OCRISCV_SOC_DMA_DEFAULT_IRQ     22
+#define OCRISCV_SOC_DMA_MAGIC           0x4F43444DU /* "OCDM" */
+#define OCRISCV_SOC_DMA_REG_MAGIC       0x00U
+#define OCRISCV_SOC_DMA_REG_VERSION     0x04U
+#define OCRISCV_SOC_DMA_REG_SRC_LO      0x08U
+#define OCRISCV_SOC_DMA_REG_SRC_HI      0x0CU
+#define OCRISCV_SOC_DMA_REG_DST_LO      0x10U
+#define OCRISCV_SOC_DMA_REG_DST_HI      0x14U
+#define OCRISCV_SOC_DMA_REG_LEN         0x18U
+#define OCRISCV_SOC_DMA_REG_FILL        0x1CU
+#define OCRISCV_SOC_DMA_REG_CTRL        0x20U
+#define OCRISCV_SOC_DMA_REG_STATUS      0x24U
+#define OCRISCV_SOC_DMA_REG_CRC_RESULT  0x28U
+#define OCRISCV_SOC_DMA_REG_XFER_COUNT  0x2CU
+#define OCRISCV_SOC_DMA_OP_MEMCPY       0U
+#define OCRISCV_SOC_DMA_OP_MEMSET       1U
+#define OCRISCV_SOC_DMA_OP_CRC32        2U
+#define OCRISCV_SOC_DMA_CTRL_START      (1U << 0)
+#define OCRISCV_SOC_DMA_CTRL_OP(op)     (((uint32_t)(op) & 0x3U) << 1)
+#define OCRISCV_SOC_DMA_CTRL_IRQ_EN     (1U << 3)
+#define OCRISCV_SOC_DMA_CTRL_IRQ_ACK    (1U << 4)
+#define OCRISCV_SOC_DMA_STATUS_DONE     (1U << 0)
+#define OCRISCV_SOC_DMA_STATUS_ERR      (1U << 1)
+#define OCRISCV_SOC_DMA_STATUS_IRQ_PENDING (1U << 2)
+typedef struct ocriscv_soc_dma ocriscv_soc_dma_t;
+ocriscv_soc_dma_t *ocriscv_soc_dma_create(ocriscv_machine_t *machine, ocriscv_plic_t *plic,
+                                          int irq, uint64_t base_addr);
+void ocriscv_soc_dma_destroy(ocriscv_soc_dma_t *dma);
+ocriscv_device_t *ocriscv_soc_dma_device(ocriscv_soc_dma_t *dma);
+uint32_t ocriscv_soc_dma_xfer_count(const ocriscv_soc_dma_t *dma);
+uint32_t ocriscv_soc_dma_last_crc32(const ocriscv_soc_dma_t *dma);
 
 /* UART16550 (QEMU virt 0x10000000, IRQ 10) */
 #define OCRISCV_UART_BASE_ADDR 0x10000000ULL
@@ -1548,12 +1616,104 @@ int ocriscv_get_hart_state(const ocriscv_machine_t *machine, uint32_t hart);
 void ocriscv_boot_supervisor(ocriscv_machine_t *machine, uint32_t hart, uint64_t entry_pc,
                              uint64_t dtb_pa);
 
+#ifndef OCRISCV_ISA_TYPES_DEFINED
+#define OCRISCV_ISA_TYPES_DEFINED
+
+/* Configurable RISC-V ISA extension bitmask (ocriscv_isa_config_t::ext_mask) */
+#define OCRISCV_EXT_I          (1ULL << 0)
+#define OCRISCV_EXT_M          (1ULL << 1)
+#define OCRISCV_EXT_A          (1ULL << 2)
+#define OCRISCV_EXT_F          (1ULL << 3)
+#define OCRISCV_EXT_D          (1ULL << 4)
+#define OCRISCV_EXT_C          (1ULL << 5)
+#define OCRISCV_EXT_V          (1ULL << 6)
+#define OCRISCV_EXT_ZICSR      (1ULL << 7)
+#define OCRISCV_EXT_ZIFENCEI   (1ULL << 8)
+#define OCRISCV_EXT_ZBA        (1ULL << 9)
+#define OCRISCV_EXT_ZBB        (1ULL << 10)
+#define OCRISCV_EXT_ZBS        (1ULL << 11)
+#define OCRISCV_EXT_ZICBOZ     (1ULL << 12)
+#define OCRISCV_EXT_ZICOND     (1ULL << 13)
+#define OCRISCV_EXT_SSTC       (1ULL << 14)
+#define OCRISCV_EXT_SVINVAL    (1ULL << 15)
+#define OCRISCV_EXT_XTHEAD     (1ULL << 16)
+
+#define OCRISCV_EXT_G (OCRISCV_EXT_I | OCRISCV_EXT_M | OCRISCV_EXT_A | OCRISCV_EXT_F | \
+                       OCRISCV_EXT_D | OCRISCV_EXT_ZICSR | OCRISCV_EXT_ZIFENCEI)
+#define OCRISCV_EXT_RV64GCV_DEFAULT (OCRISCV_EXT_G | OCRISCV_EXT_C | OCRISCV_EXT_V | \
+                                     OCRISCV_EXT_ZBA | OCRISCV_EXT_ZBB | OCRISCV_EXT_ZBS | \
+                                     OCRISCV_EXT_ZICBOZ | OCRISCV_EXT_ZICOND)
+#define OCRISCV_EXT_MAX (OCRISCV_EXT_RV64GCV_DEFAULT | OCRISCV_EXT_SSTC | OCRISCV_EXT_SVINVAL)
+
+/* Privilege mode flags (ocriscv_isa_config_t::priv_mask) */
+#define OCRISCV_PRIV_M   (1U << 0)
+#define OCRISCV_PRIV_S   (1U << 1)
+#define OCRISCV_PRIV_U   (1U << 2)
+#define OCRISCV_PRIV_MSU (OCRISCV_PRIV_M | OCRISCV_PRIV_S | OCRISCV_PRIV_U)
+
+/* Virtual-memory translation modes (ocriscv_isa_config_t::mmu_modes) */
+#define OCRISCV_MMU_BARE (1U << 0)
+#define OCRISCV_MMU_SV39 (1U << 1)
+#define OCRISCV_MMU_SV48 (1U << 2)
+#define OCRISCV_MMU_SV57 (1U << 3)
+
+typedef struct ocriscv_isa_config {
+    uint64_t ext_mask;
+    uint32_t priv_mask;
+    uint32_t mmu_modes;
+    uint16_t vlen_bits;
+    uint16_t cbom_bytes;
+    uint64_t mvendorid;
+    uint64_t marchid;
+    uint64_t mimpid;
+} ocriscv_isa_config_t;
+
+typedef struct ocriscv_cpu_profile {
+    const char *name;
+    const char *description;
+    ocriscv_isa_config_t isa;
+} ocriscv_cpu_profile_t;
+
+typedef struct ocriscv_machine ocriscv_machine_t;
+typedef bool (*ocriscv_custom_insn_fn)(ocriscv_machine_t *machine, uint32_t hart,
+                                       uint32_t insn, void *user, uint64_t *io_next_pc);
+typedef bool (*ocriscv_custom_csr_read_fn)(ocriscv_machine_t *machine, uint32_t hart,
+                                           uint32_t csr, int priv, void *user, uint64_t *out_value);
+typedef bool (*ocriscv_custom_csr_write_fn)(ocriscv_machine_t *machine, uint32_t hart,
+                                            uint32_t csr, int priv, uint64_t value, void *user);
+
+#endif /* OCRISCV_ISA_TYPES_DEFINED */
+
+/* --- Configurable ISA Extensions, CPU Core Profiles & Custom Instructions/CSRs --- */
+size_t ocriscv_cpu_profile_count(void);
+const ocriscv_cpu_profile_t *ocriscv_cpu_profile_at(size_t index);
+const ocriscv_cpu_profile_t *ocriscv_find_cpu_profile(const char *name);
+bool ocriscv_parse_isa_string(const char *isa_str, ocriscv_isa_config_t *io_cfg);
+size_t ocriscv_format_isa_string(const ocriscv_isa_config_t *cfg, char *buf, size_t cap);
+const char *ocriscv_format_mmu_type(uint32_t mmu_modes);
+
+bool ocriscv_set_hart_isa(ocriscv_machine_t *machine, uint32_t hart, const ocriscv_isa_config_t *cfg);
+bool ocriscv_get_hart_isa(const ocriscv_machine_t *machine, uint32_t hart, ocriscv_isa_config_t *out_cfg);
+bool ocriscv_set_hart_profile(ocriscv_machine_t *machine, uint32_t hart, const char *profile_or_isa);
+bool ocriscv_set_cpu_profile(ocriscv_machine_t *machine, const char *profile_or_isa);
+bool ocriscv_is_hart_isa_customized(const ocriscv_machine_t *machine, uint32_t hart);
+
+/* Custom opcode slots: 0 -> custom-0 (0x0B), 1 -> custom-1 (0x2B), 2 -> custom-2 (0x5B), 3 -> custom-3 (0x7B) */
+bool ocriscv_register_custom_insn(ocriscv_machine_t *machine, uint32_t custom_slot,
+                                  ocriscv_custom_insn_fn fn, void *user);
+bool ocriscv_register_custom_csr(ocriscv_machine_t *machine,
+                                 ocriscv_custom_csr_read_fn read_fn,
+                                 ocriscv_custom_csr_write_fn write_fn,
+                                 void *user);
+uint64_t ocriscv_read_csr_debug(const ocriscv_machine_t *machine, uint32_t hart, uint32_t csr);
+
 /* --- Pure-C VM snapshot export/import (OCRSNAP1 container, version 2) --- */
 typedef bool (*ocriscv_snapshot_save_fn)(void *user, uint8_t **out_data, size_t *out_len);
 typedef bool (*ocriscv_snapshot_load_fn)(void *user, const uint8_t *data, size_t len);
 /* Register a named device-state codec stored in every OCRSNAP1 v2 snapshot. */
 bool ocriscv_snapshot_register(ocriscv_machine_t *machine, const char *name, void *user,
                                ocriscv_snapshot_save_fn save, ocriscv_snapshot_load_fn load);
+bool ocriscv_snapshot_unregister(ocriscv_machine_t *machine, const char *name);
 bool ocriscv_snapshot_register_platform_devices(ocriscv_machine_t *machine, ocriscv_plic_t *plic,
                                                 ocriscv_uart_t *uart, ocriscv_clint_dev_t *clint,
                                                 ocriscv_rtc_t *rtc, ocriscv_bochs_display_t *bochs,

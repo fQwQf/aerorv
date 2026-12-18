@@ -1,0 +1,679 @@
+#ifndef OCRISCV_CORE_API_H
+#define OCRISCV_CORE_API_H
+
+/* ============================================================================
+ * Public pure-C core API (native/include/ocriscv.h) — shared by libocriscv
+ * and the standalone ocriscv-cli; no JNI/JVM types cross this boundary.
+ * ========================================================================== */
+
+void ocriscv_platform_machine_cleanup(ocriscv_machine_t *machine);
+
+void *ocriscv_machine_get_platform_bus(const ocriscv_machine_t *machine) {
+    return machine != NULL ? machine->platform_bus : NULL;
+}
+
+void ocriscv_machine_set_platform_bus(ocriscv_machine_t *machine, void *bus) {
+    if (machine != NULL) machine->platform_bus = bus;
+}
+
+static rv64_cpu_t *ocriscv_hart_ptr(ocriscv_machine_t *machine, uint32_t hart) {
+    if (machine == NULL || machine->m == NULL || hart >= machine->m->num_harts) {
+        return NULL;
+    }
+    return machine->m->harts[hart];
+}
+
+static const rv64_cpu_t *ocriscv_hart_ptr_const(const ocriscv_machine_t *machine, uint32_t hart) {
+    if (machine == NULL || machine->m == NULL || hart >= machine->m->num_harts) {
+        return NULL;
+    }
+    return machine->m->harts[hart];
+}
+
+ocriscv_machine_t *ocriscv_create(uint64_t ram_base, uint64_t ram_size, uint32_t num_harts) {
+    if (ram_size > RV_MAX_NATIVE_RAM_BYTES) {
+        return NULL;
+    }
+    if (num_harts < 1U) {
+        num_harts = 1U;
+    }
+    if (num_harts > RV_MAX_HARTS) {
+        num_harts = RV_MAX_HARTS;
+    }
+    rv64_machine_t *m = create_machine(ram_base, ram_size, num_harts);
+    if (m == NULL) {
+        return NULL;
+    }
+    ocriscv_machine_t *handle = (ocriscv_machine_t *)calloc(1U, sizeof(ocriscv_machine_t));
+    if (handle == NULL) {
+        destroy_machine(m);
+        return NULL;
+    }
+    handle->m = m;
+    m->public_handle = handle;
+    return handle;
+}
+
+void ocriscv_destroy(ocriscv_machine_t *machine) {
+    if (machine == NULL) {
+        return;
+    }
+    ocriscv_snap_codec_t *sc = machine->snap_codecs;
+    while (sc != NULL) {
+        ocriscv_snap_codec_t *next = sc->next;
+        free(sc->name);
+        free(sc);
+        sc = next;
+    }
+    machine->snap_codecs = NULL;
+    ocriscv_platform_machine_cleanup(machine);
+    destroy_machine(machine->m);
+    machine->m = NULL;
+    free(machine);
+}
+
+uint32_t ocriscv_num_harts(const ocriscv_machine_t *machine) {
+    return (machine != NULL && machine->m != NULL) ? machine->m->num_harts : 0U;
+}
+
+void ocriscv_reset(ocriscv_machine_t *machine, uint32_t hart, uint64_t entry_pc) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL) {
+        return;
+    }
+    cpu_reset(ctx, entry_pc);
+}
+
+bool ocriscv_ram_read(const ocriscv_machine_t *machine, uint64_t phys_addr, void *dst, size_t len) {
+    if (machine == NULL || machine->m == NULL || (len > 0U && dst == NULL)) {
+        return false;
+    }
+    rv64_machine_t *m = machine->m;
+    if (len == 0U) {
+        return ram_in_bounds_m(m, phys_addr, 0ULL) || len == 0U;
+    }
+    if (!ram_in_bounds_m(m, phys_addr, (uint64_t)len)) {
+        return false;
+    }
+    uint8_t *out = (uint8_t *)dst;
+    uint64_t cur = phys_addr - m->ram_base;
+    size_t remaining = len;
+    while (remaining > 0U) {
+        uint32_t page_idx = (uint32_t)(cur >> RV_RAM_PAGE_SHIFT);
+        uint32_t page_off = (uint32_t)(cur & RV_RAM_PAGE_MASK);
+        size_t chunk = (size_t)RV_RAM_PAGE_SIZE - page_off;
+        if (chunk > remaining) chunk = remaining;
+        const uint8_t *page = __atomic_load_n(&m->pages[page_idx], __ATOMIC_ACQUIRE);
+        if (page != NULL) {
+            memcpy(out, page + page_off, chunk);
+        } else {
+            memset(out, 0, chunk);
+        }
+        out += chunk;
+        cur += chunk;
+        remaining -= chunk;
+    }
+    return true;
+}
+
+bool ocriscv_ram_write(ocriscv_machine_t *machine, uint64_t phys_addr, const void *src, size_t len) {
+    if (machine == NULL || machine->m == NULL || (len > 0U && src == NULL)) {
+        return false;
+    }
+    rv64_machine_t *m = machine->m;
+    if (len == 0U) {
+        return ram_in_bounds_m(m, phys_addr, 0ULL);
+    }
+    if (!ram_in_bounds_m(m, phys_addr, (uint64_t)len)) {
+        return false;
+    }
+    rv64_cpu_t *single_ctx = (m->num_harts == 1U) ? m->harts[0] : NULL;
+    const uint8_t *in = (const uint8_t *)src;
+    uint64_t cur = phys_addr - m->ram_base;
+    size_t remaining = len;
+    while (remaining > 0U) {
+        uint32_t page_idx = (uint32_t)(cur >> RV_RAM_PAGE_SHIFT);
+        uint32_t page_off = (uint32_t)(cur & RV_RAM_PAGE_MASK);
+        size_t chunk = (size_t)RV_RAM_PAGE_SIZE - page_off;
+        if (chunk > remaining) chunk = remaining;
+        uint8_t *page = ram_get_or_alloc_page_m(m, single_ctx, page_idx);
+        if (page == NULL) {
+            return false;
+        }
+        memcpy(page + page_off, in, chunk);
+        in += chunk;
+        cur += chunk;
+        remaining -= chunk;
+    }
+    uint64_t off = phys_addr - m->ram_base;
+    size_t left = len;
+    while (left > 0U) {
+        uint32_t chunk = (left > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)left;
+        rv64_jit_smc_write_range_machine(m, off, chunk);
+        off += chunk;
+        left -= chunk;
+    }
+    return true;
+}
+
+bool ocriscv_ram_zero(ocriscv_machine_t *machine, uint64_t phys_addr, size_t len) {
+    if (machine == NULL || machine->m == NULL) {
+        return false;
+    }
+    rv64_machine_t *m = machine->m;
+    if (len == 0U) {
+        return ram_in_bounds_m(m, phys_addr, 0ULL);
+    }
+    if (!ram_in_bounds_m(m, phys_addr, (uint64_t)len)) {
+        return false;
+    }
+    rv64_cpu_t *single_ctx = (m->num_harts == 1U) ? m->harts[0] : NULL;
+    uint64_t cur = phys_addr - m->ram_base;
+    size_t remaining = len;
+    while (remaining > 0U) {
+        uint32_t page_idx = (uint32_t)(cur >> RV_RAM_PAGE_SHIFT);
+        uint32_t page_off = (uint32_t)(cur & RV_RAM_PAGE_MASK);
+        size_t chunk = (size_t)RV_RAM_PAGE_SIZE - page_off;
+        if (chunk > remaining) chunk = remaining;
+        uint8_t *page = ram_get_or_alloc_page_m(m, single_ctx, page_idx);
+        if (page == NULL) {
+            return false;
+        }
+        memset(page + page_off, 0, chunk);
+        cur += chunk;
+        remaining -= chunk;
+    }
+    rv64_jit_smc_write_range_machine(m, phys_addr - m->ram_base,
+                                     (uint32_t)((len > (size_t)UINT32_MAX) ? UINT32_MAX : len));
+    return true;
+}
+
+uint64_t ocriscv_get_reg(const ocriscv_machine_t *machine, uint32_t hart, uint32_t index) {
+    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+    if (ctx == NULL || index >= 32U) {
+        return 0ULL;
+    }
+    return (index == 0U) ? 0ULL : ctx->regs[index];
+}
+
+void ocriscv_set_reg(ocriscv_machine_t *machine, uint32_t hart, uint32_t index, uint64_t value) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL || index == 0U || index >= 32U) {
+        return;
+    }
+    ctx->regs[index] = value;
+}
+
+uint64_t ocriscv_get_pc(const ocriscv_machine_t *machine, uint32_t hart) {
+    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+    return (ctx != NULL) ? ctx->pc : 0ULL;
+}
+
+void ocriscv_set_pc(ocriscv_machine_t *machine, uint32_t hart, uint64_t pc) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx != NULL) {
+        ctx->pc = pc;
+    }
+}
+
+void ocriscv_set_privilege(ocriscv_machine_t *machine, uint32_t hart, int privilege) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx != NULL && (privilege == RV_PRIV_U || privilege == RV_PRIV_S || privilege == RV_PRIV_M)) {
+        ctx->privilege = (int32_t)privilege;
+    }
+}
+
+void ocriscv_set_jit_enabled(ocriscv_machine_t *machine, bool enabled) {
+    if (machine == NULL || machine->m == NULL) {
+        return;
+    }
+    for (uint32_t h = 0U; h < machine->m->num_harts; ++h) {
+        if (machine->m->harts[h] != NULL) {
+            machine->m->harts[h]->jit_enabled = enabled ? 1 : 0;
+        }
+    }
+}
+
+bool ocriscv_is_jit_active(const ocriscv_machine_t *machine, uint32_t hart) {
+    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+    return ctx != NULL && ctx->jit != NULL;
+}
+
+int ocriscv_run_slice(ocriscv_machine_t *machine, uint32_t hart, int32_t max_steps,
+                      const ocriscv_clint_t *clint, ocriscv_slice_result_t *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL) {
+        return OCRISCV_EXIT_BUDGET;
+    }
+    int64_t cparams[6];
+    const int64_t *cp = NULL;
+    if (clint != NULL) {
+        cparams[0] = (int64_t)clint->mtime;
+        cparams[1] = (int64_t)clint->mtimecmp;
+        cparams[2] = (int64_t)clint->stimecmp;
+        cparams[3] = clint->sbi_timer_armed ? 1 : 0;
+        cparams[4] = (int64_t)(clint->msip & 1);
+        cparams[5] = (clint->ticks_per_256_insns < 0) ? -1 : clint->ticks_per_256_insns;
+        cp = cparams;
+    }
+    int64_t raw[14];
+    int32_t rc = run_hart_slice_core_raw(ctx, max_steps, cp, raw);
+    if (out != NULL) {
+        out->exit_code = (int)rc;
+        out->steps_executed = (int64_t)raw[1];
+        out->trap_cause = (uint64_t)raw[2];
+        out->trap_tval = (uint64_t)raw[3];
+        out->mmio_phys_addr = (uint64_t)raw[4];
+        out->mmio_width = (uint32_t)raw[5];
+        out->mmio_write_val = (uint64_t)raw[6];
+        out->new_mtime = (uint64_t)raw[7];
+        out->mip = (uint64_t)raw[8];
+        out->timer_valid = (int)raw[9];
+        out->stimecmp = (uint64_t)raw[10];
+        out->sbi_timer_armed = (int)raw[11];
+        out->fast_uart_tx = (int)raw[12];
+        out->state_dirty = (uint64_t)raw[13];
+    }
+    return (int)rc;
+}
+
+bool ocriscv_complete_mmio(ocriscv_machine_t *machine, uint32_t hart, uint64_t read_value,
+                           bool fault, uint64_t fault_cause, uint64_t fault_tval) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL) {
+        return false;
+    }
+    return complete_mmio_core(ctx, read_value, fault, fault_cause, fault_tval, false);
+}
+
+void ocriscv_advance_pc_after_ecall(ocriscv_machine_t *machine, uint32_t hart) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL) {
+        return;
+    }
+    ctx->pc += (uint64_t)(uint32_t)ctx->pending_ecall_len;
+    ctx->mcycle++;
+    ctx->minstret++;
+    ctx->clint_insn_accum++;
+}
+
+void ocriscv_set_mip(ocriscv_machine_t *machine, uint32_t hart, uint64_t mip) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx != NULL) {
+        __atomic_store_n(&ctx->mip, mip, __ATOMIC_RELEASE);
+    }
+}
+
+void ocriscv_update_mip_bits(ocriscv_machine_t *machine, uint32_t hart,
+                             uint64_t set_bits, uint64_t clear_bits) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL) {
+        return;
+    }
+    rv64_mip_update_atomic(ctx, set_bits, clear_bits);
+    if (set_bits != 0ULL && ctx->num_harts > 1U) {
+        __atomic_fetch_or(&ctx->async_exit_flags, RV_EXIT_FLAG_IRQ, __ATOMIC_SEQ_CST);
+    }
+}
+
+uint64_t ocriscv_get_mip(const ocriscv_machine_t *machine, uint32_t hart) {
+    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+    return (ctx != NULL) ? rv64_mip_load_atomic(ctx) : 0ULL;
+}
+
+uint64_t ocriscv_ram_base(const ocriscv_machine_t *machine) {
+    return (machine != NULL && machine->m != NULL) ? machine->m->ram_base : 0ULL;
+}
+uint64_t ocriscv_ram_size(const ocriscv_machine_t *machine) {
+    return (machine != NULL && machine->m != NULL) ? machine->m->ram_size : 0ULL;
+}
+void ocriscv_ram_clear(ocriscv_machine_t *machine) {
+    if (machine == NULL || machine->m == NULL) return;
+    ram_clear_m(machine->m);
+    for (uint32_t h = 0; h < machine->m->num_harts; ++h) {
+        if (machine->m->harts[h] != NULL) {
+            rv64_cpu_t *ctx = machine->m->harts[h];
+            rv64_softmmu_flush_all(ctx);
+        }
+    }
+}
+
+/* Pure-C PFlash mirror hooks shared by the standalone PFlash device and JNI. */
+bool ocriscv_machine_pflash_configure(ocriscv_machine_t *machine, int slot, uint64_t base,
+                                      uint64_t size, const uint8_t *fill_per_64k) {
+    if (machine == NULL || machine->m == NULL || slot < 0 || slot >= (int)RV_MAX_PFLASH_SLOTS) return false;
+    rv64_machine_t *m = machine->m;
+    uint32_t s = (uint32_t)slot;
+    pflash_destroy_slot_m(m, s);
+    if (size == 0ULL) return true;
+    uint64_t ubase = base, usize = size;
+    if (usize > RV_PFLASH_MAX_BYTES || (usize & RV_PFLASH_CHUNK_MASK) != 0ULL ||
+        (ubase & 0xFFFULL) != 0ULL || ubase > UINT64_MAX - usize) return false;
+    uint32_t num_chunks = (uint32_t)(usize >> RV_PFLASH_CHUNK_SHIFT);
+    if (num_chunks == 0U) return false;
+    uint8_t **chunks = (uint8_t **)calloc(num_chunks, sizeof(uint8_t *));
+    uint8_t *fills = (uint8_t *)malloc(num_chunks);
+    if (chunks == NULL || fills == NULL) { free(chunks); free(fills); return false; }
+    memset(fills, 0xFF, num_chunks);
+    if (fill_per_64k != NULL) {
+        for (uint32_t i = 0U; i < num_chunks; ++i) fills[i] = fill_per_64k[i];
+    }
+    for (uint32_t i = 0U; i < num_chunks; ++i) {
+        uint8_t fb = fills[i];
+        if (fb != 0x00U && fb != 0xFFU) {
+            uint8_t *ch = (uint8_t *)malloc(RV_PFLASH_CHUNK_SIZE);
+            if (ch == NULL) {
+                for (uint32_t k = 0U; k < i; ++k) free(chunks[k]);
+                free(chunks); free(fills); return false;
+            }
+            memset(ch, fb, RV_PFLASH_CHUNK_SIZE);
+            chunks[i] = ch;
+        }
+    }
+    rv64_pflash_slot_t *pf = &m->pflash[s];
+    pf->base = ubase; pf->size = usize; pf->chunks_64k = chunks; pf->default_fill = fills;
+    pf->num_chunks = num_chunks; pf->array_mode = 1U; pf->has_jit_tb = 0U;
+    machine_flush_softmmu_all_harts(m);
+    return true;
+}
+void ocriscv_machine_pflash_set_array(ocriscv_machine_t *machine, int slot, bool array_mode) {
+    if (machine == NULL || machine->m == NULL || slot < 0 || slot >= (int)RV_MAX_PFLASH_SLOTS) return;
+    rv64_pflash_slot_t *pf = &machine->m->pflash[(uint32_t)slot];
+    if (pf->size == 0ULL) return;
+    uint8_t old_mode = pf->array_mode;
+    uint8_t new_mode = array_mode ? 1U : 0U;
+    __atomic_store_n(&pf->array_mode, new_mode, __ATOMIC_RELEASE);
+    if (old_mode != 0U && new_mode == 0U) {
+        bool need_jit = (__atomic_load_n(&pf->has_jit_tb, __ATOMIC_ACQUIRE) != 0U);
+        machine_sync_flush_all_harts(machine->m, need_jit);
+    }
+}
+void ocriscv_machine_pflash_fill_range(ocriscv_machine_t *machine, int slot, uint64_t offset,
+                                       uint64_t len, uint8_t fill_byte) {
+    if (machine == NULL || machine->m == NULL || slot < 0 || slot >= (int)RV_MAX_PFLASH_SLOTS || len == 0ULL) return;
+    rv64_machine_t *m = machine->m;
+    rv64_pflash_slot_t *pf = &m->pflash[(uint32_t)slot];
+    if (pf->size == 0ULL || pf->chunks_64k == NULL || pf->default_fill == NULL) return;
+    if (offset > pf->size || len > pf->size - offset) return;
+    uint8_t fb = fill_byte;
+    bool ptr_changed = false;
+    uint64_t cur = offset, rem = len;
+    bool allow_free = (m->num_harts == 1U);
+    while (rem > 0ULL) {
+        uint32_t c = (uint32_t)(cur >> RV_PFLASH_CHUNK_SHIFT);
+        uint32_t in_chunk = (uint32_t)(cur & RV_PFLASH_CHUNK_MASK);
+        uint32_t step = RV_PFLASH_CHUNK_SIZE - in_chunk;
+        if ((uint64_t)step > rem) step = (uint32_t)rem;
+        if (allow_free && in_chunk == 0U && step == RV_PFLASH_CHUNK_SIZE && (fb == 0x00U || fb == 0xFFU)) {
+            if (pf->chunks_64k[c] != NULL) { free(pf->chunks_64k[c]); pf->chunks_64k[c] = NULL; ptr_changed = true; }
+            if (pf->default_fill[c] != fb) { pf->default_fill[c] = fb; ptr_changed = true; }
+        } else {
+            uint8_t *ch = __atomic_load_n(&pf->chunks_64k[c], __ATOMIC_ACQUIRE);
+            if (ch == NULL) {
+                if (pf->default_fill[c] != fb) {
+                    ch = (uint8_t *)malloc(RV_PFLASH_CHUNK_SIZE);
+                    if (ch == NULL) break;
+                    memset(ch, pf->default_fill[c], RV_PFLASH_CHUNK_SIZE);
+                    memset(ch + in_chunk, fb, step);
+                    __atomic_store_n(&pf->chunks_64k[c], ch, __ATOMIC_RELEASE);
+                    ptr_changed = true;
+                }
+            } else memset(ch + in_chunk, fb, step);
+        }
+        cur += (uint64_t)step; rem -= (uint64_t)step;
+    }
+    bool need_jit = (__atomic_load_n(&pf->has_jit_tb, __ATOMIC_ACQUIRE) != 0U);
+    if (ptr_changed || need_jit) machine_sync_flush_all_harts(m, need_jit);
+}
+void ocriscv_machine_pflash_patch(ocriscv_machine_t *machine, int slot, uint64_t offset,
+                                  const uint8_t *data, size_t len) {
+    if (machine == NULL || machine->m == NULL || slot < 0 || slot >= (int)RV_MAX_PFLASH_SLOTS ||
+        data == NULL || len == 0U) return;
+    rv64_machine_t *m = machine->m;
+    rv64_pflash_slot_t *pf = &m->pflash[(uint32_t)slot];
+    if (pf->size == 0ULL || pf->chunks_64k == NULL || pf->default_fill == NULL) return;
+    if (offset > pf->size || (uint64_t)len > pf->size - offset) return;
+    bool allocated_new_chunk = false;
+    uint64_t cur = offset; size_t rem = len; size_t src_pos = 0U;
+    while (rem > 0U) {
+        uint32_t c = (uint32_t)(cur >> RV_PFLASH_CHUNK_SHIFT);
+        uint32_t in_chunk = (uint32_t)(cur & RV_PFLASH_CHUNK_MASK);
+        size_t step = RV_PFLASH_CHUNK_SIZE - in_chunk;
+        if (step > rem) step = rem;
+        uint8_t *ch = __atomic_load_n(&pf->chunks_64k[c], __ATOMIC_ACQUIRE);
+        if (ch == NULL) {
+            ch = (uint8_t *)malloc(RV_PFLASH_CHUNK_SIZE);
+            if (ch == NULL) break;
+            memset(ch, pf->default_fill[c], RV_PFLASH_CHUNK_SIZE);
+            __atomic_store_n(&pf->chunks_64k[c], ch, __ATOMIC_RELEASE);
+            allocated_new_chunk = true;
+        }
+        memcpy(ch + in_chunk, data + src_pos, step);
+        cur += (uint64_t)step; rem -= step; src_pos += step;
+    }
+    bool need_jit = (__atomic_load_n(&pf->has_jit_tb, __ATOMIC_ACQUIRE) != 0U);
+    if (allocated_new_chunk || need_jit) machine_sync_flush_all_harts(m, need_jit);
+}
+
+/* Platform VRAM hooks (the C framebuffer device currently owns its own linear buffer;
+ * these hooks let future shared-VRAM integration drive the native JIT fast path). */
+uint32_t ocriscv_machine_configure_vram(ocriscv_machine_t *machine, uint64_t base_addr,
+                                        uint32_t width, uint32_t height, uint32_t aperture_bytes,
+                                        bool clear_memory) {
+    (void)machine; (void)base_addr; (void)width; (void)height;
+    (void)aperture_bytes; (void)clear_memory;
+    return 0U;
+}
+
+uint32_t *ocriscv_machine_vram_pixels(ocriscv_machine_t *machine, uint32_t *out_width,
+                                      uint32_t *out_height, uint64_t *out_aperture_bytes) {
+    (void)machine;
+    if (out_width) *out_width = 0;
+    if (out_height) *out_height = 0;
+    if (out_aperture_bytes) *out_aperture_bytes = 0;
+    return NULL;
+}
+
+void ocriscv_machine_vram_mark_written(ocriscv_machine_t *machine, bool has_writes) {
+    (void)machine; (void)has_writes;
+}
+
+void ocriscv_flush_tlb(ocriscv_machine_t *machine, uint32_t hart) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL) return;
+    tlb_flush(ctx);
+    rv64_softmmu_sync_active(ctx);
+}
+void ocriscv_flush_jit(ocriscv_machine_t *machine, uint32_t hart) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx != NULL && ctx->jit != NULL) rv64_jit_flush(ctx);
+}
+void ocriscv_set_hart_state(ocriscv_machine_t *machine, uint32_t hart, int state) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx != NULL) __atomic_store_n(&ctx->hart_state, (uint32_t)state, __ATOMIC_RELEASE);
+}
+int ocriscv_get_hart_state(const ocriscv_machine_t *machine, uint32_t hart) {
+    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+    return ctx != NULL ? (int)__atomic_load_n(&ctx->hart_state, __ATOMIC_ACQUIRE) : -1;
+}
+uint64_t ocriscv_enqueue_rfence(ocriscv_machine_t *machine, uint32_t hart, uint32_t mask,
+                                uint64_t va, uint64_t size) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL || mask == 0U) return 0ULL;
+    return (uint64_t)rv64_enqueue_rfence_hart(ctx, mask, va, size);
+}
+uint64_t ocriscv_rfence_ack_seq(const ocriscv_machine_t *machine, uint32_t hart) {
+    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+    if (ctx == NULL) return 0ULL;
+    return __atomic_load_n(&ctx->rfence_ack_seq, __ATOMIC_ACQUIRE);
+}
+bool ocriscv_poll_hart_async(ocriscv_machine_t *machine, uint32_t hart) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL) return false;
+    return rv64_process_async_flags(ctx);
+}
+void ocriscv_set_live_wallclock(ocriscv_machine_t *machine, uint64_t anchor_mtime, bool enabled) {
+    if (machine == NULL || machine->m == NULL) return;
+    rv64_machine_t *m = machine->m;
+    uint32_t seq = __atomic_load_n(&m->mtime_anchor_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&m->mtime_anchor_seq, (seq + 1U) | 1U, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_store_n(&m->mtime_anchor_ns, rv_host_monotonic_ns(), __ATOMIC_RELAXED);
+    __atomic_store_n(&m->mtime_anchor_val, anchor_mtime, __ATOMIC_RELAXED);
+    __atomic_store_n(&m->mtime_live_wallclock, enabled ? 1U : 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->mtime_anchor_seq, ((seq + 1U) | 1U) + 1U, __ATOMIC_RELEASE);
+}
+bool ocriscv_get_live_mtime(const ocriscv_machine_t *machine, uint64_t *out_mtime) {
+    if (out_mtime != NULL) *out_mtime = 0ULL;
+    if (machine == NULL || machine->m == NULL || out_mtime == NULL) return false;
+    return rv_read_machine_live_mtime(machine->m, out_mtime);
+}
+
+void ocriscv_set_host_sbi_enabled(ocriscv_machine_t *machine, bool enabled) {
+    if (machine == NULL || machine->m == NULL) return;
+    for (uint32_t h = 0; h < machine->m->num_harts; ++h) {
+        if (machine->m->harts[h] != NULL) {
+            machine->m->harts[h]->host_sbi_enabled = enabled ? 1 : 0;
+        }
+    }
+}
+
+void ocriscv_boot_supervisor(ocriscv_machine_t *machine, uint32_t hart, uint64_t entry_pc,
+                             uint64_t dtb_pa) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL) return;
+    cpu_reset(ctx, entry_pc);
+    ctx->misa = (2ULL << 62) | (1ULL << 0) | (1ULL << 2) | (1ULL << 3) | (1ULL << 5) |
+                (1ULL << 8) | (1ULL << 12) | (1ULL << 18) | (1ULL << 20) | (1ULL << 21);
+    ctx->medeleg = 0xB1FFULL;
+    ctx->mideleg = (1ULL << 1) | (1ULL << 5) | (1ULL << 9);
+    ctx->mcounteren = 0x7ULL;
+    ctx->satp = 0ULL;
+    if ((ctx->isa.priv_mask & OCRISCV_PRIV_S) != 0U) {
+        ctx->privilege = RV_PRIV_S;
+        ctx->host_sbi_enabled = 1;
+    } else {
+        ctx->privilege = RV_PRIV_M;
+        ctx->host_sbi_enabled = 0;
+    }
+    ctx->regs[10] = 0ULL;
+    ctx->regs[11] = dtb_pa;
+    tlb_flush(ctx);
+    rv64_softmmu_sync_active(ctx);
+    if (ctx->jit != NULL) rv64_jit_flush(ctx);
+}
+
+
+bool ocriscv_set_hart_isa(ocriscv_machine_t *machine, uint32_t hart, const ocriscv_isa_config_t *cfg) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL || cfg == NULL) return false;
+    ocriscv_isa_config_t norm = *cfg;
+    rv64_normalize_isa_config(&norm);
+    ctx->isa = norm;
+    ctx->isa_customized = 1U;
+    ctx->misa = rv64_compute_misa(&ctx->isa);
+    csr_set_mstatus(ctx, ctx->mstatus);
+    if ((ctx->isa.priv_mask & OCRISCV_PRIV_S) == 0U) {
+        if (ctx->privilege == RV_PRIV_S) ctx->privilege = RV_PRIV_M;
+        ctx->satp = 0ULL;
+    } else if (!rv64_mmu_mode_supported(ctx, (uint32_t)((ctx->satp >> 60) & 0xFULL))) {
+        ctx->satp = 0ULL;
+    }
+    tlb_flush(ctx);
+    rv64_softmmu_sync_active(ctx);
+    if (ctx->jit != NULL) rv64_jit_flush(ctx);
+    return true;
+}
+
+bool ocriscv_get_hart_isa(const ocriscv_machine_t *machine, uint32_t hart, ocriscv_isa_config_t *out_cfg) {
+    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+    if (ctx == NULL || out_cfg == NULL) return false;
+    *out_cfg = ctx->isa;
+    return true;
+}
+
+bool ocriscv_is_hart_isa_customized(const ocriscv_machine_t *machine, uint32_t hart) {
+    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+    return ctx != NULL && ctx->isa_customized != 0U;
+}
+
+bool ocriscv_set_hart_profile(ocriscv_machine_t *machine, uint32_t hart, const char *profile_or_isa) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL || profile_or_isa == NULL || profile_or_isa[0] == '\0') return false;
+
+    /* Extract leading profile name up to ',' / '+' / '-' if present */
+    const char *sep = profile_or_isa;
+    while (*sep != '\0' && *sep != ',' && *sep != '+' && *sep != '-') sep++;
+    size_t head_len = (size_t)(sep - profile_or_isa);
+    ocriscv_isa_config_t cfg = ctx->isa;
+    bool matched_profile = false;
+    if (head_len > 0U && head_len < 64U) {
+        char head[64];
+        memcpy(head, profile_or_isa, head_len);
+        head[head_len] = '\0';
+        const ocriscv_cpu_profile_t *prof = ocriscv_find_cpu_profile(head);
+        if (prof != NULL) {
+            cfg = prof->isa;
+            matched_profile = true;
+        }
+    }
+    if (matched_profile) {
+        if (*sep != '\0' && !ocriscv_parse_isa_string(sep, &cfg)) {
+            return false;
+        }
+        return ocriscv_set_hart_isa(machine, hart, &cfg);
+    }
+    if (!ocriscv_parse_isa_string(profile_or_isa, &cfg)) {
+        return false;
+    }
+    return ocriscv_set_hart_isa(machine, hart, &cfg);
+}
+
+bool ocriscv_set_cpu_profile(ocriscv_machine_t *machine, const char *profile_or_isa) {
+    if (machine == NULL || machine->m == NULL || profile_or_isa == NULL) return false;
+    for (uint32_t h = 0U; h < machine->m->num_harts; ++h) {
+        if (!ocriscv_set_hart_profile(machine, h, profile_or_isa)) return false;
+    }
+    return true;
+}
+
+bool ocriscv_register_custom_insn(ocriscv_machine_t *machine, uint32_t custom_slot,
+                                  ocriscv_custom_insn_fn fn, void *user) {
+    if (machine == NULL || machine->m == NULL || custom_slot >= 4U) return false;
+    rv64_machine_t *m = machine->m;
+    m->custom_insn[custom_slot] = fn;
+    m->custom_insn_user[custom_slot] = user;
+    if (fn != NULL) m->custom_insn_mask |= (uint8_t)(1U << custom_slot);
+    else m->custom_insn_mask &= (uint8_t)~(1U << custom_slot);
+    for (uint32_t h = 0U; h < m->num_harts; ++h) {
+        if (m->harts[h] != NULL && m->harts[h]->jit != NULL) {
+            rv64_jit_flush(m->harts[h]);
+        }
+    }
+    return true;
+}
+
+bool ocriscv_register_custom_csr(ocriscv_machine_t *machine,
+                                 ocriscv_custom_csr_read_fn read_fn,
+                                 ocriscv_custom_csr_write_fn write_fn,
+                                 void *user) {
+    if (machine == NULL || machine->m == NULL) return false;
+    rv64_machine_t *m = machine->m;
+    m->custom_csr_read = read_fn;
+    m->custom_csr_write = write_fn;
+    m->custom_csr_user = user;
+    return true;
+}
+
+uint64_t ocriscv_read_csr_debug(const ocriscv_machine_t *machine, uint32_t hart, uint32_t csr) {
+    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+    if (ctx == NULL) return 0ULL;
+    uint64_t val = 0ULL, tc = 0ULL, tv = 0ULL;
+    if (csr_read(ctx, (int)(csr & 0xFFFU), RV_PRIV_M, &val, &tc, &tv)) return val;
+    return 0ULL;
+}
+
+#endif /* OCRISCV_CORE_API_H */

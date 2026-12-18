@@ -1,6 +1,6 @@
 #ifndef OCRISCV_BLOCK_INTERNAL_H
 #define OCRISCV_BLOCK_INTERNAL_H
-#include "../include/ocriscv.h"
+#include "ocriscv.h"
 
 struct ocriscv_block_backend {
     void *user;

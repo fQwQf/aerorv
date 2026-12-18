@@ -1,5 +1,5 @@
 /* Pure-C generic PCIe ECAM host bridge and PCI type-0 function model. */
-#include "../include/ocriscv.h"
+#include "ocriscv.h"
 #include <stdlib.h>
 #include <string.h>
 

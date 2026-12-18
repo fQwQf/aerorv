@@ -136,7 +136,7 @@ static inline uint32_t jit_compute_flags(const rv64_cpu_t *ctx) {
     if (ms & RV_MSTATUS_TVM)  f |= TB_FLAG_TVM;
     if (ms & RV_MSTATUS_TW)   f |= TB_FLAG_TW;
     f |= (uint32_t)(((ms & RV_MSTATUS_MPP_MASK) >> RV_MSTATUS_MPP_SHIFT) << 5);
-    if (((ctx->satp >> 60) & 0xFULL) == RV_SATP_MODE_SV39) {
+    if (rv64_satp_mode_is_paged((uint32_t)((ctx->satp >> 60) & 0xFULL))) {
         f |= TB_FLAG_SV39;
     }
     if ((ms & RV_MSTATUS_FS_MASK) != RV_MSTATUS_FS_OFF) {

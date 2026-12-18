@@ -1,5 +1,5 @@
 /* Pure-C host audio channel ring/mixer + IMA-ADPCM codec (Opus uses ocriscv_opus). */
-#include "../include/ocriscv.h"
+#include "ocriscv.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>

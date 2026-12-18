@@ -1373,6 +1373,77 @@ static void emit_pshufd(jit_buf_t *b, int dst, int src, uint8_t imm8) {
     emit_u8(b, imm8);
 }
 
+static void emit_pmovmskb_r32_xmm(jit_buf_t *b, int gpr, int xmm) {
+    emit_u8(b, 0x66U);
+    emit_rex_opt(b, gpr, 0, xmm);
+    emit_u8(b, 0x0FU);
+    emit_u8(b, 0xD7U);
+    emit_modrm_reg(b, gpr, xmm);
+}
+static void emit_psllq_imm(jit_buf_t *b, int xmm, uint8_t sh) {
+    emit_u8(b, 0x66U);
+    emit_rex_opt(b, 0, 0, xmm);
+    emit_u8(b, 0x0FU);
+    emit_u8(b, 0x73U);
+    emit_u8(b, (uint8_t)(0xF0U | (xmm & 7)));
+    emit_u8(b, sh);
+}
+static void emit_psrlq_imm(jit_buf_t *b, int xmm, uint8_t sh) {
+    emit_u8(b, 0x66U);
+    emit_rex_opt(b, 0, 0, xmm);
+    emit_u8(b, 0x0FU);
+    emit_u8(b, 0x73U);
+    emit_u8(b, (uint8_t)(0xD0U | (xmm & 7)));
+    emit_u8(b, sh);
+}
+static void emit_pslldq_imm(jit_buf_t *b, int xmm, uint8_t sh) {
+    emit_u8(b, 0x66U);
+    emit_rex_opt(b, 0, 0, xmm);
+    emit_u8(b, 0x0FU);
+    emit_u8(b, 0x73U);
+    emit_u8(b, (uint8_t)(0xF8U | (xmm & 7)));
+    emit_u8(b, sh);
+}
+static void emit_psrldq_imm(jit_buf_t *b, int xmm, uint8_t sh) {
+    emit_u8(b, 0x66U);
+    emit_rex_opt(b, 0, 0, xmm);
+    emit_u8(b, 0x0FU);
+    emit_u8(b, 0x73U);
+    emit_u8(b, (uint8_t)(0xD8U | (xmm & 7)));
+    emit_u8(b, sh);
+}
+static void emit_psllw_imm(jit_buf_t *b, int xmm, uint8_t sh) {
+    emit_u8(b, 0x66U);
+    emit_rex_opt(b, 0, 0, xmm);
+    emit_u8(b, 0x0FU);
+    emit_u8(b, 0x71U);
+    emit_u8(b, (uint8_t)(0xF0U | (xmm & 7)));
+    emit_u8(b, sh);
+}
+static void emit_psraw_imm(jit_buf_t *b, int xmm, uint8_t sh) {
+    emit_u8(b, 0x66U);
+    emit_rex_opt(b, 0, 0, xmm);
+    emit_u8(b, 0x0FU);
+    emit_u8(b, 0x71U);
+    emit_u8(b, (uint8_t)(0xE0U | (xmm & 7)));
+    emit_u8(b, sh);
+}
+static void emit_psrad_imm(jit_buf_t *b, int xmm, uint8_t sh) {
+    emit_u8(b, 0x66U);
+    emit_rex_opt(b, 0, 0, xmm);
+    emit_u8(b, 0x0FU);
+    emit_u8(b, 0x72U);
+    emit_u8(b, (uint8_t)(0xE0U | (xmm & 7)));
+    emit_u8(b, sh);
+}
+static void emit_shufps(jit_buf_t *b, int dst, int src, uint8_t imm) {
+    emit_rex_opt(b, dst, 0, src);
+    emit_u8(b, 0x0FU);
+    emit_u8(b, 0xC6U);
+    emit_modrm_reg(b, dst, src);
+    emit_u8(b, imm);
+}
+
 /* Splat scalar in RAX across all lanes of `dst_xmm` for SEW shift 0(8b), 1(16b), 2(32b), 3(64b) */
 static void emit_sse2_splat_rax(jit_buf_t *b, int dst_xmm, uint32_t sew_shift) {
     if (sew_shift == 3U) {
@@ -4123,6 +4194,293 @@ static void jit_emit_vec_mem(jit_ctx_t *jc, const jit_insn_t *in, uint16_t i, bo
     jc->known_vl_is_vlmax = true;
 }
 
+static uint16_t x86_vec_common_guards(jit_ctx_t *jc, const jit_insn_t *in, uint16_t i,
+                                      uint64_t spec_vtype, bool need_vtype_guard) {
+    jit_buf_t *b = &jc->b;
+    jit_flush_const_pending(jc);
+    jit_inval_zf(jc);
+    uint16_t stub_idx = jit_alloc_mem_slow_stub(jc, in->insn, in->len, SLOW_KIND_VEC,
+                                                 in->page_off, i);
+    if (need_vtype_guard) {
+        emit_alu_m64_imm(b, ALU_EXT_CMP, X64_RBX, (int32_t)offsetof(rv64_cpu_t, vtype),
+                         (int32_t)spec_vtype);
+        jit_emit_jcc_slow(jc, X64_CC_NE, stub_idx);
+    }
+    if (!jc->known_vstart_zero) {
+        emit_alu_m64_imm(b, ALU_EXT_CMP, X64_RBX, (int32_t)offsetof(rv64_cpu_t, vstart), 0);
+        jit_emit_jcc_slow(jc, X64_CC_NE, stub_idx);
+    }
+    if (!jc->known_vl_is_vlmax) {
+        uint32_t vlmax = 0U, nreg = 0U;
+        int32_t lmul = 0;
+        uint32_t sew_s = 0U;
+        if (jit_vec_decode_vtype(spec_vtype, &sew_s, &lmul, &vlmax, &nreg)) {
+            emit_alu_m64_imm(b, ALU_EXT_CMP, X64_RBX, (int32_t)offsetof(rv64_cpu_t, vl),
+                             (int32_t)vlmax);
+            jit_emit_jcc_slow(jc, X64_CC_NE, stub_idx);
+        }
+    }
+    return stub_idx;
+}
+static void x86_vec_finish(jit_ctx_t *jc, uint64_t spec_vtype, uint32_t sew_s, int32_t lmul_s,
+                           uint32_t vlmax, uint32_t nreg) {
+    jit_buf_t *b = &jc->b;
+    if (!jc->vs_dirty_emitted) {
+        jit_emit_mark_vs_dirty(b);
+        jc->vs_dirty_emitted = true;
+    }
+    jc->known_vtype_valid = true;
+    jc->known_vtype = spec_vtype & 0xFFULL;
+    jc->known_sew_shift = sew_s;
+    jc->known_lmul_s = lmul_s;
+    jc->known_vlmax = vlmax;
+    jc->known_nreg = nreg;
+    jc->known_vstart_zero = true;
+    jc->known_vl_is_vlmax = true;
+}
+static void x86_emit_vec_mask_cmp(jit_ctx_t *jc, const jit_insn_t *in, uint32_t sew, uint32_t lmax,
+                                  uint32_t nreg) {
+    jit_buf_t *b = &jc->b;
+    bool vv = (in->f3 == 0U);
+    bool vm = ((in->insn >> 25) & 1U) != 0U;
+    bool vmsne = (((in->insn >> 26) & 0x3FU) == 0x19U);
+    emit_sse2_p_rr(b, 0xEFU, 2, 2); /* pxor xmm2,xmm2 (computed mask accumulator) */
+    if (!vv) {
+        if (in->f3 == 3U) emit_mov_r64_imm64(b, X64_RAX, (uint64_t)(int64_t)jit_sign_extend32(in->rs1, 5));
+        else jit_load_gpr64(jc, X64_RAX, in->rs1);
+        emit_sse2_splat_rax(b, 1, sew);
+    }
+    uint32_t elems = 16U >> sew;
+    for (uint32_t k = 0U; k < nreg; ++k) {
+        if (vv) {
+            emit_movdqu_xmm_m128(b, 0, X64_RBX, rv_vreg_off(in->rs2 + k));
+            emit_movdqu_xmm_m128(b, 1, X64_RBX, rv_vreg_off(in->rs1 + k));
+        } else {
+            emit_movdqu_xmm_m128(b, 0, X64_RBX, rv_vreg_off(in->rs2 + k));
+        }
+        emit_sse2_p_rr(b, (sew == 0U) ? 0x74U : (sew == 1U) ? 0x75U : 0x76U, 0, 1);
+        if (sew == 1U) {
+            emit_sse2_p_rr(b, 0x63U, 0, 0); /* packsswb xmm0,xmm0 */
+            emit_pmovmskb_r32_xmm(b, X64_RAX, 0);
+            emit_alu_r32_imm(b, ALU_EXT_AND, X64_RAX, 0xFF);
+        } else if (sew == 2U) {
+            emit_sse2_p_rr(b, 0x6BU, 0, 0); /* packssdw */
+            emit_sse2_p_rr(b, 0x63U, 0, 0); /* packsswb */
+            emit_pmovmskb_r32_xmm(b, X64_RAX, 0);
+            emit_alu_r32_imm(b, ALU_EXT_AND, X64_RAX, 0x0F);
+        } else {
+            emit_pmovmskb_r32_xmm(b, X64_RAX, 0);
+        }
+        uint32_t bitoff = k * elems;
+        emit_movq_xmm_r64(b, 0, X64_RAX);
+        if (bitoff < 64U) {
+            if (bitoff != 0U) emit_psllq_imm(b, 0, (uint8_t)bitoff);
+        } else {
+            uint32_t sh = bitoff - 64U;
+            if (sh != 0U) emit_psllq_imm(b, 0, (uint8_t)sh);
+            emit_pslldq_imm(b, 0, 8U);
+        }
+        emit_sse2_p_rr(b, 0xEBU, 2, 0); /* por xmm2,xmm0 */
+    }
+    uint64_t rlo = (lmax >= 64U) ? ~0ULL : (lmax == 0U ? 0ULL : ((1ULL << lmax) - 1ULL));
+    uint64_t rhi = (lmax <= 64U) ? 0ULL : (lmax >= 128U ? ~0ULL : ((1ULL << (lmax - 64U)) - 1ULL));
+    emit_mov_r64_imm64(b, X64_RAX, rlo);
+    emit_movq_xmm_r64(b, 1, X64_RAX);
+    emit_mov_r64_imm64(b, X64_RAX, rhi);
+    emit_movq_xmm_r64(b, 0, X64_RAX);
+    emit_sse2_p_rr(b, 0x6CU, 1, 0); /* punpcklqdq xmm1,xmm0: range mask */
+    if (vmsne) {
+        emit_sse2_p_rr(b, 0x76U, 0, 0); /* pcmpeqd xmm0,xmm0: all ones */
+        emit_sse2_p_rr(b, 0xEFU, 2, 0); /* pxor xmm2,xmm0: invert */
+    }
+    emit_sse2_p_rr(b, 0xDBU, 2, 1); /* pand xmm2, range */
+    if (!vm) {
+        emit_movdqu_xmm_m128(b, 0, X64_RBX, rv_vreg_off(0U));
+        emit_sse2_p_rr(b, 0xDBU, 0, 1); /* active = v0 & range */
+        emit_movdqu_xmm_m128(b, 1, X64_RBX, rv_vreg_off(in->rd));
+        emit_sse2_p_rr(b, 0xDBU, 2, 0); /* comp & active */
+        emit_sse2_p_rr(b, 0xDFU, 0, 1); /* pandn: (~active)&old */
+        emit_sse2_p_rr(b, 0xEBU, 0, 2);
+        emit_movdqu_m128_xmm(b, X64_RBX, rv_vreg_off(in->rd), 0);
+    } else {
+        emit_movdqu_xmm_m128(b, 0, X64_RBX, rv_vreg_off(in->rd));
+        emit_sse2_p_rr(b, 0xDBU, 2, 1);
+        emit_sse2_p_rr(b, 0xDFU, 1, 0); /* (~range)&old */
+        emit_sse2_p_rr(b, 0xEBU, 1, 2);
+        emit_movdqu_m128_xmm(b, X64_RBX, rv_vreg_off(in->rd), 1);
+    }
+}
+static void x86_emit_vec_mask_reduce(jit_ctx_t *jc, const jit_insn_t *in, uint32_t lmax,
+                                     bool is_vcpop) {
+    jit_buf_t *b = &jc->b;
+    bool vm = ((in->insn >> 25) & 1U) != 0U;
+    emit_mov_r64_m64(b, X64_RAX, X64_RBX, rv_vreg_off(in->rs2));
+    emit_mov_r64_m64(b, X64_RCX, X64_RBX, rv_vreg_off(in->rs2) + 8);
+    if (!vm) {
+        emit_mov_r64_m64(b, X64_RDX, X64_RBX, rv_vreg_off(0U));
+        emit_mov_r64_m64(b, X64_R8, X64_RBX, rv_vreg_off(0U) + 8);
+        emit_alu_r64_r64(b, 0x23U, X64_RAX, X64_RDX);
+        emit_alu_r64_r64(b, 0x23U, X64_RCX, X64_R8);
+    }
+    if (lmax < 64U) {
+        uint64_t mask = (lmax == 0U) ? 0ULL : ((1ULL << lmax) - 1ULL);
+        emit_mov_r64_imm64(b, X64_R8, mask);
+        emit_alu_r64_r64(b, 0x23U, X64_RAX, X64_R8);
+        emit_xor_r32_r32(b, X64_RCX, X64_RCX);
+    } else if (lmax == 64U) {
+        emit_xor_r32_r32(b, X64_RCX, X64_RCX);
+    } else if (lmax < 128U) {
+        uint64_t mask = (1ULL << (lmax - 64U)) - 1ULL;
+        emit_mov_r64_imm64(b, X64_R8, mask);
+        emit_alu_r64_r64(b, 0x23U, X64_RCX, X64_R8);
+    }
+    if (is_vcpop) {
+        emit_popcnt_r64_r64(b, X64_RAX, X64_RAX);
+        emit_popcnt_r64_r64(b, X64_RCX, X64_RCX);
+        emit_alu_r64_r64(b, 0x03U, X64_RAX, X64_RCX);
+        jit_store_gpr64(jc, in->rd, X64_RAX);
+    } else {
+        emit_test_r64_r64(b, X64_RAX, X64_RAX);
+        uint32_t jz_low = emit_jcc_rel32_placeholder(b, X64_CC_E);
+        if (jc->jit->has_tzcnt) emit_tzcnt_r64_r64(b, X64_RAX, X64_RAX);
+        else emit_bsf_r64_r64(b, X64_RAX, X64_RAX);
+        uint32_t jmp_done1 = emit_jmp_rel32_placeholder(b);
+        if (JIT_LIKELY(!b->overflow)) patch_rel32(b->buf, jz_low, b->pos);
+        emit_test_r64_r64(b, X64_RCX, X64_RCX);
+        uint32_t jz_none = emit_jcc_rel32_placeholder(b, X64_CC_E);
+        if (jc->jit->has_tzcnt) emit_tzcnt_r64_r64(b, X64_RCX, X64_RCX);
+        else emit_bsf_r64_r64(b, X64_RCX, X64_RCX);
+        emit_lea_disp(b, X64_RAX, X64_RCX, 64);
+        uint32_t jmp_done2 = emit_jmp_rel32_placeholder(b);
+        if (JIT_LIKELY(!b->overflow)) patch_rel32(b->buf, jz_none, b->pos);
+        emit_mov_r64_imm64(b, X64_RAX, ~0ULL);
+        if (JIT_LIKELY(!b->overflow)) {
+            patch_rel32(b->buf, jmp_done1, b->pos);
+            patch_rel32(b->buf, jmp_done2, b->pos);
+        }
+        jit_store_gpr64(jc, in->rd, X64_RAX);
+    }
+}
+static void x86_emit_vec_mul(jit_ctx_t *jc, const jit_insn_t *in, uint32_t sew, uint32_t nreg) {
+    jit_buf_t *b = &jc->b;
+    bool vv = (in->f3 == 2U);
+    for (uint32_t k = 0U; k < nreg; ++k) {
+        if (!vv) {
+            jit_load_gpr64(jc, X64_RAX, in->rs1);
+            emit_sse2_splat_rax(b, 1, sew);
+        }
+        emit_movdqu_xmm_m128(b, 0, X64_RBX, rv_vreg_off(in->rs2 + k));
+        if (vv) emit_movdqu_xmm_m128(b, 1, X64_RBX, rv_vreg_off(in->rs1 + k));
+        if (sew == 1U) {
+            emit_sse2_p_rr(b, 0xD5U, 0, 1); /* pmullw xmm0,xmm1 */
+        } else {
+            emit_movdqa_xmm_xmm(b, 2, 0);
+            emit_sse2_p_rr(b, 0xF4U, 0, 1); /* pmuludq xmm0,xmm1 */
+            emit_psrlq_imm(b, 2, 32U);
+            emit_psrlq_imm(b, 1, 32U);
+            emit_sse2_p_rr(b, 0xF4U, 2, 1);
+            emit_shufps(b, 0, 2, 0x88U);
+            emit_pshufd(b, 0, 0, 0xD8U);
+        }
+        emit_movdqu_m128_xmm(b, X64_RBX, rv_vreg_off(in->rd + k), 0);
+    }
+}
+static void x86_emit_vec_ext(jit_ctx_t *jc, const jit_insn_t *in, uint32_t sew, uint32_t nreg,
+                             uint32_t delta, bool is_signed) {
+    jit_buf_t *b = &jc->b;
+    uint32_t src_sew = sew - delta;
+    emit_sse2_p_rr(b, 0xEFU, 2, 2); /* xmm2 = zero */
+    for (uint32_t k = 0U; k < nreg; ++k) {
+        uint32_t src_base = (k * 16U) >> delta;
+        uint32_t src_reg = src_base >> 4;
+        uint32_t intra = src_base & 15U;
+        emit_movdqu_xmm_m128(b, 0, X64_RBX, rv_vreg_off(in->rs2 + src_reg));
+        if (intra != 0U) emit_psrldq_imm(b, 0, (uint8_t)intra);
+        for (uint32_t step = src_sew; step < sew; ++step) {
+            if (step == 0U) {
+                emit_sse2_p_rr(b, 0x60U, 0, 2); /* punpcklbw xmm0,xmm2 */
+                if (is_signed) {
+                    emit_psllw_imm(b, 0, 8U);
+                    emit_psraw_imm(b, 0, 8U);
+                }
+            } else if (step == 1U) {
+                if (is_signed) {
+                    emit_movdqa_xmm_xmm(b, 1, 0);
+                    emit_psraw_imm(b, 1, 15U);
+                    emit_sse2_p_rr(b, 0x61U, 0, 1);
+                } else {
+                    emit_sse2_p_rr(b, 0x61U, 0, 2);
+                }
+            } else {
+                if (is_signed) {
+                    emit_movdqa_xmm_xmm(b, 1, 0);
+                    emit_psrad_imm(b, 1, 31U);
+                    emit_sse2_p_rr(b, 0x62U, 0, 1);
+                } else {
+                    emit_sse2_p_rr(b, 0x62U, 0, 2);
+                }
+            }
+        }
+        emit_movdqu_m128_xmm(b, X64_RBX, rv_vreg_off(in->rd + k), 0);
+    }
+}
+static bool jit_emit_x86_vec_special(jit_ctx_t *jc, const jit_insn_t *in, uint16_t i) {
+    uint32_t f3 = in->f3;
+    uint32_t f6 = (in->insn >> 26) & 0x3FU;
+    bool vm = ((in->insn >> 25) & 1U) != 0U;
+    bool is_mask_cmp = (f3 == 0U || f3 == 3U || f3 == 4U) && (f6 == 0x18U || f6 == 0x19U);
+    bool is_mask_red = f3 == 2U && f6 == 0x10U && (in->rs1 == 0x10U || in->rs1 == 0x11U);
+    bool is_vext = f3 == 2U && f6 == 0x12U && in->rs1 >= 2U && in->rs1 <= 7U;
+    bool is_vmul = (f3 == 2U || f3 == 6U) && f6 == 0x25U;
+    if (!is_mask_cmp && !is_mask_red && !is_vext && !is_vmul) return false;
+    uint64_t spec_vtype = jc->known_vtype_valid ? jc->known_vtype : jc->compile_vtype_hint;
+    uint32_t sew = 0U, vlmax = 0U, nreg = 0U;
+    int32_t lmul = 0;
+    if (!jit_vec_decode_vtype(spec_vtype, &sew, &lmul, &vlmax, &nreg)) {
+        jit_emit_vec_mid(jc, in, i);
+        return true;
+    }
+    bool need_vtype_guard = !jc->known_vtype_valid;
+    uint32_t vext_delta = 0U;
+    bool vext_signed = false;
+    bool ok = true;
+    if (is_mask_cmp) {
+        ok = (lmul >= 0) && (sew <= 2U) && jit_vec_aligned_group(in->rs2, nreg) &&
+             (f3 != 0U || jit_vec_aligned_group(in->rs1, nreg));
+    } else if (is_mask_red) {
+        ok = (in->rs1 != 0x10U) || jc->jit->has_popcnt;
+    } else if (is_vext) {
+        if (in->rs1 == 2U || in->rs1 == 3U) { vext_delta = 3U; vext_signed = (in->rs1 == 3U); }
+        else if (in->rs1 == 4U || in->rs1 == 5U) { vext_delta = 2U; vext_signed = (in->rs1 == 5U); }
+        else { vext_delta = 1U; vext_signed = (in->rs1 == 7U); }
+        int32_t src_lmul = lmul - (int32_t)vext_delta;
+        uint32_t src_nreg = (src_lmul > 0) ? (1U << (uint32_t)src_lmul) : 1U;
+        if (lmul < 0 || sew < vext_delta || src_lmul < -3 ||
+            !jit_vec_aligned_group(in->rd, nreg) ||
+            !jit_vec_aligned_group(in->rs2, src_nreg)) ok = false;
+        if (ok) {
+            uint32_t last_base = (((nreg - 1U) * 16U) >> vext_delta);
+            if ((uint32_t)in->rs2 + (last_base >> 4) >= 32U) ok = false;
+        }
+    } else if (is_vmul) {
+        ok = (lmul >= 0) && vm && (sew == 1U || sew == 2U) &&
+             jit_vec_aligned_group(in->rd, nreg) &&
+             jit_vec_aligned_group(in->rs2, nreg) &&
+             (f3 != 2U || jit_vec_aligned_group(in->rs1, nreg));
+    }
+    if (!ok) {
+        jit_emit_vec_mid(jc, in, i);
+        return true;
+    }
+    (void)x86_vec_common_guards(jc, in, i, spec_vtype, need_vtype_guard);
+    if (is_mask_cmp) x86_emit_vec_mask_cmp(jc, in, sew, vlmax, nreg);
+    else if (is_mask_red) x86_emit_vec_mask_reduce(jc, in, vlmax, in->rs1 == 0x10U);
+    else if (is_vext) x86_emit_vec_ext(jc, in, sew, nreg, vext_delta, vext_signed);
+    else x86_emit_vec_mul(jc, in, sew, nreg);
+    x86_vec_finish(jc, spec_vtype, sew, lmul, vlmax, nreg);
+    return true;
+}
+
 static void jit_emit_op_v(jit_ctx_t *jc, const jit_insn_t *in, uint16_t i) {
     jit_buf_t *b = &jc->b;
     uint32_t insn = in->insn;
@@ -4217,6 +4575,8 @@ static void jit_emit_op_v(jit_ctx_t *jc, const jit_insn_t *in, uint16_t i) {
         }
         return;
     }
+
+    if (jit_emit_x86_vec_special(jc, in, i)) return;
 
     /* 3. Hot unmasked integer vector ALU ops via baseline x86-64 SSE2 */
     uint32_t sew_s = jc->known_sew_shift;
@@ -4973,6 +5333,12 @@ static uint8_t jit_classify_insn(const rv64_jit_state_t *jit, uint32_t insn, uin
                 }
             }
             *out_uses_slow = true;
+            if (f6 == 0x18U || f6 == 0x19U) {
+                if (f3 == 0U || f3 == 3U || f3 == 4U) return IKIND_INLINE;
+            }
+            if (f3 == 2U && f6 == 0x10U && (rs1 == 0x10U || rs1 == 0x11U)) return IKIND_INLINE;
+            if (f3 == 2U && f6 == 0x12U && vm && rs1 >= 2U && rs1 <= 7U) return IKIND_INLINE;
+            if ((f3 == 2U || f3 == 6U) && f6 == 0x25U && vm) return IKIND_INLINE;
             if (vm && (f3 == 0U || f3 == 3U || f3 == 4U)) {
                 if ((f6 == 0x17U && rs2 == 0U) ||
                     f6 == 0x00U ||

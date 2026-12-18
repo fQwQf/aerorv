@@ -458,7 +458,132 @@ static void check_dynamic_call_ret(void) {
     }
 }
 
+#if RV_JIT_A64 || defined(__x86_64__) || defined(_M_X64)
+static uint32_t enc_v(uint32_t f6, bool vm, uint32_t rd, uint32_t f3,
+                      uint32_t rs1, uint32_t vs2) {
+    return (f6 << 26) | ((vm ? 1U : 0U) << 25) | (vs2 << 20) | (rs1 << 15) |
+           (f3 << 12) | (rd << 7) | 0x57U;
+}
+static uint32_t enc_vsetivli(uint32_t rd, uint32_t avl, uint32_t vtype) {
+    return 0xC0000000U | ((vtype & 0x3FFU) << 20) | ((avl & 0x1FU) << 15) |
+           (7U << 12) | (rd << 7) | 0x57U;
+}
+static void check_rvv_directed(rv64_machine_t *m, const char *name,
+                               const uint32_t *body, unsigned n) {
+    rv64_cpu_t *ref = m->harts[0], *jit = m->harts[1];
+    uint32_t prog[64];
+    for (unsigned i = 0; i < 64; ++i) prog[i] = i < n ? body[i] : 0x00000013u;
+    static const unsigned budgets[] = {1, 2, 3, 4, 5, 7, 11};
+    for (unsigned trial = 0; trial < 24; ++trial) {
+        ref->regs[0] = jit->regs[0] = 0ULL;
+        for (unsigned g = 0; g < 32; ++g) {
+            if (g) ref->regs[g] = jit->regs[g] = random64();
+            ref->fregs[g] = jit->fregs[g] = random64();
+        }
+        for (unsigned i = 0; i < (unsigned)(sizeof(ref->vregs)/sizeof(ref->vregs[0])); ++i)
+            ref->vregs[i] = jit->vregs[i] = random64();
+        ref->pc = jit->pc = 0x80000000ULL;
+        ref->vtype = jit->vtype = 0ULL;
+        ref->vl = jit->vl = 0ULL;
+        ref->vstart = jit->vstart = 0ULL;
+        ref->vcsr = jit->vcsr = (uint32_t)(random64() & 7U);
+        ref->fcsr = jit->fcsr = 0U;
+        ref->mstatus = jit->mstatus = RV_DEFAULT_MSTATUS | RV_MSTATUS_VS_INITIAL | RV_MSTATUS_FS_INITIAL;
+        for (unsigned i = 0; i < 1024; ++i)
+            ram_write_u32_off(jit, i * 4, i < 64 ? prog[i] : 0x00000013u);
+        unsigned pc = 0;
+        for (unsigned step = 0; step < 120 && pc < 64; ) {
+            unsigned budget = budgets[(trial + step) % (sizeof(budgets)/sizeof(budgets[0]))];
+            if (step + budget > 120) budget = 120 - step;
+            if (budget > 64 - pc) budget = 64 - pc;
+            if (budget == 0) break;
+            for (unsigned j = 0; j < budget; ++j) {
+                uint64_t off = (ref->pc - m->ram_base) / 4ULL;
+                uint32_t word = off < 64U ? prog[off] : 0x00000013u;
+                uint64_t npc = 0, tc = 0, tv = 0;
+                int rc = execute_insn32(ref, word, 4, &npc, &tc, &tv);
+                if (rc != STEP_OK) {
+                    fprintf(stderr, "rvv directed %s bad insn pc=%u word=%08x rc=%d\n",
+                            name, pc, word, rc);
+                    exit(1);
+                }
+                ref->pc = npc;
+            }
+            rv64_clint_live_t clint = {.jit_budget_base = (int64_t)budget};
+            int64_t left = rv64_jit_run(jit, (int64_t)budget, &clint);
+            step += budget;
+            pc += budget;
+            if (left || jit->pc != ref->pc || ref->vtype != jit->vtype ||
+                ref->vl != jit->vl || ref->vstart != jit->vstart ||
+                ref->vcsr != jit->vcsr || ref->mstatus != jit->mstatus ||
+                memcmp(ref->vregs, jit->vregs, sizeof(ref->vregs)) ||
+                memcmp(ref->regs, jit->regs, sizeof(ref->regs))) {
+                fprintf(stderr, "rvv directed %s trial %u pc %u budget %u left %" PRId64
+                        " refpc=%#" PRIx64 " jitpc=%#" PRIx64 " vt=%#" PRIx64 "/%#" PRIx64
+                        " vl=%" PRIu64 "/%" PRIu64 " vstart=%" PRIu64 "/%" PRIu64
+                        " vcsr=%x/%x mstatus=%#" PRIx64 "/%#" PRIx64 "\n",
+                        name, trial, pc, budget, left, ref->pc, jit->pc,
+                        ref->vtype, jit->vtype, ref->vl, jit->vl,
+                        ref->vstart, jit->vstart, ref->vcsr, jit->vcsr,
+                        ref->mstatus, jit->mstatus);
+                for (unsigned i = 0; i < (unsigned)(sizeof(ref->vregs)/sizeof(ref->vregs[0])); ++i)
+                    if (ref->vregs[i] != jit->vregs[i])
+                        fprintf(stderr, "vregw%u=%#" PRIx64 "/%#" PRIx64 "\n",
+                                i, ref->vregs[i], jit->vregs[i]);
+                for (unsigned g = 1; g < 32; ++g)
+                    if (ref->regs[g] != jit->regs[g])
+                        fprintf(stderr, "x%u=%#" PRIx64 "/%#" PRIx64 "\n",
+                                g, ref->regs[g], jit->regs[g]);
+                exit(1);
+            }
+        }
+    }
+}
+static void rvv_directed_tests(rv64_machine_t *m) {
+    uint32_t mask8[] = {
+        enc_vsetivli(0, 16, 0x00),                 /* e8, m1, vl=16 */
+        enc_v(0x19, true, 4, 0, 8, 9),             /* vmsne.vv v4, v8, v9 */
+        enc_v(0x10, true, 5, 2, 0x11, 4),          /* vfirst.m x5, v4 */
+        enc_v(0x10, true, 6, 2, 0x10, 4),          /* vcpop.m x6, v4 */
+        enc_v(0x18, true, 6, 3, 31, 8),            /* vmseq.vi v6, v8, -1 */
+        enc_v(0x19, false, 7, 4, 10, 9),           /* vmsne.vx v7, v9, x10 (masked) */
+        enc_v(0x19, true, 5, 3, 0, 8),             /* vmsne.vi v5, v8, 0 */
+        enc_v(0x10, false, 15, 2, 0x11, 7),        /* vfirst.m x15, v7 (masked) */
+        enc_v(0x10, false, 16, 2, 0x10, 5),        /* vcpop.m x16, v5 (masked) */
+    };
+    uint32_t m2[] = {
+        enc_vsetivli(0, 32, 0x02),                 /* e8, m2, vl=32 */
+        enc_v(0x19, true, 3, 0, 16, 8),            /* vmsne.vv v3, v16, v8 (group 2) */
+        enc_v(0x10, true, 5, 2, 0x11, 3),          /* vfirst.m x5, v3 */
+        enc_v(0x10, true, 6, 2, 0x10, 3),          /* vcpop.m x6, v3 */
+        enc_vsetivli(0, 16, 0x09),                 /* e16, m2, vl=16 */
+        enc_v(0x19, false, 4, 0, 10, 8),           /* vmsne.vv v4, v10, v8 (masked) */
+        enc_v(0x10, true, 7, 2, 0x11, 4),          /* vfirst.m x7, v4 */
+    };
+    uint32_t ext_mul[] = {
+        enc_vsetivli(0, 8, 0x08),                  /* e16, m1 */
+        enc_v(0x12, true, 12, 2, 6, 16),           /* vzext.vf2 v12, v16 */
+        enc_v(0x12, true, 14, 2, 7, 17),           /* vsext.vf2 v14, v17 */
+        enc_v(0x25, true, 20, 2, 18, 19),          /* vmul.vv v20, v18, v19 */
+        enc_v(0x25, true, 22, 6, 11, 20),          /* vmul.vx v22, v20, x11 */
+        enc_vsetivli(0, 4, 0x10),                  /* e32, m1 */
+        enc_v(0x12, true, 24, 2, 4, 28),           /* vzext.vf4 v24, v28 */
+        enc_v(0x12, true, 26, 2, 5, 29),           /* vsext.vf4 v26, v29 */
+        enc_v(0x25, true, 30, 2, 24, 25),          /* vmul.vv v30, v24, v25 */
+        enc_vsetivli(0, 4, 0x00),                  /* e8, m1, vl=4 */
+        enc_v(0x25, true, 2, 2, 6, 7),             /* vmul.vv v2, v6, v7 */
+    };
+    check_rvv_directed(m, "rvv_mask8", mask8, sizeof(mask8)/4);
+    check_rvv_directed(m, "rvv_mask_lmul2", m2, sizeof(m2)/4);
+    check_rvv_directed(m, "rvv_ext_mul", ext_mul, sizeof(ext_mul)/4);
+}
+#endif
+
 static void directed_tests(rv64_machine_t *m) {
+#if RV_JIT_A64 || defined(__x86_64__) || defined(_M_X64)
+    rvv_directed_tests(m);
+#endif
+
     /* LUI + ADDI / ADDIW constant pairs (including 32-bit sign-wrap). */
     const uint32_t luipairs[] = {
         t_enc_i(0x37, 5, 0, 0, 0x24207),

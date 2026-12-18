@@ -149,5 +149,5 @@ test-core: core cli
 .PHONY: test-jit
 test-jit:
 	@set -e; runner=$$(mktemp); trap 'rm -f "$$runner"' EXIT; \
-	$(CC_LINUX) $(CFLAGS_COMMON) -I"$(JAVA_HOME_LINUX)/include" -I"$(JAVA_HOME_LINUX)/include/linux" \
+	$(CC_LINUX) $(CFLAGS_COMMON) -DOCRISCV_NO_JNI -DOCRISCV_H264_NO_JNI -DOCRISCV_OPUS_NO_JNI -Iinclude \
 		tests/jit_parity.c src/ocriscv_jit.c src/ocriscv_fdt.c src/ocriscv_plic.c src/ocriscv_control.c $(PLATFORM_SRC) -lm -pthread -o "$$runner"; "$$runner"

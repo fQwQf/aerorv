@@ -14350,4 +14350,86 @@ JNIEXPORT jlongArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nati
     if (out) (*env)->SetLongArrayRegion(env, out, 0, 10, vals);
     return out;
 }
+JNIEXPORT jlong JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeRtcCreate(
+        JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    return (jlong)(intptr_t)ocriscv_rtc_create(NULL, 0, NULL, NULL);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeRtcDestroy(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    ocriscv_rtc_destroy((ocriscv_rtc_t *)(intptr_t)handle);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeRtcSetNow(
+        JNIEnv *env, jclass cls, jlong handle, jlong now_ns) {
+    (void)env; (void)cls;
+    ocriscv_rtc_set_external_time((ocriscv_rtc_t *)(intptr_t)handle, (uint64_t)now_ns);
+}
+JNIEXPORT jlong JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeRtcRead(
+        JNIEnv *env, jclass cls, jlong handle, jlong offset, jint width) {
+    (void)env; (void)cls;
+    ocriscv_device_t *d = ocriscv_rtc_device((ocriscv_rtc_t *)(intptr_t)handle);
+    return (d && d->ops && d->ops->read) ? (jlong)d->ops->read(d->ctx, (uint64_t)offset, (uint32_t)width) : 0;
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeRtcWrite(
+        JNIEnv *env, jclass cls, jlong handle, jlong offset, jint width, jlong value) {
+    (void)env; (void)cls;
+    ocriscv_device_t *d = ocriscv_rtc_device((ocriscv_rtc_t *)(intptr_t)handle);
+    if (d && d->ops && d->ops->write) d->ops->write(d->ctx, (uint64_t)offset, (uint32_t)width, (uint64_t)value);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeRtcReset(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    ocriscv_device_t *d = ocriscv_rtc_device((ocriscv_rtc_t *)(intptr_t)handle);
+    if (d && d->ops && d->ops->reset) d->ops->reset(d->ctx);
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeRtcTick(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    ocriscv_rtc_tick((ocriscv_rtc_t *)(intptr_t)handle);
+}
+JNIEXPORT jlong JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeRtcTimeOffset(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    return (jlong)ocriscv_rtc_time_offset_ns((const ocriscv_rtc_t *)(intptr_t)handle);
+}
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeRtcAlarmRunning(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    return ocriscv_rtc_is_alarm_running((const ocriscv_rtc_t *)(intptr_t)handle) ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeRtcIrqEnabled(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    return ocriscv_rtc_is_irq_enabled((const ocriscv_rtc_t *)(intptr_t)handle) ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT jboolean JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeRtcIrqPending(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    return ocriscv_rtc_is_irq_pending((const ocriscv_rtc_t *)(intptr_t)handle) ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT jlongArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeRtcGetState(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)cls;
+    ocriscv_rtc_t *r = (ocriscv_rtc_t *)(intptr_t)handle;
+    if (!r) return NULL;
+    ocriscv_rtc_state_t st;
+    ocriscv_rtc_get_state(r, &st);
+    jlong v[6] = { (jlong)st.time_offset_ns, (jlong)st.latched_high, (jlong)st.alarm_next_ns,
+                   st.alarm_running ? 1 : 0, st.irq_enabled ? 1 : 0, st.irq_pending ? 1 : 0 };
+    jlongArray out = (*env)->NewLongArray(env, 6);
+    if (out) (*env)->SetLongArrayRegion(env, out, 0, 6, v);
+    return out;
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeRtcSetState(
+        JNIEnv *env, jclass cls, jlong handle, jlongArray jstate) {
+    (void)cls;
+    ocriscv_rtc_t *r = (ocriscv_rtc_t *)(intptr_t)handle;
+    if (!r || !jstate || (*env)->GetArrayLength(env, jstate) < 6) return;
+    jlong v[6]; (*env)->GetLongArrayRegion(env, jstate, 0, 6, v);
+    ocriscv_rtc_state_t st;
+    st.time_offset_ns = (uint64_t)v[0]; st.latched_high = (uint32_t)v[1]; st.alarm_next_ns = (uint64_t)v[2];
+    st.alarm_running = v[3] != 0; st.irq_enabled = v[4] != 0; st.irq_pending = v[5] != 0;
+    ocriscv_rtc_set_state(r, &st);
+}
 #endif /* !OCRISCV_NO_JNI */

@@ -283,11 +283,16 @@ struct ocriscv_rtc {
     bool alarm_running;
     bool irq_enabled;
     bool irq_pending;
+    bool external_time;
+    uint64_t external_now_ns;
 };
 
+static uint64_t rtc_base_ns_locked(ocriscv_rtc_t *r) {
+    if (r->external_time) return r->external_now_ns;
+    return r->clock_fn ? r->clock_fn(r->clock_user) : ocriscv_host_epoch_ns();
+}
 static uint64_t rtc_current_ns_locked(ocriscv_rtc_t *r) {
-    uint64_t base = r->clock_fn ? r->clock_fn(r->clock_user) : ocriscv_host_epoch_ns();
-    return base + r->time_offset_ns;
+    return rtc_base_ns_locked(r) + r->time_offset_ns;
 }
 static void rtc_update_irq_locked(ocriscv_rtc_t *r) {
     if (r->plic != NULL) ocriscv_plic_set_irq_level(r->plic, r->irq, r->irq_enabled && r->irq_pending);
@@ -328,7 +333,7 @@ static uint32_t rtc_read32_internal(ocriscv_rtc_t *r, uint64_t off) {
 }
 static void rtc_write32_internal(ocriscv_rtc_t *r, uint64_t off, uint32_t value) {
     if (off == RTC_TIME_LOW || off == RTC_TIME_HIGH) {
-        uint64_t base = r->clock_fn ? r->clock_fn(r->clock_user) : ocriscv_host_epoch_ns();
+        uint64_t base = rtc_base_ns_locked(r);
         uint64_t cur = base + r->time_offset_ns;
         uint64_t updated = (off == RTC_TIME_LOW)
             ? ((cur & 0xFFFFFFFF00000000ULL) | value)
@@ -435,7 +440,28 @@ ocriscv_rtc_t *ocriscv_rtc_create(ocriscv_plic_t *plic, int irq,
 void ocriscv_rtc_destroy(ocriscv_rtc_t *rtc) { free(rtc); }
 ocriscv_device_t *ocriscv_rtc_device(ocriscv_rtc_t *rtc) { return rtc ? &rtc->dev : NULL; }
 void ocriscv_rtc_set_clock(ocriscv_rtc_t *rtc, ocriscv_nano_clock_fn fn, void *user) {
-    if (rtc) { rtc->clock_fn = fn; rtc->clock_user = user; }
+    if (rtc) { rtc->clock_fn = fn; rtc->clock_user = user; rtc->external_time = false; }
+}
+void ocriscv_rtc_set_external_time(ocriscv_rtc_t *rtc, uint64_t now_ns) {
+    if (rtc) { rtc->external_time = true; rtc->external_now_ns = now_ns; }
+}
+uint64_t ocriscv_rtc_time_offset_ns(const ocriscv_rtc_t *rtc) { return rtc ? rtc->time_offset_ns : 0; }
+bool ocriscv_rtc_is_alarm_running(const ocriscv_rtc_t *rtc) { return rtc && rtc->alarm_running; }
+bool ocriscv_rtc_is_irq_enabled(const ocriscv_rtc_t *rtc) { return rtc && rtc->irq_enabled; }
+bool ocriscv_rtc_is_irq_pending(const ocriscv_rtc_t *rtc) { return rtc && rtc->irq_pending; }
+void ocriscv_rtc_get_state(const ocriscv_rtc_t *rtc, ocriscv_rtc_state_t *out) {
+    if (!rtc || !out) return;
+    memset(out, 0, sizeof(*out));
+    out->time_offset_ns = rtc->time_offset_ns; out->alarm_next_ns = rtc->alarm_next_ns;
+    out->latched_high = rtc->latched_high; out->alarm_running = rtc->alarm_running;
+    out->irq_enabled = rtc->irq_enabled; out->irq_pending = rtc->irq_pending;
+}
+void ocriscv_rtc_set_state(ocriscv_rtc_t *rtc, const ocriscv_rtc_state_t *state) {
+    if (!rtc || !state) return;
+    rtc->time_offset_ns = state->time_offset_ns; rtc->alarm_next_ns = state->alarm_next_ns;
+    rtc->latched_high = state->latched_high; rtc->alarm_running = state->alarm_running;
+    rtc->irq_enabled = state->irq_enabled; rtc->irq_pending = state->irq_pending;
+    rtc_update_irq_locked(rtc);
 }
 
 /* ========================================================================== */

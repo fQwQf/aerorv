@@ -235,6 +235,18 @@ void ocriscv_rtc_destroy(ocriscv_rtc_t *rtc);
 ocriscv_device_t *ocriscv_rtc_device(ocriscv_rtc_t *rtc);
 void ocriscv_rtc_set_clock(ocriscv_rtc_t *rtc, ocriscv_nano_clock_fn clock_fn, void *clock_user);
 void ocriscv_rtc_tick(ocriscv_rtc_t *rtc);
+typedef struct ocriscv_rtc_state {
+    uint64_t time_offset_ns, alarm_next_ns;
+    uint32_t latched_high;
+    bool alarm_running, irq_enabled, irq_pending;
+} ocriscv_rtc_state_t;
+void ocriscv_rtc_set_external_time(ocriscv_rtc_t *rtc, uint64_t now_ns);
+uint64_t ocriscv_rtc_time_offset_ns(const ocriscv_rtc_t *rtc);
+bool ocriscv_rtc_is_alarm_running(const ocriscv_rtc_t *rtc);
+bool ocriscv_rtc_is_irq_enabled(const ocriscv_rtc_t *rtc);
+bool ocriscv_rtc_is_irq_pending(const ocriscv_rtc_t *rtc);
+void ocriscv_rtc_get_state(const ocriscv_rtc_t *rtc, ocriscv_rtc_state_t *out);
+void ocriscv_rtc_set_state(ocriscv_rtc_t *rtc, const ocriscv_rtc_state_t *state);
 
 /* QEMU fw_cfg MMIO (0x10100000, size 0x18) */
 #define OCRISCV_FWCFG_BASE_ADDR 0x10100000ULL
@@ -1022,6 +1034,9 @@ typedef struct ocriscv_iso_entry {
     uint32_t size;
 } ocriscv_iso_entry_t;
 int ocriscv_iso9660_list(const char *iso_path, const char *dir_path, ocriscv_iso_entry_t *out, size_t max_entries);
+int ocriscv_iso9660_list_backend(ocriscv_block_backend_t *backend, const char *dir_path,
+                                 ocriscv_iso_entry_t *out, size_t max_entries);
+uint8_t *ocriscv_iso9660_read_file_backend(ocriscv_block_backend_t *backend, const char *iso_file, size_t *out_len);
 
 /* --- Pure-C GPT image repair/relocation after download --- */
 typedef struct ocriscv_gpt_repair_result {
@@ -1300,6 +1315,7 @@ typedef struct ocriscv_control_options {
     void *uart_user;
     /* Optional device-backed platform hooks (NULL keeps the standalone fallback). */
     ocriscv_clint_t *external_clint;
+    ocriscv_clint_dev_t *external_clint_dev; /* multi-hart CLINT device (optional) */
     ocriscv_uart_t *external_uart;
     ocriscv_syscon_t *external_syscon;
     bool wfi_wait;               /* true: WFI waits/advances for timer/IRQ instead of returning */

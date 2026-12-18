@@ -847,6 +847,7 @@ int main(int argc, char **argv) {
     copts.enable_uart = false;
     copts.enable_plic = true;
     copts.external_clint = clint_params;
+    copts.external_clint_dev = clint;
     copts.external_uart = uart;
     copts.external_syscon = syscon;
     copts.wfi_wait = opts.wfi_wait;
@@ -865,6 +866,10 @@ int main(int argc, char **argv) {
         ocriscv_control_reset(ctl, opts.entry);
     }
     if (clint_params != NULL) clint_params->ticks_per_256_insns = opts.clint_ticks;
+    for (uint32_t hh = 0; hh < opts.num_harts; ++hh) {
+        ocriscv_clint_t *cp = ocriscv_clint_dev_hart_params(clint, hh);
+        if (cp != NULL) cp->ticks_per_256_insns = opts.clint_ticks;
+    }
 
     if (opts.linux_mode && opts.snapshot_load_path == NULL) {
         ocriscv_linux_boot_config_t bcfg;

@@ -670,3 +670,23 @@ Verification (no JIT translation or hot-path code changed in this pass):
   `make verify-aarch64` reports Linux JNI symbol parity OK (159 symbols across both .so files).
 - Standalone JNI harness on AArch64 exercised ADPCM encode/decode/encode-into, disk
   probe/open/read/close, format-name mapping, and Syscon device lifecycle.
+
+### Additional pure-C parity additions (second pass)
+
+- **ScreenT4 Stream V3**: pure-C tile codec (`ocriscv_screen_stream_encode/decode/validate`) with
+  zlib-wrapped 32x32 tile ops (COPY_RECT, SOLID, PALETTE4/8, XOR delta, raw RGB24, RGB565) and
+  chunk slicing; tested on keyframes, P-frames, all six ops, malformed streams and pixel equality.
+- **GPT repair**: pure-C `ocriscv_gpt_repair_after_download()` with CRC32 validation, primary/backup
+  GPT relocation and protective-MBR update/synthesis; tested including primary recovery from backup.
+- **Network host backend**: POSIX socket backend for the pure-C user-mode stack (getaddrinfo DNS,
+  UDP NAT sockets, TCP proxy with handshake/data/ACK); tested with localhost UDP echo, DNS and TCP
+  connections; `ocriscv-cli --virtio-net` attaches it by default.
+- **USB HID**: pure-C boot keyboard and absolute tablet (descriptors, HID class requests, LED state,
+  report queues, coalesced tablet moves); xHCI now exposes default keyboard/tablet on ports 1/2.
+- **Java native routing**: `GoldfishRtcDevice` (external-time RTC core + state/NBT bridge),
+  `Pe32PlusLoader` (native inspect/load when the RAM has a native machine handle), plus JNI
+  wrappers for zlib, terminal, ScreenT4 stream, network stack and GPT repair in
+  `NativePlatformBridge` (Linux JNI symbol parity now 194 exports).
+- Verification: AArch64 `test-core` and x86-64 remote clean `test-core`/`test-jit` pass; JNI symbol
+  parity verified across both Linux `.so` files; standalone Java JNI harness verified expanded
+  bridge methods (ADPCM, disk image handle, Syscon, terminal, ScreenT4 stream, zlib, network stack state).

@@ -1698,7 +1698,16 @@ static int test_host_services(void) {
         }
         size_t flen = 0; uint8_t *fb = ocriscv_iso9660_read_file(iso, "/hello.txt", &flen);
         if (!fb || flen != 5 || memcmp(fb, "hello", 5) != 0) { free(fb); return 1; }
-        free(fb); remove(iso);
+        free(fb);
+        ocriscv_block_backend_t *ib = ocriscv_block_backend_file_create(iso, true, -1);
+        if (!ib) return 1;
+        ocriscv_iso_entry_t be_entries[4];
+        int bn = ocriscv_iso9660_list_backend(ib, "/", be_entries, 4);
+        if (bn != 1 || be_entries[0].is_dir || strcmp(be_entries[0].name, "HELLO.TXT") != 0 || be_entries[0].size != 5) { ocriscv_block_backend_destroy(ib); return 1; }
+        size_t bflen = 0; uint8_t *bfb = ocriscv_iso9660_read_file_backend(ib, "/hello.txt", &bflen);
+        if (!bfb || bflen != 5 || memcmp(bfb, "hello", 5) != 0) { free(bfb); ocriscv_block_backend_destroy(ib); return 1; }
+        free(bfb); ocriscv_block_backend_destroy(ib);
+        remove(iso);
     }
     /* Snapshot export/import */
     ocriscv_machine_t *m1 = ocriscv_create(0x80000000ULL, 1ULL << 20, 1U);
@@ -2765,6 +2774,74 @@ static int test_gpt_repair(void) {
     return 0;
 }
 
+static int test_control_smp(void) {
+    ocriscv_machine_t *m = ocriscv_create(0x80000000ULL, 1ULL << 20, 2U);
+    if (!m) return 1;
+    /* addi x1,x1,1 ; jal x0,-4 (spin increment loop) */
+    uint8_t prog[8] = { 0x93,0x80,0x10,0x00, 0x6F,0xF0,0xDF,0xFF };
+    if (!ocriscv_ram_write(m, 0x80000000ULL, prog, sizeof(prog))) { ocriscv_destroy(m); return 1; }
+    ocriscv_control_options_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.enable_uart = false; opts.enable_plic = false;
+    opts.uart_base = 0; opts.plic_base = 0;
+    opts.max_steps = 100000; opts.chunk_steps = 2048;
+    ocriscv_control_t *ctl = ocriscv_control_create(m, &opts);
+    if (!ctl) { ocriscv_destroy(m); return 1; }
+    ocriscv_control_reset(ctl, 0x80000000ULL);
+    ocriscv_set_hart_state(m, 0U, 2);
+    ocriscv_set_hart_state(m, 1U, 2);
+    ocriscv_control_result_t res;
+    int rc = ocriscv_control_run(ctl, &res);
+    uint64_t x1_0 = ocriscv_get_reg(m, 0U, 1U), x1_1 = ocriscv_get_reg(m, 1U, 1U);
+    ocriscv_control_destroy(ctl); ocriscv_destroy(m);
+    if (rc != 0 || !res.max_steps_reached) { fprintf(stderr, "smp rc=%d max=%d\n", rc, res.max_steps_reached); return 1; }
+    if (x1_0 == 0 || x1_1 == 0) { fprintf(stderr, "smp hart regs %llu %llu\n", (unsigned long long)x1_0, (unsigned long long)x1_1); return 1; }
+    return 0;
+}
+
+static uint32_t smp_i(int rd, int rs1, int imm, int f3, int op) {
+    return (((uint32_t)imm & 0xFFFU) << 20) | ((uint32_t)rs1 << 15) | ((uint32_t)f3 << 12) | ((uint32_t)rd << 7) | (uint32_t)op;
+}
+static uint32_t smp_u(int rd, uint32_t imm20, int op) { return (imm20 << 12) | ((uint32_t)rd << 7) | (uint32_t)op; }
+static uint32_t smp_jal(int rd, int32_t off) {
+    uint32_t u = (uint32_t)off;
+    return (((u >> 20) & 1U) << 31) | (((u >> 1) & 0x3FFU) << 21) | (((u >> 11) & 1U) << 20) |
+           (((u >> 12) & 0xFFU) << 12) | ((uint32_t)rd << 7) | 0x6FU;
+}
+static int test_sbi_hsm_start(void) {
+    ocriscv_machine_t *m = ocriscv_create(0x80000000ULL, 1ULL << 20, 2U);
+    if (!m) return 1;
+    uint32_t prog[16]; int n = 0;
+    prog[n++] = smp_u(17, 0x485U, 0x37);             /* lui x17,0x485 -> 0x485000 */
+    prog[n++] = smp_i(17, 17, 0x34D, 0, 0x13);       /* addi x17,x17,0x34d -> EID HSM */
+    prog[n++] = smp_i(16, 0, 0, 0, 0x13);            /* a6 = 0 fid */
+    prog[n++] = smp_i(10, 0, 1, 0, 0x13);            /* a0 = hart 1 */
+    prog[n++] = smp_u(11, 1, 0x17);                  /* auipc x11,1 -> pc + 0x1000 = base + 0x1010 */
+    prog[n++] = smp_i(12, 0, 0x55, 0, 0x13);         /* a2 = opaque 0x55 */
+    prog[n++] = 0x00000073U;                         /* ecall */
+    prog[n++] = smp_i(1, 1, 1, 0, 0x13);             /* x1++ spin */
+    prog[n++] = smp_jal(0, -4);
+    if (!ocriscv_ram_write(m, 0x80000000ULL, prog, (size_t)n * 4U)) { ocriscv_destroy(m); return 1; }
+    uint32_t target[2] = { smp_i(2, 2, 1, 0, 0x13), smp_jal(0, -4) };
+    if (!ocriscv_ram_write(m, 0x80001010ULL, target, sizeof(target))) { ocriscv_destroy(m); return 1; }
+    ocriscv_control_options_t opts; memset(&opts, 0, sizeof(opts));
+    opts.enable_uart = false; opts.enable_plic = false; opts.uart_base = 0; opts.plic_base = 0;
+    opts.max_steps = 200000; opts.chunk_steps = 2048;
+    ocriscv_control_t *ctl = ocriscv_control_create(m, &opts);
+    if (!ctl) { ocriscv_destroy(m); return 1; }
+    ocriscv_control_reset(ctl, 0x80000000ULL);
+    ocriscv_boot_supervisor(m, 0U, 0x80000000ULL, 0ULL);
+    ocriscv_control_result_t res;
+    int rc = ocriscv_control_run(ctl, &res);
+    uint64_t h1_a0 = ocriscv_get_reg(m, 1U, 10U), h1_a1 = ocriscv_get_reg(m, 1U, 11U);
+    uint64_t h1_x2 = ocriscv_get_reg(m, 1U, 2U), h0_a0 = ocriscv_get_reg(m, 0U, 10U);
+    int st1 = ocriscv_get_hart_state(m, 1U);
+    ocriscv_control_destroy(ctl); ocriscv_destroy(m);
+    if (rc != 0 || !res.max_steps_reached || st1 != 2) { fprintf(stderr, "hsm rc=%d max=%d st1=%d\n", rc, res.max_steps_reached, st1); return 1; }
+    if (h0_a0 != 0 || h1_a0 != 1 || h1_a1 != 0x55 || h1_x2 == 0) { fprintf(stderr, "hsm a0=%llu h1: a0=%llu a1=%llx x2=%llu\n", (unsigned long long)h0_a0, (unsigned long long)h1_a0, (unsigned long long)h1_a1, (unsigned long long)h1_x2); return 1; }
+    return 0;
+}
+
 int main(void) {
     if (test_basic_devices() != 0 || test_virtio_block() != 0 ||
         test_virtio_console() != 0 || test_virtio_net() != 0 ||
@@ -2772,7 +2849,7 @@ int main(void) {
 #if !defined(_WIN32)
         test_net_stack_host_network() != 0 ||
 #endif
-         test_uefi_helpers() != 0 || test_terminal() != 0 || test_zlib_and_nvram() != 0 || test_optical_archive() != 0 || test_screen_stream_codec() != 0 || test_gpt_repair() != 0 ||
+         test_uefi_helpers() != 0 || test_terminal() != 0 || test_zlib_and_nvram() != 0 || test_optical_archive() != 0 || test_screen_stream_codec() != 0 || test_gpt_repair() != 0 || test_control_smp() != 0 || test_sbi_hsm_start() != 0 ||
         test_codecs() != 0) return 1;
     printf("PLATFORM_TEST_OK\n");
     return 0;

@@ -5279,6 +5279,89 @@ static bool x64_try_fuse_rotate(jit_ctx_t *jc, const jit_insn_t *insns, uint16_t
     return true;
 }
 
+typedef struct { uint8_t valid, src, width, arith; } x64_ext_t;
+static bool x64_pure_alu(const jit_insn_t *in) {
+    if (in->ikind != IKIND_INLINE) return false;
+    switch (in->opcode) {
+    case 0x13U: case 0x17U: case 0x1BU: case 0x33U: case 0x37U: case 0x3BU:
+        return true;
+    default:
+        return false;
+    }
+}
+static bool x64_insn_reads_gpr(const jit_insn_t *in, unsigned g) {
+    uint32_t op = in->opcode;
+    bool reads_rs1 = (op == 0x13U || op == 0x1BU || op == 0x33U || op == 0x3BU ||
+                      op == 0x03U || op == 0x23U || op == 0x07U || op == 0x27U ||
+                      op == 0x2FU || op == 0x63U || op == 0x67U || op == 0x17U ||
+                      op == 0x53U || op == 0x57U || op == 0x73U);
+    bool reads_rs2 = (op == 0x33U || op == 0x3BU || op == 0x23U || op == 0x2FU ||
+                      op == 0x63U || op == 0x53U || op == 0x57U || op == 0x73U);
+    return (reads_rs1 && in->rs1 == g) || (reads_rs2 && in->rs2 == g);
+}
+static bool x64_insn_writes_gpr(const jit_insn_t *in, unsigned g) {
+    uint32_t op = in->opcode;
+    bool writes_rd = (op == 0x37U || op == 0x17U || op == 0x13U || op == 0x1BU ||
+                      op == 0x33U || op == 0x3BU || op == 0x6FU || op == 0x67U ||
+                      op == 0x03U || op == 0x2FU || op == 0x53U || op == 0x57U ||
+                      (op == 0x73U && in->f3 != 0U) ||
+                      (op == 0x07U && in->f3 == 2U));
+    return writes_rd && in->rd == g;
+}
+/* Fuse SLLI/SLLIW k + SRLI/SRLIW/SRAI/SRAIW k into a single movsx/movzx
+ * when the resulting low width is 8/16/32. Intervening pure-ALU instructions
+ * are allowed if they do not observe the shift temp or alter the source. */
+static void x64_find_ext_fuses(const jit_insn_t *insns, uint16_t count,
+                               uint8_t *skip, x64_ext_t *extf) {
+    memset(extf, 0, count * sizeof(*extf));
+    for (uint16_t i = 0; i < count; ++i) {
+        const jit_insn_t *sh2 = &insns[i];
+        if (sh2->ikind != IKIND_INLINE || sh2->rd == 0U || sh2->rs1 == 0U)
+            continue;
+        if (sh2->opcode != 0x13U && sh2->opcode != 0x1BU) continue;
+        if (sh2->f3 != 5U) continue;
+        bool w = sh2->opcode == 0x1BU;
+        unsigned top6 = sh2->insn >> 26;
+        if (top6 != 0U && top6 != 0x10U) continue;
+        unsigned sh = (sh2->insn >> 20) & (w ? 31U : 63U);
+        unsigned wbits = w ? 32U : 64U;
+        if (sh == 0U || sh >= wbits) continue;
+        unsigned width = wbits - sh;
+        if (width != 8U && width != 16U && width != 32U) continue;
+        unsigned tmp = sh2->rs1;
+        int j = -1;
+        for (int k = (int)i - 1; k >= 0 && (unsigned)((unsigned)i - (unsigned)k) <= 8U; --k) {
+            const jit_insn_t *in = &insns[k];
+            if (!x64_pure_alu(in)) break;
+            if (x64_insn_writes_gpr(in, tmp)) {
+                if (in->opcode == (w ? 0x1BU : 0x13U) && in->f3 == 1U &&
+                    (in->insn >> 26) == 0U &&
+                    ((in->insn >> 20) & (w ? 31U : 63U)) == sh)
+                    j = k;
+                break;
+            }
+            if (x64_insn_reads_gpr(in, tmp)) break;
+        }
+        if (j < 0 || skip[j]) continue;
+        unsigned src = insns[j].rs1;
+        bool ok = true;
+        for (unsigned t = (unsigned)j + 1U; t < i; ++t) {
+            const jit_insn_t *mid = &insns[t];
+            if (!x64_pure_alu(mid)) { ok = false; break; }
+            if (x64_insn_reads_gpr(mid, tmp) || x64_insn_writes_gpr(mid, tmp) ||
+                x64_insn_writes_gpr(mid, src)) { ok = false; break; }
+        }
+        if (!ok) continue;
+        if (tmp != sh2->rd &&
+            !jit_gpr_is_dead_after(insns, count, (uint16_t)(i + 1U), tmp)) continue;
+        skip[j] = 1U;
+        extf[i].valid = 1U;
+        extf[i].src = (uint8_t)src;
+        extf[i].width = (uint8_t)width;
+        extf[i].arith = (uint8_t)(top6 == 0x10U);
+    }
+}
+
 /* ============================================================================
  * Pass 2: Optimizing Codegen
  * ========================================================================== */
@@ -5877,8 +5960,22 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
         }
 
         if (is_term) {
-            ended_with_term = true;
-            break;
+            /* AArch64: keep decoding the fall-through path of a forward
+             * conditional branch in this TB. The taken path is emitted as an
+             * out-of-line chainable exit, so hot fall-through code avoids a
+             * TB boundary, register sync/reload and guard. */
+            bool trace_fallthrough =
+#if RV_JIT_A64
+                (ikind == IKIND_INLINE && in->opcode == 0x63U &&
+                 jit_imm_b(insn) > 0 && count < max_insns &&
+                 count < RV_JIT_A64_TRACE_MAX_INSNS);
+#else
+                false;
+#endif
+            if (!trace_fallthrough) {
+                ended_with_term = true;
+                break;
+            }
         }
 
         cur_pc += (uint64_t)insn_len;
@@ -6256,14 +6353,42 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
     uint8_t omit_ext[RV_JIT_MAX_TB_INSNS];
     memset(omit_ext, 0, count);
     x64_analyze_upper32(insns, count, omit_ext);
+    uint8_t skip_ext[RV_JIT_MAX_TB_INSNS];
+    x64_ext_t extf[RV_JIT_MAX_TB_INSNS];
+    memset(skip_ext, 0, count);
+    x64_find_ext_fuses(insns, count, skip_ext, extf);
 
     /* ========================================================================
      * PASS 2: Emit Optimized x86_64 Machine Code
      * ====================================================================== */
     for (uint16_t i = 0U; i < count; i++) {
-        if (x64_try_fuse_rotate(&jc, insns, i, count, omit_ext)) {
-            i += 2U;
+        if (skip_ext[i]) continue;
+        if (extf[i].valid) {
+            const jit_insn_t *in = &insns[i];
+            jit_buf_t *eb = &jc.b;
+            jit_load_gpr32(&jc, X64_RAX, extf[i].src);
+            if (extf[i].width == 8U) {
+                if (extf[i].arith) emit_movsx_r64_r8(eb, X64_RAX, X64_RAX);
+                else               emit_movzx_r32_r8(eb, X64_RAX, X64_RAX);
+            } else if (extf[i].width == 16U) {
+                if (extf[i].arith) emit_movsx_r64_r16(eb, X64_RAX, X64_RAX);
+                else               emit_movzx_r32_r16(eb, X64_RAX, X64_RAX);
+            } else {
+                if (extf[i].arith) emit_movsxd_r64_r32(eb, X64_RAX, X64_RAX);
+                else               emit_mov_r32_r32(eb, X64_RAX, X64_RAX);
+            }
+            int hd = jit_get_gpr_hreg_write(&jc, in->rd);
+            if (hd >= 0) emit_mov_r64_r64(eb, hd, X64_RAX);
+            else         emit_mov_m64_r64(eb, X64_RBX, rv_reg_off(in->rd), X64_RAX);
             continue;
+        }
+        {
+            bool ext_near = (i + 1U < count && (skip_ext[i + 1U] || extf[i + 1U].valid)) ||
+                            (i + 2U < count && (skip_ext[i + 2U] || extf[i + 2U].valid));
+            if (!ext_near && x64_try_fuse_rotate(&jc, insns, i, count, omit_ext)) {
+                i += 2U;
+                continue;
+            }
         }
         const jit_insn_t *in = &insns[i];
         uint32_t insn = in->insn;
@@ -7952,12 +8077,13 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
                     int32_t next_off = (int32_t)in->page_off + (int32_t)in->len;
                     jit_emit_full_exit_commit(&jc);
                     emit_alu_r64_imm(b, ALU_EXT_SUB, X64_R12, (int32_t)count);
-                    if (rs1 == 0U) {
-                        emit_mov_m8_imm8(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_sfence_pending), 1U);
-                    } else {
-                        emit_mov_r64_m64(b, X64_RAX, X64_RBX, rv_reg_off(rs1));
-                        emit_mov_m64_r64(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_sfence_va), X64_RAX);
-                        emit_mov_m8_imm8(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_sfence_pending), 2U);
+                    {
+                        uint8_t sf_pending = (uint8_t)(((rs2 & 0x1FU) << 2) | (rs1 == 0U ? 1U : 2U));
+                        if (rs1 != 0U) {
+                            emit_mov_r64_m64(b, X64_RAX, X64_RBX, rv_reg_off(rs1));
+                            emit_mov_m64_r64(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_sfence_va), X64_RAX);
+                        }
+                        emit_mov_m8_imm8(b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_sfence_pending), sf_pending);
                     }
                     emit_mov_r64_m64(b, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
                     emit_lea_disp(b, X64_RAX, X64_RAX, next_off);
@@ -8994,6 +9120,27 @@ static inline bool jit_deliver_fetch_trap(rv64_cpu_t *ctx, uint64_t cause, uint6
     return true;
 }
 
+/* Also used on budget exhaustion: never carry a fence into the next slice.
+ * A64 spills rs2 before exit. x64 uses the all-ASID encodings (1 and 2). */
+static inline void jit_apply_sfence(rv64_cpu_t *ctx) {
+    uint8_t pending = ctx->jit_sfence_pending;
+    ctx->jit_sfence_pending = 0U;
+    unsigned rs2 = pending >> 2;
+    uint64_t asid = ctx->regs[rs2] & 0xffffU;
+    if ((pending & 3U) == 1U) {
+        if (rs2) rv64_tlb_flush_asid(ctx, asid);
+        else rv64_tlb_flush_all(ctx);
+    } else {
+        uint64_t va = ctx->jit_sfence_va;
+        bool all = rs2 ? rv64_tlb_flush_va_asid(ctx, va, asid) : rv64_tlb_flush_va(ctx, va);
+        if (!all) {
+            rv64_jit_invalidate_va_page(ctx, va);
+            return;
+        }
+    }
+    rv64_jit_invalidate_va_cache(ctx);
+}
+
 /* ============================================================================
  * Main JIT Execution Dispatcher (Zero Interpreter Fallback — 100.00% TCG!)
  * ========================================================================== */
@@ -9046,20 +9193,8 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_l
 
         /* 2. Handle deferred SFENCE.VMA without flushing the JIT code cache! */
         if (JIT_UNLIKELY(ctx->jit_sfence_pending != 0U)) {
-            uint8_t kind = ctx->jit_sfence_pending;
-            ctx->jit_sfence_pending = 0U;
             pending_patch_off = 0U;
-            if (kind == 1U) {
-                rv64_tlb_flush_all(ctx);
-                rv64_jit_invalidate_va_cache(ctx);
-            } else {
-                uint64_t sf_va = ctx->jit_sfence_va;
-                if (rv64_tlb_flush_va(ctx, sf_va)) {
-                    rv64_jit_invalidate_va_cache(ctx);
-                } else {
-                    rv64_jit_invalidate_va_page(ctx, sf_va);
-                }
-            }
+            jit_apply_sfence(ctx);
         }
 
         /* 3. Deliver pending interrupts immediately after SRET/MRET/sstatus/sie/CSR writes */
@@ -9386,19 +9521,7 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_l
         rv64_jit_on_satp_change(ctx);
     }
     if (JIT_UNLIKELY(ctx->jit_sfence_pending != 0U)) {
-        uint8_t kind = ctx->jit_sfence_pending;
-        ctx->jit_sfence_pending = 0U;
-        if (kind == 1U) {
-            rv64_tlb_flush_all(ctx);
-            rv64_jit_invalidate_va_cache(ctx);
-        } else {
-            uint64_t sf_va = ctx->jit_sfence_va;
-            if (rv64_tlb_flush_va(ctx, sf_va)) {
-                rv64_jit_invalidate_va_cache(ctx);
-            } else {
-                rv64_jit_invalidate_va_page(ctx, sf_va);
-            }
-        }
+        jit_apply_sfence(ctx);
     }
     ctx->jit_flags_dirty = 0U;
     ctx->jit_check_irq = 0U;

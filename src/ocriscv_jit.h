@@ -49,6 +49,8 @@ extern "C" {
 /* AArch64 Tier-0 cold compilation window and upgrade threshold. */
 #define RV_JIT_TIER0_MAX_INSNS 48U
 #define RV_JIT_TIER0_HOT       8U
+/* Bound traced fall-through TBs so cold code does not bloat compile time. */
+#define RV_JIT_A64_TRACE_MAX_INSNS 32U
 
 /* Per-call-site monomorphic indirect-jump caches (AArch64 jalr inline cache) */
 #define RV_JIT_IC_SIZE  16384U

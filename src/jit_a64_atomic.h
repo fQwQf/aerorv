@@ -2,6 +2,7 @@
  * reaches the exclusive sequence. Keep LR's physical address and value
  * across TBs and JNI exits, never the host exclusive monitor. */
 static void atomic_mem(a64_t *b, const jit_insn_t *in, unsigned i) {
+    a64_cache_invalidate_all(b); /* AMO may allocate/refill a page */
     unsigned op = in->insn >> 27;
     bool lr = op == 2, sc = op == 3, wide = in->f3 == 3;
     uint32_t size = wide ? 0xc0000000u : 0x80000000u;

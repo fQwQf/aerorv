@@ -562,21 +562,41 @@ static void tlb_flush(rv64_cpu_t *ctx);
 static inline bool satp_asid_matches(uint64_t satp, uint64_t asid) {
     return ((satp & RV_SATP_ASID_MASK) >> 44) == (asid & 0xFFFFULL);
 }
+static inline uint32_t tlb_asid_index(uint64_t satp) {
+    return (uint32_t)((satp >> 44) & 0xFFFFULL);
+}
+static inline bool tlb_entry_current(const rv64_cpu_t *ctx, const rv64_tlb_entry_t *ent,
+                                     uint64_t vpn, uint64_t satp) {
+    return ent->epoch == ctx->tlb_epoch && ent->vpn == vpn && ent->satp == satp &&
+           ent->asid_gen == ctx->tlb_asid_gen[tlb_asid_index(satp)];
+}
+static inline bool tlb_super_asid_test_clear(rv64_cpu_t *ctx, uint32_t asid) {
+    uint32_t byte = asid >> 3;
+    uint8_t mask = (uint8_t)(1U << (asid & 7U));
+    if ((ctx->tlb_super_asid_bits[byte] & mask) == 0U) return false;
+    ctx->tlb_super_asid_bits[byte] &= (uint8_t)~mask;
+    return true;
+}
 
 /* Invalidate translations for a single ASID (SFENCE.VMA zero, asid). */
 void rv64_tlb_flush_asid(rv64_cpu_t *ctx, uint64_t asid) {
-    bool super_touched = false;
-    for (int i = 0; i < RV_TLB_SIZE; i++) {
-        rv64_tlb_entry_t *ent = &ctx->tlb[i];
-        if (ent->epoch == ctx->tlb_epoch && satp_asid_matches(ent->satp, asid)) {
-            if (ent->level > 0U) super_touched = true;
-            ent->epoch = 0U;
-        }
-    }
-    if (RV_UNLIKELY(super_touched)) {
+    uint32_t a = (uint32_t)(asid & 0xFFFFULL);
+    if (RV_UNLIKELY(ctx->tlb_super_cnt > RV_TLB_MAX_SUPER)) {
+        (void)tlb_super_asid_test_clear(ctx, a);
         tlb_flush(ctx);
         return;
     }
+    if (RV_UNLIKELY(tlb_super_asid_test_clear(ctx, a))) {
+        tlb_flush(ctx);
+        return;
+    }
+    uint32_t g = ctx->tlb_asid_gen[a] + 1U;
+    if (RV_UNLIKELY(g == 0U)) {
+        /* Generation wrap: invalidate everything before reusing gen 1. */
+        tlb_flush(ctx);
+        g = 1U;
+    }
+    ctx->tlb_asid_gen[a] = g;
     if (RV_LIKELY(ctx->softmmu_initialized)) {
         for (uint32_t c = 0U; c < RV_SOFTMMU_CONTEXTS; c++) {
             rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
@@ -2606,7 +2626,10 @@ static bool mmu_walk_sv39(rv64_cpu_t *ctx, uint64_t va, uint64_t vpn, uint32_t t
         ent->epoch = ctx->tlb_epoch;
         ent->flags = flags;
         ent->level = (uint8_t)level;
+        ent->asid_gen = ctx->tlb_asid_gen[tlb_asid_index(satp)];
         if (RV_UNLIKELY(level > 0)) {
+            uint32_t sa = tlb_asid_index(satp);
+            ctx->tlb_super_asid_bits[sa >> 3] |= (uint8_t)(1U << (sa & 7U));
             uint64_t smask = (level == 1) ? ~0x1FFULL : ~0x3FFFFULL;
             uint64_t sbase = vpn & smask;
             uint32_t scnt = ctx->tlb_super_cnt;
@@ -2684,7 +2707,7 @@ RV_INLINE bool mmu_translate(rv64_cpu_t *ctx, uint64_t va, int acc,
     uint64_t vpn = va >> 12;
     uint32_t idx = (uint32_t)(vpn & RV_TLB_MASK);
     rv64_tlb_entry_t *ent = &ctx->tlb[idx];
-    if (RV_LIKELY(ent->epoch == ctx->tlb_epoch && ent->vpn == vpn && ent->satp == satp)) {
+    if (RV_LIKELY(tlb_entry_current(ctx, ent, vpn, satp))) {
         if (RV_LIKELY(mmu_check_perms(ent->flags, acc, eff_priv, mstatus))) {
             uint64_t pa_base = ent->ppn << 12;
             uint8_t *hp = ent->host_page;
@@ -2722,7 +2745,8 @@ bool rv64_mmu_translate_fetch_ex(rv64_cpu_t *ctx, uint64_t va, uint64_t *out_pa,
     if (ctx->privilege != RV_PRIV_M && ((ctx->satp >> 60) & 0xFULL) == RV_SATP_MODE_SV39) {
         uint64_t vpn = va >> 12;
         uint32_t idx = (uint32_t)(vpn & RV_TLB_MASK);
-        uint8_t lvl = ctx->tlb[idx].level;
+        uint8_t lvl = tlb_entry_current(ctx, &ctx->tlb[idx], vpn, ctx->satp)
+                          ? ctx->tlb[idx].level : 0U;
         if (RV_UNLIKELY(lvl > 0U)) {
             rv64_jit_record_superpage(ctx, vpn, lvl);
         }
@@ -2751,8 +2775,7 @@ static void softmmu_sp_prefill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t va_page,
     }
     uint64_t vpn = va >> 12;
     rv64_tlb_entry_t *ent = &ctx->tlb[vpn & RV_TLB_MASK];
-    if (ent->epoch != ctx->tlb_epoch || ent->vpn != vpn || ent->satp != ctx->satp ||
-        ent->level != 1U) {
+    if (!tlb_entry_current(ctx, ent, vpn, ctx->satp) || ent->level != 1U) {
         return;
     }
     uint64_t ram_off = pa_page - m->ram_base;
@@ -2801,8 +2824,7 @@ static void softmmu_sp_prefill_w(rv64_cpu_t *ctx, uint64_t va, uint64_t va_page,
     }
     uint64_t vpn = va >> 12;
     rv64_tlb_entry_t *ent = &ctx->tlb[vpn & RV_TLB_MASK];
-    if (ent->epoch != ctx->tlb_epoch || ent->vpn != vpn || ent->satp != ctx->satp ||
-        ent->level != 1U) {
+    if (!tlb_entry_current(ctx, ent, vpn, ctx->satp) || ent->level != 1U) {
         return;
     }
     uint64_t ram_off = pa_page - m->ram_base;

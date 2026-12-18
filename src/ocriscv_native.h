@@ -76,6 +76,8 @@ extern "C" {
 #define RV_TLB_SIZE      4096
 #define RV_TLB_MASK      (RV_TLB_SIZE - 1)
 #define RV_TLB_MAX_SUPER 16
+#define RV_TLB_ASID_COUNT 65536U
+#define RV_TLB_SUPER_ASID_BYTES (RV_TLB_ASID_COUNT / 8U)
 
 /* QEMU-style SoftMMU geometry (3 banks: U-mode, S(SUM=0)/Bare, S(SUM=1)) */
 #define RV_SOFTMMU_BANKS    3U
@@ -272,7 +274,8 @@ typedef struct rv64_tlb_entry {
     uint32_t epoch;       /* Must match ctx->tlb_epoch for valid entry (O(1) flush!) */
     uint8_t flags;
     uint8_t level; /* 0=4KiB, 1=2MiB megapage, 2=1GiB gigapage */
-    uint8_t _pad[6];
+    uint8_t _pad[2];
+    uint32_t asid_gen; /* per-ASID generation when installed */
 } rv64_tlb_entry_t;
 
 /* Per-address-space SoftMMU cache set: one recent satp context (3 privilege/SUM
@@ -482,7 +485,7 @@ typedef struct rv64_cpu {
     uint8_t jit_need_interp;
     uint8_t jit_flags_dirty;
     uint8_t jit_check_irq;      /* 0=none, 1=check mip&mie, 2=also re-clamp CLINT */
-    uint8_t jit_sfence_pending; /* 0=none, 1=full(rs1==0), 2=va(rs1!=0) */
+    uint8_t jit_sfence_pending; /* low bits: 0=none, 1=all VAs, 2=one VA; upper bits: rs2 index */
     uint8_t jit_satp_changed;   /* 1 when CSRW satp executed inline */
     uint8_t jit_clint_ticking;  /* 1 when ticks_per_256 > 0 during runSlice */
     uint8_t jit_exit_code;      /* 0=normal, else RV_EXIT_ECALL/SBI_ECALL/WFI/UNHANDLED_TRAP/MMIO_READ/MMIO_WRITE */
@@ -564,6 +567,11 @@ typedef struct rv64_cpu {
     uint64_t jni_csrs[RV_CSR_ARRAY_LEN];
     uint8_t  jni_state_views_active; /* Java holds live DirectByteBuffers into this ctx */
     uint8_t  _jni_views_pad[7];
+
+    /* Per-ASID TLB generation counters (O(1) SFENCE.VMA ASID invalidation) and
+     * superpage ASID presence bits (conservative full-flush fallback). */
+    uint32_t tlb_asid_gen[RV_TLB_ASID_COUNT];
+    uint8_t  tlb_super_asid_bits[RV_TLB_SUPER_ASID_BYTES];
 } rv64_cpu_t;
 
 /* Shared internal helpers exported from ocriscv_native.c for ocriscv_jit.c */
@@ -582,6 +590,8 @@ const uint8_t *rv64_pflash_resolve_read_page(const rv64_cpu_t *ctx, uint64_t pa_
                                              uint32_t *out_slot, uint32_t *out_page_4k);
 void rv64_tlb_flush_all(rv64_cpu_t *ctx);
 bool rv64_tlb_flush_va(rv64_cpu_t *ctx, uint64_t va);
+void rv64_tlb_flush_asid(rv64_cpu_t *ctx, uint64_t asid);
+bool rv64_tlb_flush_va_asid(rv64_cpu_t *ctx, uint64_t va, uint64_t asid);
 void rv64_clint_flush_steps(rv64_cpu_t *ctx, int64_t current_r12);
 int  rv64_jit_handle_trap_raw(rv64_cpu_t *ctx, uint64_t cause, uint64_t tval);
 bool rv64_process_async_flags(rv64_cpu_t *ctx);

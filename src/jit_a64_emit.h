@@ -138,12 +138,34 @@ typedef struct {
     uint8_t len;
     uint8_t is_store;
     uint8_t va_reg;
-    uint8_t _va_pad[3];
+    uint8_t fix_tag;
+    uint8_t _va_pad[2];
     uint32_t fix_mask;
     uintptr_t fn;
 } a64_mem_job_t;
 #define A64_MAX_SLOW_JOBS 256
 #define A64_MAX_MEM_JOBS  256
+#define A64_MAX_BR_JOBS   256
+#define A64_MAX_CACHE_JOBS 4
+typedef struct {
+    uint32_t miss_branch_off;
+    uint32_t resume_label;
+    uint64_t pc;
+    uint32_t insn;
+    uint16_t idx;
+    uint8_t len;
+    uint8_t va_reg;
+    uint8_t cache_slot;
+    uint8_t _pad[3];
+    uint32_t fix_mask;
+} a64_cache_job_t;
+typedef struct {
+    uint32_t br_off;
+    uint32_t dirty;
+    uint64_t target;
+    uint16_t idx;
+    uint16_t _pad;
+} a64_br_job_t;
 typedef struct {
     rv64_jit_state_t *jit;
     uint32_t pos, cap;
@@ -159,11 +181,18 @@ typedef struct {
     uint32_t cold_lbl0, cold_lbl1;
     bool has_cold, cold_sync;
     bool omit_sxtw;
+    uint8_t cache_n;
+    uint8_t cache_tag[4]; /* per-load-site page tag registers */
+    uint8_t cache_add[4]; /* per-load-site host addend registers */
     const uint32_t *s32_before;
     a64_slow_job_t slow_jobs[A64_MAX_SLOW_JOBS];
     uint16_t slow_n;
     a64_mem_job_t mem_jobs[A64_MAX_MEM_JOBS];
     uint16_t mem_n;
+    a64_br_job_t br_jobs[A64_MAX_BR_JOBS];
+    uint16_t br_n;
+    a64_cache_job_t cache_jobs[A64_MAX_CACHE_JOBS];
+    uint16_t cache_job_n;
 } a64_t;
 
 static void word(a64_t *b, uint32_t w) {
@@ -234,15 +263,30 @@ static uint32_t label(a64_t *b, unsigned cond) {
     word(b, 0x54000000 | cond);
     return at;
 }
+/* CBZ/CBNZ use the same imm19 field as B.cond, so bind() patches both. */
+static uint32_t label_cbz(a64_t *b, int reg, bool nonzero) {
+    uint32_t at = b->pos;
+    word(b, (nonzero ? 0xb5000000u : 0xb4000000u) | (uint32_t)reg);
+    return at;
+}
 static void bind(a64_t *b, uint32_t at) {
     if (b->overflow) return;
     assert(b->pos - at < (1u << 20));
     uint32_t *w = (uint32_t *)(b->jit->writable + at);
     *w |= ((b->pos - at) >> 2) << 5;
 }
+static void a64_cache_invalidate_all(a64_t *b) {
+    for (uint8_t k = 0; k < b->cache_n; ++k) imm(b, b->cache_tag[k], 1u);
+}
 static void call(a64_t *b, uintptr_t fn) {
     imm(b, 16, fn);
     word(b, 0xd63f0200); /* blr x16 */
+    /* Caller-saved tag registers may be clobbered by the C helper; callee-
+     * saved tag registers survive and non-fill helpers do not change mappings. */
+    for (uint8_t k = 0; k < b->cache_n; ++k) {
+        int r = b->cache_tag[k];
+        if (r < 19) imm(b, r, 1u);
+    }
 }
 static void leave(a64_t *b) { jump(b, b->jit->exit_epilogue_off); }
 static void jit_detect_cpu_features(rv64_jit_state_t *jit) {

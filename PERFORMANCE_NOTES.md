@@ -847,3 +847,155 @@ Verification (no JIT translation or hot-path code changed in this pass):
   write + coalesced listener callback, sector erase/fill event, 64 KiB export/visit,
   mid-buffer NBT save/load completion, tri-state sparse load/classify/CRC, read-only
   protection, SharedReadOnlyImage template devices, dirty generation guards and markDirty.
+
+### AArch64 CoreMark/Dhrystone P0-P3 optimization pass
+
+- P0 A64 hot-loop instruction fusion (`jit_a64_translate.h`):
+  - Address generation: `SLLI 32; SRLI (32-k); ADD base` (including
+    interleaved independent pure-ALU chains) becomes one A64 extended-register
+    `ADD Xd, Xbase, Windex, UXTW #k`; liveness/alias checks protect traps and
+    architectural visibility, `Rn=31`/SP is avoided for guest `x0` bases, and the
+    producer `SXTW` is dropped when only `low32(index)` is consumed and the W
+    result is overwritten before any observation.
+  - Bitfield extraction: right shift (`SRAI/SRLI/SRAIW/SRLIW`) plus `ANDI`
+    low-mask (`2^w-1`) becomes a single `UBFX` emitted at the shift position
+    (still before any interleaved source rewrite), with dead-temp checks and
+    exclusion of the existing ANDI+branch zero-test path.
+  - Multiply-add: `MULW+ADDW` / `MUL+ADD` becomes `MADD` when the product temp
+    is dead after the add; W sign extension is preserved via `SXTW` when live
+    and skipped when unobserved.
+- P1 SoftMMU repeated-address/page access (`jit_a64_translate.h`,
+  `jit_a64_emit.h`, `jit_a64_atomic.h`):
+  - Added a per-TB last-page scalar load cache in spare callee-saved registers
+    (`x22..x29`; single-hart loop TBs only, non-tier0). The expected page tag is
+    derived from the existing page+width-crossing check; cache hits bypass the
+    SoftMMU table load chain (`softmmu_r_active` -> index -> tag/addend), while
+    normal hits/cold refills update the cache. Every memory cold stub and AMO
+    invalidates the tag so zero-page allocation, PTE/SMC/slow-bit/MMIO/refill
+    transitions remain exact. A previous adjacent load/store tag-index reuse
+    variant was measured ~1.8% slower on the list loop and was replaced.
+  - Added `check_load_page_cache` covering zero-page allocation, store-driven
+    invalidation, repeated same-page hits and budget-tail TBs.
+- P2 state-machine branches / short TB overhead (`ocriscv_jit.c`,
+  `jit_a64_emit.h`, `jit_a64_translate.h`):
+  - Forward conditional branches during Pass 1 now continue tracing their
+    fall-through path in the same TB; the taken path is an out-of-line
+    chainable exit with a per-branch dirty snapshot. Backward branches and
+    unconditional/terminating instructions still end the TB. `RV_JIT_A64_TRACE_MAX_INSNS`
+    bounds traced blocks to 32 instructions to limit cold compile/code bloat.
+  - Zero-compare conditional branches emit `CBZ/CBNZ` instead of `CMP+B.cond`;
+    terminal branches favor fall-through layout; `a64_analyze_upper32` treats
+    conditional branches as full-state observation barriers for SXTW elision.
+  - Non-loop pinning threshold raised 3 -> 6 to cut short-TB register
+    spill/reload overhead (score 3 from a branch-only operand no longer pins).
+  - All A64 JALR sites (including returns) now use per-site monomorphic inline
+    cache slots in `ctx->jit_icache`; otherwise `RET` used the shared hashed L1
+    lookup path.
+  - Extended `check_directed` to follow real control flow, added forward-branch
+    trace/CBZ directed coverage, and kept the existing fusion/SXTW/mem-width tests.
+  - Evaluated branch-trace cold-compile tradeoff: with trace bound 32, Linux
+    boot marker measured ~0.311 s vs ~0.293 s pre-optimization on this host
+    (the uncapped trace was ~0.333 s); CoreMark/Dhrystone/hot-loop gains below
+    remain.
+- P3 ASID TLB flush (`ocriscv_native.h`, `ocriscv_native.c`):
+  - Added per-hart `tlb_asid_gen[65536]`, an `asid_gen` stamp on each TLB
+    entry, and 8 KiB per-ASID superpage presence bits. TLB hits, superpage
+    prefills and fetch superpage recording validate the stamp; `SFENCE.VMA x0,asid`
+    bumps the generation in O(1) (full flush on generation wrap), and only full
+    flushes when that ASID has a live superpage range. SoftMMU matching-ASID
+    context flush/sync semantics are retained.
+  - `check_asid_generation` covers independent ASIDs, ASID reuse, per-VA ASID
+    invalidation, 32-bit generation wrap and 2 MiB superpage fallback.
+  - SFENCE microbenchmark (pinned core 6, 1M/5M/50k/5M samples, ns/op):
+    all-pages 100.9/101.8, one-page 10.86/10.86, ASID-all **88.2/90.8**
+    (was ~1705), ASID-one-page 10.27/10.27.
+
+Verification:
+- AArch64: `make -C native test-core` -> `PLATFORM_TEST_OK`,
+  `CLI_DTB_TEST_OK`, `CLI_SMOKE_TEST_OK`, `Core/CLI tests OK`;
+  `make -C native test-jit` -> 196608-instruction differential parity and all
+  directed fusion/SXTW/mem-width/superpage/SHA/SFENCE/ASID/page-cache tests pass.
+  Linux boot + loops cpio and Alpine CoreMark/Dhrystone ram.cpio complete with
+  poweroff, CoreMark validation CRCs and Dhrystone final-value checks.
+- x86_64 (remote tailscale amd64 host, clean HEAD source): `test-core` and
+  `test-jit` pass; shared P3 TLB code compiles/validates without regressions.
+- Rebuilt packaged Linux JNI libraries from clean committed HEAD for
+  `linux-aarch64` and `linux-x86_64`; symbol parity verified (275 Java_ symbols).
+
+Benchmarks (standalone C CLI, AArch64 Qualcomm Oryon host, pinned core 6,
+Linux 6.18.68 guest, 1 vCPU / 512 MiB, same image/cpio as the baseline report):
+
+| Metric | Pre-optimization | Final | Change | QEMU TCG | Final vs QEMU |
+|---|---:|---:|---:|---:|---:|
+| CoreMark iterations/s (100k) | 5,080 | **6,666.7** (15.000 s) | **+31.2%** | 3,926 | **1.70×** |
+| Dhrystones/s (20M) | 6,325,000 | **7,004,271** (2.8554 s) | **+10.7%** | 2,976,000 | **2.35×** |
+| Matrix loop | 224.43 ms | **201.9 ms** | +11.2% | 210.31 ms | **1.04×** |
+| Linked-list loop | 611.63 ms | **315.2 ms** | +94.1% | 622.72 ms | **1.98×** |
+| Byte-string loop | 439.32 ms | **227.8 ms** | +92.9% | 621.50 ms | **2.73×** |
+
+(Relative to the SFENCE-only "optimized" table 5,110 / 6,122,000, the final
+throughput gains are +30.5% CoreMark and +14.4% Dhrystone.)
+
+### Follow-up A64 hot-loop pass (per-site page caches + shift-pair extension fusion)
+
+- Per-load-site page cache (`jit_a64_emit.h`, `jit_a64_translate.h`,
+  `jit_a64_atomic.h`, `jit_a64_vector.h`):
+  - Extended the loop page cache from one shared callee-saved pair to up to
+    four independent per-load-site slots. After guest pinning, free host
+    registers (including caller-saved registers not used by guest pins) are
+    assigned as tag/addend pairs; `call()` invalidates caller-saved tag
+    registers after any C helper, and all memory cold stubs/AMOs invalidate all
+    slots before refill/allocation.
+  - Cached-load misses now branch to out-of-line per-site table-lookup stubs,
+    keeping the hot cache-hit path as tag check + addend move + load (no
+    unconditional skip branch).
+  - Fixed a latent refill-path bug from the first page-cache pass: the C refill
+    helper clobbers x2, so the cold resume path now recomputes the expected
+    page tag from the preserved VA (x1) before updating the site cache.
+- Shift-pair extension fusion (`a64_find_ext_fuses`):
+  - `SLLIW/SLLI k` followed by a matching `SRAIW/SRAI` or `SRLIW/SRLI k`
+    (including interleaved pure-ALU instructions and in-place destinations)
+    becomes a single `SBFX`/`UBFX` low-bit extension; source/temp liveness,
+    alias and observation checks are enforced.
+  - Added `extfuse` directed parity coverage; the page-cache test continues to
+    cover zero-page allocation, store invalidation, multiple load sites and
+    refill resume. Evaluated an additional zext+shift address-chain pass but
+    reverted it after measuring no gain.
+- Verification: local AArch64 `test-core` and `test-jit` pass; remote clean
+  x86_64 `test-core` and `test-jit` pass; Linux aarch64/x86_64 JNI libraries
+  rebuilt from clean HEAD with 275-symbol parity. Linux loops cpio and
+  CoreMark/Dhrystone ram.cpio pass validation and poweroff.
+- Benchmarks (same AArch64 Oryon host, pinned core 6; 3 official runs for
+  CoreMark/Dhrystone, 6 loop samples over 2 process runs):
+  - CoreMark (100k): median **14.560 s / 6,868.1 iter/s** (runs
+    14.629/14.5549/14.560 s), +3.0% vs previous 15.000 s, **+35.2%** vs the
+    original 5,080 iter/s baseline and **1.75×** QEMU TCG.
+  - Dhrystone (20M): median **2.8574 s / 6,999,370 runs/s**, +10.7% vs original
+    6,325,000 baseline and **2.35×** QEMU TCG.
+  - Matrix/bitfield loop: median **186.5 ms** (was 201.9 ms in the previous
+    pass, 224.43 ms originally, 210.31 ms QEMU) -> 1.13× vs QEMU.
+  - Linked-list loop: median **315.7 ms**; byte-string loop: **227.0 ms**
+    (QEMU 622.72 ms / 621.50 ms).
+
+### x86_64 follow-up pass
+
+- Shift-pair extension fusion (`x64_find_ext_fuses` in `ocriscv_jit.c`):
+  - The x86_64 backend now fuses `SLLI/SLLIW k` followed by matching
+    `SRLI/SRLIW/SRAI/SRAIW k` into a single `MOVSX/MOVZX/MOVSXD/MOV` for
+    common 8/16/32-bit widths, including interleaved pure-ALU instructions and
+    in-place destinations; source/temp liveness and rotate-fusion exclusion
+    are checked so lazy constants and `zf_reg` state stay coherent.
+- ASID-aware SFENCE on x86_64: the JIT's deferred SFENCE metadata now carries
+  the rs2 register index just like A64, so x86_64 also uses the shared
+  per-ASID TLB generation counters for `SFENCE.VMA` ASID flushes (including
+  generation wrap and superpage fallback).
+- Verification: remote tailscale x86_64 `test-core`/`test-jit` pass; the
+  directed `extfuse` and ASID SFENCE fixmap tests run on both architectures.
+  Packaged Linux aarch64/x86_64 JNI libraries are rebuilt from clean HEAD with
+  275-symbol parity.
+- x86_64 benchmark (Ryzen 7 7840H remote host, pinned core 6, 4 alternating
+  runs, same Alpine Image/ram.cpio):
+  - CoreMark (100k): base median **10.0033 s / 9,996.7 iter/s** -> new
+    **9.7484 s / 10,258.1 iter/s** (**+2.6%**).
+  - Dhrystone (20M): base **1.9081 s / 10,481,631 runs/s** -> new
+    **1.9104 s / 10,469,012 runs/s** (neutral, -0.1%).

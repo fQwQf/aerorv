@@ -62,17 +62,20 @@ static void check_directed(rv64_machine_t *m, const char *name, const uint32_t *
         }
         ref->pc = jit->pc = 0x80000000ULL;
         ref->fcsr = jit->fcsr = 0;
-        for (unsigned i = 0; i < 96; ++i) ram_write_u32_off(jit, i * 4, prog[i]);
+        for (unsigned i = 0; i < 1024; ++i)
+            ram_write_u32_off(jit, i * 4, i < 96 ? prog[i] : 0x00000013u);
         unsigned pc = 0, bi = trial % (sizeof(budgets)/sizeof(budgets[0]));
         while (pc < 96) {
             unsigned budget = budgets[bi++ % (sizeof(budgets)/sizeof(budgets[0]))];
             if (budget > 96 - pc) budget = 96 - pc;
             for (unsigned j = 0; j < budget; ++j) {
+                uint64_t off = (ref->pc - m->ram_base) / 4ULL;
+                uint32_t word = off < 96U ? prog[off] : 0x00000013u;
                 uint64_t npc, tc, tv;
-                int rc = execute_insn32(ref, prog[pc + j], 4, &npc, &tc, &tv);
+                int rc = execute_insn32(ref, word, 4, &npc, &tc, &tv);
                 if (rc != STEP_OK) {
                     fprintf(stderr, "directed %s bad insn pc=%u j=%u word=%08x rc=%d\n",
-                            name, pc, j, prog[pc + j], rc);
+                            name, pc, j, word, rc);
                     abort();
                 }
                 ref->pc = npc;
@@ -82,8 +85,9 @@ static void check_directed(rv64_machine_t *m, const char *name, const uint32_t *
             if (left || jit->pc != ref->pc || ref->fcsr != jit->fcsr || ref->mstatus != jit->mstatus ||
                 memcmp(ref->regs, jit->regs, sizeof(ref->regs)) ||
                 memcmp(ref->fregs, jit->fregs, sizeof(ref->fregs))) {
-                fprintf(stderr, "directed %s trial %u pc %u budget %u jitpc %#" PRIx64 "\n",
-                        name, trial, pc, budget, jit->pc);
+                fprintf(stderr, "directed %s trial %u pc %u budget %u left %" PRId64 " refpc %#" PRIx64 " jitpc %#" PRIx64 " fcsr %x/%x mstatus %#" PRIx64 "/%#" PRIx64 "\n",
+                        name, trial, pc, budget, left, ref->pc, jit->pc,
+                        ref->fcsr, jit->fcsr, ref->mstatus, jit->mstatus);
                 for (unsigned g = 0; g < 32; ++g)
                     if (ref->regs[g] != jit->regs[g])
                         fprintf(stderr, "x%u=%#" PRIx64 "/%#" PRIx64 "\n", g, ref->regs[g], jit->regs[g]);
@@ -585,6 +589,128 @@ static void directed_tests(rv64_machine_t *m) {
         t_enc_r(0x33, 17, 0, 7, 8, 0),
     };
     check_directed(m, "logimm", logimm, sizeof(logimm)/4);
+    /* Forward conditional branch fall-through trace and CBZ/CBNZ lowering. */
+    const uint32_t branchtrace[] = {
+        t_enc_i(0x1b, 5, 0, 12, -123),              /* addiw x5,x12,-123 */
+        enc_b(0x63, 0, 5, 5, 12u),                  /* beq x5,x5,+12 -> idx4 */
+        t_enc_i(0x1b, 5, 0, 6, 1),                  /* skipped */
+        t_enc_i(0x13, 7, 0, 8, 5),                  /* skipped */
+        enc_r(0x33, 9, 0, 5, 14, 0),                /* add x9,x5,x14 */
+        enc_b(0x63, 1, 15, 0, 12u),                 /* bne x15,x0,+12 -> idx8 */
+        t_enc_i(0x13, 10, 0, 0, 7),                 /* fall-through */
+        enc_r(0x33, 11, 0, 9, 10, 0),
+        t_enc_i(0x1b, 16, 0, 17, 7),                /* target of idx5 */
+        enc_b(0x63, 7, 18, 19, 12u),                /* bgeu x18,x19,+12 -> idx12 */
+        t_enc_i(0x13, 20, 0, 0, 3),
+        enc_r(0x33, 21, 0, 20, 16, 0),
+        enc_r(0x33, 22, 0, 21, 9, 0),
+        enc_b(0x63, 4, 23, 24, 12u),                /* blt x23,x24,+12 -> idx16 */
+        t_enc_i(0x1b, 25, 0, 26, -1),
+        enc_r(0x33, 27, 0, 25, 22, 0),
+        enc_r(0x33, 28, 0, 27, 5, 0),
+        t_enc_i(0x1b, 29, 0, 30, 5),
+        enc_r(0x33, 31, 0, 29, 28, 0),
+        enc_r(0x33, 6, 0, 31, 0, 0),
+    };
+    check_directed(m, "branchtrace", branchtrace, sizeof(branchtrace)/4);
+    /* AArch64 P0 fusions: uxtw-scaled address add, UBFX mask, W multiply-add.
+     * Include x0 bases, aliasing base/index, live temporaries and kept shifts. */
+    const uint32_t addrfuse[] = {
+        t_enc_i(0x1b, 5, 0, 0, -123),
+        t_enc_r(0x3b, 5, 0, 12, 0, 0),              /* addw x5,x12,x0 */
+        t_enc_shift(false, 6, 1, 5, 32, false),      /* slli x6,x5,32 */
+        t_enc_shift(false, 5, 5, 6, 31, false),      /* srli x5,x6,31 */
+        t_enc_r(0x33, 5, 0, 5, 0, 0),                /* add x5,x5,x0 (base x0) */
+        t_enc_shift(false, 7, 1, 8, 32, false),
+        t_enc_shift(false, 9, 5, 7, 31, false),
+        t_enc_r(0x33, 10, 0, 9, 8, 0),               /* base == index register */
+        t_enc_i(0x1b, 5, 0, 12, 0),
+        t_enc_shift(false, 6, 1, 5, 32, false),
+        t_enc_shift(false, 7, 5, 6, 31, false),
+        t_enc_r(0x33, 9, 0, 7, 11, 0),               /* index live-out */
+        t_enc_shift(false, 13, 1, 14, 32, false),
+        t_enc_shift(false, 15, 5, 13, 31, false),
+        t_enc_r(0x33, 16, 0, 15, 17, 0),
+        t_enc_r(0x33, 18, 0, 13, 19, 0),             /* slli temp live */
+        t_enc_shift(false, 20, 1, 21, 32, false),
+        t_enc_shift(false, 22, 5, 20, 31, false),
+        t_enc_r(0x33, 23, 0, 22, 24, 0),
+        t_enc_r(0x33, 25, 0, 22, 26, 0),             /* srli temp live */
+        t_enc_shift(false, 27, 1, 28, 32, false),
+        t_enc_shift(false, 29, 5, 27, 30, false),
+        t_enc_r(0x33, 7, 0, 29, 9, 0),               /* no alias, rd reused */
+        t_enc_shift(false, 27, 1, 28, 30, false),
+        t_enc_shift(false, 29, 5, 27, 30, false),
+        t_enc_r(0x33, 7, 0, 29, 9, 0),               /* scale 2 */
+        t_enc_r(0x33, 8, 0, 7, 10, 0),
+    };
+    check_directed(m, "addrfuse", addrfuse, sizeof(addrfuse)/4);
+    const uint32_t bitfieldfuse[] = {
+        t_enc_i(0x1b, 5, 0, 0, -32768),
+        t_enc_r(0x3b, 5, 0, 12, 0, 0),
+        t_enc_shift(true, 6, 5, 5, 2, true),         /* sraiw x6,x5,2 */
+        t_enc_shift(true, 5, 5, 5, 5, true),         /* sraiw x5,x5,5 */
+        t_enc_i(0x13, 6, 7, 6, 15),                  /* andi x6,x6,15 */
+        t_enc_i(0x13, 5, 7, 5, 127),                 /* andi x5,x5,127 */
+        t_enc_r(0x3b, 6, 0, 6, 5, 1),                /* mulw x6,x6,x5 */
+        t_enc_r(0x3b, 9, 0, 10, 6, 0),               /* addw x9,x10,x6 */
+        t_enc_shift(true, 8, 5, 9, 4, false),        /* srliw x8,x9,4 */
+        t_enc_i(0x13, 8, 7, 8, 31),
+        t_enc_shift(false, 11, 5, 9, 8, false),      /* srli x11,x9,8 */
+        t_enc_i(0x13, 11, 7, 11, 255),
+        t_enc_shift(true, 12, 5, 13, 3, true),       /* sraiw x12,x13,3 */
+        t_enc_i(0x1b, 13, 0, 13, 1),                 /* clobber source after */
+        t_enc_i(0x13, 12, 7, 12, 7),                 /* andi x12,x12,7 */
+        t_enc_i(0x13, 12, 0, 12, 0),                 /* dead temp overwrite */
+        t_enc_r(0x33, 14, 0, 12, 13, 0),
+    };
+    check_directed(m, "bitfieldfuse", bitfieldfuse, sizeof(bitfieldfuse)/4);
+    const uint32_t extfuse[] = {
+        t_enc_i(0x1b, 5, 0, 0, -12345),
+        t_enc_shift(true, 6, 1, 5, 16, false),       /* slliw x6,x5,16 */
+        t_enc_i(0x1b, 13, 0, 13, 1),                 /* interleaved */
+        t_enc_shift(true, 6, 5, 6, 16, true),        /* sraiw x6,x6,16 */
+        t_enc_shift(true, 7, 1, 5, 24, false),
+        t_enc_shift(true, 7, 5, 7, 24, false),
+        t_enc_shift(true, 8, 1, 5, 16, false),
+        t_enc_shift(true, 8, 5, 8, 16, true),
+        t_enc_shift(true, 9, 1, 5, 16, false),
+        t_enc_shift(true, 9, 5, 9, 16, false),       /* zero-extend variant */
+        t_enc_shift(false, 10, 1, 5, 48, false),
+        t_enc_shift(false, 10, 5, 10, 48, true),
+        t_enc_shift(false, 11, 1, 5, 56, false),
+        t_enc_shift(false, 11, 5, 11, 56, false),
+        t_enc_shift(false, 12, 1, 5, 32, false),
+        t_enc_shift(false, 12, 5, 12, 32, true),
+        t_enc_shift(true, 14, 1, 5, 16, false),      /* tmp x14 != dst x15 */
+        t_enc_shift(true, 15, 5, 14, 16, true),
+        t_enc_r(0x33, 16, 0, 14, 0, 0),              /* x14 live: keep low32 */
+        t_enc_shift(true, 17, 1, 5, 16, false),
+        t_enc_i(0x13, 5, 0, 5, 1),                   /* source changes between */
+        t_enc_shift(true, 17, 5, 17, 16, true),
+        t_enc_r(0x33, 18, 0, 5, 17, 0),
+        t_enc_i(0x1b, 5, 0, 0, 0),
+        t_enc_shift(true, 19, 1, 5, 16, false),
+        t_enc_shift(true, 19, 5, 19, 16, true),
+    };
+    check_directed(m, "extfuse", extfuse, sizeof(extfuse)/4);
+    const uint32_t maddfuse[] = {
+        t_enc_i(0x1b, 5, 0, 0, -77),
+        t_enc_r(0x3b, 6, 0, 7, 8, 1),                /* mulw x6,x7,x8 */
+        t_enc_r(0x3b, 9, 0, 10, 6, 0),               /* addw x9,x10,x6 */
+        t_enc_i(0x1b, 6, 0, 6, 1),                   /* temp overwritten */
+        t_enc_r(0x3b, 11, 0, 12, 13, 1),             /* mulw x11,x12,x13 */
+        t_enc_r(0x3b, 11, 0, 11, 14, 0),             /* addw x11,x11,x14 */
+        t_enc_r(0x3b, 15, 0, 16, 17, 1),             /* mulw x15,x16,x17 */
+        t_enc_r(0x3b, 18, 0, 19, 15, 0),             /* addw x18,x19,x15 */
+        t_enc_r(0x33, 20, 0, 15, 21, 0),             /* temp live: no fuse */
+        t_enc_r(0x33, 22, 0, 23, 24, 1),             /* mul x22,x23,x24 */
+        t_enc_r(0x33, 25, 0, 26, 22, 0),             /* add x25,x26,x22 */
+        t_enc_r(0x33, 27, 0, 28, 29, 1),             /* mul x27,x28,x29 */
+        t_enc_r(0x33, 27, 0, 27, 30, 0),             /* add x27,x27,x30 */
+        t_enc_r(0x33, 31, 0, 22, 25, 0),
+    };
+    check_directed(m, "maddfuse", maddfuse, sizeof(maddfuse)/4);
     /* AUIPC + JALR direct call/return idiom and chained loops. */
     const uint32_t auipc_jalr[] = {
         enc_u(0x17, 5, 0),
@@ -799,11 +925,12 @@ static void check_lazy_memory_loops(void) {
 }
 /* Linux reuses a single fixmap VA for writes to different physical code pages.
  * Keep both fences in one slice so a new dispatch cannot hide a stale bank. */
-static void check_sfence_fixmap_remap(void) {
+static void check_sfence_fixmap_remap(unsigned rs2, bool split) {
     rv64_machine_t *m = create_machine(0x80000000ULL, 4ULL << 20, 1U);
     assert(m);
     rv64_cpu_t *ctx = m->harts[0];
     setup_sv39_superpage(ctx);
+    ctx->satp |= 7ULL << 44;
     /* Adjacent to the code superpage, map 0x40200000 via a level-0 PTE.
      * The guest edits that PTE through the original linear mapping. */
     const uint64_t pte_off = 0x1f0000;
@@ -816,11 +943,12 @@ static void check_sfence_fixmap_remap(void) {
     ctx->regs[9] = (0x80220ULL << 10) | 0xc7;
     ctx->regs[11] = 0x333;
     const uint32_t prog[] = {
-        0x12000073,                      /* sfence.vma zero,zero */
+        enc_i(0x13, 31, 0, 0, 7),        /* ASID in a dirty GPR */
+        0x12000073 | (rs2 << 20),        /* all VAs */
         enc_s(0x23, 2, 5, 6, 0),         /* populate write bank */
         enc_i(0x03, 7, 2, 5, 0),         /* populate read bank */
         enc_s(0x23, 3, 8, 9, 0),         /* replace PTE */
-        0x12028073,                      /* sfence.vma x5,zero */
+        0x12028073 | (rs2 << 20),        /* one VA */
         enc_i(0x03, 10, 2, 5, 0),
         enc_s(0x23, 2, 5, 11, 0),
         0x0000006f,                      /* jal zero,0 */
@@ -829,11 +957,94 @@ static void check_sfence_fixmap_remap(void) {
         ram_write_u32_off(ctx, i * 4, prog[i]);
     jlong raw[14];
     ctx->jit_enabled = 1;
+    if (split) {
+        jint first = run_hart_slice_core_raw(ctx, 6, NULL, raw);
+        assert(first == OCRISCV_EXIT_BUDGET && ctx->jit_sfence_pending == 0);
+        assert(ctx->pc == 0x40000018ULL);
+    }
     jint rc = run_hart_slice_core_raw(ctx, 256, NULL, raw);
     assert(rc == OCRISCV_EXIT_BUDGET && ctx->jit != NULL);
     assert(ctx->regs[7] == 0x111 && ctx->regs[10] == 0x222);
     assert(ram_read_u32_off(ctx, 0x210000) == 0x111);
     assert(ram_read_u32_off(ctx, 0x220000) == 0x333);
+    destroy_machine(m);
+}
+
+/* Per-ASID TLB generation counters: independent ASIDs, ASID reuse, wrap,
+ * per-VA invalidation and the superpage full-flush fallback. */
+static void check_asid_generation(void) {
+    const uint64_t ram = 0x80000000ULL;
+    rv64_machine_t *m = create_machine(ram, 4ULL << 20, 1U);
+    assert(m);
+    rv64_cpu_t *ctx = m->harts[0];
+    const uint64_t root_pa = ram + 0x300000ULL;
+    const uint64_t l1_pa   = ram + 0x301000ULL;
+    const uint64_t l0_pa   = ram + 0x302000ULL;
+    const uint64_t va      = 0x40000000ULL;
+    const uint64_t paA     = ram + 0x100000ULL;
+    const uint64_t paB     = ram + 0x200000ULL;
+    const uint64_t paC     = ram + 0x210000ULL;
+    ctx->privilege = RV_PRIV_S;
+    ctx->mstatus = 0;
+    ctx->satp = (8ULL << 60) | (5ULL << 44) | (root_pa >> 12);
+    memset(ctx->tlb_super_asid_bits, 0, sizeof(ctx->tlb_super_asid_bits));
+    rv64_tlb_flush_all(ctx);
+    const uint64_t root_off = root_pa - ram;
+    const uint64_t l1_off = l1_pa - ram;
+    const uint64_t l0_off = l0_pa - ram;
+    ram_write_u64_off(ctx, root_off + 1ULL * 8ULL, ((l1_pa >> 12) << 10) | 1ULL);
+    ram_write_u64_off(ctx, l1_off, ((l0_pa >> 12) << 10) | 1ULL);
+    ram_write_u64_off(ctx, l0_off, ((paA >> 12) << 10) | 0xcfULL);
+    uint64_t pa = 0ULL, tc = 0ULL, tv = 0ULL;
+    uint8_t *hp = NULL;
+    assert(mmu_translate(ctx, va, RV_ACC_LOAD, &pa, &hp, &tc, &tv));
+    assert((pa & ~0xFFFULL) == paA);
+    ram_write_u64_off(ctx, l0_off, ((paB >> 12) << 10) | 0xcfULL);
+    assert(mmu_translate(ctx, va, RV_ACC_LOAD, &pa, &hp, &tc, &tv));
+    assert((pa & ~0xFFFULL) == paA);
+    rv64_tlb_flush_asid(ctx, 6ULL);
+    assert(mmu_translate(ctx, va, RV_ACC_LOAD, &pa, &hp, &tc, &tv));
+    assert((pa & ~0xFFFULL) == paA);
+    rv64_tlb_flush_asid(ctx, 5ULL);
+    assert(ctx->tlb_asid_gen[5] == 1U);
+    assert(mmu_translate(ctx, va, RV_ACC_LOAD, &pa, &hp, &tc, &tv));
+    assert((pa & ~0xFFFULL) == paB);
+    const uint64_t va2 = va + 0x1000ULL;
+    const uint64_t p2a = ram + 0x120000ULL;
+    const uint64_t p2b = ram + 0x220000ULL;
+    ram_write_u64_off(ctx, l0_off + 1ULL * 8ULL, ((p2a >> 12) << 10) | 0xcfULL);
+    assert(mmu_translate(ctx, va2, RV_ACC_LOAD, &pa, &hp, &tc, &tv));
+    assert((pa & ~0xFFFULL) == p2a);
+    ram_write_u64_off(ctx, l0_off + 1ULL * 8ULL, ((p2b >> 12) << 10) | 0xcfULL);
+    ram_write_u64_off(ctx, l0_off, ((paC >> 12) << 10) | 0xcfULL);
+    assert(!rv64_tlb_flush_va_asid(ctx, va, 5ULL));
+    assert(mmu_translate(ctx, va, RV_ACC_LOAD, &pa, &hp, &tc, &tv));
+    assert((pa & ~0xFFFULL) == paC);
+    assert(mmu_translate(ctx, va2, RV_ACC_LOAD, &pa, &hp, &tc, &tv));
+    assert((pa & ~0xFFFULL) == p2a);
+    ctx->tlb_asid_gen[5] = 0xFFFFFFFFU;
+    ram_write_u64_off(ctx, l0_off, ((paB >> 12) << 10) | 0xcfULL);
+    rv64_tlb_flush_asid(ctx, 5ULL);
+    assert(ctx->tlb_asid_gen[5] == 1U);
+    assert(mmu_translate(ctx, va, RV_ACC_LOAD, &pa, &hp, &tc, &tv));
+    assert((pa & ~0xFFFULL) == paB);
+    rv64_tlb_flush_all(ctx);
+    memset(ctx->tlb_super_asid_bits, 0, sizeof(ctx->tlb_super_asid_bits));
+    const uint64_t paS1 = ram;
+    const uint64_t paS2 = ram + 0x200000ULL;
+    ram_write_u64_off(ctx, l1_off, ((paS1 >> 12) << 10) | 0xcfULL);
+    assert(mmu_translate(ctx, va, RV_ACC_LOAD, &pa, &hp, &tc, &tv));
+    assert((pa & ~0xFFFULL) == paS1);
+    const uint32_t tidx = (uint32_t)((va >> 12) & RV_TLB_MASK);
+    assert(ctx->tlb[tidx].level == 1U);
+    assert((ctx->tlb_super_asid_bits[5U >> 3] & (uint8_t)(1U << 5U)) != 0U);
+    ram_write_u64_off(ctx, l1_off, ((paS2 >> 12) << 10) | 0xcfULL);
+    assert(mmu_translate(ctx, va, RV_ACC_LOAD, &pa, &hp, &tc, &tv));
+    assert((pa & ~0xFFFULL) == paS1);
+    rv64_tlb_flush_asid(ctx, 5ULL);
+    assert((ctx->tlb_super_asid_bits[5U >> 3] & (uint8_t)(1U << 5U)) == 0U);
+    assert(mmu_translate(ctx, va, RV_ACC_LOAD, &pa, &hp, &tc, &tv));
+    assert((pa & ~0xFFFULL) == paS2);
     destroy_machine(m);
 }
 
@@ -925,6 +1136,64 @@ static void check_superpage_refill(uint32_t num_harts) {
     }
     destroy_machine(jm);
     destroy_machine(rm);
+}
+
+/* AArch64 per-TB last-page load cache: exercise zero-page allocation,
+ * store invalidation and repeated same-page load hits against the interpreter. */
+static void check_load_page_cache(void) {
+    const uint64_t base = 0x80000000ULL, size = 4ULL << 20;
+    rv64_machine_t *rm = create_machine(base, size, 1U);
+    rv64_machine_t *jm = create_machine(base, size, 1U);
+    assert(rm && jm);
+    rv64_cpu_t *ref = rm->harts[0], *jit = jm->harts[0];
+    uint32_t prog[64];
+    for (unsigned i = 0; i < 64; ++i) prog[i] = t_enc_i(0x13, 0, 0, 0, 0);
+    prog[0] = t_enc_i(0x03, 9, 3, 6, 0);           /* ld x9,0(x6): zero page */
+    prog[1] = t_enc_i(0x13, 10, 0, 10, -1);        /* addi x10,x10,-1 */
+    prog[2] = enc_s(0x23, 3, 6, 10, 0);            /* sd x10,0(x6): allocate */
+    prog[3] = t_enc_i(0x03, 11, 3, 6, 0);          /* ld x11,0(x6): refill */
+    prog[4] = t_enc_i(0x03, 9, 3, 6, 0);           /* ld x9,0(x6): cache hit */
+    prog[5] = enc_b(0x63, 1, 10, 0, (uint32_t)-20u); /* bnez x10, loop */
+    for (unsigned i = 0; i < 64; ++i) {
+        ram_write_u32_off(ref, i * 4U, prog[i]);
+        ram_write_u32_off(jit, i * 4U, prog[i]);
+    }
+    for (unsigned g = 0; g < 32; ++g) ref->regs[g] = jit->regs[g] = 0;
+    ref->regs[10] = jit->regs[10] = 5;
+    ref->regs[6] = jit->regs[6] = base + 0x12000ULL;
+    ref->pc = jit->pc = base;
+    const unsigned budgets[] = {1, 2, 3, 5, 7, 11, 97};
+    unsigned steps = 0, bi = 0;
+    while (steps < 48) {
+        unsigned budget = budgets[bi++ % 7];
+        if (budget > 48 - steps) budget = 48 - steps;
+        for (unsigned j = 0; j < budget; ++j) {
+            uint64_t off = (ref->pc - base) / 4ULL;
+            uint32_t insn = off < 64 ? prog[off] : 0x00000013u;
+            uint64_t npc, tc, tv;
+            int rc = execute_insn32(ref, insn, 4, &npc, &tc, &tv);
+            assert(rc == STEP_OK);
+            ref->pc = npc;
+        }
+        rv64_clint_live_t clint = {.jit_budget_base = (int64_t)budget};
+        int64_t left = rv64_jit_run(jit, (int64_t)budget, &clint);
+        if (left || jit->pc != ref->pc || memcmp(ref->regs, jit->regs, sizeof(ref->regs))) {
+            fprintf(stderr, "load-page-cache FAIL step %u budget %u left %" PRId64 "\n",
+                    steps, budget, left);
+            for (unsigned g = 0; g < 32; ++g)
+                if (ref->regs[g] != jit->regs[g])
+                    fprintf(stderr, "x%u=%#" PRIx64 "/%#" PRIx64 "\n", g, jit->regs[g], ref->regs[g]);
+            exit(1);
+        }
+        if (ram_read_u32_off(ref, 0x12000) != ram_read_u32_off(jit, 0x12000) ||
+            ram_read_u32_off(ref, 0x12004) != ram_read_u32_off(jit, 0x12004)) {
+            fprintf(stderr, "load-page-cache RAM mismatch step=%u\n", steps);
+            exit(1);
+        }
+        steps += budget;
+    }
+    destroy_machine(rm);
+    destroy_machine(jm);
 }
 
 static void check_mem_widths(void) {
@@ -1522,6 +1791,7 @@ int main(void) {
     check_atomic_reservation();
     check_cross_hart_reservation();
     check_lazy_memory_loops();
+    check_load_page_cache();
     check_mem_widths();
     check_dynamic_call_ret();
     check_cbo_zero();
@@ -1536,7 +1806,10 @@ int main(void) {
 #if RV_JIT_A64 || (defined(__x86_64__) && defined(__linux__))
     if (rv64_host_has_sha2()) check_sha_helpers();
 #endif
-    check_sfence_fixmap_remap();
+    check_sfence_fixmap_remap(0, false);
+    check_sfence_fixmap_remap(31, false);
+    check_sfence_fixmap_remap(31, true);
+    check_asid_generation();
     check_superpage_refill(1U);
     check_superpage_refill(2U);
 #if RV_JIT_A64

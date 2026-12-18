@@ -42,6 +42,21 @@ rc=$?
 set -e
 printf '%s' "$out" | grep -q '^CLI-OK$' || { echo "CLI ELF output mismatch: $out" >&2; exit 1; }
 [ "$rc" -eq 7 ] || { echo "CLI ELF exit mismatch: $rc" >&2; exit 1; }
+# Disk image probe + snapshot save/load + all-device CLI smoke.
+dd if=/dev/zero of="$tmp/raw.img" bs=1024 count=64 2>/dev/null
+info=$("$cli" --disk-info "$tmp/raw.img")
+printf '%s' "$info" | grep -q 'format=raw size=65536' || { echo "CLI disk-info mismatch: $info" >&2; exit 1; }
+printf 'PF' > "$tmp/pf.bin"
+set +e
+"$cli" --raw --base 0x80000000 --snapshot-save "$tmp/snap.bin" "$tmp/smoke.bin" >/dev/null
+savrc=$?
+out=$("$cli" --snapshot-load "$tmp/snap.bin" --max-steps 10000 2>/dev/null)
+loadrc=$?
+out2=$("$cli" --raw --base 0x80000000 --pflash "$tmp/pf.bin" --rtc --fwcfg --virtio-console --virtio-net --virtio-gpu --virtio-input --virtio-sound --virtio-scsi --scsi-drive "$tmp/raw.img" --oc-bridge --gfx --pci --bochs-display --xhci --ac97 --hda --sb16 "$tmp/smoke.bin")
+allrc=$?
+set -e
+[ "$savrc" -eq 7 ] && [ "$loadrc" -eq 7 ] && [ "$allrc" -eq 7 ] || { echo "CLI snapshot/device rc: $savrc/$loadrc/$allrc" >&2; exit 1; }
+printf '%s' "$out2" | grep -q '^CLI-OK$' || { echo "CLI all-device output mismatch: $out2" >&2; exit 1; }
 # Verify the pure-C FDT builder path exposed by ocriscv-cli.
 "$cli" --dtb "$tmp/control.dtb" --harts 4 --virtio-blk 2 --bootargs "console=ttyS0" --fdt-flags 0x3fff
 python3 - "$tmp/control.dtb" <<'PY'

@@ -989,6 +989,201 @@ typedef struct ocriscv_iso_entry {
 } ocriscv_iso_entry_t;
 int ocriscv_iso9660_list(const char *iso_path, const char *dir_path, ocriscv_iso_entry_t *out, size_t max_entries);
 
+/* --- Pure-C optical disc archive core (OCDA v1 compatible) --- */
+typedef struct ocriscv_optical_archive ocriscv_optical_archive_t;
+typedef struct ocriscv_optical_archive_entry {
+    char name[256];
+    bool is_dir;
+    uint64_t size, mtime;
+} ocriscv_optical_archive_entry_t;
+ocriscv_optical_archive_t *ocriscv_optical_archive_create(void);
+void ocriscv_optical_archive_destroy(ocriscv_optical_archive_t *archive);
+void ocriscv_optical_archive_erase(ocriscv_optical_archive_t *archive);
+bool ocriscv_optical_archive_mkdir(ocriscv_optical_archive_t *archive, const char *path, uint64_t mtime);
+bool ocriscv_optical_archive_burn_file(ocriscv_optical_archive_t *archive, const char *path, const void *data,
+                                       size_t len, uint64_t mtime);
+bool ocriscv_optical_archive_append_file(ocriscv_optical_archive_t *archive, const char *path, const void *data,
+                                         size_t len, uint64_t mtime);
+bool ocriscv_optical_archive_delete(ocriscv_optical_archive_t *archive, const char *path);
+uint64_t ocriscv_optical_archive_used_bytes(const ocriscv_optical_archive_t *archive);
+int ocriscv_optical_archive_file_count(const ocriscv_optical_archive_t *archive);
+int ocriscv_optical_archive_dir_count(const ocriscv_optical_archive_t *archive);
+bool ocriscv_optical_archive_exists(ocriscv_optical_archive_t *archive, const char *path);
+bool ocriscv_optical_archive_is_dir(ocriscv_optical_archive_t *archive, const char *path);
+int ocriscv_optical_archive_list(ocriscv_optical_archive_t *archive, const char *dir,
+                                 ocriscv_optical_archive_entry_t *out, int max);
+uint8_t *ocriscv_optical_archive_read_file(ocriscv_optical_archive_t *archive, const char *path, size_t *out_len);
+uint8_t *ocriscv_optical_archive_encode(const ocriscv_optical_archive_t *archive, size_t *out_len);
+bool ocriscv_optical_archive_decode(ocriscv_optical_archive_t *archive, const uint8_t *data, size_t len);
+bool ocriscv_optical_archive_save_file(const ocriscv_optical_archive_t *archive, const char *path);
+bool ocriscv_optical_archive_load_file(ocriscv_optical_archive_t *archive, const char *path);
+
+/* --- Pure-C VT100/ANSI terminal screen state --- */
+#define OCRISCV_TERMINAL_MAX_WIDTH 320
+#define OCRISCV_TERMINAL_MAX_HEIGHT 120
+#define OCRISCV_TERMINAL_ATTR_BOLD 1
+#define OCRISCV_TERMINAL_ATTR_UNDERLINE 2
+#define OCRISCV_TERMINAL_ATTR_ITALIC 4
+#define OCRISCV_TERMINAL_ATTR_REVERSE 8
+typedef struct ocriscv_term_cell {
+    uint32_t codepoint, fg, bg;
+    uint16_t attrs;
+} ocriscv_term_cell_t;
+typedef void (*ocriscv_term_reply_fn)(void *user, const uint8_t *data, size_t len);
+typedef struct ocriscv_terminal ocriscv_terminal_t;
+ocriscv_terminal_t *ocriscv_terminal_create(int width, int height);
+void ocriscv_terminal_destroy(ocriscv_terminal_t *term);
+void ocriscv_terminal_reset(ocriscv_terminal_t *term);
+void ocriscv_terminal_feed(ocriscv_terminal_t *term, const uint8_t *data, size_t len);
+void ocriscv_terminal_set_reply_callback(ocriscv_terminal_t *term, ocriscv_term_reply_fn fn, void *user);
+int ocriscv_terminal_width(const ocriscv_terminal_t *term);
+int ocriscv_terminal_height(const ocriscv_terminal_t *term);
+int ocriscv_terminal_cursor_x(const ocriscv_terminal_t *term);
+int ocriscv_terminal_cursor_y(const ocriscv_terminal_t *term);
+bool ocriscv_terminal_cursor_visible(const ocriscv_terminal_t *term);
+bool ocriscv_terminal_consume_bell(ocriscv_terminal_t *term);
+bool ocriscv_terminal_is_alt_screen(const ocriscv_terminal_t *term);
+bool ocriscv_terminal_application_cursor_keys(const ocriscv_terminal_t *term);
+bool ocriscv_terminal_bracketed_paste(const ocriscv_terminal_t *term);
+int ocriscv_terminal_mouse_mode(const ocriscv_terminal_t *term);
+int ocriscv_terminal_mouse_encoding(const ocriscv_terminal_t *term);
+const char *ocriscv_terminal_title(const ocriscv_terminal_t *term);
+bool ocriscv_terminal_cell(const ocriscv_terminal_t *term, int x, int y, ocriscv_term_cell_t *out);
+/* special: 0=printable codepoint, 1..4=up/down/right/left, 5=Home,6=End,7=Ins,8=Del,9=PgUp,10=PgDn
+ * mods: bit0 shift, bit1 ctrl, bit2 alt */
+int ocriscv_terminal_encode_key(const ocriscv_terminal_t *term, uint32_t codepoint, int special, int mods,
+                                uint8_t *out, size_t cap);
+int ocriscv_terminal_encode_mouse(const ocriscv_terminal_t *term, int button, int x, int y, bool press,
+                                  bool release, int mods, uint8_t *out, size_t cap);
+
+/* --- Pure-C UEFI firmware helpers: PE32+ loader, FAT ESP reader, GPT/MBR/El Torito scanner --- */
+#define OCRISCV_PE_MAX_SECTIONS 16
+#define OCRISCV_FIRMWARE_MAX_PARTITIONS 64
+#define OCRISCV_PART_EL_TORITO 0
+#define OCRISCV_PART_GPT 1
+#define OCRISCV_PART_MBR 2
+typedef struct ocriscv_pe_section {
+    uint32_t virtual_size, virtual_address, raw_size, raw_ptr;
+} ocriscv_pe_section_t;
+typedef struct ocriscv_pe32plus_info {
+    uint64_t image_base;
+    uint32_t entry_rva, size_of_image, size_of_headers, section_alignment;
+    uint16_t subsystem, section_count;
+    uint32_t reloc_rva, reloc_size;
+    ocriscv_pe_section_t sections[OCRISCV_PE_MAX_SECTIONS];
+} ocriscv_pe32plus_info_t;
+typedef struct ocriscv_pe_load_result {
+    uint64_t load_address, image_size, entry_pc;
+    uint16_t subsystem;
+} ocriscv_pe_load_result_t;
+bool ocriscv_pe32plus_inspect(const uint8_t *data, size_t len, ocriscv_pe32plus_info_t *out);
+bool ocriscv_pe32plus_is_riscv64(const uint8_t *data, size_t len);
+bool ocriscv_pe32plus_load(ocriscv_machine_t *machine, const uint8_t *data, size_t len, uint64_t load_addr,
+                           ocriscv_pe_load_result_t *out);
+typedef struct ocriscv_fat_fs ocriscv_fat_fs_t;
+typedef struct ocriscv_fat_entry {
+    char name[256];
+    bool directory;
+    uint32_t first_cluster, size, modified_time;
+} ocriscv_fat_entry_t;
+ocriscv_fat_fs_t *ocriscv_fat_open_backend(ocriscv_block_backend_t *backend);
+ocriscv_fat_fs_t *ocriscv_fat_open_range(ocriscv_block_backend_t *backend, uint64_t offset, uint64_t size);
+void ocriscv_fat_close(ocriscv_fat_fs_t *fs);
+int ocriscv_fat_type(const ocriscv_fat_fs_t *fs);
+bool ocriscv_fat_exists(ocriscv_fat_fs_t *fs, const char *path);
+int ocriscv_fat_list(ocriscv_fat_fs_t *fs, const char *path, ocriscv_fat_entry_t *out, int max);
+uint8_t *ocriscv_fat_read_file(ocriscv_fat_fs_t *fs, const char *path, uint64_t max_bytes, size_t *out_len);
+typedef struct ocriscv_firmware_partition {
+    int number, scheme;
+    uint64_t start_lba, lba_count, byte_offset, byte_length;
+    uint32_t lba_size;
+    bool esp;
+    uint8_t unique_guid[16];
+    int mbr_signature;
+} ocriscv_firmware_partition_t;
+typedef struct ocriscv_firmware_scan {
+    bool has_gpt, has_mbr, has_iso9660;
+    ocriscv_firmware_partition_t partitions[OCRISCV_FIRMWARE_MAX_PARTITIONS];
+    int partition_count, eltorito_esp, gpt_esp, mbr_esp, preferred_esp;
+} ocriscv_firmware_scan_t;
+typedef struct ocriscv_uefi_boot_result {
+    bool loaded;
+    uint64_t entry_pc, load_address, image_size;
+    uint16_t subsystem;
+    int partition_scheme;
+} ocriscv_uefi_boot_result_t;
+bool ocriscv_firmware_scan_backend(ocriscv_block_backend_t *disk, ocriscv_firmware_scan_t *out);
+bool ocriscv_uefi_load_from_disk(ocriscv_machine_t *machine, ocriscv_block_backend_t *disk, uint64_t load_addr,
+                                 const char *efi_path, ocriscv_uefi_boot_result_t *out);
+uint8_t *ocriscv_uefi_nvram_encode(const ocriscv_pflash_t *flash, size_t *out_len);
+bool ocriscv_uefi_nvram_decode(const uint8_t *data, size_t len, ocriscv_pflash_t *flash, bool require_fvh);
+bool ocriscv_uefi_nvram_save_file(const char *path, const ocriscv_pflash_t *flash);
+bool ocriscv_uefi_nvram_load_file(const char *path, ocriscv_pflash_t *flash, bool require_fvh);
+
+/* --- Pure-C user-mode network stack (ARP/IPv4/ICMP/DHCP/DNS proxy + UDP/TCP hooks) --- */
+#define OCRISCV_NET_STACK_MTU 1500
+#define OCRISCV_NET_STACK_MAX_FRAMES 32
+typedef struct ocriscv_net_host {
+    void *user;
+    bool (*resolve_ipv4)(void *user, const char *hostname, uint32_t *out_ipv4_host_order);
+    bool (*udp_send)(void *user, uint32_t src_ip, uint16_t src_port, uint32_t dst_ip, uint16_t dst_port,
+                     const uint8_t *data, size_t len);
+    bool (*tcp_send)(void *user, uint32_t src_ip, uint16_t src_port, uint32_t dst_ip, uint16_t dst_port,
+                     uint8_t flags, uint32_t seq, uint32_t ack, uint16_t window,
+                     const uint8_t *data, size_t len);
+} ocriscv_net_host_t;
+typedef struct ocriscv_net_stack_stats {
+    uint64_t frames_in, frames_out, arp_rx, arp_tx, icmp_rx, icmp_tx, dhcp_rx, dhcp_tx, dns_rx, dns_tx, udp_rx, tcp_rx, dropped;
+} ocriscv_net_stack_stats_t;
+typedef struct ocriscv_net_stack ocriscv_net_stack_t;
+ocriscv_net_stack_t *ocriscv_net_stack_create(ocriscv_net_host_t *host, const uint8_t mac[6]);
+void ocriscv_net_stack_destroy(ocriscv_net_stack_t *s);
+void ocriscv_net_stack_set_host(ocriscv_net_stack_t *s, ocriscv_net_host_t *host);
+void ocriscv_net_stack_config(ocriscv_net_stack_t *s, uint32_t guest_ip, uint32_t gateway_ip,
+                              uint32_t subnet_mask, uint32_t dns_ip);
+void ocriscv_net_stack_set_macs(ocriscv_net_stack_t *s, const uint8_t guest_mac[6], const uint8_t gateway_mac[6]);
+void ocriscv_net_stack_get_mac(const ocriscv_net_stack_t *s, uint8_t out[6]);
+ocriscv_net_backend_t *ocriscv_net_stack_backend(ocriscv_net_stack_t *s);
+size_t ocriscv_net_stack_handle_frame(ocriscv_net_stack_t *s, const uint8_t *frame, size_t len);
+bool ocriscv_net_stack_has_frame(const ocriscv_net_stack_t *s);
+size_t ocriscv_net_stack_pop_frame(ocriscv_net_stack_t *s, uint8_t *buf, size_t cap);
+bool ocriscv_net_stack_send_udp(ocriscv_net_stack_t *s, uint32_t src_ip, uint16_t src_port,
+                                uint32_t dst_ip, uint16_t dst_port, const uint8_t *data, size_t len);
+bool ocriscv_net_stack_send_tcp(ocriscv_net_stack_t *s, uint32_t src_ip, uint16_t src_port,
+                                uint32_t dst_ip, uint16_t dst_port, uint8_t flags, uint32_t seq, uint32_t ack,
+                                uint16_t window, const uint8_t *data, size_t len);
+bool ocriscv_net_stack_send_icmp_echo_reply(ocriscv_net_stack_t *s, uint32_t src_ip, uint32_t dst_ip,
+                                            uint16_t id, uint16_t seq, const uint8_t *data, size_t len);
+void ocriscv_net_stack_get_stats(const ocriscv_net_stack_t *s, ocriscv_net_stack_stats_t *out);
+
+/* --- Pure-C zlib/DEFLATE helpers (stored-block compress + full inflate) --- */
+uint32_t ocriscv_crc32(const void *data, size_t len);
+uint8_t *ocriscv_zlib_compress_stored(const void *src, size_t len, size_t *out_len);
+uint8_t *ocriscv_zlib_decompress(const void *data, size_t len, size_t *out_len, size_t max_out);
+
+/* --- Pure-C virtual disk image probe/open (raw, gzip, svhd, qcow2, vhd, vhdx, vmdk, vdi) --- */
+typedef enum ocriscv_disk_image_format {
+    OCRISCV_DISK_IMG_UNKNOWN = 0,
+    OCRISCV_DISK_IMG_RAW,
+    OCRISCV_DISK_IMG_GZIP,
+    OCRISCV_DISK_IMG_SVHD,
+    OCRISCV_DISK_IMG_QCOW2,
+    OCRISCV_DISK_IMG_VHD,
+    OCRISCV_DISK_IMG_VHDX,
+    OCRISCV_DISK_IMG_VMDK,
+    OCRISCV_DISK_IMG_VDI
+} ocriscv_disk_image_format_t;
+typedef struct ocriscv_disk_image_info {
+    ocriscv_disk_image_format_t format;
+    uint64_t virtual_size_bytes;
+    bool exact_size;
+    bool read_only;
+} ocriscv_disk_image_info_t;
+bool ocriscv_disk_image_probe(const char *path, ocriscv_disk_image_info_t *out);
+ocriscv_block_backend_t *ocriscv_block_backend_open_image(const char *path, bool read_only,
+                                                          ocriscv_disk_image_format_t *out_format);
+const char *ocriscv_disk_image_format_name(ocriscv_disk_image_format_t format);
+
 /* --- Pure-C host audio channel, mixer ring and IMA-ADPCM codec --- */
 typedef struct ocriscv_audio_channel ocriscv_audio_channel_t;
 ocriscv_audio_channel_t *ocriscv_audio_channel_create(uint32_t capacity_frames);

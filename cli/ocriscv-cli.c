@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #define CLI_DEFAULT_BASE 0x80000000ULL
 #define CLI_DEFAULT_RAM  (64ULL * 1024ULL * 1024ULL)
@@ -24,6 +25,8 @@
 #define CLI_DEFAULT_PLIC OCRISCV_PLIC_BASE_ADDR
 #define CLI_MAX_ELF_PHDRS 256U
 #define CLI_MAX_DRIVES 8
+#define CLI_MAX_SCSI_DRIVES 4
+#define CLI_MAX_PCI_BLKS 4
 
 typedef struct {
     uint64_t base;
@@ -61,6 +64,31 @@ typedef struct {
     const char *fb_out;
     bool with_rtc;
     bool with_fwcfg;
+    const char *pflash_path;
+    const char *audio_out_path;
+    const char *audio_in_path;
+    const char *snapshot_save_path;
+    const char *snapshot_load_path;
+    const char *disk_info_path;
+    const char *iso_list_path;
+    const char *scsi_paths[CLI_MAX_SCSI_DRIVES];
+    const char *pci_blk_paths[CLI_MAX_PCI_BLKS];
+    int scsi_count;
+    int pci_blk_count;
+    bool virtio_console;
+    bool virtio_net;
+    bool virtio_gpu;
+    bool virtio_input;
+    bool virtio_sound;
+    bool virtio_scsi;
+    bool virtio_oc;
+    bool virtio_gfx;
+    bool pci_enabled;
+    bool bochs_display;
+    bool xhci;
+    bool ac97;
+    bool hda;
+    bool sb16;
 } cli_opts_t;
 
 static void usage(FILE *out, const char *prog) {
@@ -94,7 +122,30 @@ static void usage(FILE *out, const char *prog) {
         "  --fb-base ADDR    framebuffer physical base (default 0x50000000)\n"
         "  --fb-out PATH     write final framebuffer as binary PPM\n"
         "  --rtc             attach Goldfish RTC at 0x101000\n"
-        "  --fwcfg           attach QEMU fw_cfg MMIO at 0x10100000\n",
+        "  --fwcfg           attach QEMU fw_cfg MMIO at 0x10100000\n"
+        "  --pflash PATH     load a flash image into PFlash slot 0 (0x20000000)\n"
+        "  --virtio-console  attach VirtIO multiport console (0x1000B000, IRQ 12)\n"
+        "  --virtio-net      attach VirtIO net (0x10009000, IRQ 9)\n"
+        "  --virtio-gpu      attach VirtIO GPU (0x1000C000, IRQ 13)\n"
+        "  --virtio-input    attach VirtIO keyboard + tablet (IRQ 11/18)\n"
+        "  --virtio-sound    attach VirtIO sound (0x10012000, IRQ 20)\n"
+        "  --virtio-scsi     attach VirtIO SCSI (0x10010000, IRQ 17)\n"
+        "  --scsi-drive PATH attach a SCSI disk/ISO target (up to 4)\n"
+        "  --oc-bridge       attach VirtIO OC bridge (0x1000D000, IRQ 14)\n"
+        "  --gfx             attach GfxAccel + OCG1 channel (0x1000E000/0x1000F000)\n"
+        "  --pci             attach PCIe ECAM/MMIO/IO host bridge\n"
+        "  --virtio-pci-blk PATH  attach VirtIO-PCI modern block device (up to 4)\n"
+        "  --bochs-display   attach Bochs VGA/VBE PCI display\n"
+        "  --xhci            attach xHCI USB PCI host controller (slot 10)\n"
+        "  --ac97            attach Intel AC97 PCI audio (slot 11)\n"
+        "  --hda             attach Intel HDA PCI audio (slot 12)\n"
+        "  --sb16            attach ISA Sound Blaster 16 (0x10013000/PLIC 21)\n"
+        "  --audio-out PATH  write host playback PCM (48 kHz stereo S16LE) to file\n"
+        "  --audio-in PATH   feed host capture PCM from file (S16LE 48 kHz stereo)\n"
+        "  --snapshot-save PATH  save RAM/CPU snapshot after run\n"
+        "  --snapshot-load PATH  restore RAM/CPU snapshot before run\n"
+        "  --disk-info PATH  probe a disk image and print its format/size\n"
+        "  --iso-list PATH   list files in an ISO9660 image root directory\n",
         prog, prog);
 }
 
@@ -228,6 +279,20 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
         else if (strcmp(a, "--no-wfi-wait") == 0) { o->wfi_wait = false; o->wfi_wait_set = true; }
         else if (strcmp(a, "--rtc") == 0) o->with_rtc = true;
         else if (strcmp(a, "--fwcfg") == 0) o->with_fwcfg = true;
+        else if (strcmp(a, "--virtio-console") == 0) o->virtio_console = true;
+        else if (strcmp(a, "--virtio-net") == 0) o->virtio_net = true;
+        else if (strcmp(a, "--virtio-gpu") == 0) o->virtio_gpu = true;
+        else if (strcmp(a, "--virtio-input") == 0) o->virtio_input = true;
+        else if (strcmp(a, "--virtio-sound") == 0) o->virtio_sound = true;
+        else if (strcmp(a, "--virtio-scsi") == 0) o->virtio_scsi = true;
+        else if (strcmp(a, "--oc-bridge") == 0) o->virtio_oc = true;
+        else if (strcmp(a, "--gfx") == 0) o->virtio_gfx = true;
+        else if (strcmp(a, "--pci") == 0) o->pci_enabled = true;
+        else if (strcmp(a, "--bochs-display") == 0) { o->bochs_display = true; o->pci_enabled = true; }
+        else if (strcmp(a, "--xhci") == 0) { o->xhci = true; o->pci_enabled = true; }
+        else if (strcmp(a, "--ac97") == 0) { o->ac97 = true; o->pci_enabled = true; }
+        else if (strcmp(a, "--hda") == 0) { o->hda = true; o->pci_enabled = true; }
+        else if (strcmp(a, "--sb16") == 0) o->sb16 = true;
         else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) { usage(stdout, argv[0]); exit(0); }
         else if (strcmp(a, "--base") == 0 || strcmp(a, "--entry") == 0 ||
                  strcmp(a, "--ram") == 0 || strcmp(a, "--max-steps") == 0 ||
@@ -237,7 +302,12 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
                  strcmp(a, "--iso") == 0 || strcmp(a, "--kernel") == 0 ||
                  strcmp(a, "--initrd") == 0 || strcmp(a, "--drive") == 0 ||
                  strcmp(a, "--clint-ticks") == 0 || strcmp(a, "--fb") == 0 ||
-                 strcmp(a, "--fb-base") == 0 || strcmp(a, "--fb-out") == 0) {
+                 strcmp(a, "--fb-base") == 0 || strcmp(a, "--fb-out") == 0 ||
+                 strcmp(a, "--pflash") == 0 || strcmp(a, "--scsi-drive") == 0 ||
+                 strcmp(a, "--virtio-pci-blk") == 0 || strcmp(a, "--audio-out") == 0 ||
+                 strcmp(a, "--audio-in") == 0 || strcmp(a, "--snapshot-save") == 0 ||
+                 strcmp(a, "--snapshot-load") == 0 || strcmp(a, "--disk-info") == 0 ||
+                 strcmp(a, "--iso-list") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "ocriscv-cli: missing value for %s\n", a); return false; }
             const char *v = argv[++i];
             if (strcmp(a, "--base") == 0) { if (!parse_u64(v, &o->base)) return false; o->base_explicit = true; }
@@ -274,6 +344,20 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
                 o->drive_paths[o->drive_count] = dup;
                 o->drive_ro[o->drive_count] = ro;
                 o->drive_count++;
+            } else if (strcmp(a, "--pflash") == 0) o->pflash_path = v;
+            else if (strcmp(a, "--audio-out") == 0) o->audio_out_path = v;
+            else if (strcmp(a, "--audio-in") == 0) o->audio_in_path = v;
+            else if (strcmp(a, "--snapshot-save") == 0) o->snapshot_save_path = v;
+            else if (strcmp(a, "--snapshot-load") == 0) o->snapshot_load_path = v;
+            else if (strcmp(a, "--disk-info") == 0) o->disk_info_path = v;
+            else if (strcmp(a, "--iso-list") == 0) o->iso_list_path = v;
+            else if (strcmp(a, "--scsi-drive") == 0) {
+                if (o->scsi_count >= CLI_MAX_SCSI_DRIVES) { fprintf(stderr, "ocriscv-cli: too many --scsi-drive\n"); return false; }
+                o->scsi_paths[o->scsi_count++] = v;
+            } else if (strcmp(a, "--virtio-pci-blk") == 0) {
+                if (o->pci_blk_count >= CLI_MAX_PCI_BLKS) { fprintf(stderr, "ocriscv-cli: too many --virtio-pci-blk\n"); return false; }
+                o->pci_blk_paths[o->pci_blk_count++] = v;
+                o->pci_enabled = true;
             } else if (strcmp(a, "--fb") == 0) {
                 int w = 0, h = 0;
                 if (sscanf(v, "%dx%d", &w, &h) != 2 && sscanf(v, "%d*%d", &w, &h) != 2) {
@@ -302,7 +386,8 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
     } else if (!o->wfi_wait_set) {
         o->wfi_wait = false;
     }
-    if (o->path == NULL && o->dtb_path == NULL && !o->linux_mode) {
+    if (o->path == NULL && o->dtb_path == NULL && !o->linux_mode &&
+        o->disk_info_path == NULL && o->iso_list_path == NULL && o->snapshot_load_path == NULL) {
         fprintf(stderr, "ocriscv-cli: missing input file\n");
         return false;
     }
@@ -374,11 +459,61 @@ static bool write_fb_ppm(const char *path, ocriscv_framebuffer_t *fb) {
     return true;
 }
 
+
+typedef struct cli_audio_state {
+    FILE *out;
+    uint8_t *in_buf;
+    size_t in_len, in_pos;
+} cli_audio_state_t;
+static bool cli_audio_closed(void *u) { (void)u; return false; }
+static bool cli_audio_write(void *u, const void *pcm, size_t bytes, uint32_t rate, uint32_t ch) {
+    cli_audio_state_t *a = (cli_audio_state_t *)u; (void)rate; (void)ch;
+    if (a->out && bytes > 0) fwrite(pcm, 1, bytes, a->out);
+    return true;
+}
+static size_t cli_audio_read(void *u, void *pcm, size_t bytes, uint32_t rate, uint32_t ch) {
+    cli_audio_state_t *a = (cli_audio_state_t *)u; (void)rate; (void)ch;
+    memset(pcm, 0, bytes);
+    if (!a->in_buf || a->in_pos >= a->in_len) return bytes;
+    size_t avail = a->in_len - a->in_pos;
+    size_t n = avail < bytes ? avail : bytes;
+    memcpy(pcm, a->in_buf + a->in_pos, n);
+    a->in_pos += n;
+    return bytes;
+}
+static void cli_audio_active(void *u, bool pb, bool cap) { (void)u; (void)pb; (void)cap; }
+static void cli_console_tx(void *user, const uint8_t *data, size_t len) { (void)user; if (data && len) fwrite(data, 1, len, stdout); }
+static bool cli_path_ends(const char *path, const char *suffix) {
+    if (!path || !suffix) return false;
+    size_t pl = strlen(path), sl = strlen(suffix);
+    return pl >= sl && strcasecmp(path + pl - sl, suffix) == 0;
+}
+
 int main(int argc, char **argv) {
     cli_opts_t opts;
     if (!parse_args(argc, argv, &opts)) { usage(stderr, argv[0]); return 2; }
+    if (opts.disk_info_path != NULL) {
+        ocriscv_disk_image_info_t info;
+        if (!ocriscv_disk_image_probe(opts.disk_info_path, &info)) {
+            fprintf(stderr, "ocriscv-cli: unsupported disk image %s\n", opts.disk_info_path);
+            return 2;
+        }
+        printf("format=%s size=%" PRIu64 " exact=%d read_only=%d\n",
+               ocriscv_disk_image_format_name(info.format), info.virtual_size_bytes,
+               info.exact_size ? 1 : 0, info.read_only ? 1 : 0);
+        return 0;
+    }
+    if (opts.iso_list_path != NULL) {
+        ocriscv_iso_entry_t entries[256];
+        int n = ocriscv_iso9660_list(opts.iso_list_path, "/", entries, 256);
+        if (n < 0) { fprintf(stderr, "ocriscv-cli: cannot list ISO %s\n", opts.iso_list_path); return 2; }
+        for (int i = 0; i < n; ++i) {
+            printf("%c %s %u\n", entries[i].is_dir ? 'd' : '-', entries[i].name, entries[i].size);
+        }
+        return 0;
+    }
     if (opts.dtb_path != NULL && !write_dtb_file(&opts)) return 2;
-    if (opts.path == NULL && !opts.linux_mode) return 0;
+    if (opts.path == NULL && !opts.linux_mode && opts.snapshot_load_path == NULL) return 0;
 
     uint8_t *kernel = NULL, *initrd = NULL;
     size_t kernel_len = 0, initrd_len = 0;
@@ -389,6 +524,7 @@ int main(int argc, char **argv) {
     uint64_t elf_entry = 0, min_addr = 0, max_addr = 0;
     bool use_elf = false;
 
+    if (opts.snapshot_load_path == NULL) {
     if (opts.linux_mode) {
         if (opts.kernel_path != NULL) {
             kernel = read_file(opts.kernel_path, &kernel_len);
@@ -435,6 +571,7 @@ int main(int argc, char **argv) {
             }
         }
     }
+    }
 
     ocriscv_machine_t *m = ocriscv_create(opts.base, opts.ram_size, opts.num_harts);
     if (m == NULL) {
@@ -445,7 +582,7 @@ int main(int argc, char **argv) {
     }
     ocriscv_set_jit_enabled(m, opts.jit);
 
-    if (!opts.linux_mode) {
+    if (!opts.linux_mode && opts.snapshot_load_path == NULL) {
         bool load_ok = true;
         if (use_elf) {
             for (uint32_t i = 0U; i < seg_count && load_ok; ++i) {
@@ -482,8 +619,31 @@ int main(int argc, char **argv) {
     ocriscv_framebuffer_t *fb = NULL;
     ocriscv_virtio_block_t *blocks[CLI_MAX_DRIVES];
     ocriscv_block_backend_t *backends[CLI_MAX_DRIVES];
+    ocriscv_pflash_t *pflash = NULL;
+    ocriscv_virtio_console_t *vcon = NULL;
+    ocriscv_virtio_net_t *vnet = NULL;
+    ocriscv_net_stack_t *net_stack = NULL;
+    ocriscv_virtio_gpu_t *vgpu = NULL;
+    ocriscv_virtio_input_t *vinput_kbd = NULL, *vinput_ptr = NULL;
+    ocriscv_virtio_sound_t *vsnd = NULL;
+    ocriscv_virtio_scsi_t *vscsi = NULL;
+    ocriscv_block_backend_t *scsi_backends[CLI_MAX_SCSI_DRIVES];
+    ocriscv_oc_bridge_t *ocb = NULL;
+    ocriscv_gfx_accel_t *gfx_accel = NULL;
+    ocriscv_gfx_channel_t *gfx_ch = NULL;
+    ocriscv_pci_bus_t *pci = NULL;
+    ocriscv_virtio_pci_block_t *pci_blks[CLI_MAX_PCI_BLKS];
+    ocriscv_block_backend_t *pci_backends[CLI_MAX_PCI_BLKS];
+    ocriscv_bochs_display_t *bochs = NULL;
+    ocriscv_xhci_usb_t *xhci_dev = NULL;
+    ocriscv_pci_ac97_t *ac97_dev = NULL;
+    ocriscv_pci_hda_t *hda_dev = NULL;
+    ocriscv_sb16_t *sb16_dev = NULL;
     memset(blocks, 0, sizeof(blocks));
     memset(backends, 0, sizeof(backends));
+    memset(scsi_backends, 0, sizeof(scsi_backends));
+    memset(pci_blks, 0, sizeof(pci_blks));
+    memset(pci_backends, 0, sizeof(pci_backends));
     if (plic == NULL || uart == NULL || clint == NULL || syscon == NULL) {
         fprintf(stderr, "ocriscv-cli: failed to create platform devices\n");
         return 2;
@@ -509,7 +669,8 @@ int main(int argc, char **argv) {
         if (fwcfg != NULL) ocriscv_machine_add_device(m, ocriscv_fwcfg_device(fwcfg));
     }
     for (int i = 0; i < opts.drive_count; ++i) {
-        backends[i] = ocriscv_block_backend_file_create(opts.drive_paths[i], opts.drive_ro[i], -1);
+        ocriscv_disk_image_format_t dfmt = OCRISCV_DISK_IMG_UNKNOWN;
+        backends[i] = ocriscv_block_backend_open_image(opts.drive_paths[i], opts.drive_ro[i], &dfmt);
         if (backends[i] == NULL) {
             fprintf(stderr, "ocriscv-cli: cannot open block backend %s\n", opts.drive_paths[i]);
             return 2;
@@ -522,6 +683,156 @@ int main(int argc, char **argv) {
             return 2;
         }
         ocriscv_machine_add_device(m, ocriscv_virtio_block_device(blocks[i]));
+    }
+
+    cli_audio_state_t astate;
+    memset(&astate, 0, sizeof(astate));
+    if (opts.audio_out_path != NULL) {
+        astate.out = fopen(opts.audio_out_path, "wb");
+        if (astate.out == NULL) { fprintf(stderr, "ocriscv-cli: cannot open %s\n", opts.audio_out_path); return 2; }
+    }
+    if (opts.audio_in_path != NULL) {
+        astate.in_buf = read_file(opts.audio_in_path, &astate.in_len);
+        if (astate.in_buf == NULL) return 2;
+    }
+    ocriscv_audio_host_t ahost;
+    memset(&ahost, 0, sizeof(ahost));
+    ahost.user = &astate;
+    ahost.is_closed = cli_audio_closed;
+    ahost.write_playback_le = cli_audio_write;
+    ahost.read_capture_le = cli_audio_read;
+    ahost.set_stream_active = cli_audio_active;
+
+    if (opts.pflash_path != NULL) {
+        size_t plen = 0;
+        uint8_t *pdata = read_file(opts.pflash_path, &plen);
+        if (pdata == NULL) return 2;
+        pflash = ocriscv_pflash_create(m, 0, OCRISCV_PFLASH0_BASE_ADDR, OCRISCV_PFLASH_DEFAULT_SIZE, false, 0xFF);
+        if (pflash == NULL || plen > ocriscv_pflash_size(pflash) ||
+            (plen > 0 && !ocriscv_pflash_write_raw(pflash, 0, pdata, plen))) {
+            fprintf(stderr, "ocriscv-cli: failed to load PFlash image %s\n", opts.pflash_path);
+            free(pdata); return 2;
+        }
+        free(pdata);
+        ocriscv_machine_add_device(m, ocriscv_pflash_device(pflash));
+    }
+    if (opts.virtio_console) {
+        vcon = ocriscv_virtio_console_create(m, plic, OCRISCV_VIRTIO_CONSOLE_IRQ, OCRISCV_VIRTIO_CONSOLE_BASE_ADDR, 80, 24);
+        if (vcon == NULL) { fprintf(stderr, "ocriscv-cli: failed to create virtio-console\n"); return 2; }
+        ocriscv_virtio_console_set_tx_callback(vcon, cli_console_tx, NULL);
+        ocriscv_machine_add_device(m, ocriscv_virtio_console_device(vcon));
+    }
+    if (opts.virtio_net) {
+        static const uint8_t mac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
+        net_stack = ocriscv_net_stack_create(NULL, NULL);
+        if (net_stack == NULL) { fprintf(stderr, "ocriscv-cli: failed to create user-mode network stack\n"); return 2; }
+        ocriscv_net_stack_config(net_stack, 0x0A00020FU, 0x0A000202U, 0xFFFFFF00U, 0x0A000202U);
+        vnet = ocriscv_virtio_net_create(m, plic, OCRISCV_VIRTIO_NET_IRQ, OCRISCV_VIRTIO_NET_BASE_ADDR,
+                                         ocriscv_net_stack_backend(net_stack), mac);
+        if (vnet == NULL) { fprintf(stderr, "ocriscv-cli: failed to create virtio-net\n"); return 2; }
+        ocriscv_machine_add_device(m, ocriscv_virtio_net_device(vnet));
+    }
+    if (opts.virtio_gpu) {
+        uint32_t gw = opts.fb_width > 0 ? (uint32_t)opts.fb_width : 1024U;
+        uint32_t gh = opts.fb_height > 0 ? (uint32_t)opts.fb_height : 768U;
+        vgpu = ocriscv_virtio_gpu_create(m, plic, OCRISCV_VIRTIO_GPU_IRQ, OCRISCV_VIRTIO_GPU_BASE_ADDR, gw, gh);
+        if (vgpu == NULL) { fprintf(stderr, "ocriscv-cli: failed to create virtio-gpu\n"); return 2; }
+        ocriscv_machine_add_device(m, ocriscv_virtio_gpu_device(vgpu));
+    }
+    if (opts.virtio_input) {
+        vinput_kbd = ocriscv_virtio_input_create(m, plic, OCRISCV_VIRTIO_INPUT_KEYBOARD_IRQ,
+                                                 OCRISCV_VIRTIO_INPUT_KEYBOARD_BASE_ADDR, OCRISCV_INPUT_KEYBOARD);
+        vinput_ptr = ocriscv_virtio_input_create(m, plic, OCRISCV_VIRTIO_INPUT_POINTER_IRQ,
+                                                 OCRISCV_VIRTIO_INPUT_POINTER_BASE_ADDR, OCRISCV_INPUT_POINTER_TABLET);
+        if (vinput_kbd == NULL || vinput_ptr == NULL) { fprintf(stderr, "ocriscv-cli: failed to create virtio-input\n"); return 2; }
+        ocriscv_machine_add_device(m, ocriscv_virtio_input_device(vinput_kbd));
+        ocriscv_machine_add_device(m, ocriscv_virtio_input_device(vinput_ptr));
+    }
+    if (opts.virtio_sound) {
+        vsnd = ocriscv_virtio_sound_create(m, plic, OCRISCV_VIRTIO_SOUND_IRQ, OCRISCV_VIRTIO_SOUND_BASE_ADDR, &ahost);
+        if (vsnd == NULL) { fprintf(stderr, "ocriscv-cli: failed to create virtio-sound\n"); return 2; }
+        ocriscv_machine_add_device(m, ocriscv_virtio_sound_device(vsnd));
+    }
+    if (opts.virtio_scsi || opts.scsi_count > 0) {
+        vscsi = ocriscv_virtio_scsi_create(m, plic, OCRISCV_VIRTIO_SCSI_IRQ, OCRISCV_VIRTIO_SCSI_BASE_ADDR);
+        if (vscsi == NULL) { fprintf(stderr, "ocriscv-cli: failed to create virtio-scsi\n"); return 2; }
+        for (int i = 0; i < opts.scsi_count; ++i) {
+            ocriscv_disk_image_format_t sf = OCRISCV_DISK_IMG_UNKNOWN;
+            bool optical = cli_path_ends(opts.scsi_paths[i], ".iso");
+            scsi_backends[i] = ocriscv_block_backend_open_image(opts.scsi_paths[i], optical, &sf);
+            if (scsi_backends[i] == NULL) {
+                fprintf(stderr, "ocriscv-cli: cannot open SCSI image %s\n", opts.scsi_paths[i]);
+                return 2;
+            }
+            ocriscv_scsi_target_kind_t kind = optical ? OCRISCV_SCSI_TARGET_OPTICAL : OCRISCV_SCSI_TARGET_HDD;
+            if (!ocriscv_virtio_scsi_attach_target(vscsi, i, kind, scsi_backends[i],
+                    optical ? "OC-RISCV DVD-ROM" : "OC-RISCV HDD", opts.scsi_paths[i], false, false)) {
+                fprintf(stderr, "ocriscv-cli: failed to attach SCSI target %d\n", i);
+                return 2;
+            }
+        }
+        ocriscv_machine_add_device(m, ocriscv_virtio_scsi_device(vscsi));
+    }
+    if (opts.virtio_oc) {
+        ocb = ocriscv_oc_bridge_create(m, plic, OCRISCV_OC_BRIDGE_IRQ, OCRISCV_OC_BRIDGE_BASE_ADDR, NULL);
+        if (ocb == NULL) { fprintf(stderr, "ocriscv-cli: failed to create OC bridge\n"); return 2; }
+        ocriscv_machine_add_device(m, ocriscv_oc_bridge_device(ocb));
+    }
+    if (opts.virtio_gfx) {
+        int gw = opts.fb_width > 0 ? opts.fb_width : 1024;
+        int gh = opts.fb_height > 0 ? opts.fb_height : 768;
+        gfx_accel = ocriscv_gfx_accel_create(m, plic, OCRISCV_GFX_ACCEL_IRQ, OCRISCV_GFX_ACCEL_BASE_ADDR, gw, gh);
+        if (gfx_accel == NULL) { fprintf(stderr, "ocriscv-cli: failed to create GfxAccel\n"); return 2; }
+        ocriscv_machine_add_device(m, ocriscv_gfx_accel_device(gfx_accel));
+        gfx_ch = ocriscv_gfx_channel_create(m, plic, OCRISCV_GFX_CHANNEL_IRQ, OCRISCV_GFX_CHANNEL_BASE_ADDR, gfx_accel);
+        if (gfx_ch == NULL) { fprintf(stderr, "ocriscv-cli: failed to create Gfx channel\n"); return 2; }
+        ocriscv_machine_add_device(m, ocriscv_gfx_channel_device(gfx_ch));
+    }
+    if (opts.pci_enabled) {
+        pci = ocriscv_pci_bus_create(m, plic);
+        if (pci == NULL) { fprintf(stderr, "ocriscv-cli: failed to create PCI bus\n"); return 2; }
+        ocriscv_machine_add_device(m, ocriscv_pci_bus_ecam_device(pci));
+        ocriscv_machine_add_device(m, ocriscv_pci_bus_mmio_device(pci));
+        ocriscv_machine_add_device(m, ocriscv_pci_bus_io_device(pci));
+        if (opts.bochs_display) {
+            if (fb == NULL) {
+                int bw = opts.fb_width > 0 ? opts.fb_width : 1024;
+                int bh = opts.fb_height > 0 ? opts.fb_height : 768;
+                fb = ocriscv_framebuffer_create(m, opts.fb_base, bw, bh, 0);
+                if (fb == NULL) { fprintf(stderr, "ocriscv-cli: failed to create framebuffer for Bochs display\n"); return 2; }
+                ocriscv_machine_add_device(m, ocriscv_framebuffer_device(fb));
+            }
+            bochs = ocriscv_bochs_display_create(pci, 2, fb, ocriscv_framebuffer_width(fb), ocriscv_framebuffer_height(fb));
+            if (bochs == NULL) { fprintf(stderr, "ocriscv-cli: failed to create Bochs display\n"); return 2; }
+        }
+        for (int i = 0; i < opts.pci_blk_count; ++i) {
+            ocriscv_disk_image_format_t pf = OCRISCV_DISK_IMG_UNKNOWN;
+            pci_backends[i] = ocriscv_block_backend_open_image(opts.pci_blk_paths[i], false, &pf);
+            if (pci_backends[i] == NULL) {
+                fprintf(stderr, "ocriscv-cli: cannot open PCI block image %s\n", opts.pci_blk_paths[i]);
+                return 2;
+            }
+            pci_blks[i] = ocriscv_virtio_pci_block_create(m, pci, 1 + i, pci_backends[i]);
+            if (pci_blks[i] == NULL) { fprintf(stderr, "ocriscv-cli: failed to create virtio-pci-blk %d\n", i); return 2; }
+        }
+        if (opts.xhci) {
+            xhci_dev = ocriscv_xhci_usb_create(pci, 10, m);
+            if (xhci_dev == NULL) { fprintf(stderr, "ocriscv-cli: failed to create xHCI\n"); return 2; }
+        }
+        if (opts.ac97) {
+            ac97_dev = ocriscv_pci_ac97_create(pci, 11, m, &ahost);
+            if (ac97_dev == NULL) { fprintf(stderr, "ocriscv-cli: failed to create AC97\n"); return 2; }
+        }
+        if (opts.hda) {
+            hda_dev = ocriscv_pci_hda_create(pci, 12, m, &ahost);
+            if (hda_dev == NULL) { fprintf(stderr, "ocriscv-cli: failed to create HDA\n"); return 2; }
+        }
+    }
+    if (opts.sb16) {
+        sb16_dev = ocriscv_sb16_create(m, plic, &ahost);
+        if (sb16_dev == NULL) { fprintf(stderr, "ocriscv-cli: failed to create SB16\n"); return 2; }
+        ocriscv_machine_add_device(m, ocriscv_sb16_device(sb16_dev));
+        if (pci != NULL) (void)ocriscv_sb16_register_legacy_io(sb16_dev, pci);
     }
     ocriscv_clint_t *clint_params = ocriscv_clint_dev_hart_params(clint, 0);
 
@@ -544,10 +855,17 @@ int main(int argc, char **argv) {
         fprintf(stderr, "ocriscv-cli: failed to initialize control loop\n");
         return 2;
     }
-    ocriscv_control_reset(ctl, opts.entry);
+    if (opts.snapshot_load_path != NULL) {
+        if (!ocriscv_snapshot_load_file(m, opts.snapshot_load_path)) {
+            fprintf(stderr, "ocriscv-cli: failed to load snapshot %s\n", opts.snapshot_load_path);
+            return 2;
+        }
+    } else {
+        ocriscv_control_reset(ctl, opts.entry);
+    }
     if (clint_params != NULL) clint_params->ticks_per_256_insns = opts.clint_ticks;
 
-    if (opts.linux_mode) {
+    if (opts.linux_mode && opts.snapshot_load_path == NULL) {
         ocriscv_linux_boot_config_t bcfg;
         memset(&bcfg, 0, sizeof(bcfg));
         bcfg.kernel = kernel;
@@ -594,11 +912,42 @@ int main(int argc, char **argv) {
         fprintf(stderr, "ocriscv-cli: exit code=%d steps=%" PRId64 " wfi=%d reboot=%d\n",
                 exit_status, result.steps_executed, result.wfi ? 1 : 0, result.reboot ? 1 : 0);
     }
+    if (opts.snapshot_save_path != NULL) {
+        if (!ocriscv_snapshot_save_file(m, opts.snapshot_save_path)) {
+            fprintf(stderr, "ocriscv-cli: failed to save snapshot %s\n", opts.snapshot_save_path);
+            exit_status = 2;
+        }
+    }
     if (opts.fb_out != NULL && fb != NULL) {
         (void)write_fb_ppm(opts.fb_out, fb);
     }
     fflush(stdout);
     ocriscv_control_destroy(ctl);
+    if (sb16_dev) ocriscv_sb16_destroy(sb16_dev);
+    if (xhci_dev) ocriscv_xhci_usb_destroy(xhci_dev);
+    if (bochs) ocriscv_bochs_display_destroy(bochs);
+    if (ac97_dev) ocriscv_pci_ac97_destroy(ac97_dev);
+    if (hda_dev) ocriscv_pci_hda_destroy(hda_dev);
+    for (int i = 0; i < opts.pci_blk_count; ++i) {
+        if (pci_blks[i]) ocriscv_virtio_pci_block_destroy(pci_blks[i]);
+        if (pci_backends[i]) ocriscv_block_backend_destroy(pci_backends[i]);
+    }
+    if (pci) ocriscv_pci_bus_destroy(pci);
+    if (gfx_ch) ocriscv_gfx_channel_destroy(gfx_ch);
+    if (gfx_accel) ocriscv_gfx_accel_destroy(gfx_accel);
+    if (ocb) ocriscv_oc_bridge_destroy(ocb);
+    if (vscsi) ocriscv_virtio_scsi_destroy(vscsi);
+    for (int i = 0; i < opts.scsi_count; ++i) if (scsi_backends[i]) ocriscv_block_backend_destroy(scsi_backends[i]);
+    if (vsnd) ocriscv_virtio_sound_destroy(vsnd);
+    if (vinput_kbd) ocriscv_virtio_input_destroy(vinput_kbd);
+    if (vinput_ptr) ocriscv_virtio_input_destroy(vinput_ptr);
+    if (vgpu) ocriscv_virtio_gpu_destroy(vgpu);
+    if (vnet) ocriscv_virtio_net_destroy(vnet);
+    if (net_stack) ocriscv_net_stack_destroy(net_stack);
+    if (vcon) ocriscv_virtio_console_destroy(vcon);
+    if (pflash) ocriscv_pflash_destroy(pflash);
+    if (astate.out) fclose(astate.out);
+    free(astate.in_buf);
     if (fb) ocriscv_framebuffer_destroy(fb);
     if (fwcfg) ocriscv_fwcfg_destroy(fwcfg);
     if (rtc) ocriscv_rtc_destroy(rtc);

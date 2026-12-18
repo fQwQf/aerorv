@@ -13736,3 +13736,312 @@ bool ocriscv_snapshot_load_file(ocriscv_machine_t *machine, const char *path) {
     free(buf);
     return ok;
 }
+
+#ifndef OCRISCV_NO_JNI
+/* ============================================================================
+ * Pure-C platform/host-services JNI bridge (com.ocriscv.platform.NativePlatformBridge)
+ * ========================================================================== */
+static char *npb_utf(JNIEnv *env, jstring js) {
+    if (!js) return NULL;
+    const char *u = (*env)->GetStringUTFChars(env, js, NULL);
+    if (!u) return NULL;
+    char *copy = (char *)malloc(strlen(u) + 1U);
+    if (copy) memcpy(copy, u, strlen(u) + 1U);
+    (*env)->ReleaseStringUTFChars(env, js, u);
+    return copy;
+}
+JNIEXPORT jint JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeVersion(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls; return 1;
+}
+JNIEXPORT jint JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeDiskProbe(
+        JNIEnv *env, jclass cls, jstring jpath, jlongArray jout) {
+    (void)cls;
+    char *path = npb_utf(env, jpath); if (!path) return -1;
+    ocriscv_disk_image_info_t info;
+    bool ok = ocriscv_disk_image_probe(path, &info);
+    free(path);
+    if (!ok) return -1;
+    if (jout) {
+        jlong vals[3];
+        vals[0] = (jlong)info.virtual_size_bytes;
+        vals[1] = info.exact_size ? 1 : 0;
+        vals[2] = info.read_only ? 1 : 0;
+        (*env)->SetLongArrayRegion(env, jout, 0, 3, vals);
+    }
+    return (jint)info.format;
+}
+JNIEXPORT jstring JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeDiskFormatName(
+        JNIEnv *env, jclass cls, jint fmt) {
+    (void)cls;
+    const char *name = ocriscv_disk_image_format_name((ocriscv_disk_image_format_t)fmt);
+    return (*env)->NewStringUTF(env, name ? name : "unknown");
+}
+JNIEXPORT jlong JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeDiskOpen(
+        JNIEnv *env, jclass cls, jstring jpath, jboolean read_only) {
+    (void)cls;
+    char *path = npb_utf(env, jpath); if (!path) return 0;
+    ocriscv_disk_image_format_t fmt = OCRISCV_DISK_IMG_UNKNOWN;
+    ocriscv_block_backend_t *be = ocriscv_block_backend_open_image(path, read_only != 0, &fmt);
+    free(path);
+    return (jlong)(intptr_t)be;
+}
+JNIEXPORT jlong JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeDiskSize(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    ocriscv_block_backend_t *be = (ocriscv_block_backend_t *)(intptr_t)handle;
+    return be ? (jlong)ocriscv_block_backend_size(be) : 0;
+}
+JNIEXPORT jint JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeDiskRead(
+        JNIEnv *env, jclass cls, jlong handle, jlong offset, jbyteArray dst, jint dst_off, jint len) {
+    (void)cls;
+    ocriscv_block_backend_t *be = (ocriscv_block_backend_t *)(intptr_t)handle;
+    if (!be || !dst || dst_off < 0 || len < 0) return -1;
+    jsize alen = (*env)->GetArrayLength(env, dst);
+    if ((jlong)dst_off + len > alen) return -1;
+    jbyte *buf = (*env)->GetByteArrayElements(env, dst, NULL);
+    if (!buf) return -1;
+    bool ok = ocriscv_block_backend_read(be, (uint64_t)offset, buf + dst_off, (size_t)len);
+    (*env)->ReleaseByteArrayElements(env, dst, buf, 0);
+    return ok ? len : -1;
+}
+JNIEXPORT jint JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeDiskWrite(
+        JNIEnv *env, jclass cls, jlong handle, jlong offset, jbyteArray src, jint src_off, jint len) {
+    (void)cls;
+    ocriscv_block_backend_t *be = (ocriscv_block_backend_t *)(intptr_t)handle;
+    if (!be || !src || src_off < 0 || len < 0) return -1;
+    jsize alen = (*env)->GetArrayLength(env, src);
+    if ((jlong)src_off + len > alen) return -1;
+    jbyte *buf = (*env)->GetByteArrayElements(env, src, NULL);
+    if (!buf) return -1;
+    bool ok = ocriscv_block_backend_write(be, (uint64_t)offset, buf + src_off, (size_t)len);
+    (*env)->ReleaseByteArrayElements(env, src, buf, JNI_ABORT);
+    return ok ? len : -1;
+}
+JNIEXPORT void JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeDiskClose(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)env; (void)cls;
+    ocriscv_block_backend_t *be = (ocriscv_block_backend_t *)(intptr_t)handle;
+    if (be) ocriscv_block_backend_destroy(be);
+}
+JNIEXPORT jbyteArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeIsoReadFile(
+        JNIEnv *env, jclass cls, jstring jiso, jstring jfile, jint max_bytes) {
+    (void)cls;
+    char *iso = npb_utf(env, jiso), *file = npb_utf(env, jfile);
+    if (!iso || !file) { free(iso); free(file); return NULL; }
+    size_t len = 0;
+    uint8_t *buf = ocriscv_iso9660_read_file(iso, file, &len);
+    free(iso); free(file);
+    if (!buf) return NULL;
+    if (max_bytes > 0 && len > (size_t)max_bytes) len = (size_t)max_bytes;
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
+    if (arr && len) (*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte *)buf);
+    free(buf);
+    return arr;
+}
+JNIEXPORT jobjectArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeIsoList(
+        JNIEnv *env, jclass cls, jstring jiso, jstring jdir) {
+    (void)cls;
+    char *iso = npb_utf(env, jiso), *dir = npb_utf(env, jdir);
+    if (!iso) { free(dir); return NULL; }
+    ocriscv_iso_entry_t entries[256];
+    int n = ocriscv_iso9660_list(iso, dir ? dir : "/", entries, 256);
+    free(iso); free(dir);
+    if (n < 0) return NULL;
+    jclass str_cls = (*env)->FindClass(env, "java/lang/String");
+    if (!str_cls) return NULL;
+    jobjectArray out = (*env)->NewObjectArray(env, n, str_cls, NULL);
+    if (!out) return NULL;
+    for (int i = 0; i < n; ++i) {
+        char line[400];
+        snprintf(line, sizeof(line), "%c|%s|%u|%u", entries[i].is_dir ? 'd' : '-', entries[i].name,
+                 entries[i].size, entries[i].lba);
+        jstring s = (*env)->NewStringUTF(env, line);
+        (*env)->SetObjectArrayElement(env, out, i, s);
+        (*env)->DeleteLocalRef(env, s);
+    }
+    return out;
+}
+JNIEXPORT jint JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeAdpcmEncodedSize(
+        JNIEnv *env, jclass cls, jint samples, jint channels) {
+    (void)env; (void)cls; return (jint)ocriscv_ima_adpcm_encoded_size(samples, channels);
+}
+JNIEXPORT jbyteArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeAdpcmEncode(
+        JNIEnv *env, jclass cls, jshortArray jpcm, jint pcm_offset, jint samples, jint channels) {
+    (void)cls;
+    int total = ocriscv_ima_adpcm_encoded_size(samples, channels);
+    if (total <= 0 || !jpcm || pcm_offset < 0) return NULL;
+    jsize plen = (*env)->GetArrayLength(env, jpcm);
+    if ((jlong)pcm_offset + (jlong)samples * channels > plen) return NULL;
+    jshort *pcm = (*env)->GetShortArrayElements(env, jpcm, NULL);
+    if (!pcm) return NULL;
+    uint8_t *out = (uint8_t *)malloc((size_t)total);
+    int n = out ? ocriscv_ima_adpcm_encode_frame((const int16_t *)pcm, pcm_offset, samples, channels, out, total) : -1;
+    (*env)->ReleaseShortArrayElements(env, jpcm, pcm, JNI_ABORT);
+    if (n <= 0) { free(out); return NULL; }
+    jbyteArray arr = (*env)->NewByteArray(env, n);
+    if (arr) (*env)->SetByteArrayRegion(env, arr, 0, n, (const jbyte *)out);
+    free(out);
+    return arr;
+}
+JNIEXPORT jint JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeAdpcmEncodeInto(
+        JNIEnv *env, jclass cls, jshortArray jpcm, jint pcm_offset, jint samples, jint channels,
+        jbyteArray jout, jint out_offset) {
+    (void)cls;
+    int total = ocriscv_ima_adpcm_encoded_size(samples, channels);
+    if (total <= 0 || !jpcm || !jout || pcm_offset < 0 || out_offset < 0) return -1;
+    jsize plen = (*env)->GetArrayLength(env, jpcm), olen = (*env)->GetArrayLength(env, jout);
+    if ((jlong)pcm_offset + (jlong)samples * channels > plen || (jlong)out_offset + total > olen) return -1;
+    jshort *pcm = (*env)->GetShortArrayElements(env, jpcm, NULL);
+    if (!pcm) return -1;
+    jbyte *out = (*env)->GetByteArrayElements(env, jout, NULL);
+    if (!out) { (*env)->ReleaseShortArrayElements(env, jpcm, pcm, JNI_ABORT); return -1; }
+    int n = ocriscv_ima_adpcm_encode_frame((const int16_t *)pcm, pcm_offset, samples, channels,
+                                           (uint8_t *)out + out_offset, total);
+    (*env)->ReleaseShortArrayElements(env, jpcm, pcm, JNI_ABORT);
+    (*env)->ReleaseByteArrayElements(env, jout, out, 0);
+    return n;
+}
+JNIEXPORT jint JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeAdpcmDecode(
+        JNIEnv *env, jclass cls, jbyteArray jin, jint in_off, jint in_len, jint samples, jint channels,
+        jshortArray jout, jint out_offset) {
+    (void)cls;
+    int expected = ocriscv_ima_adpcm_encoded_size(samples, channels);
+    if (expected <= 0 || !jin || !jout || in_off < 0 || in_len < expected || out_offset < 0) return -1;
+    jsize ilen = (*env)->GetArrayLength(env, jin), olen = (*env)->GetArrayLength(env, jout);
+    if ((jlong)in_off + in_len > ilen) return -1;
+    if ((jlong)out_offset + (jlong)samples * channels > olen) return -1;
+    jbyte *in = (*env)->GetByteArrayElements(env, jin, NULL);
+    jshort *out = (*env)->GetShortArrayElements(env, jout, NULL);
+    if (!in || !out) {
+        if (in) (*env)->ReleaseByteArrayElements(env, jin, in, JNI_ABORT);
+        if (out) (*env)->ReleaseShortArrayElements(env, jout, out, JNI_ABORT);
+        return -1;
+    }
+    int n = ocriscv_ima_adpcm_decode_frame((const uint8_t *)in + in_off, in_len, samples, channels,
+                                           (int16_t *)out + out_offset, samples * channels);
+    (*env)->ReleaseByteArrayElements(env, jin, in, JNI_ABORT);
+    (*env)->ReleaseShortArrayElements(env, jout, out, 0);
+    return n;
+}
+JNIEXPORT jlongArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePe32PlusInspect(
+        JNIEnv *env, jclass cls, jbyteArray jdata) {
+    (void)cls;
+    if (!jdata) return NULL;
+    jsize len = (*env)->GetArrayLength(env, jdata);
+    jbyte *data = (*env)->GetByteArrayElements(env, jdata, NULL);
+    if (!data) return NULL;
+    ocriscv_pe32plus_info_t info;
+    bool ok = ocriscv_pe32plus_inspect((const uint8_t *)data, (size_t)len, &info);
+    (*env)->ReleaseByteArrayElements(env, jdata, data, JNI_ABORT);
+    if (!ok) return NULL;
+    jlong vals[8] = { (jlong)info.image_base, (jlong)info.entry_rva, (jlong)info.size_of_image,
+                      (jlong)info.size_of_headers, (jlong)info.section_alignment, (jlong)info.subsystem,
+                      (jlong)info.reloc_rva, (jlong)info.reloc_size };
+    jlongArray out = (*env)->NewLongArray(env, 8);
+    if (out) (*env)->SetLongArrayRegion(env, out, 0, 8, vals);
+    return out;
+}
+JNIEXPORT jlongArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativePe32PlusLoad(
+        JNIEnv *env, jclass cls, jlong machine_handle, jbyteArray jdata, jlong load_addr) {
+    (void)cls;
+    if (!jdata) return NULL;
+    ocriscv_machine_t *machine = (ocriscv_machine_t *)(uintptr_t)machine_handle;
+    if (!machine) return NULL;
+    jsize len = (*env)->GetArrayLength(env, jdata);
+    jbyte *data = (*env)->GetByteArrayElements(env, jdata, NULL);
+    if (!data) return NULL;
+    ocriscv_pe_load_result_t lr;
+    bool ok = ocriscv_pe32plus_load(machine, (const uint8_t *)data, (size_t)len, (uint64_t)load_addr, &lr);
+    (*env)->ReleaseByteArrayElements(env, jdata, data, JNI_ABORT);
+    if (!ok) return NULL;
+    jlong vals[4] = { (jlong)lr.entry_pc, (jlong)lr.load_address, (jlong)lr.image_size, (jlong)lr.subsystem };
+    jlongArray out = (*env)->NewLongArray(env, 4);
+    if (out) (*env)->SetLongArrayRegion(env, out, 0, 4, vals);
+    return out;
+}
+JNIEXPORT jobjectArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFatList(
+        JNIEnv *env, jclass cls, jlong handle, jstring jpath) {
+    (void)cls;
+    ocriscv_block_backend_t *be = (ocriscv_block_backend_t *)(intptr_t)handle;
+    char *path = npb_utf(env, jpath);
+    if (!be) { free(path); return NULL; }
+    ocriscv_fat_fs_t *fs = ocriscv_fat_open_backend(be);
+    if (!fs) { free(path); return NULL; }
+    ocriscv_fat_entry_t ents[256];
+    int n = ocriscv_fat_list(fs, path ? path : "/", ents, 256);
+    free(path); ocriscv_fat_close(fs);
+    if (n < 0) return NULL;
+    jclass str_cls = (*env)->FindClass(env, "java/lang/String");
+    if (!str_cls) return NULL;
+    jobjectArray out = (*env)->NewObjectArray(env, n, str_cls, NULL);
+    if (!out) return NULL;
+    for (int i = 0; i < n; ++i) {
+        char line[400];
+        snprintf(line, sizeof(line), "%c|%s|%u", ents[i].directory ? 'd' : '-', ents[i].name, ents[i].size);
+        jstring s = (*env)->NewStringUTF(env, line);
+        (*env)->SetObjectArrayElement(env, out, i, s);
+        (*env)->DeleteLocalRef(env, s);
+    }
+    return out;
+}
+JNIEXPORT jbyteArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFatReadFile(
+        JNIEnv *env, jclass cls, jlong handle, jstring jpath, jlong max_bytes) {
+    (void)cls;
+    ocriscv_block_backend_t *be = (ocriscv_block_backend_t *)(intptr_t)handle;
+    char *path = npb_utf(env, jpath);
+    if (!be || !path) { free(path); return NULL; }
+    ocriscv_fat_fs_t *fs = ocriscv_fat_open_backend(be);
+    if (!fs) { free(path); return NULL; }
+    size_t len = 0;
+    uint8_t *buf = ocriscv_fat_read_file(fs, path, (uint64_t)max_bytes, &len);
+    free(path); ocriscv_fat_close(fs);
+    if (!buf) return NULL;
+    jbyteArray arr = (*env)->NewByteArray(env, (jsize)len);
+    if (arr && len) (*env)->SetByteArrayRegion(env, arr, 0, (jsize)len, (const jbyte *)buf);
+    free(buf);
+    return arr;
+}
+JNIEXPORT jobjectArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeFirmwareScan(
+        JNIEnv *env, jclass cls, jlong handle) {
+    (void)cls;
+    ocriscv_block_backend_t *be = (ocriscv_block_backend_t *)(intptr_t)handle;
+    if (!be) return NULL;
+    ocriscv_firmware_scan_t sc;
+    if (!ocriscv_firmware_scan_backend(be, &sc)) return NULL;
+    jclass str_cls = (*env)->FindClass(env, "java/lang/String");
+    if (!str_cls) return NULL;
+    jobjectArray out = (*env)->NewObjectArray(env, sc.partition_count + 1, str_cls, NULL);
+    if (!out) return NULL;
+    char head[128];
+    snprintf(head, sizeof(head), "flags|gpt=%d|mbr=%d|iso=%d|preferred=%d",
+             sc.has_gpt ? 1 : 0, sc.has_mbr ? 1 : 0, sc.has_iso9660 ? 1 : 0, sc.preferred_esp);
+    jstring hs = (*env)->NewStringUTF(env, head);
+    (*env)->SetObjectArrayElement(env, out, 0, hs); (*env)->DeleteLocalRef(env, hs);
+    for (int i = 0; i < sc.partition_count; ++i) {
+        const ocriscv_firmware_partition_t *p = &sc.partitions[i];
+        char line[256];
+        snprintf(line, sizeof(line), "%d|%d|%llu|%llu|%llu|%llu|%d", p->number, p->scheme,
+                 (unsigned long long)p->byte_offset, (unsigned long long)p->byte_length,
+                 (unsigned long long)p->start_lba, (unsigned long long)p->lba_count, p->esp ? 1 : 0);
+        jstring s = (*env)->NewStringUTF(env, line);
+        (*env)->SetObjectArrayElement(env, out, i + 1, s); (*env)->DeleteLocalRef(env, s);
+    }
+    return out;
+}
+JNIEXPORT jlongArray JNICALL Java_com_ocriscv_platform_NativePlatformBridge_nativeUefiLoadFromDisk(
+        JNIEnv *env, jclass cls, jlong machine_handle, jlong disk_handle, jlong load_addr, jstring jpath) {
+    (void)cls;
+    ocriscv_machine_t *machine = (ocriscv_machine_t *)(uintptr_t)machine_handle;
+    ocriscv_block_backend_t *be = (ocriscv_block_backend_t *)(intptr_t)disk_handle;
+    char *path = npb_utf(env, jpath);
+    if (!machine || !be) { free(path); return NULL; }
+    ocriscv_uefi_boot_result_t br;
+    bool ok = ocriscv_uefi_load_from_disk(machine, be, (uint64_t)load_addr, path, &br);
+    free(path);
+    if (!ok) return NULL;
+    jlong vals[4] = { (jlong)br.entry_pc, (jlong)br.load_address, (jlong)br.image_size, (jlong)br.partition_scheme };
+    jlongArray out = (*env)->NewLongArray(env, 4);
+    if (out) (*env)->SetLongArrayRegion(env, out, 0, 4, vals);
+    return out;
+}
+#endif /* !OCRISCV_NO_JNI */

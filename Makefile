@@ -4,7 +4,8 @@
 PLATFORM_SRC := src/ocriscv_snapshot_devices.c src/ocriscv_platform.c src/ocriscv_uart.c src/ocriscv_basic_dev.c src/ocriscv_framebuffer.c src/ocriscv_pflash.c src/ocriscv_virtio_block.c src/ocriscv_virtio_console.c src/ocriscv_virtio_net.c src/ocriscv_virtio_input.c src/ocriscv_virtio_gpu.c src/ocriscv_virtio_sound.c src/ocriscv_virtio_scsi.c src/ocriscv_multiport.c src/ocriscv_gfx.c src/ocriscv_oc_value.c src/ocriscv_oc_bridge.c src/ocriscv_pci.c src/ocriscv_pci_devices.c src/ocriscv_ac97.c src/ocriscv_sb16.c src/ocriscv_hda.c src/ocriscv_storage_extra.c src/ocriscv_iso_backend.c src/ocriscv_zlib.c src/ocriscv_disk_images.c src/ocriscv_net_stack.c src/ocriscv_net_posix.c src/ocriscv_uefi.c src/ocriscv_terminal.c src/ocriscv_optical_archive.c src/ocriscv_screen_stream.c src/ocriscv_gpt.c src/ocriscv_audio_channel.c src/ocriscv_usb.c src/ocriscv_xhci.c src/ocriscv_boot.c
 SRC := src/ocriscv_native.c src/ocriscv_jit.c src/ocriscv_fdt.c src/ocriscv_plic.c src/ocriscv_control.c $(PLATFORM_SRC) src/ocriscv_h264.c src/ocriscv_opus.c
 JNI_HDR := $(wildcard src/jni/*.h)
-HDR := src/ocriscv_native.h src/ocriscv_jit.h src/ocriscv_snap_codec.h src/ocriscv_h264.h src/ocriscv_opus.h include/ocriscv.h $(JNI_HDR)
+JIT_MOD_HDR := $(wildcard src/jit/*.h src/jit/batch/*.h src/jit/arch/*/*.h)
+HDR := src/ocriscv_native.h src/ocriscv_jit.h src/ocriscv_snap_codec.h src/ocriscv_h264.h src/ocriscv_opus.h include/ocriscv.h $(JNI_HDR) $(JIT_MOD_HDR)
 
 LINUX_OUT := ../src/main/resources/assets/ocriscv/natives/linux-x86_64/libocriscv_native.so
 ARM_OUT   := ../src/main/resources/assets/ocriscv/natives/linux-aarch64/libocriscv_native.so
@@ -27,7 +28,7 @@ CC_AARCH64 ?= $(if $(filter aarch64 arm64,$(HOST_ARCH)),$(CC_LINUX),aarch64-linu
 .PHONY: linux-aarch64
 linux: $(if $(filter aarch64 arm64,$(HOST_ARCH)),$(ARM_OUT),$(LINUX_OUT))
 linux-aarch64: $(ARM_OUT)
-$(ARM_OUT): src/h264_neon.h $(wildcard src/jit_a64_*.h) $(SRC) $(HDR) Makefile
+$(ARM_OUT): src/h264_neon.h $(SRC) $(HDR) Makefile
 	@mkdir -p $(dir $@)
 	$(CC_AARCH64) $(CFLAGS_COMMON) -pthread -march=armv8-a -fPIC -shared -Wl,-z,defs \
 		-I"$(JAVA_HOME_LINUX)/include" -I"$(JAVA_HOME_LINUX)/include/linux" \
@@ -100,11 +101,11 @@ core: $(CORE_LIB) $(CORE_SO)
 
 cli: $(CLI_BIN)
 
-$(CORE_DIR)/ocriscv_native.o: src/ocriscv_native.c src/ocriscv_native.h src/ocriscv_jit.h include/ocriscv.h
+$(CORE_DIR)/ocriscv_native.o: src/ocriscv_native.c src/ocriscv_native.h src/ocriscv_jit.h include/ocriscv.h $(JIT_MOD_HDR)
 	@mkdir -p $(CORE_DIR)
 	$(CC_LINUX) $(CORE_CFLAGS) -c $< -o $@
 
-$(CORE_DIR)/ocriscv_jit.o: src/ocriscv_jit.c src/ocriscv_jit.h src/ocriscv_native.h src/jit_a64_*.h
+$(CORE_DIR)/ocriscv_jit.o: src/ocriscv_jit.c src/ocriscv_jit.h src/ocriscv_native.h $(JIT_MOD_HDR)
 	@mkdir -p $(CORE_DIR)
 	$(CC_LINUX) $(CORE_CFLAGS) $(if $(filter aarch64 arm64,$(HOST_ARCH)),-march=armv8-a,) -c $< -o $@
 

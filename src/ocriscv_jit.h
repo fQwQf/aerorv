@@ -50,7 +50,8 @@ extern "C" {
 #define RV_JIT_TIER0_MAX_INSNS 48U
 #define RV_JIT_TIER0_HOT       8U
 /* Bound traced fall-through TBs so cold code does not bloat compile time. */
-#define RV_JIT_A64_TRACE_MAX_INSNS 32U
+#define RV_JIT_TRACE_MAX_INSNS     32U
+#define RV_JIT_A64_TRACE_MAX_INSNS RV_JIT_TRACE_MAX_INSNS
 
 /* Per-call-site monomorphic indirect-jump caches (AArch64 jalr inline cache) */
 #define RV_JIT_IC_SIZE  16384U

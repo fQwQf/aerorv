@@ -6,6 +6,39 @@ x86-64 changes are also verified under `qemu-x86_64`.
 
 ## Landed
 
+## Modular JIT Refactoring & Cross-ISA Optimization Unification
+
+Architecture & software-engineering layout:
+- Decoupled Minecraft/Forge JNI bindings (`native/src/jni/ocriscv_jni_{cpu,platform}.h`)
+  from the pure-C11 core (`native/src/ocriscv_native.c`, 15,877 -> 10,497 LOC) and
+  restored freestanding `arm64-apple-macos11` `MAP_JIT` HAL stubs (`native/tests/macos_stub_include/`).
+- Unified dual-backend Batch/SIMD loop pattern matchers (`native/src/jit/batch/jit_batch_match.h`),
+  page-safe execution kernels (`jit_batch_exec.h`), and vector abstractions (`simd_x64.h`, `simd_a64.h`),
+  adding uniform-byte `memset` fast paths and a dual-backend `strlen`/`memchr` byte-scan accelerator.
+- Split `native/src/ocriscv_jit.c` (9,744 -> ~2,510 LOC) into shared Pass-1 frontend + dispatcher,
+  capability-driven Pass-1.5 optimizer (`native/src/jit/jit_ir.h`, `jit_opt_common.h` with single-pass
+  instruction trait gating), and isolated ISA backends (`native/src/jit/arch/x86_64/` and `aarch64/`).
+- Bridged previously AArch64-only optimizations onto x86-64 and enhanced codegen:
+  - Shared `upper32` narrow 64-bit `ADD/SUB/AND/OR/XOR/MUL` sign-extension elimination + windowed
+    non-adjacent `ROR`, BMI1 `ANDN`, `LEA` SIB 32-bit zero-extended scaled addressing (`k=0..3`),
+    `BITFIELD_EXTRACT`, and arbitrary `1..32`-bit zero-extension Super-Ops.
+  - Unified Pass-1 forward conditional branch superblock tracing (`mid_br_stubs` on x86-64 with
+    iter-0 `mstatus.FS` parity), expanded SysV AMD64 volatile FP pins (`XMM3..XMM10`, 3 -> 8 slots),
+    contiguous same-base multi-load burst coalescing (`jit_find_load_bursts` + `jit_emit_load_burst`),
+    hot-loop per-load-site SoftMMU `(tag, addend)` caching, and partial `jit_ctx_t` header-only zeroing.
+- 6-round Latin-square A/B + QEMU medians (x86-64 Linux `6.12.120-0-lts` + Alpine 3.21 `ext4`, `1940c06` -> HEAD vs QEMU):
+  - `BOOT_SHELL`: 581.42 ms -> 599.56 ms (+3.12%, 3.29x QEMU)
+  - `SHA256_1`: 23.64 ms -> 22.49 ms (-4.88%, 2.29x QEMU)
+  - `PY_20K`: 329.41 ms -> 333.05 ms (+1.10%, 2.74x QEMU)
+  - `PY_1M`: 674.27 ms -> 586.14 ms (-13.07%, 3.09x QEMU)
+  - `SQLITE`: 201.28 ms -> 202.99 ms (+0.85%, 2.45x QEMU)
+  - `SHA256_50`: 978.73 ms -> 933.26 ms (-4.65%, 2.4x QEMU)
+  - `DISK_32M`: 240.03 ms -> 224.25 ms (-6.58%, 5.46x QEMU)
+  - `APP_STD`: 2454.25 ms -> 2306.11 ms (-6.04%, 2.93x QEMU)
+  - `TOTAL_STD`: 3028.86 ms -> 2910.19 ms (-3.92%, 2.99x QEMU)
+  - `C_INT_MEM`: 275.58 ms -> 235.9 ms (-14.40%, 1.18x QEMU)
+  - `C_FP64`: 363.55 ms -> 159.13 ms (-56.23%, 3.02x QEMU)
+
 Portability / correctness hardening:
 - AArch64 `x18` pinning is now compile-time gated off for Android (`__ANDROID__`)
   and all non-Linux AArch64 ABIs, leaving 18 pinned slots there while standard

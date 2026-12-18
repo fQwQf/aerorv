@@ -631,6 +631,7 @@ int64_t rv64_jit_sha256_rounds(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_cou
 int64_t rv64_jit_sha256_schedule(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_count);
 int64_t rv64_jit_sha256_loadswap(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_count, uint64_t tb_pc);
 int64_t rv64_jit_mem_loop(rv64_cpu_t *ctx, uint64_t budget, uint64_t meta);
+int64_t rv64_jit_byte_scan_loop(rv64_cpu_t *ctx, uint64_t budget, uint64_t meta);
 
 #ifdef __cplusplus
 }

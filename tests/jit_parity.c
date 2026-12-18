@@ -1613,6 +1613,94 @@ static void check_tier_upgrade(void) {
 }
 #endif
 
+
+static void check_byte_scan_accel(void) {
+    const uint64_t base = 0x80000000ULL;
+    rv64_machine_t *rm = create_machine(base, 1ULL << 20, 1U);
+    rv64_machine_t *jm = create_machine(base, 1ULL << 20, 1U);
+    assert(rm != NULL && jm != NULL);
+    rv64_cpu_t *ref = rm->harts[0], *jit = jm->harts[0];
+
+    /* Populate a 9000-byte non-zero buffer crossing 3 x 4 KiB pages at +0x10f80 */
+    const uint32_t str_off = 0x10f80U;
+    for (uint32_t i = 0U; i < 9000U; ++i) {
+        uint8_t ch = (uint8_t)(1U + (i % 251U));
+        if (ch == 0xFEU) ch = 0x7FU;
+        ram_write_u8_off(ref, str_off + i, ch);
+        ram_write_u8_off(jit, str_off + i, ch);
+    }
+    ram_write_u8_off(ref, str_off + 6789U, 0xFEU); /* signed -2 marker */
+    ram_write_u8_off(jit, str_off + 6789U, 0xFEU);
+    ram_write_u8_off(ref, str_off + 8999U, 0x00U); /* NUL terminator */
+    ram_write_u8_off(jit, str_off + 8999U, 0x00U);
+
+    /* Loop 1 (offset 0x000, post-increment lbu strlen):
+     *   lbu x6, 0(x5); addi x5, x5, 1; bne x6, x0, 0x000; addi x9, x0, 42; jal x0, 0
+     * Loop 2 (offset 0x100, pre-increment signed lb memchr for -2):
+     *   addi x5, x5, 1; lb x6, -1(x5); bne x6, x7, 0x100; addi x9, x0, 99; jal x0, 0
+     */
+    const uint32_t p1[] = {
+        t_enc_i(0x03, 6, 4, 5, 0),
+        t_enc_i(0x13, 5, 0, 5, 1),
+        enc_b(0x63, 1, 6, 0, -8),
+        t_enc_i(0x13, 9, 0, 0, 42),
+        0x0000006fu,
+    };
+    const uint32_t p2[] = {
+        t_enc_i(0x13, 5, 0, 5, 1),
+        t_enc_i(0x03, 6, 0, 5, -1),
+        enc_b(0x63, 1, 7, 6, -8),
+        t_enc_i(0x13, 9, 0, 0, 99),
+        0x0000006fu,
+    };
+    for (unsigned i = 0; i < 5U; ++i) {
+        ram_write_u32_off(ref, i * 4U, p1[i]);
+        ram_write_u32_off(jit, i * 4U, p1[i]);
+        ram_write_u32_off(ref, 0x100U + i * 4U, p2[i]);
+        ram_write_u32_off(jit, 0x100U + i * 4U, p2[i]);
+    }
+
+    /* Run both programs in prime/partial budget slices and compare vs interpreter step-by-step */
+    for (int mode = 0; mode < 2; ++mode) {
+        uint64_t entry = (mode == 0) ? base : (base + 0x100ULL);
+        for (unsigned g = 1; g < 32U; ++g) ref->regs[g] = jit->regs[g] = 0ULL;
+        ref->pc = jit->pc = entry;
+        ref->regs[5] = jit->regs[5] = base + str_off;
+        ref->regs[7] = jit->regs[7] = (mode == 1) ? (uint64_t)(int64_t)-2 : 0ULL;
+
+        const unsigned total_steps = (mode == 0) ? (9000U * 3U + 4U) : (6790U * 3U + 4U);
+        const unsigned slices[] = { 17U, 101U, 4099U, 12007U, 50000U };
+        unsigned done = 0U, si = 0U;
+        while (done < total_steps) {
+            unsigned b = slices[si++ % 5U];
+            if (b > total_steps - done) b = total_steps - done;
+            for (unsigned s = 0; s < b; ++s) {
+                uint32_t insn = ram_read_u32_off(ref, (uint32_t)(ref->pc - base));
+                uint64_t npc = 0, tc = 0, tv = 0;
+                int rc = execute_insn32(ref, insn, 4, &npc, &tc, &tv);
+                assert(rc == STEP_OK);
+                ref->pc = npc;
+            }
+            rv64_clint_live_t cl = { .jit_budget_base = (int64_t)b };
+            int64_t rem = rv64_jit_run(jit, (int64_t)b, &cl);
+            if (rem != 0 || ref->pc != jit->pc || memcmp(ref->regs, jit->regs, sizeof(ref->regs)) != 0) {
+                fprintf(stderr, "byte_scan_accel FAIL mode=%d done=%u b=%u rem=%" PRId64 " pc=%#" PRIx64 "/%#" PRIx64 "\n",
+                        mode, done, b, rem, jit->pc, ref->pc);
+                for (unsigned g = 0; g < 32U; ++g) {
+                    if (ref->regs[g] != jit->regs[g]) {
+                        fprintf(stderr, "  x%u jit=%#" PRIx64 " ref=%#" PRIx64 "\n", g, jit->regs[g], ref->regs[g]);
+                    }
+                }
+                exit(1);
+            }
+            done += b;
+        }
+        assert(jit->regs[9] == (mode == 0 ? 42ULL : 99ULL));
+    }
+    destroy_machine(rm);
+    destroy_machine(jm);
+}
+
 static void check_mem_loop_accel(void) {
     const uint64_t base = 0x80000000ULL;
     rv64_machine_t *m = create_machine(base, 1ULL << 20, 2U);
@@ -1862,6 +1950,298 @@ static void check_qsbr_reclaim(void) {
     destroy_machine(m);
 }
 
+
+
+/* Verify Commit 4 optimizations across partial budgets against the C interpreter:
+ * 1) Unified forward-branch fall-through tracing into a 2-condition while self-loop
+ *    with 8 live Double-FP registers (XMM3..XMM10) + iter-0 early exit preserving
+ *    mstatus.FS = INITIAL/CLEAN when no FP op executes.
+ * 2) Contiguous same-base multi-load burst coalescing (`rd_last == base`, negative
+ *    & positive offsets, unprefilled page refill, and cross-4K-page straddling struct).
+ * 3) Hot-loop per-load-site SoftMMU `(tag, addend)` page cache (register-backed &
+ *    L1-stack-backed slots, forward/backward striding, and unaligned page crossing). */
+static void check_commit4_tracing_and_loads(void) {
+    const uint64_t base = 0x80000000ULL, size = 1ULL << 20;
+    const unsigned budgets[] = {1, 2, 3, 5, 7, 13, 97};
+
+    /* (1) Traced 2-condition FP64 loop: iter-0 exit (mode=0), mid-TB exit (mode=1),
+     *     and back-edge exit (mode=2), pinning 8 Double-FP registers f8..f15. */
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        rv64_machine_t *rm = create_machine(base, size, 1U);
+        rv64_machine_t *jm = create_machine(base, size, 1U);
+        assert(rm && jm);
+        rv64_cpu_t *ref = rm->harts[0], *jit = jm->harts[0];
+        /* fadd.d rd, rs1, rs2 (rm=RNE=000): funct7=0x01, opcode=0x53 */
+        /* fmul.d rd, rs1, rs2 (rm=RNE=000): funct7=0x09, opcode=0x53 */
+        const uint32_t prog[] = {
+            enc_b(0x63, 0, 5, 6, 48u),              /* 00: beq x5, x6, +48 -> idx 12 (exit) */
+            enc_r(0x53,  8, 0,  8,  9, 0x01),       /* 04: fadd.d f8,  f8,  f9  */
+            enc_r(0x53,  9, 0,  9, 10, 0x09),       /* 08: fmul.d f9,  f9,  f10 */
+            enc_r(0x53, 10, 0, 10, 11, 0x01),       /* 0c: fadd.d f10, f10, f11 */
+            enc_r(0x53, 11, 0, 11, 12, 0x09),       /* 10: fmul.d f11, f11, f12 */
+            enc_r(0x53, 12, 0, 12, 13, 0x01),       /* 14: fadd.d f12, f12, f13 */
+            enc_r(0x53, 13, 0, 13, 14, 0x09),       /* 18: fmul.d f13, f13, f14 */
+            enc_r(0x53, 14, 0, 14, 15, 0x01),       /* 1c: fadd.d f14, f14, f15 */
+            enc_r(0x53, 15, 0, 15,  8, 0x01),       /* 20: fadd.d f15, f15, f8  */
+            t_enc_i(0x13, 5, 0, 5, 1),              /* 24: addi x5, x5, 1       */
+            t_enc_i(0x13, 7, 0, 7, -1),             /* 28: addi x7, x7, -1      */
+            enc_b(0x63, 1, 7, 0, (uint32_t)-44),    /* 2c: bne x7, x0, -44 -> idx 0 */
+            t_enc_i(0x13, 10, 0, 5, 100),           /* 30: addi x10, x5, 100    */
+            enc_b(0x63, 0, 0, 0, 0u),               /* 34: beq x0, x0, .        */
+        };
+        const unsigned n = sizeof(prog) / sizeof(prog[0]);
+        for (unsigned i = 0; i < n; ++i) {
+            ram_write_u32_off(ref, i * 4U, prog[i]);
+            ram_write_u32_off(jit, i * 4U, prog[i]);
+        }
+        for (unsigned g = 0; g < 32; ++g) {
+            ref->regs[g] = jit->regs[g] = 0;
+            /* Deterministic finite IEEE-754 doubles (1.0 + g * 0.0625) */
+            double dv = 1.0 + (double)g * 0.0625;
+            uint64_t bits = 0;
+            memcpy(&bits, &dv, sizeof(bits));
+            ref->fregs[g] = jit->fregs[g] = bits;
+        }
+        ref->mstatus = jit->mstatus = RV_DEFAULT_MSTATUS | RV_MSTATUS_FS_INITIAL;
+        ref->fcsr = jit->fcsr = 0;
+        ref->pc = jit->pc = base;
+        if (mode == 0) {
+            /* Iter-0 forward branch exit: mstatus.FS MUST stay INITIAL (no FP executed)! */
+            ref->regs[5] = jit->regs[5] = 7;
+            ref->regs[6] = jit->regs[6] = 7;
+            ref->regs[7] = jit->regs[7] = 10;
+        } else if (mode == 1) {
+            /* Runs 8 full FP64 iterations, then exits via mid-TB forward branch */
+            ref->regs[5] = jit->regs[5] = 0;
+            ref->regs[6] = jit->regs[6] = 8;
+            ref->regs[7] = jit->regs[7] = 20;
+        } else {
+            /* Runs 9 full FP64 iterations, then exits via back-edge bne */
+            ref->regs[5] = jit->regs[5] = 0;
+            ref->regs[6] = jit->regs[6] = 25;
+            ref->regs[7] = jit->regs[7] = 9;
+        }
+        unsigned done = 0, bi = 0;
+        while (done < 180) {
+            unsigned budget = budgets[bi++ % 7];
+            if (budget > 180 - done) budget = 180 - done;
+            for (unsigned j = 0; j < budget; ++j) {
+                uint64_t off = (ref->pc - base) / 4ULL;
+                uint32_t insn = off < n ? prog[off] : 0x00000013u;
+                uint64_t npc, tc, tv;
+                int rc = execute_insn32(ref, insn, 4, &npc, &tc, &tv);
+                assert(rc == STEP_OK);
+                ref->pc = npc;
+            }
+            rv64_clint_live_t clint = {.jit_budget_base = (int64_t)budget};
+            int64_t left = rv64_jit_run(jit, (int64_t)budget, &clint);
+            if (left || jit->pc != ref->pc || jit->mstatus != ref->mstatus ||
+                jit->fcsr != ref->fcsr ||
+                memcmp(ref->regs, jit->regs, sizeof(ref->regs)) ||
+                memcmp(ref->fregs, jit->fregs, sizeof(ref->fregs))) {
+                fprintf(stderr, "commit4_fp_trace mode=%u FAIL step=%u budget=%u left=%" PRId64
+                        " pc=%#" PRIx64 "/%#" PRIx64 " mstatus=%#" PRIx64 "/%#" PRIx64
+                        " fcsr=%x/%x\n",
+                        mode, done, budget, left, ref->pc, jit->pc,
+                        ref->mstatus, jit->mstatus, ref->fcsr, jit->fcsr);
+                exit(1);
+            }
+            done += budget;
+        }
+        destroy_machine(jm);
+        destroy_machine(rm);
+    }
+
+    /* (2) Coalesced same-base multi-load burst + cross-page straddling struct +
+     *     hot-loop per-site SoftMMU page cache (3 strided bases across page boundaries). */
+    {
+        rv64_machine_t *rm = create_machine(base, size, 1U);
+        rv64_machine_t *jm = create_machine(base, size, 1U);
+        assert(rm && jm);
+        rv64_cpu_t *ref = rm->harts[0], *jit = jm->harts[0];
+
+        /* Populate 4 pages (0x1000..0x4FFF) with deterministic non-zero bytes */
+        for (unsigned off = 0x1000; off < 0x5000; ++off) {
+            uint8_t b = (uint8_t)((off * 73U + (off >> 6) * 29U + 0x5AU) & 0xFFU);
+            ram_write_u8_off(ref, off, b);
+            ram_write_u8_off(jit, off, b);
+        }
+        /* Build a 3-node circular linked list for same-base burst `a7` (x17):
+         * Node 0 at +0x1040 (same page), Node 1 at +0x1FF8 (straddles 0x1FFF->0x2007!),
+         * Node 2 at +0x3020 (distinct unprefilled page), back to Node 0!
+         * Layout relative to node ptr `p`: [-4]=i32, [+0]=next_ptr(u64), [+8]=u32, [+12]=i16 */
+        const uint64_t n0 = base + 0x1040ULL;
+        const uint64_t n1 = base + 0x1FF8ULL;
+        const uint64_t n2 = base + 0x3020ULL;
+        ram_write_u64_off(ref, 0x1040, n1); ram_write_u64_off(jit, 0x1040, n1);
+        ram_write_u64_off(ref, 0x1FF8, n2); ram_write_u64_off(jit, 0x1FF8, n2);
+        ram_write_u64_off(ref, 0x3020, n0); ram_write_u64_off(jit, 0x3020, n0);
+
+        const uint32_t prog[] = {
+            /* Burst on x17 (`lw`, `lwu`, `lh`, `ld x17,0(x17)` where last load clobbers base!): */
+            t_enc_i(0x03, 11, 2, 17, -4),           /* lw  x11, -4(x17) */
+            t_enc_i(0x03, 12, 6, 17,  8),           /* lwu x12,  8(x17) */
+            t_enc_i(0x03, 13, 1, 17, 12),           /* lh  x13, 12(x17) */
+            t_enc_i(0x03, 17, 3, 17,  0),           /* ld  x17,  0(x17) (clobbers base -> terminates burst) */
+            /* 3 strided non-clobbered bases (x6 forward +129, x7 backward -67, x8 unaligned +37): */
+            t_enc_i(0x03, 14, 2,  6,  0),           /* lw  x14,  0(x6)  (cache slot 0) */
+            t_enc_i(0x03, 15, 3,  7,  0),           /* ld  x15,  0(x7)  (cache slot 1, crosses 4K boundary) */
+            t_enc_i(0x03, 16, 4,  8,  3),           /* lbu x16,  3(x8)  (cache slot 2) */
+            /* Mix all loaded values into accumulator x9 */
+            t_enc_r(0x33,  9, 0,  9, 11, 0x00),
+            t_enc_r(0x33,  9, 4,  9, 12, 0x00),
+            t_enc_r(0x33,  9, 0,  9, 13, 0x00),
+            t_enc_r(0x33,  9, 4,  9, 14, 0x00),
+            t_enc_r(0x33,  9, 0,  9, 15, 0x00),
+            t_enc_r(0x33,  9, 4,  9, 16, 0x00),
+            /* Advance strided pointers across page boundaries */
+            t_enc_i(0x13,  6, 0,  6,  129),
+            t_enc_i(0x13,  7, 0,  7,  -67),
+            t_enc_i(0x13,  8, 0,  8,   37),
+            t_enc_i(0x13,  5, 0,  5,   -1),
+            enc_b(0x63, 1, 5, 0, (uint32_t)-68),    /* bne x5, x0, loop */
+            enc_b(0x63, 0, 0, 0, 0u),
+        };
+        const unsigned n = sizeof(prog) / sizeof(prog[0]);
+        for (unsigned i = 0; i < n; ++i) {
+            ram_write_u32_off(ref, i * 4U, prog[i]);
+            ram_write_u32_off(jit, i * 4U, prog[i]);
+        }
+        for (unsigned g = 0; g < 32; ++g) ref->regs[g] = jit->regs[g] = 0;
+        ref->regs[5]  = jit->regs[5]  = 45;                 /* 45 iterations -> crosses multiple 4K pages */
+        ref->regs[6]  = jit->regs[6]  = base + 0x1E00ULL;   /* crosses 0x2000 & 0x3000 */
+        ref->regs[7]  = jit->regs[7]  = base + 0x3103ULL;   /* unaligned backward across 0x3000 & 0x2000 */
+        ref->regs[8]  = jit->regs[8]  = base + 0x2FD0ULL;   /* crosses 0x3000 */
+        ref->regs[17] = jit->regs[17] = n0;
+        ref->pc = jit->pc = base;
+
+        unsigned done = 0, bi = 0;
+        while (done < 900) {
+            unsigned budget = budgets[bi++ % 7];
+            if (budget > 900 - done) budget = 900 - done;
+            for (unsigned j = 0; j < budget; ++j) {
+                uint64_t off = (ref->pc - base) / 4ULL;
+                uint32_t insn = off < n ? prog[off] : 0x00000013u;
+                uint64_t npc, tc, tv;
+                int rc = execute_insn32(ref, insn, 4, &npc, &tc, &tv);
+                assert(rc == STEP_OK);
+                ref->pc = npc;
+            }
+            rv64_clint_live_t clint = {.jit_budget_base = (int64_t)budget};
+            int64_t left = rv64_jit_run(jit, (int64_t)budget, &clint);
+            if (left || jit->pc != ref->pc || memcmp(ref->regs, jit->regs, sizeof(ref->regs))) {
+                fprintf(stderr, "commit4_burst_and_cache FAIL step=%u budget=%u left=%" PRId64
+                        " pc=%#" PRIx64 "/%#" PRIx64 "\n",
+                        done, budget, left, ref->pc, jit->pc);
+                for (unsigned g = 0; g < 32; ++g)
+                    if (ref->regs[g] != jit->regs[g])
+                        fprintf(stderr, "x%u=%#" PRIx64 "/%#" PRIx64 "\n", g, ref->regs[g], jit->regs[g]);
+                exit(1);
+            }
+            done += budget;
+        }
+        destroy_machine(jm);
+        destroy_machine(rm);
+    }
+}
+
+static void check_pass15_superops(rv64_machine_t *m) {
+    /* 1. Non-adjacent 32/64-bit rotates (both dead-temp skip=1 and live-temp skip=2),
+     *    plus SRAI+SLLI anti-rotate guard (must NOT falsely fold SRAI into ROR!). */
+    const uint32_t prog_rot[] = {
+        /* 64-bit non-adjacent rotate with dead shift temps (skip=1,1) */
+        t_enc_shift(false, 6, 1, 5, 19, false),    /* slli x6, x5, 19 */
+        t_enc_i(0x13, 10, 0, 10, 7),               /* intervening pure ALU */
+        t_enc_shift(false, 7, 5, 5, 45, false),    /* srli x7, x5, 45 */
+        t_enc_i(0x13, 11, 4, 11, 0x55),            /* intervening pure ALU */
+        t_enc_r(0x33, 8, 6, 6, 7, 0x00),           /* or x8, x6, x7 -> ROR64(x5,45) */
+        t_enc_i(0x13, 6, 0, 0, 1),                 /* kill x6 */
+        t_enc_i(0x13, 7, 0, 0, 2),                 /* kill x7 */
+        /* 32-bit non-adjacent rotate where one shift temp remains live (skip=2) */
+        t_enc_shift(true, 12, 5, 9, 11, false),    /* srliw x12, x9, 11 (live later!) */
+        t_enc_shift(true, 13, 1, 9, 21, false),    /* slliw x13, x9, 21 (dead) */
+        t_enc_r(0x3b, 14, 0, 12, 13, 0x00),        /* addw x14, x12, x13 -> ROR32(x9,11) */
+        t_enc_i(0x13, 13, 0, 0, 3),                /* kill x13 while x12 stays live! */
+        /* Anti-rotate: SRAIW + SLLIW must NOT become ROR32 when sign bit is 1 */
+        t_enc_shift(true, 15, 5, 9, 7, true),      /* sraiw x15, x9, 7 */
+        t_enc_shift(true, 16, 1, 9, 25, false),    /* slliw x16, x9, 25 */
+        t_enc_r(0x3b, 15, 0, 15, 16, 0x00),        /* addw x15, x15, x16 */
+        t_enc_i(0x13, 16, 0, 0, 0),                /* kill x16 */
+    };
+    check_directed(m, "pass15_rotates", prog_rot, sizeof(prog_rot) / sizeof(prog_rot[0]));
+
+    /* 2. Negated-temp logical combines (ANDN/BIC via BMI1, ORN, XNOR) across pure ALU. */
+    const uint32_t prog_not[] = {
+        t_enc_i(0x13, 6, 4, 5, -1),                /* xori x6, x5, -1 (not x6, x5) */
+        t_enc_i(0x13, 20, 0, 20, 13),              /* intervening ALU */
+        t_enc_r(0x33, 7, 7, 8, 6, 0x00),           /* and x7, x8, x6 -> ANDN/BIC */
+        t_enc_i(0x13, 6, 0, 0, 0),                 /* kill x6 */
+        t_enc_i(0x13, 9, 4, 10, -1),               /* not x9, x10 */
+        t_enc_r(0x33, 11, 6, 9, 12, 0x00),         /* or x11, x9, x12 -> ORN */
+        t_enc_i(0x13, 9, 0, 0, 0),                 /* kill x9 */
+        t_enc_i(0x13, 13, 4, 14, -1),              /* not x13, x14 */
+        t_enc_r(0x33, 15, 4, 16, 13, 0x00),        /* xor x15, x16, x13 -> XNOR */
+        t_enc_i(0x13, 13, 0, 0, 0),                /* kill x13 */
+    };
+    check_directed(m, "pass15_not_combines", prog_not, sizeof(prog_not) / sizeof(prog_not[0]));
+
+    /* 3. Zero-extended 32-bit scaled address fusion (k = 0, 1, 2, 3, 4) with negative *W idx. */
+    const uint32_t prog_addr[] = {
+        t_enc_i(0x1b, 6, 0, 5, -17),               /* addiw x6, x5, -17 (negative upper32!) */
+        t_enc_shift(false, 7, 1, 6, 32, false),    /* slli x7, x6, 32 */
+        t_enc_shift(false, 7, 5, 7, 30, false),    /* srli x7, x7, 30 (k=2 -> *4) */
+        t_enc_r(0x33, 8, 0, 9, 7, 0x00),           /* add x8, x9, x7 -> LEA [x9 + zext32(x6)*4] */
+        t_enc_i(0x13, 7, 0, 0, 0),                 /* kill x7 */
+        t_enc_i(0x13, 6, 0, 0, 0),                 /* kill x6 (tests omit_ext propagation!) */
+        /* k=3 (*8) and k=4 (*16: fused on A64, unfused fallback on x64) */
+        t_enc_shift(false, 10, 1, 11, 32, false),
+        t_enc_shift(false, 10, 5, 10, 29, false),  /* k=3 */
+        t_enc_r(0x33, 12, 0, 13, 10, 0x00),
+        t_enc_i(0x13, 10, 0, 0, 0),
+        t_enc_shift(false, 14, 1, 11, 32, false),
+        t_enc_shift(false, 14, 5, 14, 28, false),  /* k=4 */
+        t_enc_r(0x33, 15, 0, 13, 14, 0x00),
+        t_enc_i(0x13, 14, 0, 0, 0),
+    };
+    check_directed(m, "pass15_addr_zext", prog_addr, sizeof(prog_addr) / sizeof(prog_addr[0]));
+
+    /* 4. Bitfield extract (SRLI/SRAIW + ANDI mask) & arbitrary-width ext (w=5,13,24,31,8,16,32). */
+    const uint32_t prog_bf_ext[] = {
+        t_enc_shift(false, 6, 5, 5, 13, false),    /* srli x6, x5, 13 */
+        t_enc_i(0x13, 21, 0, 21, 1),               /* intervening ALU */
+        t_enc_i(0x13, 7, 7, 6, 0x3ff),             /* andi x7, x6, 0x3ff (10-bit extract) */
+        t_enc_i(0x13, 6, 0, 0, 0),                 /* kill x6 */
+        t_enc_shift(true, 8, 5, 9, 7, true),       /* sraiw x8, x9, 7 */
+        t_enc_i(0x13, 10, 7, 8, 0x7f),             /* andi x10, x8, 0x7f (7-bit extract) */
+        t_enc_i(0x13, 8, 0, 0, 0),                 /* kill x8 */
+        /* Arbitrary-width zero-extension (w=13 and w=24 and w=31) */
+        t_enc_shift(false, 11, 1, 12, 51, false),  /* slli x11, x12, 51 */
+        t_enc_shift(false, 13, 5, 11, 51, false),  /* srli x13, x11, 51 -> zext 13-bit */
+        t_enc_i(0x13, 11, 0, 0, 0),
+        t_enc_shift(false, 14, 1, 12, 40, false),  /* slli x14, x12, 40 */
+        t_enc_shift(false, 15, 5, 14, 40, false),  /* srli x15, x14, 40 -> zext 24-bit */
+        t_enc_i(0x13, 14, 0, 0, 0),
+        t_enc_shift(true, 16, 1, 12, 1, false),    /* slliw x16, x12, 1 */
+        t_enc_shift(true, 16, 5, 16, 1, false),    /* srliw x16, x16, 1 -> zext 31-bit */
+    };
+    check_directed(m, "pass15_bf_and_ext", prog_bf_ext, sizeof(prog_bf_ext) / sizeof(prog_bf_ext[0]));
+
+    /* 5. Upper32 narrow 64-bit propagation (CRC32-like *W -> 64-bit XOR/AND/ADD/MUL -> *W sink). */
+    const uint32_t prog_upper32[] = {
+        t_enc_i(0x1b, 6, 0, 5, -1),                /* addiw x6, x5, -1 */
+        t_enc_r(0x3b, 7, 0, 0, 6, 0x20),           /* subw x7, x0, x6 (negw) */
+        t_enc_shift(true, 8, 5, 6, 1, false),      /* srliw x8, x6, 1 */
+        t_enc_r(0x33, 9, 7, 7, 10, 0x00),          /* 64-bit and x9, x7, x10 */
+        t_enc_r(0x33, 9, 4, 9, 8, 0x00),           /* 64-bit xor x9, x9, x8 */
+        t_enc_r(0x33, 9, 0, 9, 11, 0x01),          /* 64-bit mul x9, x9, x11 */
+        t_enc_i(0x1b, 9, 0, 9, 0),                 /* sext.w x9, x9 (low32 sink!) */
+        t_enc_i(0x13, 6, 0, 0, 0),                 /* kill x6..x8 so upper32 was truly dead */
+        t_enc_i(0x13, 7, 0, 0, 0),
+        t_enc_i(0x13, 8, 0, 0, 0),
+    };
+    check_directed(m, "pass15_upper32_narrow", prog_upper32, sizeof(prog_upper32) / sizeof(prog_upper32[0]));
+}
+
 int main(void) {
     const uint64_t base = 0x80000000;
     rv64_machine_t *m = create_machine(base, 1u << 20, 2);
@@ -1912,6 +2292,8 @@ int main(void) {
     assert(jit->jit_exec_steps == 2048u * 96 && !jit->jit_fallback_steps);
     printf("JIT differential parity OK (%" PRIu64 " instructions)\n", jit->jit_exec_steps);
     directed_tests(m);
+    check_pass15_superops(m);
+    check_commit4_tracing_and_loads();
     check_csr_forms();
     check_atomic_reservation();
     check_cross_hart_reservation();
@@ -1921,6 +2303,7 @@ int main(void) {
     check_dynamic_call_ret();
     check_cbo_zero();
     check_mem_loop_accel();
+    check_byte_scan_accel();
     check_qsbr_reclaim();
 #if !RV_JIT_A64 && (defined(__x86_64__) || defined(_M_X64))
     if (!rv64_jit_rel32_alignment_selftest()) {

@@ -727,6 +727,7 @@ int main(int argc, char **argv) {
         net_stack = ocriscv_net_stack_create(NULL, NULL);
         if (net_stack == NULL) { fprintf(stderr, "ocriscv-cli: failed to create user-mode network stack\n"); return 2; }
         ocriscv_net_stack_config(net_stack, 0x0A00020FU, 0x0A000202U, 0xFFFFFF00U, 0x0A000202U);
+        (void)ocriscv_net_stack_attach_host_network(net_stack);
         vnet = ocriscv_virtio_net_create(m, plic, OCRISCV_VIRTIO_NET_IRQ, OCRISCV_VIRTIO_NET_BASE_ADDR,
                                          ocriscv_net_stack_backend(net_stack), mac);
         if (vnet == NULL) { fprintf(stderr, "ocriscv-cli: failed to create virtio-net\n"); return 2; }

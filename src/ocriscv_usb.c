@@ -648,3 +648,242 @@ void ocriscv_usb_mass_storage_destroy(ocriscv_usb_mass_storage_t *m) {
 }
 ocriscv_usb_device_t *ocriscv_usb_mass_storage_device(ocriscv_usb_mass_storage_t *m) { return m ? &m->dev : NULL; }
 uint64_t ocriscv_usb_mass_storage_completed_commands(const ocriscv_usb_mass_storage_t *m) { return m ? m->completed_commands : 0ULL; }
+
+/* ---------------- USB HID boot keyboard / absolute tablet ---------------- */
+#define HID_MAX_REPORTS 64
+#define HID_REPORT_MAX 8
+struct ocriscv_usb_hid {
+    ocriscv_usb_device_t dev;
+    bool tablet;
+    int address, configuration, protocol, idle, leds;
+    bool remote_wakeup;
+    int modifier_mask;
+    int pressed_count;
+    uint8_t pressed[6];
+    int buttons, abs_x, abs_y;
+    uint8_t reports[HID_MAX_REPORTS][HID_REPORT_MAX];
+    uint8_t report_len[HID_MAX_REPORTS];
+    int rq_head, rq_count;
+    uint64_t completed_reports, control_transfers;
+};
+static const uint8_t hid_kbd_report_desc[64] = {
+    0x05,0x01, 0x09,0x06, 0xA1,0x01, 0x75,0x01, 0x95,0x08, 0x05,0x07, 0x19,0xE0, 0x29,0xE7,
+    0x15,0x00, 0x25,0x01, 0x81,0x02, 0x95,0x01, 0x75,0x08, 0x81,0x01, 0x95,0x05, 0x75,0x01,
+    0x05,0x08, 0x19,0x01, 0x29,0x05, 0x91,0x02, 0x95,0x01, 0x75,0x03, 0x91,0x01, 0x95,0x06,
+    0x75,0x08, 0x15,0x00, 0x26,0xFF,0x00, 0x05,0x07, 0x19,0x00, 0x29,0xFF, 0x81,0x00, 0xC0
+};
+static const uint8_t hid_tablet_report_desc[74] = {
+    0x05,0x01, 0x09,0x02, 0xA1,0x01, 0x09,0x01, 0xA1,0x00, 0x05,0x09, 0x19,0x01, 0x29,0x05,
+    0x15,0x00, 0x25,0x01, 0x95,0x05, 0x75,0x01, 0x81,0x02, 0x95,0x01, 0x75,0x03, 0x81,0x01,
+    0x05,0x01, 0x09,0x30, 0x09,0x31, 0x15,0x00, 0x26,0xFF,0x7F, 0x35,0x00, 0x46,0xFF,0x7F,
+    0x75,0x10, 0x95,0x02, 0x81,0x02, 0x05,0x01, 0x09,0x38, 0x15,0x81, 0x25,0x7F, 0x35,0x00,
+    0x45,0x00, 0x75,0x08, 0x95,0x01, 0x81,0x06, 0xC0, 0xC0
+};
+static const uint8_t hid_device_desc_kbd[18] = {18,1,0x00,0x02,0,0,0,64,0x27,0x06,0x01,0x00,0x00,0x01,1,2,3,1};
+static const uint8_t hid_device_desc_tab[18] = {18,1,0x00,0x02,0,0,0,64,0x27,0x06,0x02,0x00,0x00,0x01,1,2,3,1};
+static int hid_trunc(const uint8_t *src, size_t len, int wlen, uint8_t *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    size_t n = len; if (wlen >= 0 && (size_t)wlen < n) n = (size_t)wlen; if (n > cap) n = cap;
+    if (n) memcpy(out, src, n); return (int)n;
+}
+static int hid_config_desc(ocriscv_usb_hid_t *h, uint8_t *out, size_t cap) {
+    uint8_t d[34] = {
+        9,2,34,0,1,1,0,0xA0,50,
+        9,4,0,0,1,3,(uint8_t)(h->tablet ? 0 : 1),(uint8_t)(h->tablet ? 0 : 1),0,
+        9,0x21,0x11,0x01,0,1,0x22,(uint8_t)(h->tablet ? 74 : 64),0,
+        7,5,0x81,3,8,0,10
+    };
+    return hid_trunc(d, sizeof(d), 0xFFFF, out, cap);
+}
+static int hid_string_desc(const char *s, uint8_t *out, size_t cap, int wlen) {
+    size_t l = strlen(s); if (l > 126) l = 126;
+    uint8_t d[256]; d[0] = (uint8_t)(2 + l * 2); d[1] = 3;
+    for (size_t i = 0; i < l; ++i) { d[2 + i*2] = (uint8_t)s[i]; d[2 + i*2 + 1] = 0; }
+    return hid_trunc(d, d[0], wlen, out, cap);
+}
+static void hid_enqueue(ocriscv_usb_hid_t *h, const uint8_t *rep, int len, bool coalesce_move) {
+    if (coalesce_move && h->tablet && len == 6 && rep[5] == 0 && h->rq_count > 0) {
+        int last = (h->rq_head + h->rq_count - 1) % HID_MAX_REPORTS;
+        if (h->report_len[last] == 6 && h->reports[last][5] == 0 && h->reports[last][0] == rep[0]) {
+            memcpy(h->reports[last] + 1, rep + 1, 5); return;
+        }
+    }
+    if (h->rq_count >= HID_MAX_REPORTS) { h->rq_head = (h->rq_head + 1) % HID_MAX_REPORTS; h->rq_count--; }
+    int idx = (h->rq_head + h->rq_count) % HID_MAX_REPORTS;
+    memcpy(h->reports[idx], rep, (size_t)len); h->report_len[idx] = (uint8_t)len; h->rq_count++;
+}
+static void hid_build_report(const ocriscv_usb_hid_t *h, int wheel, uint8_t *out, int *len) {
+    if (h->tablet) {
+        int w = wheel < -127 ? -127 : (wheel > 127 ? 127 : wheel);
+        out[0] = (uint8_t)(h->buttons & 0x1F);
+        out[1] = (uint8_t)(h->abs_x & 0xFF); out[2] = (uint8_t)((h->abs_x >> 8) & 0xFF);
+        out[3] = (uint8_t)(h->abs_y & 0xFF); out[4] = (uint8_t)((h->abs_y >> 8) & 0xFF);
+        out[5] = (uint8_t)w; *len = 6;
+    } else {
+        out[0] = (uint8_t)h->modifier_mask; out[1] = 0;
+        for (int i = 0; i < 6; ++i) out[2 + i] = h->pressed[i];
+        *len = 8;
+    }
+}
+static void hid_reset_impl(void *impl, bool clear) {
+    ocriscv_usb_hid_t *h = (ocriscv_usb_hid_t *)impl;
+    h->address = 0; h->configuration = 0; h->protocol = 1; h->idle = 0; h->leds = 0; h->remote_wakeup = false;
+    h->rq_head = h->rq_count = 0;
+    if (clear) { h->modifier_mask = 0; memset(h->pressed, 0, sizeof(h->pressed)); h->pressed_count = 0; h->buttons = 0; }
+}
+static void hid_set_addr(void *impl, int addr) { ((ocriscv_usb_hid_t *)impl)->address = addr; }
+static int hid_get_addr(const void *impl) { return ((const ocriscv_usb_hid_t *)impl)->address; }
+static int hid_control(void *impl, int bm, int req, int wval, int widx, int wlen, const uint8_t *out_data, size_t out_len,
+                       uint8_t *resp, size_t cap) {
+    ocriscv_usb_hid_t *h = (ocriscv_usb_hid_t *)impl;
+    h->control_transfers++;
+    int type = (bm >> 5) & 3, recip = bm & 0x1F; bool dirin = (bm & 0x80) != 0;
+    uint8_t tmp[256]; int n = -1;
+    if (type == 0 && recip == 0) {
+        switch (req) {
+        case 0x00: if (dirin) { tmp[0] = h->remote_wakeup ? 2 : 0; tmp[1] = 0; n = hid_trunc(tmp, 2, wlen, resp, cap); } break;
+        case 0x01: if (!dirin && wval == 1) { h->remote_wakeup = false; n = 0; } break;
+        case 0x03: if (!dirin && wval == 1) { h->remote_wakeup = true; n = 0; } break;
+        case 0x05: if (!dirin) { h->address = wval & 0x7F; n = 0; } break;
+        case 0x06: if (dirin) {
+            int dt = (wval >> 8) & 0xFF, di = wval & 0xFF;
+            if (dt == 1) n = hid_trunc(h->tablet ? hid_device_desc_tab : hid_device_desc_kbd, 18, wlen, resp, cap);
+            else if (dt == 2) n = hid_config_desc(h, resp, cap);
+            else if (dt == 3) {
+                if (di == 0) { tmp[0] = 4; tmp[1] = 3; tmp[2] = 0x09; tmp[3] = 0x04; n = hid_trunc(tmp, 4, wlen, resp, cap); }
+                else if (di == 1) n = hid_string_desc("OC-RISCV", resp, cap, wlen);
+                else if (di == 2) n = hid_string_desc(h->tablet ? "USB HID Tablet" : "USB HID Keyboard", resp, cap, wlen);
+                else if (di == 3) n = hid_string_desc(h->tablet ? "0002" : "0001", resp, cap, wlen);
+            }
+        } break;
+        case 0x08: if (dirin) { tmp[0] = (uint8_t)h->configuration; n = hid_trunc(tmp, 1, wlen, resp, cap); } break;
+        case 0x09: if (!dirin) { int cfg = wval & 0xFF; if (cfg == 0 || cfg == 1) { h->configuration = cfg; n = 0; } } break;
+        default: break;
+        }
+    } else if (type == 0 && recip == 1) {
+        if ((widx & 0xFF) != 0) return -1;
+        switch (req) {
+        case 0x00: if (dirin) { tmp[0]=tmp[1]=0; n=hid_trunc(tmp,2,wlen,resp,cap); } break;
+        case 0x01: case 0x03: if (!dirin) n = 0; break;
+        case 0x06: if (dirin) {
+            int dt = (wval >> 8) & 0xFF;
+            if (dt == 0x21) { uint8_t cfg[34]; hid_config_desc(h, cfg, sizeof(cfg)); n = hid_trunc(cfg + 18, 9, wlen, resp, cap); }
+            else if (dt == 0x22) n = hid_trunc(h->tablet ? hid_tablet_report_desc : hid_kbd_report_desc, h->tablet ? 74 : 64, wlen, resp, cap);
+        } break;
+        case 0x0A: if (dirin) { tmp[0] = 0; n = hid_trunc(tmp, 1, wlen, resp, cap); } break;
+        case 0x0B: if (!dirin && wval == 0) n = 0; break;
+        default: break;
+        }
+    } else if (type == 0 && recip == 2) {
+        switch (req) {
+        case 0x00: if (dirin) { tmp[0]=tmp[1]=0; n=hid_trunc(tmp,2,wlen,resp,cap); } break;
+        case 0x01: case 0x03: if (!dirin && wval == 0) n = 0; break;
+        default: break;
+        }
+    } else if (type == 1 && recip == 1) {
+        switch (req) {
+        case 0x01: if (dirin) { uint8_t r[8]; int rl=0; hid_build_report(h,0,r,&rl); n=hid_trunc(r,(size_t)rl,wlen,resp,cap); } break;
+        case 0x02: if (dirin) { tmp[0]=(uint8_t)h->idle; n=hid_trunc(tmp,1,wlen,resp,cap); } break;
+        case 0x03: if (dirin) { tmp[0]=(uint8_t)h->protocol; n=hid_trunc(tmp,1,wlen,resp,cap); } break;
+        case 0x09: if (!dirin) { if (!h->tablet && out_data && out_len > 0) h->leds = out_data[0]; n = 0; } break;
+        case 0x0A: if (!dirin) { h->idle = (wval >> 8) & 0xFF; n = 0; } break;
+        case 0x0B: if (!dirin) { h->protocol = wval & 0xFF; n = 0; } break;
+        default: break;
+        }
+    }
+    return n;
+}
+static bool hid_bulk_in_ready(const void *impl, int dci) { const ocriscv_usb_hid_t *h = (const ocriscv_usb_hid_t *)impl; return dci == OCRISCV_USB_HID_EP1_IN_DCI && h->rq_count > 0; }
+static int hid_bulk_in(void *impl, int dci, uint8_t *dst, size_t max_len) {
+    ocriscv_usb_hid_t *h = (ocriscv_usb_hid_t *)impl;
+    if (dci != OCRISCV_USB_HID_EP1_IN_DCI) return -1;
+    if (h->rq_count == 0) return 0;
+    int len = h->report_len[h->rq_head];
+    if ((size_t)len > max_len) len = (int)max_len;
+    memcpy(dst, h->reports[h->rq_head], (size_t)len);
+    h->rq_head = (h->rq_head + 1) % HID_MAX_REPORTS; h->rq_count--;
+    h->completed_reports++;
+    return len;
+}
+static void hid_ep_reset(void *impl, int dci) { ocriscv_usb_hid_t *h = (ocriscv_usb_hid_t *)impl; if (dci == OCRISCV_USB_HID_EP1_IN_DCI) { h->rq_head = h->rq_count = 0; } }
+static const usb_ops_t k_hid_ops = { .speed = OCRISCV_USB_PORT_SPEED_FULL, .reset = hid_reset_impl, .set_address = hid_set_addr,
+    .get_address = hid_get_addr, .control = hid_control, .is_bulk_in_ready = hid_bulk_in_ready, .bulk_in = hid_bulk_in,
+    .endpoint_reset = hid_ep_reset };
+ocriscv_usb_hid_t *ocriscv_usb_hid_create(bool tablet) {
+    ocriscv_usb_hid_t *h = (ocriscv_usb_hid_t *)calloc(1, sizeof(*h));
+    if (!h) return NULL;
+    h->tablet = tablet; h->protocol = 1;
+    h->dev.ops = &k_hid_ops; h->dev.impl = h;
+    return h;
+}
+void ocriscv_usb_hid_destroy(ocriscv_usb_hid_t *h) { free(h); }
+ocriscv_usb_device_t *ocriscv_usb_hid_device(ocriscv_usb_hid_t *h) { return h ? &h->dev : NULL; }
+bool ocriscv_usb_hid_push_key(ocriscv_usb_hid_t *h, int usage, bool pressed) {
+    if (!h || h->tablet || usage <= 0 || usage > 0xFF) return false;
+    if (usage >= 0xE0 && usage <= 0xE7) {
+        int bit = 1 << (usage - 0xE0); int next = pressed ? (h->modifier_mask | bit) : (h->modifier_mask & ~bit);
+        if (next == h->modifier_mask) return false;
+        h->modifier_mask = next;
+    } else if (pressed) {
+        for (int i = 0; i < h->pressed_count; ++i) if (h->pressed[i] == usage) return false;
+        if (h->pressed_count < 6) h->pressed[h->pressed_count++] = (uint8_t)usage;
+        else { memmove(h->pressed, h->pressed + 1, 5); h->pressed[5] = (uint8_t)usage; }
+    } else {
+        int idx = -1; for (int i = 0; i < h->pressed_count; ++i) if (h->pressed[i] == usage) { idx = i; break; }
+        if (idx < 0) return false;
+        for (int i = idx; i < h->pressed_count - 1; ++i) h->pressed[i] = h->pressed[i + 1];
+        h->pressed[--h->pressed_count] = 0;
+    }
+    uint8_t r[8]; int rl = 0; hid_build_report(h, 0, r, &rl); hid_enqueue(h, r, rl, false);
+    return true;
+}
+int ocriscv_usb_hid_release_all_keys(ocriscv_usb_hid_t *h) {
+    if (!h || h->tablet) return 0;
+    int count = h->pressed_count; int mod = h->modifier_mask;
+    for (int i = 0; i < 8; ++i) if (mod & (1 << i)) count++;
+    if (!count) return 0;
+    h->modifier_mask = 0; memset(h->pressed, 0, sizeof(h->pressed)); h->pressed_count = 0;
+    uint8_t r[8]; int rl = 0; hid_build_report(h, 0, r, &rl); hid_enqueue(h, r, rl, false);
+    return count;
+}
+bool ocriscv_usb_hid_is_key_pressed(const ocriscv_usb_hid_t *h, int usage) {
+    if (!h || h->tablet) return false;
+    if (usage >= 0xE0 && usage <= 0xE7) return (h->modifier_mask & (1 << (usage - 0xE0))) != 0;
+    for (int i = 0; i < h->pressed_count; ++i) if (h->pressed[i] == usage) return true;
+    return false;
+}
+static int hid_clamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+void ocriscv_usb_hid_push_mouse_move(ocriscv_usb_hid_t *h, int nx, int ny) {
+    if (!h || !h->tablet) return;
+    h->abs_x = hid_clamp(nx, 0, 32767); h->abs_y = hid_clamp(ny, 0, 32767);
+    uint8_t r[8]; int rl = 0; hid_build_report(h, 0, r, &rl); hid_enqueue(h, r, rl, true);
+}
+void ocriscv_usb_hid_push_mouse_pixel(ocriscv_usb_hid_t *h, int px, int py, int w, int hh) {
+    if (!h || !h->tablet) return;
+    int mx = w > 1 ? w - 1 : 1, my = hh > 1 ? hh - 1 : 1;
+    int x = hid_clamp(px, 0, mx), y = hid_clamp(py, 0, my);
+    ocriscv_usb_hid_push_mouse_move(h, (int)(((long long)x * 32767) / mx), (int)(((long long)y * 32767) / my));
+}
+void ocriscv_usb_hid_push_mouse_button(ocriscv_usb_hid_t *h, int button, bool pressed) {
+    if (!h || !h->tablet || button < 0 || button > 4) return;
+    int bit = 1 << button;
+    if (pressed) h->buttons |= bit; else h->buttons &= ~bit;
+    uint8_t r[8]; int rl = 0; hid_build_report(h, 0, r, &rl); hid_enqueue(h, r, rl, false);
+}
+int ocriscv_usb_hid_release_all_buttons(ocriscv_usb_hid_t *h) {
+    if (!h || !h->tablet || !(h->buttons & 0x1F)) return 0;
+    int held = h->buttons & 0x1F, count = 0; while (held) { count += held & 1; held >>= 1; }
+    h->buttons = 0; uint8_t r[8]; int rl = 0; hid_build_report(h, 0, r, &rl); hid_enqueue(h, r, rl, false);
+    return count;
+}
+void ocriscv_usb_hid_push_mouse_wheel(ocriscv_usb_hid_t *h, int delta) {
+    if (!h || !h->tablet || delta == 0) return;
+    uint8_t r[8]; int rl = 0; hid_build_report(h, delta, r, &rl); hid_enqueue(h, r, rl, false);
+}
+int ocriscv_usb_hid_keyboard_leds(const ocriscv_usb_hid_t *h) { return h ? h->leds : 0; }
+int ocriscv_usb_hid_pending_reports(const ocriscv_usb_hid_t *h) { return h ? h->rq_count : 0; }
+int ocriscv_usb_hid_abs_x(const ocriscv_usb_hid_t *h) { return h ? h->abs_x : 0; }
+int ocriscv_usb_hid_abs_y(const ocriscv_usb_hid_t *h) { return h ? h->abs_y : 0; }
+int ocriscv_usb_hid_buttons(const ocriscv_usb_hid_t *h) { return h ? h->buttons : 0; }
+uint64_t ocriscv_usb_hid_completed_reports(const ocriscv_usb_hid_t *h) { return h ? h->completed_reports : 0; }
+uint64_t ocriscv_usb_hid_control_transfers(const ocriscv_usb_hid_t *h) { return h ? h->control_transfers : 0; }

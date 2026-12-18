@@ -369,7 +369,7 @@ int ocriscv_terminal_encode_key(const ocriscv_terminal_t *t, uint32_t codepoint,
         if (alt) out[n++] = 0x1B;
         if (special <= 6 && mparam == 1 && t && t->app_cursor_keys) { out[n++] = 0x1B; out[n++] = 'O'; out[n++] = (uint8_t)fin; return n; }
         out[n++] = 0x1B; out[n++] = '[';
-        if (mparam > 1) { out[n++] = (uint8_t)('0' + (mparam / 10)); out[n++] = (uint8_t)('0' + (mparam % 10)); out[n++] = ';'; }
+        if (mparam > 1) { out[n++] = '1'; out[n++] = ';'; out[n++] = (uint8_t)('0' + mparam); }
         out[n++] = (uint8_t)fin;
         if (tilde) out[n++] = '~';
         return n;

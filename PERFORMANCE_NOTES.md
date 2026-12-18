@@ -637,3 +637,36 @@ Applied per item:
 Remaining deferred architectural notes (not required for this criterion pass):
 - Full split-buffer for system/FP/vector inline stubs (per-TB helper/memory cold
   sections already out-of-line).
+
+## Pure-C platform/host-services parity pass
+
+The pure-C `libocriscv` core now implements the Minecraft mod's device and host-service
+surface independently of the JVM and Minecraft:
+
+- Devices: UART16550, Syscon, CLINT, Goldfish RTC, fw_cfg, framebuffer, PFlash CFI01
+  (sparse pages + JIT mirror), VirtIO-MMIO block/console/net/input/GPU/sound/SCSI/OC
+  bridge/Gfx channel, VirtIO-PCI modern block, Bochs VBE display, GfxAccel 2D accelerator,
+  PCIe ECAM host bridge, AC'97/HDA/SB16 audio, USB UAC1 audio + USB BOT mass storage, and
+  xHCI 1.0 host controller with isochronous/bulk/control transfers.
+- Host services: SVHD sparse backend; raw/gzip/qcow2/vhd/vhdx/vmdk/vdi image readers with
+  CRC32C validation and DEFLATE; zlib stored compressor/full inflater; ISO9660 listing/read;
+  IMA-ADPCM; H.264 + Opus; audio ring mixer; VT100/ANSI terminal state; OCDA optical archive;
+  UEFI PE32+ relocation loader, FAT12/16/32 ESP reader with VFAT LFN, GPT/MBR/El Torito
+  scanner, UEFI NVRAM sparse tri-state snapshot codec; ARP/IPv4/ICMP/DHCP/DNS + UDP/TCP
+  forwarding-hook user-mode network stack; RAM/CPU snapshot export/import/file APIs.
+- Standalone client: `native/build/ocriscv-cli` exposes every device (`--pflash`,
+  `--virtio-*`, `--pci`, `--bochs-display`, `--xhci`, `--ac97`, `--hda`, `--sb16`, ...),
+  auto-detects all disk image formats on `--drive`/`--scsi-drive`/`--virtio-pci-blk`,
+  supports `--snapshot-save/--snapshot-load`, `--disk-info`, and `--iso-list`.
+- Java integration: `com.ocriscv.platform.NativePlatformBridge` exposes the C host services
+  through JNI (19 platform entry points + Syscon device) with graceful Java fallback;
+  `ImaAdpcmCodec`, `VirtualDiskImageFactory`/`NativeDiskImageReader` and `SysconDevice` route
+  through the native core when the library is loaded.
+
+Verification (no JIT translation or hot-path code changed in this pass):
+- AArch64 Linux: `make -C native test-core` -> `PLATFORM_TEST_OK`, `CLI_DTB_TEST_OK`,
+  `CLI_SMOKE_TEST_OK`; `make -C native test-jit` -> JIT differential parity OK.
+- x86-64 Linux (tailscale host): clean rebuild of tests, `test-core` and `test-jit` both pass;
+  `make verify-aarch64` reports Linux JNI symbol parity OK (159 symbols across both .so files).
+- Standalone JNI harness on AArch64 exercised ADPCM encode/decode/encode-into, disk
+  probe/open/read/close, format-name mapping, and Syscon device lifecycle.

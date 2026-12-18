@@ -147,6 +147,7 @@ struct ocriscv_xhci_usb {
     uint32_t event_ring_size, event_idx;
     bool event_cycle, event_ready;
     bool intx;
+    ocriscv_usb_hid_t *kbd, *tablet;
     uint64_t port_resets, isoch_out_completed, isoch_in_completed;
 };
 static uint64_t xh_now(const ocriscv_xhci_usb_t *x) { return x->clock_fn ? x->clock_fn(x->clock_user) : ocriscv_host_monotonic_ns(); }
@@ -194,7 +195,7 @@ static void xh_reset_controller(ocriscv_xhci_usb_t *x) {
     for (int i = 0; i <= XH_MAX_SLOTS; ++i) memset(&x->slots[i], 0, sizeof(x->slots[i]));
     for (int p = 0; p < XH_MAX_PORTS; ++p) {
         x->ports[p].enabled = false; x->ports[p].pls = 5; x->ports[p].pic = 0;
-        x->ports[p].change_bits = 0; x->ports[p].psc_sent = false;
+        x->ports[p].change_bits = x->ports[p].dev ? XH_PORTSC_CSC : 0U; x->ports[p].psc_sent = false;
     }
     xh_refresh_intx(x);
 }
@@ -344,6 +345,8 @@ static bool xh_process_ep_td(ocriscv_xhci_usb_t *x, int slot_id, int dci, xh_ep_
     } else {
         uint64_t param = xh_rd64(raw); uint32_t req_len = xh_rd32(raw + 8) & 0xFFFFU;
         uint32_t ioc = ctrl & XH_TRB_IOC;
+        if ((e->type == XH_EP_TYPE_INTR_IN || e->type == XH_EP_TYPE_BULK_IN) &&
+            !ocriscv_usb_device_is_bulk_in_ready(dev, dci)) return false;
         xh_advance_deq(e);
         if (req_len > 1024U * 1024U) req_len = 1024U * 1024U;
         uint8_t *buf = (uint8_t *)malloc(req_len ? req_len : 1U);
@@ -664,12 +667,19 @@ ocriscv_xhci_usb_t *ocriscv_xhci_usb_create(ocriscv_pci_bus_t *bus, int slot, oc
     ocriscv_pci_device_define_memory_bar(x->pci, 0, OCRISCV_XHCI_BAR_MMIO_SIZE);
     if (!ocriscv_pci_bus_attach(bus, slot, x->pci)) { ocriscv_pci_device_destroy(x->pci); free(x); return NULL; }
     xh_reset_controller(x);
+    x->kbd = ocriscv_usb_hid_create(false);
+    x->tablet = ocriscv_usb_hid_create(true);
+    if (x->kbd) (void)ocriscv_xhci_usb_attach_port_device(x, 1, ocriscv_usb_hid_device(x->kbd));
+    if (x->tablet) (void)ocriscv_xhci_usb_attach_port_device(x, 2, ocriscv_usb_hid_device(x->tablet));
     return x;
 }
 void ocriscv_xhci_usb_destroy(ocriscv_xhci_usb_t *x) {
     if (!x) return;
     if (x->bus) ocriscv_pci_bus_detach(x->bus, x->slot);
-    ocriscv_pci_device_destroy(x->pci); free(x);
+    ocriscv_pci_device_destroy(x->pci);
+    if (x->kbd) ocriscv_usb_hid_destroy(x->kbd);
+    if (x->tablet) ocriscv_usb_hid_destroy(x->tablet);
+    free(x);
 }
 ocriscv_pci_device_t *ocriscv_xhci_usb_pci_device(ocriscv_xhci_usb_t *x) { return x ? x->pci : NULL; }
 void ocriscv_xhci_usb_set_clock(ocriscv_xhci_usb_t *x, ocriscv_audio_clock_fn fn, void *user) { if (x) { x->clock_fn = fn; x->clock_user = user; } }
@@ -689,8 +699,20 @@ ocriscv_usb_device_t *ocriscv_xhci_usb_detach_port_device(ocriscv_xhci_usb_t *x,
     p->dev = NULL; p->enabled = false; p->pls = 5; p->change_bits |= XH_PORTSC_CSC; p->psc_sent = false;
     int slot = xh_find_slot_for_port(x, port);
     if (slot > 0) memset(&x->slots[slot], 0, sizeof(x->slots[slot]));
+    if (port == 1 && x->kbd && d == ocriscv_usb_hid_device(x->kbd)) x->kbd = NULL;
+    if (port == 2 && x->tablet && d == ocriscv_usb_hid_device(x->tablet)) x->tablet = NULL;
     return d;
 }
+ocriscv_usb_hid_t *ocriscv_xhci_usb_keyboard(ocriscv_xhci_usb_t *x) { return x ? x->kbd : NULL; }
+ocriscv_usb_hid_t *ocriscv_xhci_usb_tablet(ocriscv_xhci_usb_t *x) { return x ? x->tablet : NULL; }
+bool ocriscv_xhci_usb_push_hid_key(ocriscv_xhci_usb_t *x, int usage, bool pressed) { return x && x->kbd ? ocriscv_usb_hid_push_key(x->kbd, usage, pressed) : false; }
+int ocriscv_xhci_usb_release_all_keys(ocriscv_xhci_usb_t *x) { return x && x->kbd ? ocriscv_usb_hid_release_all_keys(x->kbd) : 0; }
+void ocriscv_xhci_usb_push_mouse_move_pixel(ocriscv_xhci_usb_t *x, int px, int py, int w, int h) { if (x && x->tablet) ocriscv_usb_hid_push_mouse_pixel(x->tablet, px, py, w, h); }
+void ocriscv_xhci_usb_push_mouse_button(ocriscv_xhci_usb_t *x, int b, bool p) { if (x && x->tablet) ocriscv_usb_hid_push_mouse_button(x->tablet, b, p); }
+void ocriscv_xhci_usb_push_mouse_wheel(ocriscv_xhci_usb_t *x, int d) { if (x && x->tablet) ocriscv_usb_hid_push_mouse_wheel(x->tablet, d); }
+int ocriscv_xhci_usb_keyboard_leds(const ocriscv_xhci_usb_t *x) { return x && x->kbd ? ocriscv_usb_hid_keyboard_leds(x->kbd) : 0; }
+uint64_t ocriscv_xhci_usb_keyboard_completed_reports(const ocriscv_xhci_usb_t *x) { return x && x->kbd ? ocriscv_usb_hid_completed_reports(x->kbd) : 0; }
+uint64_t ocriscv_xhci_usb_tablet_completed_reports(const ocriscv_xhci_usb_t *x) { return x && x->tablet ? ocriscv_usb_hid_completed_reports(x->tablet) : 0; }
 void ocriscv_xhci_usb_poll(ocriscv_xhci_usb_t *x) {
     if (!x) return;
     if ((x->usbcmd & XH_USBCMD_RS) == 0) return;

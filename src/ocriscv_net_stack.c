@@ -308,12 +308,13 @@ static bool ns_backend_tx(void *user, const uint8_t *frame, size_t len) {
     ocriscv_net_stack_t *s = (ocriscv_net_stack_t *)user;
     return ocriscv_net_stack_handle_frame(s, frame, len) > 0;
 }
+static void ns_backend_poll(void *user) { ocriscv_net_stack_t *s = (ocriscv_net_stack_t *)user; if (s && s->host.poll) s->host.poll(s->host.user); }
 static bool ns_backend_has_rx(void *user) { ocriscv_net_stack_t *s = (ocriscv_net_stack_t *)user; return s && s->qcount > 0; }
 static size_t ns_backend_poll_rx(void *user, uint8_t *buf, size_t cap) { return ocriscv_net_stack_pop_frame((ocriscv_net_stack_t *)user, buf, cap); }
 static void ns_backend_reset(void *user) { ocriscv_net_stack_t *s = (ocriscv_net_stack_t *)user; if (s) { s->qhead = 0; s->qcount = 0; } }
 static ocriscv_net_backend_t *ns_backend_get(ocriscv_net_stack_t *s) {
     if (!s) return NULL;
-    s->backend.user = s; s->backend.on_guest_tx = ns_backend_tx; s->backend.poll = NULL;
+    s->backend.user = s; s->backend.on_guest_tx = ns_backend_tx; s->backend.poll = ns_backend_poll;
     s->backend.has_rx = ns_backend_has_rx; s->backend.poll_rx = ns_backend_poll_rx;
     s->backend.reset = ns_backend_reset; s->backend.close = NULL;
     return &s->backend;

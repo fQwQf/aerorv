@@ -2,6 +2,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#endif
 
 static uint32_t g_rtc_now = 1000000000U;
 static uint64_t test_clock(void *user) { (void)user; return (uint64_t)g_rtc_now; }
@@ -1791,13 +1797,15 @@ static int test_usb_and_xhci(void) {
     xh_mmio_w64(m,bar+0x1020+0x10,ERST);
     xh_mmio_w32(m,bar+0x1020+0x00,3U);
     xh_mmio_w32(m,bar+0x40,5U);
+    int evi=0; uint64_t ep=0; uint32_t est=0,ect=0;
+    if(!xh_ev_pop(m,EVT,&evi,&ep,&est,&ect)||((ect>>10)&0x3F)!=34U||((ep>>24)&0xFF)!=1U) { fprintf(stderr,"init psc1 %x %llx\n",ect,(unsigned long long)ep); return 1; }
+    if(!xh_ev_pop(m,EVT,&evi,&ep,&est,&ect)||((ect>>10)&0x3F)!=34U||((ep>>24)&0xFF)!=2U) { fprintf(stderr,"init psc2 %x %llx\n",ect,(unsigned long long)ep); return 1; }
     /* attach audio on port 3, poll -> PSC event */
     if(xh_mmio32(m,bar+0x440+2*0x10)&1U) do { fprintf(stderr, "usbtest fail line %d\n", __LINE__); return 1; } while (0);
     if(!ocriscv_xhci_usb_attach_port_device(xhci,3,ocriscv_usb_audio_device(ua))) do { fprintf(stderr, "usbtest fail line %d\n", __LINE__); return 1; } while (0);
     ocriscv_xhci_usb_poll(xhci);
     uint32_t p3=xh_mmio32(m,bar+0x440+2*0x10);
     if((p3&1U)==0||(p3&(1U<<17))==0||((p3>>10)&0xF)!=1U){ fprintf(stderr,"port3 %x\n",p3); do { fprintf(stderr, "usbtest fail line %d\n", __LINE__); return 1; } while (0); }
-    int evi=0; uint64_t ep=0; uint32_t est=0,ect=0;
     if(!xh_ev_pop(m,EVT,&evi,&ep,&est,&ect)||((ect>>10)&0x3F)!=34U||((ep>>24)&0xFF)!=3U){ fprintf(stderr,"psc ev %x %llx\n",ect,(unsigned long long)ep); do { fprintf(stderr, "usbtest fail line %d\n", __LINE__); return 1; } while (0); }
     xh_mmio_w32(m,bar+0x440+2*0x10,1U<<17);
     xh_mmio_w32(m,bar+0x440+2*0x10,1U<<4);
@@ -1915,6 +1923,30 @@ static int test_usb_and_xhci(void) {
     if(ocriscv_usb_mass_storage_completed_commands(ms)<3) do { fprintf(stderr, "usbtest fail line %d\n", __LINE__); return 1; } while (0);
     ocriscv_usb_mass_storage_destroy(ms);
     ocriscv_block_backend_destroy(be);
+    /* USB HID keyboard + tablet cores */
+    ocriscv_usb_hid_t *kbd=ocriscv_usb_hid_create(false), *tab=ocriscv_usb_hid_create(true);
+    if(!kbd||!tab) return 1;
+    ocriscv_usb_device_t *kd=ocriscv_usb_hid_device(kbd), *td_dev=ocriscv_usb_hid_device(tab);
+    uint8_t hbuf[128];
+    if(ocriscv_usb_device_control(kd,0x80,6,0x0100,0,18,NULL,0,hbuf,sizeof(hbuf))!=18||hbuf[8]!=0x27||hbuf[10]!=1) { fprintf(stderr,"hid kbd desc\n"); return 1; }
+    if(ocriscv_usb_device_control(kd,0x80,6,0x0200,0,34,NULL,0,hbuf,sizeof(hbuf))!=34||hbuf[18]!=9||hbuf[19]!=0x21) { fprintf(stderr,"hid cfg\n"); return 1; }
+    if(ocriscv_usb_device_control(kd,0x81,6,0x2200,0,64,NULL,0,hbuf,sizeof(hbuf))!=64||hbuf[0]!=5||hbuf[63]!=0xC0) { fprintf(stderr,"hid repdesc\n"); return 1; }
+    if(!ocriscv_usb_hid_push_key(kbd,0x04,true)||ocriscv_usb_hid_pending_reports(kbd)!=1) return 1;
+    int hn=ocriscv_usb_device_bulk_in(kd,3,hbuf,8);
+    if(hn!=8||hbuf[0]!=0||hbuf[2]!=4) { fprintf(stderr,"hid kbd report %d %x\n",hn,hbuf[2]); return 1; }
+    uint8_t led=5; ocriscv_usb_device_control(kd,0x21,0x09,0,0,1,&led,1,NULL,0);
+    if(ocriscv_usb_hid_keyboard_leds(kbd)!=5) return 1;
+    if(ocriscv_usb_hid_release_all_keys(kbd)!=1) return 1;
+    hn=ocriscv_usb_device_bulk_in(kd,3,hbuf,8); if(hn!=8||hbuf[2]!=0) return 1;
+    ocriscv_usb_hid_push_mouse_move(tab,1000,2000); ocriscv_usb_hid_push_mouse_move(tab,1500,2500);
+    if(ocriscv_usb_hid_pending_reports(tab)!=1) return 1;
+    ocriscv_usb_hid_push_mouse_button(tab,0,true); ocriscv_usb_hid_push_mouse_wheel(tab,3);
+    if(ocriscv_usb_hid_pending_reports(tab)!=3) return 1;
+    hn=ocriscv_usb_device_bulk_in(td_dev,3,hbuf,8);
+    if(hn!=6||hbuf[0]!=0||hbuf[1]!=(1500&0xFF)||hbuf[2]!=(1500>>8)||hbuf[3]!=(2500&0xFF)) { fprintf(stderr,"hid tab move %d\n",hn); return 1; }
+    hn=ocriscv_usb_device_bulk_in(td_dev,3,hbuf,8); if(hn!=6||hbuf[0]!=1) return 1;
+    hn=ocriscv_usb_device_bulk_in(td_dev,3,hbuf,8); if(hn!=6||hbuf[5]!=(uint8_t)3) return 1;
+    ocriscv_usb_hid_destroy(kbd); ocriscv_usb_hid_destroy(tab);
     ocriscv_usb_audio_destroy(ua);
     ocriscv_xhci_usb_destroy(xhci);
     ocriscv_pci_bus_destroy(bus); ocriscv_plic_destroy(plic); ocriscv_destroy(m);
@@ -2316,6 +2348,81 @@ static size_t uf_build_fat12(uint8_t *img, size_t size, bool with_efi) {
     }
     return data_off;
 }
+
+#if !defined(_WIN32)
+static int test_net_stack_host_network(void) {
+    static const uint8_t gmac[6]={0x52,0x54,0x00,0x12,0x34,0x56}, gwmac[6]={0x52,0x54,0x00,0x12,0x35,0x02};
+    const uint32_t gip=0x0A00020FU, gwip=0x0A000202U;
+    ocriscv_net_stack_t *s=ocriscv_net_stack_create(NULL,gmac); if(!s) return 1;
+    ocriscv_net_stack_config(s,gip,gwip,0xFFFFFF00U,gwip);
+    ocriscv_net_stack_set_macs(s,gmac,gwmac);
+    if(!ocriscv_net_stack_attach_host_network(s)) { fprintf(stderr,"netposix attach\n"); return 1; }
+    ocriscv_net_backend_t *be=ocriscv_net_stack_backend(s);
+    /* UDP host socket echo */
+    int fd=socket(AF_INET,SOCK_DGRAM,0); if(fd<0) return 1;
+    struct sockaddr_in sa; memset(&sa,0,sizeof(sa)); sa.sin_family=AF_INET; sa.sin_addr.s_addr=htonl(INADDR_LOOPBACK); sa.sin_port=0;
+    if(bind(fd,(struct sockaddr*)&sa,sizeof(sa))!=0) { close(fd); return 1; }
+    socklen_t sl=sizeof(sa); if(getsockname(fd,(struct sockaddr*)&sa,&sl)!=0) { close(fd); return 1; }
+    uint16_t port=ntohs(sa.sin_port);
+    uint8_t frame[2048], out[2048];
+    size_t fl=nt_udp_frame(frame,gwmac,gmac,gip,0x7F000001U,4444,port,(const uint8_t*)"ping",4);
+    if(ocriscv_net_stack_handle_frame(s,frame,fl)==0) { close(fd); return 1; }
+    uint8_t rb[64]; struct sockaddr_in peer; socklen_t pl=sizeof(peer);
+    ssize_t rn=recvfrom(fd,rb,sizeof(rb),0,(struct sockaddr*)&peer,&pl);
+    if(rn!=4||memcmp(rb,"ping",4)!=0) { fprintf(stderr,"netposix udp recv %zd\n",rn); close(fd); return 1; }
+    if(sendto(fd,(const uint8_t*)"pong",4,0,(struct sockaddr*)&peer,pl)!=4) { close(fd); return 1; }
+    for(int i=0;i<20;i++) { if(be->poll) be->poll(be->user); if(ocriscv_net_stack_has_frame(s)) break; }
+    size_t n=ocriscv_net_stack_pop_frame(s,out,sizeof(out));
+    if(n!=14+20+8+4||out[14+12]!=127||out[14+15]!=1||out[14+20]!=(uint8_t)(port>>8)||out[14+20+1]!=(uint8_t)port||out[14+20+3]!=0x5C||memcmp(out+n-4,"pong",4)!=0) {
+        fprintf(stderr,"netposix udp reply n=%zu\n",n); close(fd); return 1;
+    }
+    close(fd);
+    /* DNS resolver via getaddrinfo(localhost) */
+    uint8_t dns[64]; memset(dns,0,sizeof(dns)); dns[0]=0x12; dns[1]=0x34; dns[2]=1; dns[5]=1;
+    const char qn[]="\x09localhost"; memcpy(dns+12,qn,sizeof(qn)-1);
+    size_t qp=12+sizeof(qn)-1; dns[qp]=0; dns[qp+1]=0; dns[qp+2]=1; dns[qp+3]=0; dns[qp+4]=1;
+    fl=nt_udp_frame(frame,gwmac,gmac,gip,gwip,5353,53,dns,qp+5);
+    ocriscv_net_stack_handle_frame(s,frame,fl);
+    n=ocriscv_net_stack_pop_frame(s,out,sizeof(out));
+    if(n<14+20+8+12+16||out[n-4]!=127||out[n-3]!=0||out[n-2]!=0||out[n-1]!=1) { fprintf(stderr,"netposix dns n=%zu\n",n); return 1; }
+    /* TCP host proxy loopback handshake + data */
+    int lfd=socket(AF_INET,SOCK_STREAM,0); if(lfd<0) return 1;
+    int one=1; setsockopt(lfd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof(one));
+    struct sockaddr_in la; memset(&la,0,sizeof(la)); la.sin_family=AF_INET; la.sin_addr.s_addr=htonl(INADDR_LOOPBACK); la.sin_port=0;
+    if(bind(lfd,(struct sockaddr*)&la,sizeof(la))!=0||listen(lfd,1)!=0) { close(lfd); return 1; }
+    socklen_t ll=sizeof(la); if(getsockname(lfd,(struct sockaddr*)&la,&ll)!=0) { close(lfd); return 1; }
+    uint16_t tport=ntohs(la.sin_port);
+    fl=nt_tcp_frame(frame,gwmac,gmac,gip,0x7F000001U,5555,tport,0x02,1000,0,NULL,0);
+    ocriscv_net_stack_handle_frame(s,frame,fl);
+    for(int i=0;i<50&&!ocriscv_net_stack_has_frame(s);++i) if(be->poll) be->poll(be->user);
+    n=ocriscv_net_stack_pop_frame(s,out,sizeof(out));
+    if(n!=14+20+20||(out[14+20+13]&0x12)!=0x12) { fprintf(stderr,"netposix tcp synack n=%zu\n",n); close(lfd); return 1; }
+    uint32_t hseq=(uint32_t)out[14+20+4]<<24|(uint32_t)out[14+20+5]<<16|(uint32_t)out[14+20+6]<<8|out[14+20+7];
+    int cfd=accept(lfd,NULL,NULL); if(cfd<0) { close(lfd); return 1; }
+    /* guest ACK + data */
+    fl=nt_tcp_frame(frame,gwmac,gmac,gip,0x7F000001U,5555,tport,0x10,1001,hseq+1,NULL,0);
+    ocriscv_net_stack_handle_frame(s,frame,fl);
+    fl=nt_tcp_frame(frame,gwmac,gmac,gip,0x7F000001U,5555,tport,0x18,1001,hseq+1,(const uint8_t*)"hello",5);
+    ocriscv_net_stack_handle_frame(s,frame,fl);
+    char sbuf[32]; ssize_t got=recv(cfd,sbuf,sizeof(sbuf),0);
+    if(got!=5||memcmp(sbuf,"hello",5)!=0) { fprintf(stderr,"netposix tcp srv recv %zd\n",got); close(cfd); close(lfd); return 1; }
+    while(ocriscv_net_stack_pop_frame(s,out,sizeof(out))>0) {}
+    if(send(cfd,"world",5,0)!=5) { close(cfd); close(lfd); return 1; }
+    bool got_world=false;
+    for(int i=0;i<100&&!got_world;++i) {
+        if(be->poll) be->poll(be->user);
+        while(ocriscv_net_stack_has_frame(s)) {
+            n=ocriscv_net_stack_pop_frame(s,out,sizeof(out));
+            if(n==14+20+20+5&&(out[14+20+13]&0x18)==0x18&&memcmp(out+54,"world",5)==0) { got_world=true; break; }
+        }
+    }
+    if(!got_world) { fprintf(stderr,"netposix tcp reply missing\n"); close(cfd); close(lfd); return 1; }
+    close(cfd); close(lfd);
+    ocriscv_net_stack_destroy(s);
+    return 0;
+}
+#endif
+
 static int test_uefi_helpers(void) {
     const uint64_t base=0x80000000ULL;
     uint8_t pe[0x1200]; memset(pe,0,sizeof(pe));
@@ -2435,6 +2542,8 @@ static int test_terminal(void) {
     kn=ocriscv_terminal_encode_key(t,0,1,1,k,sizeof(k));
     if(kn!=6||k[0]!=0x1B||k[1]!='['||memcmp(k+2,"1;2A",4)!=0) { fprintf(stderr,"term key mods %d %.6s\n",kn,k); return 1; }
     kn=ocriscv_terminal_encode_key(t,'c',0,2,k,sizeof(k)); if(kn!=1||k[0]!=3) return 1;
+    kn=ocriscv_terminal_encode_key(t,0,5,1,k,sizeof(k));
+    if(kn!=6||memcmp(k,"\x1b[1;2H",6)!=0) { fprintf(stderr,"term key home mods %d\n",kn); return 1; }
     ocriscv_terminal_feed(t,(const uint8_t*)"\x1b[?1000h\x1b[?1006h",strlen("\x1b[?1000h\x1b[?1006h"));
     kn=ocriscv_terminal_encode_mouse(t,0,4,7,true,false,0,k,sizeof(k));
     if(kn<=0||memcmp(k,"\x1b[<0;5;8M",kn)!=0) { fprintf(stderr,"term mouse %d\n",kn); return 1; }
@@ -2534,10 +2643,136 @@ static int test_optical_archive(void) {
     return 0;
 }
 
+static int test_screen_stream_codec(void) {
+    const int W=96, H=96;
+    static uint32_t cur[96*96], ref[96*96], dst[96*96];
+    for (int y=0;y<H;++y) for (int x=0;x<W;++x) {
+        if (x<32 && y<32) cur[y*W+x]=0xFF102030u;
+        else cur[y*W+x]=0xFF000000u | (uint32_t)((x*3)&0xFF)<<16 | (uint32_t)((y*5)&0xFF)<<8 | (uint32_t)((x+y)&0xFF);
+    }
+    ocriscv_screen_stream_info_t info; size_t plen=0;
+    uint8_t *payload=ocriscv_screen_stream_encode(cur,NULL,W,H,true,false,&plen,&info);
+    if(!payload||plen<6||!info.keyframe||info.op_count<2) { free(payload); return 1; }
+    if(payload[0]!=0x78||payload[1]!=0x01) return 1;
+    if(!ocriscv_screen_stream_validate(payload,plen,W,H)) return 1;
+    memset(dst,0,sizeof(dst));
+    if(!ocriscv_screen_stream_decode(payload,plen,W,H,dst,&info)||memcmp(dst,cur,sizeof(cur))!=0) { fprintf(stderr,"ss decode key\n"); return 1; }
+    if(info.dirty_min_y!=0||info.dirty_max_y!=H-1||info.solid_tiles<1||info.raw_tiles<1) { fprintf(stderr,"ss info %d %d %d %d\n",info.dirty_min_y,info.dirty_max_y,info.solid_tiles,info.raw_tiles); return 1; }
+    int chunks=ocriscv_screen_stream_chunk_count(plen);
+    if(chunks<1) return 1; uint8_t cbuf[24576];
+    for(int i=0;i<chunks;++i) { int n=ocriscv_screen_stream_slice_chunk(payload,plen,i,cbuf,sizeof(cbuf)); if(n<=0) return 1; }
+    memcpy(ref,cur,sizeof(cur)); memcpy(dst,cur,sizeof(cur));
+    cur[40*W+40]=0xFFABCDEFu;
+    uint8_t *p2=ocriscv_screen_stream_encode(cur,ref,W,H,false,false,&plen,&info);
+    if(!p2||info.keyframe||info.op_count!=1) { fprintf(stderr,"ss pframe %d\n",info.op_count); free(p2); return 1; }
+    if(!ocriscv_screen_stream_decode(p2,plen,W,H,dst,&info)||memcmp(dst,cur,sizeof(cur))!=0) { fprintf(stderr,"ss decode p\n"); free(p2); return 1; }
+    free(p2); free(payload);
+    /* Manual all-ops stream on a 3x3 tile grid. */
+    uint8_t raw[16384]; size_t rp=0; memset(raw,0,sizeof(raw));
+    raw[0]=0x53; raw[1]=0x03; raw[2]=1; raw[3]=0; raw[4]=7; rp=5;
+    /* OP_SOLID tile(0,0) = 12 34 56 */
+    raw[rp++]=0x02; raw[rp++]=0; raw[rp++]=0; raw[rp++]=0x12; raw[rp++]=0x34; raw[rp++]=0x56;
+    /* OP_COPY 8x4 from (0,0) to (64,32) -> tile(2,1) */
+    raw[rp++]=0x01; raw[rp++]=0; raw[rp++]=0; raw[rp++]=0; raw[rp++]=0; raw[rp++]=0; raw[rp++]=8; raw[rp++]=0; raw[rp++]=4;
+    raw[rp++]=0; raw[rp++]=64; raw[rp++]=0; raw[rp++]=32;
+    /* OP_PALETTE tile(1,0) 2 colors */
+    raw[rp++]=0x03; raw[rp++]=1; raw[rp++]=0; raw[rp++]=1; raw[rp++]=255; raw[rp++]=0; raw[rp++]=0; raw[rp++]=0; raw[rp++]=0; raw[rp++]=255;
+    for(int i=0;i<512;++i) raw[rp++]=0x01;
+    /* OP_PALETTE tile(2,0) 17 colors */
+    raw[rp++]=0x03; raw[rp++]=2; raw[rp++]=0; raw[rp++]=16;
+    for(int i=0;i<16;++i) { raw[rp++]=(uint8_t)i; raw[rp++]=(uint8_t)(i+1); raw[rp++]=(uint8_t)(i+2); }
+    raw[rp++]=7; raw[rp++]=8; raw[rp++]=9;
+    for(int i=0;i<1024;++i) raw[rp++]=16;
+    /* OP_XOR tile(0,1) over zero with 1,2,3 */
+    raw[rp++]=0x04; raw[rp++]=0; raw[rp++]=1;
+    for(int i=0;i<1024;++i) { raw[rp++]=1; raw[rp++]=2; raw[rp++]=3; }
+    /* OP_RAW tile(1,1) with 10,20,30 */
+    raw[rp++]=0x05; raw[rp++]=1; raw[rp++]=1;
+    for(int i=0;i<1024;++i) { raw[rp++]=0x10; raw[rp++]=0x20; raw[rp++]=0x30; }
+    /* OP_RGB565 tile(2,2) pure red */
+    raw[rp++]=0x06; raw[rp++]=2; raw[rp++]=2;
+    for(int i=0;i<1024;++i) { raw[rp++]=0x00; raw[rp++]=0xF8; }
+    size_t clen=0; uint8_t *comp=ocriscv_zlib_compress_stored(raw,rp,&clen);
+    memset(dst,0,sizeof(dst));
+    ocriscv_screen_stream_info_t mi;
+    if(!comp||!ocriscv_screen_stream_decode(comp,clen,W,H,dst,&mi)) { fprintf(stderr,"ss manual decode\n"); free(comp); return 1; }
+    if(!mi.keyframe||mi.op_count!=7||mi.copy_rects!=1||mi.solid_tiles!=1||mi.pal4_tiles!=1||mi.pal8_tiles!=1||mi.xor_tiles!=1||mi.raw_tiles!=1||mi.rgb565_tiles!=1) { fprintf(stderr,"ss manual info %d %d %d %d %d %d %d\n",mi.op_count,mi.copy_rects,mi.solid_tiles,mi.pal4_tiles,mi.pal8_tiles,mi.xor_tiles,mi.raw_tiles); free(comp); return 1; }
+    if(dst[0]!=0xFF123456u||dst[32*W+64]!=0xFF123456u) { fprintf(stderr,"ss solid/copy %x %x\n",dst[0],dst[32*W+64]); free(comp); return 1; }
+    if(dst[0*W+32]!=0xFFFF0000u||dst[0*W+33]!=0xFF0000FFu) { fprintf(stderr,"ss pal4 %x %x\n",dst[32],dst[33]); free(comp); return 1; }
+    if(dst[0*W+64]!=0xFF070809u) { fprintf(stderr,"ss pal8 %x\n",dst[64]); free(comp); return 1; }
+    if(dst[32*W+0]!=0xFF010203u||dst[40*W+10]!=0xFF010203u) { fprintf(stderr,"ss xor %x\n",dst[32*W]); free(comp); return 1; }
+    if(dst[32*W+32]!=0xFF102030u) { fprintf(stderr,"ss raw %x\n",dst[32*W+32]); free(comp); return 1; }
+    if(dst[64*W+64]!=0xFFFF0000u||dst[95*W+95]!=0xFFFF0000u) { fprintf(stderr,"ss rgb565 %x\n",dst[64*W+64]); free(comp); return 1; }
+    if(mi.dirty_min_y!=0||mi.dirty_max_y!=H-1) { fprintf(stderr,"ss dirty %d %d\n",mi.dirty_min_y,mi.dirty_max_y); free(comp); return 1; }
+    uint32_t keep=dst[32*W+32];
+    raw[5]=0xFE;
+    size_t blen=0; uint8_t *bad=ocriscv_zlib_compress_stored(raw,rp,&blen);
+    if(!bad||ocriscv_screen_stream_decode(bad,blen,W,H,dst,NULL)) { free(bad); free(comp); return 1; }
+    if(dst[32*W+32]!=keep) { free(bad); free(comp); return 1; }
+    free(bad); free(comp);
+    return 0;
+}
+
+static void gp_wr32(uint8_t *p,uint32_t v){p[0]=(uint8_t)v;p[1]=(uint8_t)(v>>8);p[2]=(uint8_t)(v>>16);p[3]=(uint8_t)(v>>24);}
+static void gp_wr64(uint8_t *p,uint64_t v){gp_wr32(p,(uint32_t)v);gp_wr32(p+4,(uint32_t)(v>>32));}
+static uint32_t gp_rd32(const uint8_t *p){return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}
+static uint64_t gp_rd64(const uint8_t *p){return (uint64_t)gp_rd32(p)|((uint64_t)gp_rd32(p+4)<<32);}
+static uint32_t gp_hcrc(uint8_t *h){uint8_t tmp[512];memcpy(tmp,h,92);memset(tmp+16,0,4);return ocriscv_crc32(tmp,92);}
+static void gp_make_hdr(uint8_t *h,uint64_t my,uint64_t alt,uint64_t entry_lba,uint32_t ecrc){
+    memset(h,0,512);memcpy(h,"EFI PART",8);gp_wr32(h+8,0x00010000U);gp_wr32(h+12,92);gp_wr64(h+24,my);gp_wr64(h+32,alt);
+    gp_wr64(h+40,34);gp_wr64(h+48,2046);gp_wr64(h+56,0x123456789abcdef0ULL);gp_wr64(h+72,entry_lba);gp_wr32(h+80,128);gp_wr32(h+84,128);
+    gp_wr32(h+88,ecrc);gp_wr32(h+16,gp_hcrc(h));
+}
+static uint8_t *gp_build_disk(bool keep_primary,bool write_old_backup,size_t *out_size) {
+    size_t size=2ULL<<20; uint8_t *disk=(uint8_t*)calloc(1,size); if(!disk) return NULL;
+    uint8_t tbl[128*128]; memset(tbl,0,sizeof(tbl));
+    for(int i=0;i<16;++i) tbl[i]=0x11;
+    for(int i=0;i<16;++i) tbl[16+i]=0x22;
+    gp_wr64(tbl+32,100); gp_wr64(tbl+40,200);
+    uint32_t ecrc=ocriscv_crc32(tbl,sizeof(tbl));
+    /* MBR */
+    uint8_t *e=disk+446; e[2]=2; e[4]=0xEE; e[5]=e[6]=e[7]=0xFF; gp_wr32(e+8,1); gp_wr32(e+12,2047); disk[510]=0x55; disk[511]=0xAA;
+    memcpy(disk+2*512,tbl,sizeof(tbl));
+    if(keep_primary) gp_make_hdr(disk+512,1,2047,2,ecrc);
+    if(write_old_backup) {
+        memcpy(disk+2015*512,tbl,sizeof(tbl));
+        gp_make_hdr(disk+2047*512,2047,1,2015,ecrc);
+    }
+    *out_size=size; return disk;
+}
+static int test_gpt_repair(void) {
+    size_t sz=0; uint8_t *disk=gp_build_disk(true,true,&sz); if(!disk) return 1;
+    ocriscv_block_backend_t *be=ocriscv_block_backend_memory_create(disk,sz,false,false); if(!be) return 1;
+    ocriscv_gpt_repair_result_t rr;
+    if(!ocriscv_gpt_repair_after_download(be,1ULL<<20,&rr)||!rr.repaired||rr.recovered_primary_from_backup||
+       !rr.updated_tables||!rr.updated_protective_mbr||rr.old_alternate_lba!=2047||rr.new_alternate_lba!=4095||rr.new_last_usable_lba!=4062) {
+        fprintf(stderr,"gpt repair flags %d %d %d %d %llu %llu\n",rr.repaired,rr.recovered_primary_from_backup,rr.updated_tables,rr.updated_protective_mbr,(unsigned long long)rr.new_alternate_lba,(unsigned long long)rr.new_last_usable_lba); return 1;
+    }
+    uint8_t *p=disk+512, *b=disk+4095*512;
+    if(gp_rd64(p+24)!=1||gp_rd64(p+32)!=4095||gp_rd64(p+48)!=4062||gp_rd32(p+16)!=gp_hcrc(p)) { fprintf(stderr,"gpt primary hdr\n"); return 1; }
+    if(gp_rd64(b+24)!=4095||gp_rd64(b+32)!=1||gp_rd64(b+48)!=4062||gp_rd64(b+72)!=4063||gp_rd32(b+16)!=gp_hcrc(b)) { fprintf(stderr,"gpt backup hdr\n"); return 1; }
+    if(memcmp(disk+2*512,disk+4063*512,128*128)!=0) { fprintf(stderr,"gpt entries copy\n"); return 1; }
+    if(gp_rd32(disk+446+12)!=4095) { fprintf(stderr,"gpt mbr size %u\n",gp_rd32(disk+446+12)); return 1; }
+    ocriscv_block_backend_destroy(be); free(disk);
+    /* Recovery from backup when primary header is missing. */
+    disk=gp_build_disk(false,true,&sz); if(!disk) return 1;
+    be=ocriscv_block_backend_memory_create(disk,sz,false,false); if(!be) return 1;
+    if(!ocriscv_gpt_repair_after_download(be,1ULL<<20,&rr)||!rr.repaired||!rr.recovered_primary_from_backup||!rr.updated_tables) {
+        fprintf(stderr,"gpt recover flags %d %d\n",rr.repaired,rr.recovered_primary_from_backup); return 1;
+    }
+    p=disk+512; if(memcmp(p,"EFI PART",8)!=0||gp_rd64(p+32)!=4095||gp_rd32(p+16)!=gp_hcrc(p)) { fprintf(stderr,"gpt recovered primary\n"); return 1; }
+    ocriscv_block_backend_destroy(be); free(disk);
+    return 0;
+}
+
 int main(void) {
     if (test_basic_devices() != 0 || test_virtio_block() != 0 ||
         test_virtio_console() != 0 || test_virtio_net() != 0 ||
-        test_virtio_input() != 0 || test_virtio_gpu() != 0 || test_virtio_sound() != 0 || test_virtio_scsi() != 0 || test_gfx_device_and_channel() != 0 || test_oc_value_codec_api() != 0 || test_oc_bridge() != 0 || test_pci_bus_and_devices() != 0 || test_audio_pci_devices() != 0 || test_host_services() != 0 || test_pflash() != 0 || test_usb_and_xhci() != 0 || test_disk_image_formats() != 0 || test_net_stack() != 0 || test_uefi_helpers() != 0 || test_terminal() != 0 || test_zlib_and_nvram() != 0 || test_optical_archive() != 0 ||
+        test_virtio_input() != 0 || test_virtio_gpu() != 0 || test_virtio_sound() != 0 || test_virtio_scsi() != 0 || test_gfx_device_and_channel() != 0 || test_oc_value_codec_api() != 0 || test_oc_bridge() != 0 || test_pci_bus_and_devices() != 0 || test_audio_pci_devices() != 0 || test_host_services() != 0 || test_pflash() != 0 || test_usb_and_xhci() != 0 || test_disk_image_formats() != 0 || test_net_stack() != 0 ||
+#if !defined(_WIN32)
+        test_net_stack_host_network() != 0 ||
+#endif
+         test_uefi_helpers() != 0 || test_terminal() != 0 || test_zlib_and_nvram() != 0 || test_optical_archive() != 0 || test_screen_stream_codec() != 0 || test_gpt_repair() != 0 ||
         test_codecs() != 0) return 1;
     printf("PLATFORM_TEST_OK\n");
     return 0;

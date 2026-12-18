@@ -897,6 +897,11 @@ int ocriscv_pci_hda_decode_format_bytes_per_sample(int fmt);
 #define OCRISCV_USB_AUDIO_PID 0x0003U
 #define OCRISCV_USB_MSD_DISK_PID 0x0010U
 #define OCRISCV_USB_MSD_CDROM_PID 0x0011U
+#define OCRISCV_USB_HID_KEYBOARD_PID 0x0001U
+#define OCRISCV_USB_HID_TABLET_PID 0x0002U
+#define OCRISCV_USB_HID_EP1_IN_DCI 3
+#define OCRISCV_USB_HID_KBD_REPORT_SIZE 8
+#define OCRISCV_USB_HID_TABLET_REPORT_SIZE 6
 #define OCRISCV_USB_PORT_SPEED_FULL 1
 typedef struct ocriscv_usb_device ocriscv_usb_device_t;
 typedef struct ocriscv_usb_audio ocriscv_usb_audio_t;
@@ -919,6 +924,25 @@ ocriscv_usb_mass_storage_t *ocriscv_usb_mass_storage_create(ocriscv_block_backen
 void ocriscv_usb_mass_storage_destroy(ocriscv_usb_mass_storage_t *m);
 ocriscv_usb_device_t *ocriscv_usb_mass_storage_device(ocriscv_usb_mass_storage_t *m);
 uint64_t ocriscv_usb_mass_storage_completed_commands(const ocriscv_usb_mass_storage_t *m);
+typedef struct ocriscv_usb_hid ocriscv_usb_hid_t;
+ocriscv_usb_hid_t *ocriscv_usb_hid_create(bool tablet);
+void ocriscv_usb_hid_destroy(ocriscv_usb_hid_t *h);
+ocriscv_usb_device_t *ocriscv_usb_hid_device(ocriscv_usb_hid_t *h);
+bool ocriscv_usb_hid_push_key(ocriscv_usb_hid_t *h, int hid_usage, bool pressed);
+int ocriscv_usb_hid_release_all_keys(ocriscv_usb_hid_t *h);
+bool ocriscv_usb_hid_is_key_pressed(const ocriscv_usb_hid_t *h, int hid_usage);
+void ocriscv_usb_hid_push_mouse_move(ocriscv_usb_hid_t *h, int norm_x, int norm_y);
+void ocriscv_usb_hid_push_mouse_pixel(ocriscv_usb_hid_t *h, int px, int py, int screen_w, int screen_h);
+void ocriscv_usb_hid_push_mouse_button(ocriscv_usb_hid_t *h, int button, bool pressed);
+int ocriscv_usb_hid_release_all_buttons(ocriscv_usb_hid_t *h);
+void ocriscv_usb_hid_push_mouse_wheel(ocriscv_usb_hid_t *h, int delta);
+int ocriscv_usb_hid_keyboard_leds(const ocriscv_usb_hid_t *h);
+int ocriscv_usb_hid_pending_reports(const ocriscv_usb_hid_t *h);
+int ocriscv_usb_hid_abs_x(const ocriscv_usb_hid_t *h);
+int ocriscv_usb_hid_abs_y(const ocriscv_usb_hid_t *h);
+int ocriscv_usb_hid_buttons(const ocriscv_usb_hid_t *h);
+uint64_t ocriscv_usb_hid_completed_reports(const ocriscv_usb_hid_t *h);
+uint64_t ocriscv_usb_hid_control_transfers(const ocriscv_usb_hid_t *h);
 int ocriscv_usb_device_port_speed(const ocriscv_usb_device_t *d);
 void ocriscv_usb_device_reset(ocriscv_usb_device_t *d, bool clear_host_live_state);
 void ocriscv_usb_device_set_address(ocriscv_usb_device_t *d, int address);
@@ -950,6 +974,16 @@ bool ocriscv_xhci_usb_attach_port_device(ocriscv_xhci_usb_t *x, int port, ocrisc
 ocriscv_usb_device_t *ocriscv_xhci_usb_detach_port_device(ocriscv_xhci_usb_t *x, int port);
 void ocriscv_xhci_usb_poll(ocriscv_xhci_usb_t *x);
 int ocriscv_xhci_usb_event_count(const ocriscv_xhci_usb_t *x);
+ocriscv_usb_hid_t *ocriscv_xhci_usb_keyboard(ocriscv_xhci_usb_t *x);
+ocriscv_usb_hid_t *ocriscv_xhci_usb_tablet(ocriscv_xhci_usb_t *x);
+bool ocriscv_xhci_usb_push_hid_key(ocriscv_xhci_usb_t *x, int hid_usage, bool pressed);
+int ocriscv_xhci_usb_release_all_keys(ocriscv_xhci_usb_t *x);
+void ocriscv_xhci_usb_push_mouse_move_pixel(ocriscv_xhci_usb_t *x, int px, int py, int screen_w, int screen_h);
+void ocriscv_xhci_usb_push_mouse_button(ocriscv_xhci_usb_t *x, int button, bool pressed);
+void ocriscv_xhci_usb_push_mouse_wheel(ocriscv_xhci_usb_t *x, int delta);
+int ocriscv_xhci_usb_keyboard_leds(const ocriscv_xhci_usb_t *x);
+uint64_t ocriscv_xhci_usb_keyboard_completed_reports(const ocriscv_xhci_usb_t *x);
+uint64_t ocriscv_xhci_usb_tablet_completed_reports(const ocriscv_xhci_usb_t *x);
 
 /* --- Pure-C Linux kernel/initrd/FDT boot loader + ISO9660 helper --- */
 typedef struct ocriscv_linux_boot_config {
@@ -988,6 +1022,35 @@ typedef struct ocriscv_iso_entry {
     uint32_t size;
 } ocriscv_iso_entry_t;
 int ocriscv_iso9660_list(const char *iso_path, const char *dir_path, ocriscv_iso_entry_t *out, size_t max_entries);
+
+/* --- Pure-C GPT image repair/relocation after download --- */
+typedef struct ocriscv_gpt_repair_result {
+    bool repaired, recovered_primary_from_backup;
+    bool updated_tables, updated_protective_mbr, synthesized_protective_mbr;
+    uint64_t old_alternate_lba, new_alternate_lba, new_last_usable_lba;
+    int partition_entries;
+} ocriscv_gpt_repair_result_t;
+bool ocriscv_gpt_repair_after_download(ocriscv_block_backend_t *backend, uint64_t source_virtual_size_bytes,
+                                       ocriscv_gpt_repair_result_t *out);
+
+/* --- Pure-C ScreenT4 Stream V3 tile codec (zlib-wrapped 32x32 tiles) --- */
+#define OCRISCV_SCREEN_TILE_SIZE 32
+#define OCRISCV_SCREEN_STREAM_MAX_CHUNK_PAYLOAD_BYTES 24576U
+#define OCRISCV_SCREEN_STREAM_MAX_CHUNKS 512
+typedef struct ocriscv_screen_stream_info {
+    bool keyframe, lossy, h264;
+    int op_count;
+    int copy_rects, solid_tiles, pal4_tiles, pal8_tiles, xor_tiles, raw_tiles, rgb565_tiles, hash_skipped;
+    int dirty_min_y, dirty_max_y;
+} ocriscv_screen_stream_info_t;
+uint8_t *ocriscv_screen_stream_encode(const uint32_t *cur_pixels, const uint32_t *ref_pixels,
+                                      int width, int height, bool keyframe, bool allow_lossy,
+                                      size_t *out_len, ocriscv_screen_stream_info_t *info);
+bool ocriscv_screen_stream_validate(const uint8_t *payload, size_t len, int width, int height);
+bool ocriscv_screen_stream_decode(const uint8_t *payload, size_t len, int width, int height,
+                                  uint32_t *pixels, ocriscv_screen_stream_info_t *info);
+int ocriscv_screen_stream_chunk_count(size_t payload_len);
+int ocriscv_screen_stream_slice_chunk(const uint8_t *payload, size_t len, int index, uint8_t *out, size_t cap);
 
 /* --- Pure-C optical disc archive core (OCDA v1 compatible) --- */
 typedef struct ocriscv_optical_archive ocriscv_optical_archive_t;
@@ -1131,6 +1194,7 @@ typedef struct ocriscv_net_host {
     bool (*tcp_send)(void *user, uint32_t src_ip, uint16_t src_port, uint32_t dst_ip, uint16_t dst_port,
                      uint8_t flags, uint32_t seq, uint32_t ack, uint16_t window,
                      const uint8_t *data, size_t len);
+    void (*poll)(void *user);
 } ocriscv_net_host_t;
 typedef struct ocriscv_net_stack_stats {
     uint64_t frames_in, frames_out, arp_rx, arp_tx, icmp_rx, icmp_tx, dhcp_rx, dhcp_tx, dns_rx, dns_tx, udp_rx, tcp_rx, dropped;
@@ -1155,6 +1219,9 @@ bool ocriscv_net_stack_send_tcp(ocriscv_net_stack_t *s, uint32_t src_ip, uint16_
 bool ocriscv_net_stack_send_icmp_echo_reply(ocriscv_net_stack_t *s, uint32_t src_ip, uint32_t dst_ip,
                                             uint16_t id, uint16_t seq, const uint8_t *data, size_t len);
 void ocriscv_net_stack_get_stats(const ocriscv_net_stack_t *s, ocriscv_net_stack_stats_t *out);
+/* Attach a POSIX host socket backend (DNS resolver, UDP datagram NAT, TCP stream proxy).
+ * Returns false on platforms without host socket support. */
+bool ocriscv_net_stack_attach_host_network(ocriscv_net_stack_t *stack);
 
 /* --- Pure-C zlib/DEFLATE helpers (stored-block compress + full inflate) --- */
 uint32_t ocriscv_crc32(const void *data, size_t len);

@@ -703,3 +703,13 @@ const char *ocriscv_disk_image_format_name(ocriscv_disk_image_format_t format) {
     default: return "unknown";
     }
 }
+
+uint8_t *ocriscv_gzip_decompress(const void *data, size_t len, size_t *out_len) {
+    if (out_len != NULL) *out_len = 0U;
+    if (data == NULL || len == 0U) return NULL;
+    uint8_t *out = NULL;
+    size_t ol = 0U;
+    if (!di_inflate_gzip((const uint8_t *)data, len, &out, &ol)) return NULL;
+    if (out_len != NULL) *out_len = ol;
+    return out;
+}

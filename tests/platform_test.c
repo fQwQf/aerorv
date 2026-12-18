@@ -1,5 +1,9 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "ocriscv.h"
 #include <stdio.h>
+#include <time.h>
 #include <stdlib.h>
 #include <string.h>
 #if !defined(_WIN32)
@@ -2523,7 +2527,7 @@ static int test_terminal(void) {
     ocriscv_terminal_feed(t,(const uint8_t*)s1,strlen(s1));
     ocriscv_term_cell_t c;
     if(!ocriscv_terminal_cell(t,0,0,&c)||c.codepoint!='H'||c.fg!=0xFFFFFF||!ocriscv_terminal_cell(t,2,0,&c)||c.codepoint!='l'||
-       c.fg!=0xCD0000||(c.attrs&1)==0) { fprintf(stderr,"term sgr\n"); return 1; }
+       c.fg!=0xFF5555||(c.attrs&1)==0) { fprintf(stderr,"term sgr\n"); return 1; }
     if(!ocriscv_terminal_cell(t,5,1,&c)||c.codepoint!='A'||ocriscv_terminal_cursor_x(t)!=9||ocriscv_terminal_cursor_y(t)!=1) { fprintf(stderr,"term pos %d,%d\n",ocriscv_terminal_cursor_x(t),ocriscv_terminal_cursor_y(t)); return 1; }
     const char *s2="\x1b[2;3HXY\x1b[0K";
     ocriscv_terminal_feed(t,(const uint8_t*)s2,strlen(s2));
@@ -2538,7 +2542,7 @@ static int test_terminal(void) {
     if(rep.len!=6||memcmp(rep.buf,"\x1b[2;4R",6)!=0) { fprintf(stderr,"term dsr %.*s\n",(int)rep.len,rep.buf); return 1; }
     const char *s4="\x1b[1;3r\x1b[3;1Hline\x1b[1;1Htop\n\n\n";
     ocriscv_terminal_feed(t,(const uint8_t*)s4,strlen(s4));
-    ocriscv_terminal_feed(t,(const uint8_t*)"\x1b[?1049hALT",strlen("\x1b[?1049hALT"));
+    ocriscv_terminal_feed(t,(const uint8_t*)"\x1b[?1049h\x1b[HALT",strlen("\x1b[?1049h\x1b[HALT"));
     if(!ocriscv_terminal_is_alt_screen(t)||!ocriscv_terminal_cell(t,0,0,&c)||c.codepoint!='A') { fprintf(stderr,"term alt\n"); return 1; }
     ocriscv_terminal_feed(t,(const uint8_t*)"\x1b[?1049l",strlen("\x1b[?1049l"));
     if(ocriscv_terminal_is_alt_screen(t)) return 1;
@@ -2554,8 +2558,8 @@ static int test_terminal(void) {
     kn=ocriscv_terminal_encode_key(t,0,5,1,k,sizeof(k));
     if(kn!=6||memcmp(k,"\x1b[1;2H",6)!=0) { fprintf(stderr,"term key home mods %d\n",kn); return 1; }
     ocriscv_terminal_feed(t,(const uint8_t*)"\x1b[?1000h\x1b[?1006h",strlen("\x1b[?1000h\x1b[?1006h"));
-    kn=ocriscv_terminal_encode_mouse(t,0,4,7,true,false,0,k,sizeof(k));
-    if(kn<=0||memcmp(k,"\x1b[<0;5;8M",kn)!=0) { fprintf(stderr,"term mouse %d\n",kn); return 1; }
+    kn=ocriscv_terminal_encode_mouse(t,0,4,2,true,false,0,k,sizeof(k));
+    if(kn<=0||memcmp(k,"\x1b[<0;5;3M",kn)!=0) { fprintf(stderr,"term mouse %d\n",kn); return 1; }
     ocriscv_terminal_destroy(t);
     return 0;
 }
@@ -2870,6 +2874,167 @@ static int test_sbi_hsm_start(void) {
     return 0;
 }
 
+static uint32_t smp_bne(int rs1, int rs2, int off) {
+    uint32_t u = (uint32_t)off;
+    return (((u >> 12) & 1U) << 31) | (((u >> 5) & 0x3FU) << 25) |
+           ((uint32_t)rs2 << 20) | ((uint32_t)rs1 << 15) | (1U << 12) |
+           (((u >> 1) & 0xFU) << 8) | (((u >> 11) & 1U) << 7) | 0x63U;
+}
+static uint32_t smp_amoadd_w(int rd, int rs2, int rs1) {
+    return 0x06000000U | ((uint32_t)rs2 << 20) | ((uint32_t)rs1 << 15) |
+           (2U << 12) | ((uint32_t)rd << 7) | 0x2FU;
+}
+
+static int test_control_mt_atomic(void) {
+    const uint64_t base = 0x80000000ULL;
+    const uint32_t nh = 4U;
+    const int loop_n = 1000;
+    ocriscv_machine_t *m = ocriscv_create(base, 1ULL << 20, nh);
+    if (!m) return 1;
+    uint32_t prog[] = {
+        (0U << 12) | (5U << 7) | 0x17U,                       /* auipc x5, 0 -> pc */
+        smp_i(5, 5, 0x400, 0, 0x13),                         /* x5 = base + 0x400 */
+        smp_i(7, 0, 1, 0, 0x13),                              /* x7 = 1 */
+        smp_i(8, 5, 4, 0, 0x13),                              /* x8 = done */
+        smp_i(9, 0, loop_n, 0, 0x13),                         /* x9 = N */
+        smp_amoadd_w(6, 7, 5),                                /* amoadd.w x6, x7, (x5) */
+        smp_i(9, 9, -1, 0, 0x13),                             /* x9-- */
+        smp_bne(9, 0, -8),                                    /* bne x9,x0,loop */
+        smp_amoadd_w(6, 7, 8),                                /* done += 1 */
+        smp_i(6, 6, 1, 0, 0x13),                              /* x6 = new done */
+        smp_bne(6, 11, 12),                                   /* if not last -> wfi */
+        smp_i(10, 0, 0, 0, 0x13),                             /* a0 = 0 */
+        0x00000073U,                                          /* ecall */
+        0x10500073U,                                          /* wfi */
+        smp_jal(0, 0)
+    };
+    if (!ocriscv_ram_write(m, base, prog, sizeof(prog))) { ocriscv_destroy(m); return 1; }
+    uint32_t zeros[2] = {0U, 0U};
+    if (!ocriscv_ram_write(m, base + 0x400ULL, zeros, sizeof(zeros))) { ocriscv_destroy(m); return 1; }
+    ocriscv_control_options_t opts; memset(&opts, 0, sizeof(opts));
+    opts.enable_uart = false; opts.enable_plic = false;
+    opts.uart_base = 0; opts.plic_base = 0;
+    opts.max_steps = 5000000; opts.chunk_steps = 256;
+    ocriscv_control_t *ctl = ocriscv_control_create(m, &opts);
+    if (!ctl) { ocriscv_destroy(m); return 1; }
+    ocriscv_control_reset(ctl, base);
+    for (uint32_t h = 0; h < nh; ++h) {
+        ocriscv_set_reg(m, h, 11U, nh);
+        ocriscv_set_hart_state(m, h, 2);
+    }
+    ocriscv_control_result_t res;
+    int rc = ocriscv_control_run(ctl, &res);
+    uint32_t got[2] = {0U, 0U};
+    (void)ocriscv_ram_read(m, base + 0x400ULL, got, sizeof(got));
+    ocriscv_control_destroy(ctl); ocriscv_destroy(m);
+    if (rc != 0 || res.exit_code != 0 || got[0] != nh * (uint32_t)loop_n || got[1] != nh) {
+        fprintf(stderr, "mt-atomic rc=%d exit=%d count=%u/%u done=%u trap=%d cause=%llu tval=%llx pc=%llx steps=%lld\n",
+                rc, res.exit_code, got[0], nh * (uint32_t)loop_n, got[1], res.unhandled_trap,
+                (unsigned long long)res.trap_cause, (unsigned long long)res.trap_tval,
+                (unsigned long long)res.trap_pc, (long long)res.steps_executed);
+        return 1;
+    }
+    return 0;
+}
+
+static int test_control_mt_wfi_ipi(void) {
+    const uint64_t base = 0x80000000ULL;
+    ocriscv_machine_t *m = ocriscv_create(base, 1ULL << 20, 2U);
+    if (!m) return 1;
+    uint32_t hart0[] = {
+        smp_i(17, 0, 4, 0, 0x13),   /* a7 = legacy SEND_IPI EID */
+        smp_i(16, 0, 0, 0, 0x13),   /* a6 = fid 0 */
+        smp_i(10, 0, 0, 0, 0x13),   /* a0 = 0 -> all harts */
+        0x00000073U,                /* ecall -> SBI */
+        smp_jal(0, 0)
+    };
+    uint32_t hart1[] = {
+        0x10500073U,                /* wfi */
+        smp_i(5, 0, 0x55, 0, 0x13), /* x5 = 0x55 */
+        smp_i(10, 0, 0x11, 0, 0x13),/* a0 = 0x11 */
+        0x00000073U,                /* ecall */
+        smp_jal(0, 0)
+    };
+    if (!ocriscv_ram_write(m, base, hart0, sizeof(hart0)) ||
+        !ocriscv_ram_write(m, base + 0x100ULL, hart1, sizeof(hart1))) {
+        ocriscv_destroy(m); return 1;
+    }
+    ocriscv_control_options_t opts; memset(&opts, 0, sizeof(opts));
+    opts.enable_uart = false; opts.enable_plic = false;
+    opts.uart_base = 0; opts.plic_base = 0;
+    opts.max_steps = 1000000; opts.chunk_steps = 128;
+    opts.wfi_wait = false;
+    ocriscv_control_t *ctl = ocriscv_control_create(m, &opts);
+    if (!ctl) { ocriscv_destroy(m); return 1; }
+    ocriscv_control_reset(ctl, base);
+    ocriscv_boot_supervisor(m, 0U, base, 0ULL);
+    ocriscv_set_pc(m, 1U, base + 0x100ULL);
+    ocriscv_set_hart_state(m, 0U, 2);
+    ocriscv_set_hart_state(m, 1U, 2);
+    ocriscv_control_result_t res;
+    int rc = ocriscv_control_run(ctl, &res);
+    uint64_t h1x5 = ocriscv_get_reg(m, 1U, 5U);
+    uint64_t dbg_pc0 = ocriscv_get_pc(m, 0U), dbg_pc1 = ocriscv_get_pc(m, 1U);
+    ocriscv_control_destroy(ctl); ocriscv_destroy(m);
+    if (rc != 0x11 || res.exit_code != 0x11 || h1x5 != 0x55) {
+        fprintf(stderr, "mt-wfi-ipi rc=%x exit=%x x5=%llx max=%d wfi=%d steps=%lld pc0=%llx pc1=%llx\n",
+                rc, res.exit_code, (unsigned long long)h1x5, res.max_steps_reached, res.wfi,
+                (long long)res.steps_executed, (unsigned long long)dbg_pc0,
+                (unsigned long long)dbg_pc1);
+        return 1;
+    }
+    return 0;
+}
+
+static int test_control_mt_wfi_wallclock(void) {
+    const uint64_t base = 0x80000000ULL;
+    ocriscv_machine_t *m = ocriscv_create(base, 1ULL << 20, 2U);
+    if (!m) return 1;
+    uint32_t prog[] = {
+        (0xc01U << 20) | (2U << 12) | (5U << 7) | 0x73U, /* csrrs x5, time, x0 */
+        smp_i(5, 5, 2000, 0, 0x13),                       /* + 2000 ticks (200 us) */
+        smp_u(17, 0x54495U, 0x37),                        /* a7 = 0x54495000 */
+        smp_i(17, 17, -699, 0, 0x13),                     /* a7 = SBI TIME EID */
+        smp_i(16, 0, 0, 0, 0x13),                         /* a6 = fid 0 */
+        smp_i(10, 5, 0, 0, 0x13),                         /* a0 = stimecmp */
+        0x00000073U,                                      /* ecall: set timer */
+        0x10500073U,                                      /* wfi */
+        smp_i(6, 0, 0x77, 0, 0x13),                       /* x6 = 0x77 after wake */
+        smp_i(17, 0, 8, 0, 0x13),                         /* legacy shutdown EID */
+        smp_i(16, 0, 0, 0, 0x13),
+        smp_i(10, 0, 1, 0, 0x13),
+        0x00000073U,                                      /* ecall: shutdown */
+        smp_jal(0, 0)
+    };
+    if (!ocriscv_ram_write(m, base, prog, sizeof(prog))) { ocriscv_destroy(m); return 1; }
+    ocriscv_control_options_t opts; memset(&opts, 0, sizeof(opts));
+    opts.enable_uart = false; opts.enable_plic = false;
+    opts.uart_base = 0; opts.plic_base = 0;
+    opts.max_steps = 1000000; opts.chunk_steps = 512;
+    opts.wfi_wait = true; opts.live_wallclock = true;
+    ocriscv_control_t *ctl = ocriscv_control_create(m, &opts);
+    if (!ctl) { ocriscv_destroy(m); return 1; }
+    ocriscv_control_reset(ctl, base);
+    ocriscv_boot_supervisor(m, 0U, base, 0ULL);
+    ocriscv_set_hart_state(m, 0U, 2);
+    struct timespec ts0, ts1;
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts0);
+    ocriscv_control_result_t res;
+    int rc = ocriscv_control_run(ctl, &res);
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts1);
+    uint64_t t0 = (uint64_t)ts0.tv_sec * 1000000000ULL + (uint64_t)ts0.tv_nsec;
+    uint64_t t1 = (uint64_t)ts1.tv_sec * 1000000000ULL + (uint64_t)ts1.tv_nsec;
+    uint64_t x6 = ocriscv_get_reg(m, 0U, 6U);
+    ocriscv_control_destroy(ctl); ocriscv_destroy(m);
+    if (rc != 0 || res.exit_code != 0 || x6 != 0x77 || t1 - t0 < 50000ULL) {
+        fprintf(stderr, "mt-wfi-wallclock rc=%d exit=%d x6=%llx elapsed_ns=%llu\n",
+                rc, res.exit_code, (unsigned long long)x6,
+                (unsigned long long)(t1 - t0));
+        return 1;
+    }
+    return 0;
+}
+
 static void lb_w16(uint8_t *p, uint16_t v) { p[0]=(uint8_t)v; p[1]=(uint8_t)(v>>8); }
 static void lb_w32(uint8_t *p, uint32_t v) { p[0]=(uint8_t)v; p[1]=(uint8_t)(v>>8); p[2]=(uint8_t)(v>>16); p[3]=(uint8_t)(v>>24); }
 static void lb_w64(uint8_t *p, uint64_t v) { lb_w32(p,(uint32_t)v); lb_w32(p+4,(uint32_t)(v>>32)); }
@@ -2952,7 +3117,7 @@ int main(void) {
 #if !defined(_WIN32)
         test_net_stack_host_network() != 0 ||
 #endif
-         test_uefi_helpers() != 0 || test_terminal() != 0 || test_zlib_and_nvram() != 0 || test_optical_archive() != 0 || test_screen_stream_codec() != 0 || test_gpt_repair() != 0 || test_control_smp() != 0 || test_sbi_hsm_start() != 0 ||
+         test_uefi_helpers() != 0 || test_terminal() != 0 || test_zlib_and_nvram() != 0 || test_optical_archive() != 0 || test_screen_stream_codec() != 0 || test_gpt_repair() != 0 || test_control_smp() != 0 || test_control_mt_atomic() != 0 || test_control_mt_wfi_ipi() != 0 || test_control_mt_wfi_wallclock() != 0 || test_sbi_hsm_start() != 0 ||
         test_linux_boot() != 0 || test_codecs() != 0) return 1;
     printf("PLATFORM_TEST_OK\n");
     return 0;

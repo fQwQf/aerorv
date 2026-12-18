@@ -28,13 +28,13 @@ linux: $(if $(filter aarch64 arm64,$(HOST_ARCH)),$(ARM_OUT),$(LINUX_OUT))
 linux-aarch64: $(ARM_OUT)
 $(ARM_OUT): src/h264_neon.h $(wildcard src/jit_a64_*.h) $(SRC) $(HDR) Makefile
 	@mkdir -p $(dir $@)
-	$(CC_AARCH64) $(CFLAGS_COMMON) -march=armv8-a -fPIC -shared -Wl,-z,defs \
+	$(CC_AARCH64) $(CFLAGS_COMMON) -pthread -march=armv8-a -fPIC -shared -Wl,-z,defs \
 		-I"$(JAVA_HOME_LINUX)/include" -I"$(JAVA_HOME_LINUX)/include/linux" \
 		$(SRC) -lm -o $@
 
 $(LINUX_OUT): $(SRC) $(HDR)
 	@mkdir -p $(dir $(LINUX_OUT))
-	$(CC_LINUX) $(CFLAGS_COMMON) -march=x86-64 -fPIC -shared \
+	$(CC_LINUX) $(CFLAGS_COMMON) -pthread -march=x86-64 -fPIC -shared \
 		-I"$(JAVA_HOME_LINUX)/include" \
 		-I"$(JAVA_HOME_LINUX)/include/linux" \
 		$(SRC) -lm -o $(LINUX_OUT)
@@ -89,7 +89,7 @@ CORE_DIR := build
 CORE_LIB := $(CORE_DIR)/libocriscv.a
 CORE_SO  := $(CORE_DIR)/libocriscv.so
 CLI_BIN  := $(CORE_DIR)/ocriscv-cli
-CORE_CFLAGS := -O3 -fomit-frame-pointer -fno-math-errno -std=c11 -Wall -Wextra \
+CORE_CFLAGS := -O3 -fomit-frame-pointer -fno-math-errno -std=c11 -Wall -Wextra -pthread \
 	-DOCRISCV_NO_JNI -DOCRISCV_H264_NO_JNI -DOCRISCV_OPUS_NO_JNI -fPIC -Iinclude
 
 .PHONY: core cli test-core check-macos-hal
@@ -130,11 +130,11 @@ $(CORE_LIB): $(CORE_OBJS)
 	$(AR) rcs $@ $^
 
 $(CORE_SO): $(CORE_OBJS)
-	$(CC_LINUX) -shared -o $@ $^ -lm
+	$(CC_LINUX) -shared -pthread -o $@ $^ -lm
 
 $(CLI_BIN): cli/ocriscv-cli.c $(CORE_LIB) include/ocriscv.h
 	@mkdir -p $(CORE_DIR)
-	$(CC_LINUX) $(CORE_CFLAGS) $< $(CORE_LIB) -lm -o $@
+	$(CC_LINUX) $(CORE_CFLAGS) $< $(CORE_LIB) -pthread -lm -o $@
 
 test-core: core cli
 	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \

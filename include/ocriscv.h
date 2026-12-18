@@ -53,6 +53,11 @@ typedef struct ocriscv_slice_result {
 #define OCRISCV_EXIT_MMIO_READ      5
 #define OCRISCV_EXIT_MMIO_WRITE     6
 
+/* Cross-hart remote fence request bits for ocriscv_enqueue_rfence(). */
+#define OCRISCV_RFENCE_FENCE_I         (1U << 0)
+#define OCRISCV_RFENCE_SFENCE_VMA_ALL  (1U << 1)
+#define OCRISCV_RFENCE_SFENCE_VMA_VA   (1U << 2)
+
 /* Pure-C FDT v17 builder configuration for the QEMU-virt-compatible platform. */
 #define OCRISCV_FDT_VIRTIO_NET       (1U << 0)
 #define OCRISCV_FDT_VIRTIO_CONSOLE   (1U << 1)
@@ -1198,6 +1203,58 @@ int ocriscv_terminal_encode_key(const ocriscv_terminal_t *term, uint32_t codepoi
 int ocriscv_terminal_encode_mouse(const ocriscv_terminal_t *term, int button, int x, int y, bool press,
                                   bool release, int mods, uint8_t *out, size_t cap);
 
+/* Full terminal state (parity with Java OcConsoleBridge), dirty/scroll metadata, grid import/export. */
+typedef struct ocriscv_terminal_state {
+    int width, height, physical_width, physical_height;
+    bool allow_guest_resize, guest_window_resized;
+    int cursor_x, cursor_y;
+    bool pending_wrap;
+    int saved_cursor_x, saved_cursor_y;
+    bool saved_pending_wrap;
+    uint32_t saved_fg, saved_bg;
+    int saved_fg_palette_idx;
+    bool saved_bold, saved_reverse, saved_origin_mode, saved_auto_wrap;
+    bool saved_g0_line_drawing, saved_g1_line_drawing, saved_shift_out;
+    int scroll_top, scroll_bottom;
+    uint32_t current_fg, current_bg;
+    int current_fg_palette_idx;
+    bool bold, reverse, origin_mode, auto_wrap;
+    bool application_cursor_keys, bracketed_paste;
+    int mouse_tracking_mode, mouse_encoding_mode;
+    bool g0_line_drawing, g1_line_drawing, shift_out;
+    uint32_t last_printed_char;
+    bool cursor_visible, bell_pending, using_alt_screen;
+    uint64_t dirty_rows_lo, dirty_rows_hi;
+    int pending_full_scroll_up;
+    uint64_t total_full_scroll_up_count, scroll_epoch, grid_generation;
+    int saved_main_width, saved_main_height;
+    int prev_rendered_cursor_x, prev_rendered_cursor_y;
+    bool prev_rendered_cursor_visible;
+} ocriscv_terminal_state_t;
+void ocriscv_terminal_set_allow_guest_resize(ocriscv_terminal_t *term, bool allow);
+void ocriscv_terminal_restore_physical_size(ocriscv_terminal_t *term);
+void ocriscv_terminal_resize(ocriscv_terminal_t *term, int new_width, int new_height);
+void ocriscv_terminal_mark_all_dirty(ocriscv_terminal_t *term);
+void ocriscv_terminal_get_state(const ocriscv_terminal_t *term, ocriscv_terminal_state_t *out);
+void ocriscv_terminal_sync_render_state(ocriscv_terminal_t *term, uint64_t dirty_lo, uint64_t dirty_hi,
+                                        int pending_scroll, uint64_t total_scroll,
+                                        uint64_t scroll_epoch, uint64_t grid_generation,
+                                        int prev_cursor_x, int prev_cursor_y, bool prev_cursor_visible);
+bool ocriscv_terminal_export_grid(const ocriscv_terminal_t *term, uint32_t *chars, uint32_t *fg, uint32_t *bg);
+bool ocriscv_terminal_export_saved_main(const ocriscv_terminal_t *term, uint32_t *chars, uint32_t *fg,
+                                        uint32_t *bg, int *out_width, int *out_height);
+bool ocriscv_terminal_import_state(ocriscv_terminal_t *term, const ocriscv_terminal_state_t *st,
+                                   const uint32_t *chars, const uint32_t *fg, const uint32_t *bg,
+                                   const uint32_t *main_chars, const uint32_t *main_fg,
+                                   const uint32_t *main_bg);
+/* OpenComputers key_down translation (LWJGL charCode/keyCode) matching OcConsoleBridge.feedKeyDown. */
+int ocriscv_terminal_encode_key_event(const ocriscv_terminal_t *term, int char_code, int key_code,
+                                      uint8_t *out, size_t cap);
+/* action: 1=press, 2=release, 3=drag, 4=move, 5=wheel delta; col/row are 1-based xterm coordinates. */
+int ocriscv_terminal_encode_mouse_action(const ocriscv_terminal_t *term, int action, int mc_button,
+                                         int col, int row, int delta, int mods,
+                                         uint8_t *out, size_t cap);
+
 /* --- Pure-C UEFI firmware helpers: PE32+ loader, FAT ESP reader, GPT/MBR/El Torito scanner --- */
 #define OCRISCV_PE_MAX_SECTIONS 16
 #define OCRISCV_FIRMWARE_MAX_PARTITIONS 64
@@ -1314,6 +1371,8 @@ uint32_t ocriscv_crc32(const void *data, size_t len);
 uint8_t *ocriscv_zlib_compress_stored(const void *src, size_t len, size_t *out_len);
 uint8_t *ocriscv_zlib_compress(const void *src, size_t len, size_t *out_len);
 uint8_t *ocriscv_zlib_decompress(const void *data, size_t len, size_t *out_len, size_t max_out);
+/* RFC1952 gzip decompression (single member, up to 512 MiB) used for compressed firmware/initrd assets. */
+uint8_t *ocriscv_gzip_decompress(const void *data, size_t len, size_t *out_len);
 
 /* --- Pure-C virtual disk image probe/open (raw, gzip, svhd, qcow2, vhd, vhdx, vmdk, vdi) --- */
 typedef enum ocriscv_disk_image_format {
@@ -1391,6 +1450,8 @@ typedef struct ocriscv_control_options {
     ocriscv_uart_t *external_uart;
     ocriscv_syscon_t *external_syscon;
     bool wfi_wait;               /* true: WFI waits/advances for timer/IRQ instead of returning */
+    bool live_wallclock;         /* true: drive mtimer from shared host 10 MHz wall clock */
+    bool interactive_wait;       /* true: WFI with no pending timer sleeps until host event/IRQ */
 } ocriscv_control_options_t;
 
 typedef struct ocriscv_control_result {
@@ -1416,6 +1477,12 @@ ocriscv_plic_t *ocriscv_control_plic(const ocriscv_control_t *control);
 ocriscv_clint_t *ocriscv_control_clint(ocriscv_control_t *control);
 void ocriscv_control_reset(ocriscv_control_t *control, uint64_t entry_pc);
 int ocriscv_control_run(ocriscv_control_t *control, ocriscv_control_result_t *out);
+/* Host-side asynchronous console/control hooks (thread-safe with a running control_run). */
+void ocriscv_control_request_stop(ocriscv_control_t *control);
+void ocriscv_control_set_console(ocriscv_control_t *control, ocriscv_uart_t *uart,
+                                 ocriscv_virtio_console_t *vcon);
+size_t ocriscv_control_inject_input(ocriscv_control_t *control, const void *data, size_t len);
+size_t ocriscv_control_pending_input(const ocriscv_control_t *control);
 
 /* Lifecycle */
 ocriscv_machine_t *ocriscv_create(uint64_t ram_base, uint64_t ram_size, uint32_t num_harts);
@@ -1456,6 +1523,14 @@ uint64_t ocriscv_get_mip(const ocriscv_machine_t *machine, uint32_t hart);
 void ocriscv_set_host_sbi_enabled(ocriscv_machine_t *machine, bool enabled);
 void ocriscv_flush_tlb(ocriscv_machine_t *machine, uint32_t hart);
 void ocriscv_flush_jit(ocriscv_machine_t *machine, uint32_t hart);
+/* Thread-safe remote TLB/JIT fence queue for MTTCG control/device code. */
+uint64_t ocriscv_enqueue_rfence(ocriscv_machine_t *machine, uint32_t hart, uint32_t mask,
+                                uint64_t va, uint64_t size);
+uint64_t ocriscv_rfence_ack_seq(const ocriscv_machine_t *machine, uint32_t hart);
+bool ocriscv_poll_hart_async(ocriscv_machine_t *machine, uint32_t hart);
+/* Shared 10 MHz wall-clock mtimer anchor (for MTTCG / interactive real-time time). */
+void ocriscv_set_live_wallclock(ocriscv_machine_t *machine, uint64_t anchor_mtime, bool enabled);
+bool ocriscv_get_live_mtime(const ocriscv_machine_t *machine, uint64_t *out_mtime);
 void ocriscv_set_hart_state(ocriscv_machine_t *machine, uint32_t hart, int state);
 int ocriscv_get_hart_state(const ocriscv_machine_t *machine, uint32_t hart);
 /* Reset a hart into Supervisor mode with Host SBI enabled and a0=0, a1=dtb_pa. */

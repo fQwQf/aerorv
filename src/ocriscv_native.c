@@ -13523,11 +13523,43 @@ void ocriscv_flush_jit(ocriscv_machine_t *machine, uint32_t hart) {
 }
 void ocriscv_set_hart_state(ocriscv_machine_t *machine, uint32_t hart, int state) {
     rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
-    if (ctx != NULL) ctx->hart_state = (uint32_t)state;
+    if (ctx != NULL) __atomic_store_n(&ctx->hart_state, (uint32_t)state, __ATOMIC_RELEASE);
 }
 int ocriscv_get_hart_state(const ocriscv_machine_t *machine, uint32_t hart) {
     const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
-    return ctx != NULL ? (int)ctx->hart_state : -1;
+    return ctx != NULL ? (int)__atomic_load_n(&ctx->hart_state, __ATOMIC_ACQUIRE) : -1;
+}
+uint64_t ocriscv_enqueue_rfence(ocriscv_machine_t *machine, uint32_t hart, uint32_t mask,
+                                uint64_t va, uint64_t size) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL || mask == 0U) return 0ULL;
+    return (uint64_t)rv64_enqueue_rfence_hart(ctx, mask, va, size);
+}
+uint64_t ocriscv_rfence_ack_seq(const ocriscv_machine_t *machine, uint32_t hart) {
+    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+    if (ctx == NULL) return 0ULL;
+    return __atomic_load_n(&ctx->rfence_ack_seq, __ATOMIC_ACQUIRE);
+}
+bool ocriscv_poll_hart_async(ocriscv_machine_t *machine, uint32_t hart) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL) return false;
+    return rv64_process_async_flags(ctx);
+}
+void ocriscv_set_live_wallclock(ocriscv_machine_t *machine, uint64_t anchor_mtime, bool enabled) {
+    if (machine == NULL || machine->m == NULL) return;
+    rv64_machine_t *m = machine->m;
+    uint32_t seq = __atomic_load_n(&m->mtime_anchor_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&m->mtime_anchor_seq, (seq + 1U) | 1U, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_store_n(&m->mtime_anchor_ns, rv_host_monotonic_ns(), __ATOMIC_RELAXED);
+    __atomic_store_n(&m->mtime_anchor_val, anchor_mtime, __ATOMIC_RELAXED);
+    __atomic_store_n(&m->mtime_live_wallclock, enabled ? 1U : 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->mtime_anchor_seq, ((seq + 1U) | 1U) + 1U, __ATOMIC_RELEASE);
+}
+bool ocriscv_get_live_mtime(const ocriscv_machine_t *machine, uint64_t *out_mtime) {
+    if (out_mtime != NULL) *out_mtime = 0ULL;
+    if (machine == NULL || machine->m == NULL || out_mtime == NULL) return false;
+    return rv_read_machine_live_mtime(machine->m, out_mtime);
 }
 
 void ocriscv_set_host_sbi_enabled(ocriscv_machine_t *machine, bool enabled) {

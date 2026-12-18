@@ -17,6 +17,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <termios.h>
+#include <unistd.h>
+#endif
 
 #define CLI_DEFAULT_BASE 0x80000000ULL
 #define CLI_DEFAULT_RAM  (64ULL * 1024ULL * 1024ULL)
@@ -44,6 +52,11 @@ typedef struct {
     bool max_steps_explicit;
     bool wfi_wait;
     bool wfi_wait_set;
+    bool wallclock;
+    bool wallclock_set;
+    bool clint_ticks_explicit;
+    bool interactive;
+    bool interactive_set;
     const char *path;
     const char *dtb_path;
     const char *bootargs;
@@ -65,6 +78,9 @@ typedef struct {
     bool with_rtc;
     bool with_fwcfg;
     const char *pflash_path;
+    const char *pflash0_path;
+    const char *pflash1_path;
+    bool edk2_mode;
     const char *audio_out_path;
     const char *audio_in_path;
     const char *snapshot_save_path;
@@ -104,6 +120,8 @@ static void usage(FILE *out, const char *prog) {
         "  --uart ADDR       UART16550 base address, 0 to disable (default 0x10000000)\n"
         "  --harts N         hart count 1..8 (default 1)\n"
         "  --no-jit          disable the JIT and use the C interpreter\n"
+        "  -i, --interactive use host stdin raw console and event-driven WFI sleeps\n"
+        "  --no-interactive  disable automatic interactive console on a TTY\n"
         "  --trace           print slice/MMIO/trap diagnostics to stderr\n"
         "  --dtb PATH        write a libocriscv-built FDT v17 blob (may run without input)\n"
         "  --bootargs S      bootargs string for --dtb / Linux boot\n"
@@ -116,6 +134,8 @@ static void usage(FILE *out, const char *prog) {
         "  --initrd PATH     optional initrd/initramfs image\n"
         "  --drive PATH      attach a VirtIO block drive; append ',ro' for read-only\n"
         "  --clint-ticks N   CLINT ticks per 256 instructions (default 128 Linux, 256 other)\n"
+        "  --wallclock       drive mtimer from host 10 MHz wall clock (default with --harts > 1)\n"
+        "  --no-wallclock    force deterministic instruction-driven mtimer instead\n"
         "  --wfi-wait        WFI waits/advances for timer/IRQ instead of exiting\n"
         "Devices:\n"
         "  --fb WxH          attach linear framebuffer (0x50000000) and advertise in FDT\n"
@@ -124,6 +144,12 @@ static void usage(FILE *out, const char *prog) {
         "  --rtc             attach Goldfish RTC at 0x101000\n"
         "  --fwcfg           attach QEMU fw_cfg MMIO at 0x10100000\n"
         "  --pflash PATH     load a flash image into PFlash slot 0 (0x20000000)\n"
+        "UEFI EDK II boot:\n"
+        "  --edk2            boot TianoCore EDK II from PFlash0 (0x20000000)\n"
+        "  --pflash0 PATH    PFlash0 CODE firmware image, read-only (0x20000000; .fd/.fd.gz)\n"
+        "  --pflash1 PATH    PFlash1 VARS NVRAM image, writable (0x22000000; 32 MiB)\n"
+        "  --reset-vector A  firmware reset PC (default 0x20000000 in EDK II mode)\n"
+        "  --iso PATH        with --edk2, attach ISO as a read-only boot drive\n"
         "  --virtio-console  attach VirtIO multiport console (0x1000B000, IRQ 12)\n"
         "  --virtio-net      attach VirtIO net (0x10009000, IRQ 9)\n"
         "  --virtio-gpu      attach VirtIO GPU (0x1000C000, IRQ 13)\n"
@@ -277,6 +303,8 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
         else if (strcmp(a, "--linux") == 0) o->linux_mode = true;
         else if (strcmp(a, "--wfi-wait") == 0) { o->wfi_wait = true; o->wfi_wait_set = true; }
         else if (strcmp(a, "--no-wfi-wait") == 0) { o->wfi_wait = false; o->wfi_wait_set = true; }
+        else if (strcmp(a, "--wallclock") == 0) { o->wallclock = true; o->wallclock_set = true; }
+        else if (strcmp(a, "--no-wallclock") == 0) { o->wallclock = false; o->wallclock_set = true; }
         else if (strcmp(a, "--rtc") == 0) o->with_rtc = true;
         else if (strcmp(a, "--fwcfg") == 0) o->with_fwcfg = true;
         else if (strcmp(a, "--virtio-console") == 0) o->virtio_console = true;
@@ -293,6 +321,9 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
         else if (strcmp(a, "--ac97") == 0) { o->ac97 = true; o->pci_enabled = true; }
         else if (strcmp(a, "--hda") == 0) { o->hda = true; o->pci_enabled = true; }
         else if (strcmp(a, "--sb16") == 0) o->sb16 = true;
+        else if (strcmp(a, "--edk2") == 0) { o->edk2_mode = true; }
+        else if (strcmp(a, "-i") == 0 || strcmp(a, "--interactive") == 0) { o->interactive = true; o->interactive_set = true; }
+        else if (strcmp(a, "--no-interactive") == 0) { o->interactive = false; o->interactive_set = true; }
         else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) { usage(stdout, argv[0]); exit(0); }
         else if (strcmp(a, "--base") == 0 || strcmp(a, "--entry") == 0 ||
                  strcmp(a, "--ram") == 0 || strcmp(a, "--max-steps") == 0 ||
@@ -303,7 +334,10 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
                  strcmp(a, "--initrd") == 0 || strcmp(a, "--drive") == 0 ||
                  strcmp(a, "--clint-ticks") == 0 || strcmp(a, "--fb") == 0 ||
                  strcmp(a, "--fb-base") == 0 || strcmp(a, "--fb-out") == 0 ||
-                 strcmp(a, "--pflash") == 0 || strcmp(a, "--scsi-drive") == 0 ||
+                 strcmp(a, "--pflash") == 0 || strcmp(a, "--pflash0") == 0 ||
+                 strcmp(a, "--pflash-code") == 0 || strcmp(a, "--pflash1") == 0 ||
+                 strcmp(a, "--pflash-vars") == 0 || strcmp(a, "--reset-vector") == 0 ||
+                 strcmp(a, "--scsi-drive") == 0 ||
                  strcmp(a, "--virtio-pci-blk") == 0 || strcmp(a, "--audio-out") == 0 ||
                  strcmp(a, "--audio-in") == 0 || strcmp(a, "--snapshot-save") == 0 ||
                  strcmp(a, "--snapshot-load") == 0 || strcmp(a, "--disk-info") == 0 ||
@@ -345,7 +379,16 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
                 o->drive_ro[o->drive_count] = ro;
                 o->drive_count++;
             } else if (strcmp(a, "--pflash") == 0) o->pflash_path = v;
-            else if (strcmp(a, "--audio-out") == 0) o->audio_out_path = v;
+            else if (strcmp(a, "--pflash0") == 0 || strcmp(a, "--pflash-code") == 0) {
+                o->pflash0_path = v;
+                o->edk2_mode = true;
+            } else if (strcmp(a, "--pflash1") == 0 || strcmp(a, "--pflash-vars") == 0) {
+                o->pflash1_path = v;
+                o->edk2_mode = true;
+            } else if (strcmp(a, "--reset-vector") == 0) {
+                if (!parse_u64(v, &o->entry)) return false;
+                o->entry_explicit = true;
+            } else if (strcmp(a, "--audio-out") == 0) o->audio_out_path = v;
             else if (strcmp(a, "--audio-in") == 0) o->audio_in_path = v;
             else if (strcmp(a, "--snapshot-save") == 0) o->snapshot_save_path = v;
             else if (strcmp(a, "--snapshot-load") == 0) o->snapshot_load_path = v;
@@ -378,15 +421,59 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
             return false;
         }
     }
-    if (o->linux_mode) {
+    if (o->edk2_mode) {
+        o->linux_mode = false;
         if (!o->ram_explicit) o->ram_size = CLI_LINUX_RAM;
         if (!o->max_steps_explicit) o->max_steps = 2000000000LL;
         if (!o->wfi_wait_set) o->wfi_wait = true;
-        if (o->clint_ticks == 256) o->clint_ticks = 128;
+        if (!o->entry_explicit) o->entry = OCRISCV_PFLASH0_BASE_ADDR;
+        if (!o->with_rtc) o->with_rtc = true;
+        if (!o->with_fwcfg) o->with_fwcfg = true;
+        if (o->pflash_path != NULL) {
+            fprintf(stderr, "ocriscv-cli: --pflash cannot be combined with EDK II dual-slot options\n");
+            return false;
+        }
+        if (o->pflash0_path == NULL) {
+            fprintf(stderr, "ocriscv-cli: EDK II boot requires --pflash0 PATH\n");
+            return false;
+        }
+        if (o->ram_size < (64ULL * 1024ULL * 1024ULL)) {
+            fprintf(stderr, "ocriscv-cli: EDK II boot requires at least 64 MiB RAM\n");
+            return false;
+        }
+        if (o->iso_path != NULL) {
+            if (o->drive_count >= CLI_MAX_DRIVES) {
+                fprintf(stderr, "ocriscv-cli: too many boot drives\n");
+                return false;
+            }
+            o->drive_paths[o->drive_count] = o->iso_path;
+            o->drive_ro[o->drive_count] = true;
+            o->drive_count++;
+            o->iso_path = NULL;
+        }
+    } else if (o->linux_mode) {
+        if (!o->ram_explicit) o->ram_size = CLI_LINUX_RAM;
+        if (!o->max_steps_explicit) o->max_steps = 2000000000LL;
+        if (!o->wfi_wait_set) o->wfi_wait = true;
+        if (o->clint_ticks == 256 && !o->clint_ticks_explicit) o->clint_ticks = 128;
     } else if (!o->wfi_wait_set) {
         o->wfi_wait = false;
     }
-    if (o->path == NULL && o->dtb_path == NULL && !o->linux_mode &&
+    if (!o->interactive_set) {
+#if !defined(_WIN32)
+        o->interactive = isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) &&
+                         (o->linux_mode || o->edk2_mode);
+#else
+        o->interactive = false;
+#endif
+    }
+    if (o->interactive) {
+        if (!o->wfi_wait_set) o->wfi_wait = true;
+        if (!o->wallclock_set && !o->clint_ticks_explicit) o->wallclock = true;
+    }
+    if (o->clint_ticks_explicit) o->wallclock = false;
+    else if (!o->wallclock_set) o->wallclock = o->edk2_mode || o->interactive || (o->num_harts > 1U);
+    if (o->path == NULL && o->dtb_path == NULL && !o->linux_mode && !o->edk2_mode &&
         o->disk_info_path == NULL && o->iso_list_path == NULL && o->snapshot_load_path == NULL) {
         fprintf(stderr, "ocriscv-cli: missing input file\n");
         return false;
@@ -489,6 +576,265 @@ static bool cli_path_ends(const char *path, const char *suffix) {
     return pl >= sl && strcasecmp(path + pl - sl, suffix) == 0;
 }
 
+static bool cli_read_image_maybe_gzip(const char *path, uint8_t **out_data, size_t *out_len, bool *out_was_gz) {
+    if (out_data != NULL) *out_data = NULL;
+    if (out_len != NULL) *out_len = 0U;
+    if (out_was_gz != NULL) *out_was_gz = false;
+    if (path == NULL) return false;
+    size_t raw_len = 0U;
+    uint8_t *raw = read_file(path, &raw_len);
+    if (raw == NULL) return false;
+    if (raw_len >= 2U && raw[0] == 0x1FU && raw[1] == 0x8BU) {
+        size_t dec_len = 0U;
+        uint8_t *dec = ocriscv_gzip_decompress(raw, raw_len, &dec_len);
+        free(raw);
+        if (dec == NULL) {
+            fprintf(stderr, "ocriscv-cli: failed to decompress gzip image %s\n", path);
+            return false;
+        }
+        if (out_was_gz != NULL) *out_was_gz = true;
+        if (out_data != NULL) *out_data = dec; else free(dec);
+        if (out_len != NULL) *out_len = dec_len;
+        return true;
+    }
+    if (out_data != NULL) *out_data = raw; else free(raw);
+    if (out_len != NULL) *out_len = raw_len;
+    return true;
+}
+
+/* Install a sparse 32 MiB PFlash image.  Stripped firmware assets are padded with 0xFF up to
+ * ff_region_end and 0x00 for the rest of the flash, matching the bundled TianoCore layout. */
+static bool cli_pflash_install_sparse(ocriscv_pflash_t *pf, const uint8_t *data, size_t len,
+                                      uint32_t ff_region_end) {
+    if (pf == NULL || data == NULL) return false;
+    uint32_t flash_size = ocriscv_pflash_size(pf);
+    if (flash_size == 0U || (flash_size % OCRISCV_PFLASH_PAGE_SIZE) != 0U || len > flash_size) return false;
+    uint32_t page_count = flash_size / OCRISCV_PFLASH_PAGE_SIZE;
+    uint32_t ff_pages = ff_region_end / OCRISCV_PFLASH_PAGE_SIZE;
+    if (ff_pages > page_count) ff_pages = page_count;
+    const uint8_t **pages = (const uint8_t **)calloc(page_count, sizeof(*pages));
+    uint8_t *fills = (uint8_t *)malloc(page_count);
+    if (pages == NULL || fills == NULL) { free(pages); free(fills); return false; }
+    for (uint32_t p = 0U; p < page_count; ++p) fills[p] = (p < ff_pages) ? 0xFFU : 0x00U;
+    uint32_t full_pages = (uint32_t)(len / OCRISCV_PFLASH_PAGE_SIZE);
+    uint32_t rem = (uint32_t)(len % OCRISCV_PFLASH_PAGE_SIZE);
+    if (full_pages > page_count) full_pages = page_count;
+    for (uint32_t p = 0U; p < full_pages; ++p) pages[p] = data + (size_t)p * OCRISCV_PFLASH_PAGE_SIZE;
+    uint8_t *tail = NULL;
+    if (rem > 0U && full_pages < page_count) {
+        tail = (uint8_t *)malloc(OCRISCV_PFLASH_PAGE_SIZE);
+        if (tail == NULL) { free(pages); free(fills); return false; }
+        memset(tail, 0xFF, OCRISCV_PFLASH_PAGE_SIZE);
+        memcpy(tail, data + (size_t)full_pages * OCRISCV_PFLASH_PAGE_SIZE, rem);
+        pages[full_pages] = tail;
+    }
+    bool ok = ocriscv_pflash_import_sparse(pf, page_count, pages, fills, true, true);
+    free(tail);
+    free(pages);
+    free(fills);
+    return ok;
+}
+
+static bool cli_pflash_load_file(ocriscv_pflash_t *pf, const char *path, uint32_t ff_region_end) {
+    bool was_gz = false;
+    size_t len = 0U;
+    uint8_t *data = NULL;
+    if (!cli_read_image_maybe_gzip(path, &data, &len, &was_gz)) return false;
+    (void)was_gz;
+    bool ok = cli_pflash_install_sparse(pf, data, len, ff_region_end);
+    free(data);
+    if (!ok) fprintf(stderr, "ocriscv-cli: failed to load PFlash image %s\n", path);
+    return ok;
+}
+
+static bool cli_pflash_save_file(const ocriscv_pflash_t *pf, const char *path) {
+    if (pf == NULL || path == NULL) return false;
+    uint32_t sz = ocriscv_pflash_size(pf);
+    uint8_t *buf = (uint8_t *)malloc(sz ? sz : 1U);
+    if (buf == NULL) return false;
+    if (!ocriscv_pflash_read_raw(pf, 0ULL, buf, sz)) { free(buf); return false; }
+    FILE *f = fopen(path, "wb");
+    if (f == NULL) { free(buf); return false; }
+    bool ok = (sz == 0U || fwrite(buf, 1U, sz, f) == sz);
+    if (fclose(f) != 0) ok = false;
+    free(buf);
+    return ok;
+}
+
+static uint32_t cli_edk2_fdt_flags(const cli_opts_t *o) {
+    uint32_t f = o->fdt_flags | OCRISCV_FDT_EDK2;
+    if (o->pci_enabled) f |= OCRISCV_FDT_PCI_ECAM;
+    if (o->virtio_net) f |= OCRISCV_FDT_VIRTIO_NET;
+    if (o->virtio_console) f |= OCRISCV_FDT_VIRTIO_CONSOLE;
+    if (o->virtio_gpu) f |= OCRISCV_FDT_VIRTIO_GPU;
+    if (o->virtio_input) f |= OCRISCV_FDT_VIRTIO_INPUT;
+    if (o->virtio_sound) f |= OCRISCV_FDT_VIRTIO_SOUND;
+    if (o->virtio_scsi || o->scsi_count > 0) f |= OCRISCV_FDT_VIRTIO_SCSI;
+    if (o->virtio_oc) f |= OCRISCV_FDT_OC_BRIDGE;
+    if (o->virtio_gfx) f |= OCRISCV_FDT_GFX_ACCEL;
+    if (o->sb16) f |= OCRISCV_FDT_ISA_SB16;
+    return f;
+}
+
+#if !defined(_WIN32)
+static volatile sig_atomic_t g_cli_signal_stop = 0;
+static volatile sig_atomic_t g_cli_termios_active = 0;
+static struct termios g_cli_saved_termios;
+
+static void cli_signal_handler(int sig) {
+    (void)sig;
+    g_cli_signal_stop = 1;
+}
+
+static void cli_restore_terminal_atexit(void) {
+    if (g_cli_termios_active) {
+        (void)tcsetattr(STDIN_FILENO, TCSANOW, &g_cli_saved_termios);
+        g_cli_termios_active = 0;
+    }
+}
+
+typedef struct cli_console_io {
+    ocriscv_control_t *ctl;
+    pthread_t thread;
+    int wake_pipe[2];
+    volatile int stop;
+    bool started;
+    bool termios_saved;
+} cli_console_io_t;
+
+static void cli_io_inject_all(cli_console_io_t *io, const uint8_t *data, size_t len) {
+    size_t off = 0U;
+    while (off < len && __atomic_load_n(&io->stop, __ATOMIC_RELAXED) == 0) {
+        size_t n = ocriscv_control_inject_input(io->ctl, data + off, len - off);
+        if (n == 0U) {
+            struct timespec ts = {0, 1000000L};
+            (void)nanosleep(&ts, NULL);
+            continue;
+        }
+        off += n;
+    }
+}
+
+static void *cli_console_io_main(void *arg) {
+    cli_console_io_t *io = (cli_console_io_t *)arg;
+    struct pollfd pfds[2];
+    pfds[0].fd = STDIN_FILENO;
+    pfds[0].events = POLLIN;
+    pfds[0].revents = 0;
+    if (io->wake_pipe[0] < 0) return NULL;
+    pfds[1].fd = io->wake_pipe[0];
+    pfds[1].events = POLLIN;
+    pfds[1].revents = 0;
+    uint8_t buf[512];
+    while (__atomic_load_n(&io->stop, __ATOMIC_ACQUIRE) == 0) {
+        if (g_cli_signal_stop) {
+            ocriscv_control_request_stop(io->ctl);
+            __atomic_store_n(&io->stop, 1, __ATOMIC_RELEASE);
+            break;
+        }
+        pfds[0].revents = 0;
+        pfds[1].revents = 0;
+        int pr = poll(pfds, 2, -1);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pfds[1].revents != 0) break;
+        if (pfds[0].fd >= 0 && (pfds[0].revents & (POLLIN | POLLHUP)) != 0) {
+            ssize_t n = read(pfds[0].fd, buf, sizeof(buf));
+            if (n > 0) {
+                size_t start = 0U;
+                bool quit = false;
+                for (ssize_t i = 0; i < n; ++i) {
+                    if (buf[i] == 0x1DU) { /* Ctrl-] exits interactive console */
+                        if ((size_t)i > start) cli_io_inject_all(io, buf + start, (size_t)i - start);
+                        quit = true;
+                        break;
+                    }
+                }
+                if (quit) {
+                    ocriscv_control_request_stop(io->ctl);
+                    __atomic_store_n(&io->stop, 1, __ATOMIC_RELEASE);
+                    break;
+                }
+                if (!quit) cli_io_inject_all(io, buf, (size_t)n);
+            } else if (n == 0) {
+                pfds[0].fd = -1; /* stdin EOF: keep VM running until guest exits or host stops */
+            } else if (errno != EINTR && errno != EAGAIN) {
+                pfds[0].fd = -1;
+            }
+        } else if (pfds[0].fd >= 0 && (pfds[0].revents & (POLLERR | POLLNVAL)) != 0) {
+            pfds[0].fd = -1;
+        }
+    }
+    return NULL;
+}
+
+static bool cli_console_io_start(cli_console_io_t *io, ocriscv_control_t *ctl) {
+    memset(io, 0, sizeof(*io));
+    io->ctl = ctl;
+    io->wake_pipe[0] = -1;
+    io->wake_pipe[1] = -1;
+    io->stop = 0;
+    if (pipe(io->wake_pipe) != 0) {
+        io->wake_pipe[0] = -1;
+        io->wake_pipe[1] = -1;
+        return false;
+    }
+    if (isatty(STDIN_FILENO)) {
+        if (tcgetattr(STDIN_FILENO, &g_cli_saved_termios) == 0) {
+            struct termios raw = g_cli_saved_termios;
+            raw.c_iflag &= (tcflag_t)~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+            raw.c_oflag &= (tcflag_t)~OPOST;
+            raw.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+            raw.c_cflag &= (tcflag_t)~(CSIZE | PARENB);
+            raw.c_cflag |= CS8;
+            raw.c_cc[VMIN] = 1;
+            raw.c_cc[VTIME] = 0;
+            if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) {
+                g_cli_termios_active = 1;
+                io->termios_saved = true;
+                atexit(cli_restore_terminal_atexit);
+            }
+        }
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = cli_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
+    (void)sigaction(SIGHUP, &sa, NULL);
+    if (pthread_create(&io->thread, NULL, cli_console_io_main, io) != 0) {
+        if (io->termios_saved) cli_restore_terminal_atexit();
+        close(io->wake_pipe[0]);
+        close(io->wake_pipe[1]);
+        io->wake_pipe[0] = -1;
+        io->wake_pipe[1] = -1;
+        return false;
+    }
+    io->started = true;
+    return true;
+}
+
+static void cli_console_io_stop(cli_console_io_t *io) {
+    if (io == NULL) return;
+    __atomic_store_n(&io->stop, 1, __ATOMIC_RELEASE);
+    if (io->wake_pipe[1] >= 0) {
+        uint8_t b = 1U;
+        ssize_t wr = write(io->wake_pipe[1], &b, 1U);
+        (void)wr;
+    }
+    if (io->started) {
+        (void)pthread_join(io->thread, NULL);
+        io->started = false;
+    }
+    if (io->wake_pipe[0] >= 0) { close(io->wake_pipe[0]); io->wake_pipe[0] = -1; }
+    if (io->wake_pipe[1] >= 0) { close(io->wake_pipe[1]); io->wake_pipe[1] = -1; }
+    if (io->termios_saved || g_cli_termios_active) cli_restore_terminal_atexit();
+}
+#endif
+
 int main(int argc, char **argv) {
     cli_opts_t opts;
     if (!parse_args(argc, argv, &opts)) { usage(stderr, argv[0]); return 2; }
@@ -513,7 +859,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (opts.dtb_path != NULL && !write_dtb_file(&opts)) return 2;
-    if (opts.path == NULL && !opts.linux_mode && opts.snapshot_load_path == NULL) return 0;
+    if (opts.path == NULL && !opts.linux_mode && !opts.edk2_mode && opts.snapshot_load_path == NULL) return 0;
 
     uint8_t *kernel = NULL, *initrd = NULL;
     size_t kernel_len = 0, initrd_len = 0;
@@ -524,7 +870,7 @@ int main(int argc, char **argv) {
     uint64_t elf_entry = 0, min_addr = 0, max_addr = 0;
     bool use_elf = false;
 
-    if (opts.snapshot_load_path == NULL) {
+    if (opts.snapshot_load_path == NULL && !opts.edk2_mode) {
     if (opts.linux_mode) {
         if (opts.kernel_path != NULL) {
             kernel = read_file(opts.kernel_path, &kernel_len);
@@ -582,7 +928,7 @@ int main(int argc, char **argv) {
     }
     ocriscv_set_jit_enabled(m, opts.jit);
 
-    if (!opts.linux_mode && opts.snapshot_load_path == NULL) {
+    if (!opts.linux_mode && !opts.edk2_mode && opts.snapshot_load_path == NULL) {
         bool load_ok = true;
         if (use_elf) {
             for (uint32_t i = 0U; i < seg_count && load_ok; ++i) {
@@ -620,6 +966,8 @@ int main(int argc, char **argv) {
     ocriscv_virtio_block_t *blocks[CLI_MAX_DRIVES];
     ocriscv_block_backend_t *backends[CLI_MAX_DRIVES];
     ocriscv_pflash_t *pflash = NULL;
+    ocriscv_pflash_t *pflash0 = NULL;
+    ocriscv_pflash_t *pflash1 = NULL;
     ocriscv_virtio_console_t *vcon = NULL;
     ocriscv_virtio_net_t *vnet = NULL;
     ocriscv_net_stack_t *net_stack = NULL;
@@ -704,9 +1052,10 @@ int main(int argc, char **argv) {
     ahost.set_stream_active = cli_audio_active;
 
     if (opts.pflash_path != NULL) {
+        bool was_gz = false;
         size_t plen = 0;
-        uint8_t *pdata = read_file(opts.pflash_path, &plen);
-        if (pdata == NULL) return 2;
+        uint8_t *pdata = NULL;
+        if (!cli_read_image_maybe_gzip(opts.pflash_path, &pdata, &plen, &was_gz)) return 2;
         pflash = ocriscv_pflash_create(m, 0, OCRISCV_PFLASH0_BASE_ADDR, OCRISCV_PFLASH_DEFAULT_SIZE, false, 0xFF);
         if (pflash == NULL || plen > ocriscv_pflash_size(pflash) ||
             (plen > 0 && !ocriscv_pflash_write_raw(pflash, 0, pdata, plen))) {
@@ -714,7 +1063,31 @@ int main(int argc, char **argv) {
             free(pdata); return 2;
         }
         free(pdata);
+        ocriscv_pflash_clear_dirty(pflash);
         ocriscv_machine_add_device(m, ocriscv_pflash_device(pflash));
+    }
+    if (opts.edk2_mode) {
+        if (opts.pflash0_path == NULL) {
+            fprintf(stderr, "ocriscv-cli: EDK II mode requires --pflash0 PATH\n");
+            return 2;
+        }
+        pflash0 = ocriscv_pflash_create(m, 0, OCRISCV_PFLASH0_BASE_ADDR, OCRISCV_PFLASH_DEFAULT_SIZE, true, 0xFF);
+        if (pflash0 == NULL || !cli_pflash_load_file(pflash0, opts.pflash0_path, 0x00800000U)) {
+            fprintf(stderr, "ocriscv-cli: failed to load PFlash0 CODE %s\n", opts.pflash0_path);
+            return 2;
+        }
+        pflash1 = ocriscv_pflash_create(m, 1, OCRISCV_PFLASH1_BASE_ADDR, OCRISCV_PFLASH_DEFAULT_SIZE, false, 0xFF);
+        if (pflash1 == NULL) {
+            fprintf(stderr, "ocriscv-cli: failed to create PFlash1 VARS\n");
+            return 2;
+        }
+        if (opts.pflash1_path != NULL &&
+            !cli_pflash_load_file(pflash1, opts.pflash1_path, 0x000C0000U)) {
+            fprintf(stderr, "ocriscv-cli: failed to load PFlash1 VARS %s\n", opts.pflash1_path);
+            return 2;
+        }
+        ocriscv_machine_add_device(m, ocriscv_pflash_device(pflash0));
+        ocriscv_machine_add_device(m, ocriscv_pflash_device(pflash1));
     }
     if (opts.virtio_console) {
         vcon = ocriscv_virtio_console_create(m, plic, OCRISCV_VIRTIO_CONSOLE_IRQ, OCRISCV_VIRTIO_CONSOLE_BASE_ADDR, 80, 24);
@@ -851,12 +1224,29 @@ int main(int argc, char **argv) {
     copts.external_uart = uart;
     copts.external_syscon = syscon;
     copts.wfi_wait = opts.wfi_wait;
+    copts.live_wallclock = opts.wallclock;
+    copts.interactive_wait = opts.interactive;
     copts.uart_tx = cli_uart_tx;
     ocriscv_control_t *ctl = ocriscv_control_create(m, &copts);
     if (ctl == NULL) {
         fprintf(stderr, "ocriscv-cli: failed to initialize control loop\n");
         return 2;
     }
+#if !defined(_WIN32)
+    cli_console_io_t console_io;
+    memset(&console_io, 0, sizeof(console_io));
+    bool console_io_started = false;
+    if (opts.interactive) {
+        ocriscv_control_set_console(ctl, uart, vcon);
+        if (!cli_console_io_start(&console_io, ctl)) {
+            fprintf(stderr, "ocriscv-cli: failed to start interactive console\n");
+            ocriscv_control_destroy(ctl);
+            return 2;
+        }
+        console_io_started = true;
+        fprintf(stderr, "ocriscv-cli: interactive console (Ctrl-] to quit)\r\n");
+    }
+#endif
     if (opts.snapshot_load_path != NULL) {
         if (!ocriscv_snapshot_load_file(m, opts.snapshot_load_path)) {
             fprintf(stderr, "ocriscv-cli: failed to load snapshot %s\n", opts.snapshot_load_path);
@@ -864,11 +1254,19 @@ int main(int argc, char **argv) {
         }
     } else {
         ocriscv_control_reset(ctl, opts.entry);
+        if (!opts.linux_mode && !opts.edk2_mode && opts.num_harts > 1U) {
+            for (uint32_t hh = 0; hh < opts.num_harts; ++hh) {
+                ocriscv_set_reg(m, hh, 10U, (uint64_t)hh);
+                ocriscv_set_pc(m, hh, opts.entry);
+                ocriscv_set_hart_state(m, hh, 2);
+            }
+        }
     }
-    if (clint_params != NULL) clint_params->ticks_per_256_insns = opts.clint_ticks;
+    int32_t clint_ticks_val = opts.wallclock ? -1 : (int32_t)opts.clint_ticks;
+    if (clint_params != NULL) clint_params->ticks_per_256_insns = clint_ticks_val;
     for (uint32_t hh = 0; hh < opts.num_harts; ++hh) {
         ocriscv_clint_t *cp = ocriscv_clint_dev_hart_params(clint, hh);
-        if (cp != NULL) cp->ticks_per_256_insns = opts.clint_ticks;
+        if (cp != NULL) cp->ticks_per_256_insns = clint_ticks_val;
     }
 
     if (opts.linux_mode && opts.snapshot_load_path == NULL) {
@@ -891,17 +1289,70 @@ int main(int argc, char **argv) {
             fprintf(stderr, "ocriscv-cli: failed to load kernel/initrd/FDT\n");
             return 2;
         }
-        if (clint_params != NULL) clint_params->ticks_per_256_insns = opts.clint_ticks;
+        if (clint_params != NULL) clint_params->ticks_per_256_insns = clint_ticks_val;
+        for (uint32_t hh = 0; hh < opts.num_harts; ++hh) {
+            ocriscv_clint_t *cp = ocriscv_clint_dev_hart_params(clint, hh);
+            if (cp != NULL) cp->ticks_per_256_insns = clint_ticks_val;
+        }
         if (opts.trace) {
             fprintf(stderr, "ocriscv-cli: linux entry=%016" PRIx64 " dtb=%016" PRIx64
                     " initrd=[%016" PRIx64 ",%016" PRIx64 ") kernel_end=%016" PRIx64 "\n",
                     bres.entry_pc, bres.dtb_addr, bres.initrd_start, bres.initrd_end, bres.kernel_end);
         }
     }
+    if (opts.edk2_mode && opts.snapshot_load_path == NULL) {
+        uint64_t dtb_addr = opts.base + opts.ram_size - 0x200000ULL;
+        if (opts.ram_size <= 0x200000ULL || dtb_addr < opts.base) {
+            fprintf(stderr, "ocriscv-cli: guest RAM too small for EDK II DTB placement\n");
+            return 2;
+        }
+        ocriscv_fdt_config_t fcfg;
+        memset(&fcfg, 0, sizeof(fcfg));
+        fcfg.ram_base = opts.base;
+        fcfg.ram_size = opts.ram_size;
+        fcfg.virtio_blk_count = opts.virtio_blk_count >= 0 ? opts.virtio_blk_count : opts.drive_count;
+        fcfg.flags = cli_edk2_fdt_flags(&opts);
+        fcfg.framebuffer_base = opts.fb_enabled ? opts.fb_base : 0ULL;
+        fcfg.framebuffer_width = opts.fb_enabled ? (uint32_t)opts.fb_width : 0U;
+        fcfg.framebuffer_height = opts.fb_enabled ? (uint32_t)opts.fb_height : 0U;
+        fcfg.num_harts = opts.num_harts;
+        size_t dtb_len = 0U;
+        uint8_t *dtb = ocriscv_fdt_build(&fcfg, &dtb_len);
+        if (dtb == NULL || dtb_len == 0U || dtb_len > opts.ram_size - 0x200000ULL) {
+            free(dtb);
+            fprintf(stderr, "ocriscv-cli: failed to build EDK II FDT\n");
+            return 2;
+        }
+        ocriscv_ram_clear(m);
+        if (!ocriscv_ram_write(m, dtb_addr, dtb, dtb_len)) {
+            free(dtb);
+            fprintf(stderr, "ocriscv-cli: failed to write EDK II FDT at 0x%llx\n",
+                    (unsigned long long)dtb_addr);
+            return 2;
+        }
+        free(dtb);
+        uint64_t entry = opts.entry_explicit ? opts.entry : OCRISCV_PFLASH0_BASE_ADDR;
+        ocriscv_boot_supervisor(m, 0U, entry, dtb_addr);
+        if (clint_params != NULL) clint_params->ticks_per_256_insns = clint_ticks_val;
+        for (uint32_t hh = 0; hh < opts.num_harts; ++hh) {
+            ocriscv_clint_t *cp = ocriscv_clint_dev_hart_params(clint, hh);
+            if (cp != NULL) cp->ticks_per_256_insns = clint_ticks_val;
+        }
+        if (opts.trace) {
+            fprintf(stderr, "ocriscv-cli: edk2 entry=%016" PRIx64 " dtb=%016" PRIx64
+                    " flags=%08x\n", entry, dtb_addr, fcfg.flags);
+        }
+    }
     free(kernel); free(initrd);
 
     ocriscv_control_result_t result;
     int exit_status = ocriscv_control_run(ctl, &result);
+#if !defined(_WIN32)
+    if (console_io_started) {
+        cli_console_io_stop(&console_io);
+        console_io_started = false;
+    }
+#endif
     if (result.max_steps_reached && opts.trace) {
         fprintf(stderr, "ocriscv-cli: max-steps reached (%" PRId64 ")\n", result.steps_executed);
     }
@@ -917,6 +1368,13 @@ int main(int argc, char **argv) {
     } else if (opts.trace) {
         fprintf(stderr, "ocriscv-cli: exit code=%d steps=%" PRId64 " wfi=%d reboot=%d\n",
                 exit_status, result.steps_executed, result.wfi ? 1 : 0, result.reboot ? 1 : 0);
+    }
+    if (opts.edk2_mode && pflash1 != NULL && opts.pflash1_path != NULL &&
+        !cli_path_ends(opts.pflash1_path, ".gz") && ocriscv_pflash_is_dirty(pflash1)) {
+        if (!cli_pflash_save_file(pflash1, opts.pflash1_path)) {
+            fprintf(stderr, "ocriscv-cli: failed to save PFlash1 VARS %s\n", opts.pflash1_path);
+            if (exit_status == 0) exit_status = 2;
+        }
     }
     if (opts.snapshot_save_path != NULL) {
         if (!ocriscv_snapshot_save_file(m, opts.snapshot_save_path)) {
@@ -952,6 +1410,8 @@ int main(int argc, char **argv) {
     if (net_stack) ocriscv_net_stack_destroy(net_stack);
     if (vcon) ocriscv_virtio_console_destroy(vcon);
     if (pflash) ocriscv_pflash_destroy(pflash);
+    if (pflash1) ocriscv_pflash_destroy(pflash1);
+    if (pflash0) ocriscv_pflash_destroy(pflash0);
     if (astate.out) fclose(astate.out);
     free(astate.in_buf);
     if (fb) ocriscv_framebuffer_destroy(fb);

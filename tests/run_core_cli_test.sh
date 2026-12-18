@@ -73,4 +73,78 @@ for needle in (b'riscv-virtio,ocriscv', b'riscv,cboz-block-size', b'pci@30000000
 assert b'_zicboz' in b
 print('CLI_DTB_TEST_OK')
 PY
+# Interactive raw stdin event loop -> queued UART RX injection + guest echo.
+python3 - "$tmp/uart_echo.bin" <<'PY2'
+import struct, sys
+def i(rd, rs1, imm, f3=0, op=0x13): return ((imm & 0xfff) << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op
+def lui(rd, imm): return ((imm & 0xfffff) << 12) | (rd << 7) | 0x37
+def load(rd, rs1, off, f3): return ((off & 0xfff) << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | 0x03
+def store(rs2, rs1, off, f3): return (((off >> 5) & 0x7f) << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | ((off & 31) << 7) | 0x23
+def beq(rs1, rs2, off):
+    u = off & 0x1fff
+    return (((u >> 12) & 1) << 31) | (((u >> 5) & 0x3f) << 25) | (rs2 << 20) | (rs1 << 15) | (((u >> 1) & 0xf) << 8) | (((u >> 11) & 1) << 7) | 0x63
+prog = [
+    lui(5, 0x10000),          # UART base
+    load(6, 5, 5, 4),         # lbu LSR
+    i(7, 6, 1, 7),            # andi bit0
+    beq(7, 0, -8),            # poll
+    load(8, 5, 0, 4),         # lbu RBR
+    store(8, 5, 0, 0),        # sb THR (echo)
+    i(9, 0, 10),              # newline
+    store(9, 5, 0, 0),
+    i(10, 0, 7),              # a0 = 7
+    0x00000073,               # ecall
+]
+open(sys.argv[1], 'wb').write(b''.join(struct.pack('<I', x) for x in prog))
+PY2
+set +e
+out=$(printf 'Z' | "$cli" --raw --no-jit -i --max-steps 10000000 "$tmp/uart_echo.bin" 2>/dev/null)
+rc=$?
+set -e
+[ "$rc" -eq 7 ] || { echo "CLI interactive echo rc=$rc" >&2; exit 1; }
+printf '%s' "$out" | grep -q '^Z$' || { echo "CLI interactive echo output: $out" >&2; exit 1; }
+echo "CLI_INTERACTIVE_TEST_OK"
+# Dual PFlash EDK2-style boot: compressed CODE, read-only PFlash0 reset vector,
+# writable PFlash1 VARS writeback, and guest SBI legacy shutdown.
+python3 - "$tmp/pfcode.bin" "$tmp/pfcode.bin.gz" "$tmp/pfvars.bin" <<'PY2'
+import struct, gzip, sys
+def lui(rd, imm20): return ((imm20 & 0xfffff) << 12) | (rd << 7) | 0x37
+def addi(rd, rs1, imm): return ((imm & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | 0x13
+def sw(rs2, rs1, off): return (((off >> 5) & 0x7f) << 25) | (rs2 << 20) | (rs1 << 15) | (2 << 12) | ((off & 0x1f) << 7) | 0x23
+prog = [
+    lui(5, 0x22080), addi(6, 0, 0x40), sw(6, 5, 0),
+    lui(7, 0x12345), addi(7, 7, 0x678), sw(7, 5, 0),
+    addi(6, 0, 0xFF), sw(6, 5, 0),
+    lui(9, 0x10000), addi(10, 0, ord('V')), sw(10, 9, 0),
+    addi(17, 0, 8), addi(16, 0, 0), addi(10, 0, 0), 0x73,
+]
+raw = b''.join(struct.pack('<I', x) for x in prog)
+open(sys.argv[1], 'wb').write(raw)
+open(sys.argv[2], 'wb').write(gzip.compress(raw))
+open(sys.argv[3], 'wb').write(b'VARS')
+PY2
+out=$("$cli" --edk2 --pflash0 "$tmp/pfcode.bin.gz" --pflash1 "$tmp/pfvars.bin" \
+    --max-steps 100000 --no-jit --reset-vector 0x20000000)
+printf '%s' "$out" | grep -q '^V' || { echo "CLI dual pflash output mismatch: $out" >&2; exit 1; }
+python3 - "$tmp/pfvars.bin" <<'PY2'
+import sys
+b = open(sys.argv[1], 'rb').read()
+assert len(b) == 32 * 1024 * 1024, len(b)
+assert b[0x80000:0x80004] == bytes.fromhex('78563412'), b[0x80000:0x80004].hex()
+print('CLI_DUAL_PFLASH_TEST_OK')
+PY2
+# Optional real TianoCore EDK II firmware banner smoke (uses bundled stripped .fd.gz assets).
+edk2_code="$tmp/../__missing__"
+for base in ".." "."; do
+  if [ -f "$base/src/main/resources/assets/ocriscv/roms/edk2/RISCV_VIRT_CODE.fd.gz" ]; then
+    edk2_code="$base/src/main/resources/assets/ocriscv/roms/edk2/RISCV_VIRT_CODE.fd.gz"
+    edk2_vars="$base/src/main/resources/assets/ocriscv/roms/edk2/RISCV_VIRT_VARS.fd.gz"
+    if [ -f "$edk2_vars" ]; then
+      out=$("$cli" --edk2 --pflash0 "$edk2_code" --pflash1 "$edk2_vars" --max-steps 500000000 2>/dev/null || true)
+      printf '%s' "$out" | grep -q 'RISC-V EDK2 firmware version' || { echo "CLI EDK2 firmware banner missing" >&2; exit 1; }
+      echo "CLI_EDK2_FIRMWARE_TEST_OK"
+    fi
+    break
+  fi
+done
 echo "CLI_SMOKE_TEST_OK"

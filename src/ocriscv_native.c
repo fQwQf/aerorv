@@ -41,8 +41,13 @@ typedef int32_t jsize;
 #include <jni.h>
 #endif
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+struct ocriscv_machine {
+    rv64_machine_t *m;
+};
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -9541,7 +9546,8 @@ uint64_t rv64_jit_helper_rdtime_at(rv64_cpu_t *ctx, uint64_t r12_at_insn) {
 }
 
 RV_INLINE rv64_machine_t *handle_to_machine(jlong handle) {
-    return (rv64_machine_t *)(uintptr_t)handle;
+    ocriscv_machine_t *wrapper = (ocriscv_machine_t *)(uintptr_t)handle;
+    return wrapper != NULL ? wrapper->m : NULL;
 }
 
 /* ============================================================================
@@ -9874,6 +9880,17 @@ static rv64_machine_t *create_machine(uint64_t ramBase, uint64_t ramSize, uint32
     return m;
 }
 
+static ocriscv_machine_t *wrap_ocriscv_machine(rv64_machine_t *m) {
+    if (m == NULL) return NULL;
+    ocriscv_machine_t *w = (ocriscv_machine_t *)calloc(1U, sizeof(*w));
+    if (w == NULL) {
+        destroy_machine(m);
+        return NULL;
+    }
+    w->m = m;
+    return w;
+}
+
 #ifndef OCRISCV_NO_JNI
 JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_create(
     JNIEnv *env, jclass cls, jlong ramBase, jlong ramSize) {
@@ -9882,7 +9899,7 @@ JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_create(
     if (ramSize < 0) {
         return 0;
     }
-    return (jlong)(uintptr_t)create_machine((uint64_t)ramBase, (uint64_t)ramSize, 1U);
+    return (jlong)(uintptr_t)wrap_ocriscv_machine(create_machine((uint64_t)ramBase, (uint64_t)ramSize, 1U));
 }
 #endif /* OCRISCV_NO_JNI */
 
@@ -9894,7 +9911,7 @@ JNIEXPORT jlong JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_createMachine(
     if (ramSize < 0 || numHarts < 1 || numHarts > (jint)RV_MAX_HARTS) {
         return 0;
     }
-    return (jlong)(uintptr_t)create_machine((uint64_t)ramBase, (uint64_t)ramSize, (uint32_t)numHarts);
+    return (jlong)(uintptr_t)wrap_ocriscv_machine(create_machine((uint64_t)ramBase, (uint64_t)ramSize, (uint32_t)numHarts));
 }
 #endif /* OCRISCV_NO_JNI */
 
@@ -9913,7 +9930,7 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_destroy(
     JNIEnv *env, jclass cls, jlong handle) {
     (void)env;
     (void)cls;
-    destroy_machine(handle_to_machine(handle));
+    ocriscv_destroy((ocriscv_machine_t *)(uintptr_t)handle);
 }
 #endif /* OCRISCV_NO_JNI */
 
@@ -13008,9 +13025,7 @@ JNIEXPORT void JNICALL Java_com_ocriscv_cpu_NativeCpuBridge_plicImportState(
  * and the standalone ocriscv-cli; no JNI/JVM types cross this boundary.
  * ========================================================================== */
 
-struct ocriscv_machine {
-    rv64_machine_t *m;
-};
+void ocriscv_platform_machine_cleanup(ocriscv_machine_t *machine);
 
 static rv64_cpu_t *ocriscv_hart_ptr(ocriscv_machine_t *machine, uint32_t hart) {
     if (machine == NULL || machine->m == NULL || hart >= machine->m->num_harts) {
@@ -13053,6 +13068,7 @@ void ocriscv_destroy(ocriscv_machine_t *machine) {
     if (machine == NULL) {
         return;
     }
+    ocriscv_platform_machine_cleanup(machine);
     destroy_machine(machine->m);
     machine->m = NULL;
     free(machine);
@@ -13311,3 +13327,412 @@ uint64_t ocriscv_get_mip(const ocriscv_machine_t *machine, uint32_t hart) {
     return (ctx != NULL) ? rv64_mip_load_atomic(ctx) : 0ULL;
 }
 
+uint64_t ocriscv_ram_base(const ocriscv_machine_t *machine) {
+    return (machine != NULL && machine->m != NULL) ? machine->m->ram_base : 0ULL;
+}
+uint64_t ocriscv_ram_size(const ocriscv_machine_t *machine) {
+    return (machine != NULL && machine->m != NULL) ? machine->m->ram_size : 0ULL;
+}
+void ocriscv_ram_clear(ocriscv_machine_t *machine) {
+    if (machine == NULL || machine->m == NULL) return;
+    ram_clear_m(machine->m);
+    for (uint32_t h = 0; h < machine->m->num_harts; ++h) {
+        if (machine->m->harts[h] != NULL) {
+            rv64_cpu_t *ctx = machine->m->harts[h];
+            rv64_softmmu_flush_all(ctx);
+        }
+    }
+}
+
+/* Pure-C PFlash mirror hooks shared by the standalone PFlash device and JNI. */
+bool ocriscv_machine_pflash_configure(ocriscv_machine_t *machine, int slot, uint64_t base,
+                                      uint64_t size, const uint8_t *fill_per_64k) {
+    if (machine == NULL || machine->m == NULL || slot < 0 || slot >= (int)RV_MAX_PFLASH_SLOTS) return false;
+    rv64_machine_t *m = machine->m;
+    uint32_t s = (uint32_t)slot;
+    pflash_destroy_slot_m(m, s);
+    if (size == 0ULL) return true;
+    uint64_t ubase = base, usize = size;
+    if (usize > RV_PFLASH_MAX_BYTES || (usize & RV_PFLASH_CHUNK_MASK) != 0ULL ||
+        (ubase & 0xFFFULL) != 0ULL || ubase > UINT64_MAX - usize) return false;
+    uint32_t num_chunks = (uint32_t)(usize >> RV_PFLASH_CHUNK_SHIFT);
+    if (num_chunks == 0U) return false;
+    uint8_t **chunks = (uint8_t **)calloc(num_chunks, sizeof(uint8_t *));
+    uint8_t *fills = (uint8_t *)malloc(num_chunks);
+    if (chunks == NULL || fills == NULL) { free(chunks); free(fills); return false; }
+    memset(fills, 0xFF, num_chunks);
+    if (fill_per_64k != NULL) {
+        for (uint32_t i = 0U; i < num_chunks; ++i) fills[i] = fill_per_64k[i];
+    }
+    for (uint32_t i = 0U; i < num_chunks; ++i) {
+        uint8_t fb = fills[i];
+        if (fb != 0x00U && fb != 0xFFU) {
+            uint8_t *ch = (uint8_t *)malloc(RV_PFLASH_CHUNK_SIZE);
+            if (ch == NULL) {
+                for (uint32_t k = 0U; k < i; ++k) free(chunks[k]);
+                free(chunks); free(fills); return false;
+            }
+            memset(ch, fb, RV_PFLASH_CHUNK_SIZE);
+            chunks[i] = ch;
+        }
+    }
+    rv64_pflash_slot_t *pf = &m->pflash[s];
+    pf->base = ubase; pf->size = usize; pf->chunks_64k = chunks; pf->default_fill = fills;
+    pf->num_chunks = num_chunks; pf->array_mode = 1U; pf->has_jit_tb = 0U;
+    machine_flush_softmmu_all_harts(m);
+    return true;
+}
+void ocriscv_machine_pflash_set_array(ocriscv_machine_t *machine, int slot, bool array_mode) {
+    if (machine == NULL || machine->m == NULL || slot < 0 || slot >= (int)RV_MAX_PFLASH_SLOTS) return;
+    rv64_pflash_slot_t *pf = &machine->m->pflash[(uint32_t)slot];
+    if (pf->size == 0ULL) return;
+    uint8_t old_mode = pf->array_mode;
+    uint8_t new_mode = array_mode ? 1U : 0U;
+    __atomic_store_n(&pf->array_mode, new_mode, __ATOMIC_RELEASE);
+    if (old_mode != 0U && new_mode == 0U) {
+        bool need_jit = (__atomic_load_n(&pf->has_jit_tb, __ATOMIC_ACQUIRE) != 0U);
+        machine_sync_flush_all_harts(machine->m, need_jit);
+    }
+}
+void ocriscv_machine_pflash_fill_range(ocriscv_machine_t *machine, int slot, uint64_t offset,
+                                       uint64_t len, uint8_t fill_byte) {
+    if (machine == NULL || machine->m == NULL || slot < 0 || slot >= (int)RV_MAX_PFLASH_SLOTS || len == 0ULL) return;
+    rv64_machine_t *m = machine->m;
+    rv64_pflash_slot_t *pf = &m->pflash[(uint32_t)slot];
+    if (pf->size == 0ULL || pf->chunks_64k == NULL || pf->default_fill == NULL) return;
+    if (offset > pf->size || len > pf->size - offset) return;
+    uint8_t fb = fill_byte;
+    bool ptr_changed = false;
+    uint64_t cur = offset, rem = len;
+    bool allow_free = (m->num_harts == 1U);
+    while (rem > 0ULL) {
+        uint32_t c = (uint32_t)(cur >> RV_PFLASH_CHUNK_SHIFT);
+        uint32_t in_chunk = (uint32_t)(cur & RV_PFLASH_CHUNK_MASK);
+        uint32_t step = RV_PFLASH_CHUNK_SIZE - in_chunk;
+        if ((uint64_t)step > rem) step = (uint32_t)rem;
+        if (allow_free && in_chunk == 0U && step == RV_PFLASH_CHUNK_SIZE && (fb == 0x00U || fb == 0xFFU)) {
+            if (pf->chunks_64k[c] != NULL) { free(pf->chunks_64k[c]); pf->chunks_64k[c] = NULL; ptr_changed = true; }
+            if (pf->default_fill[c] != fb) { pf->default_fill[c] = fb; ptr_changed = true; }
+        } else {
+            uint8_t *ch = __atomic_load_n(&pf->chunks_64k[c], __ATOMIC_ACQUIRE);
+            if (ch == NULL) {
+                if (pf->default_fill[c] != fb) {
+                    ch = (uint8_t *)malloc(RV_PFLASH_CHUNK_SIZE);
+                    if (ch == NULL) break;
+                    memset(ch, pf->default_fill[c], RV_PFLASH_CHUNK_SIZE);
+                    memset(ch + in_chunk, fb, step);
+                    __atomic_store_n(&pf->chunks_64k[c], ch, __ATOMIC_RELEASE);
+                    ptr_changed = true;
+                }
+            } else memset(ch + in_chunk, fb, step);
+        }
+        cur += (uint64_t)step; rem -= (uint64_t)step;
+    }
+    bool need_jit = (__atomic_load_n(&pf->has_jit_tb, __ATOMIC_ACQUIRE) != 0U);
+    if (ptr_changed || need_jit) machine_sync_flush_all_harts(m, need_jit);
+}
+void ocriscv_machine_pflash_patch(ocriscv_machine_t *machine, int slot, uint64_t offset,
+                                  const uint8_t *data, size_t len) {
+    if (machine == NULL || machine->m == NULL || slot < 0 || slot >= (int)RV_MAX_PFLASH_SLOTS ||
+        data == NULL || len == 0U) return;
+    rv64_machine_t *m = machine->m;
+    rv64_pflash_slot_t *pf = &m->pflash[(uint32_t)slot];
+    if (pf->size == 0ULL || pf->chunks_64k == NULL || pf->default_fill == NULL) return;
+    if (offset > pf->size || (uint64_t)len > pf->size - offset) return;
+    bool allocated_new_chunk = false;
+    uint64_t cur = offset; size_t rem = len; size_t src_pos = 0U;
+    while (rem > 0U) {
+        uint32_t c = (uint32_t)(cur >> RV_PFLASH_CHUNK_SHIFT);
+        uint32_t in_chunk = (uint32_t)(cur & RV_PFLASH_CHUNK_MASK);
+        size_t step = RV_PFLASH_CHUNK_SIZE - in_chunk;
+        if (step > rem) step = rem;
+        uint8_t *ch = __atomic_load_n(&pf->chunks_64k[c], __ATOMIC_ACQUIRE);
+        if (ch == NULL) {
+            ch = (uint8_t *)malloc(RV_PFLASH_CHUNK_SIZE);
+            if (ch == NULL) break;
+            memset(ch, pf->default_fill[c], RV_PFLASH_CHUNK_SIZE);
+            __atomic_store_n(&pf->chunks_64k[c], ch, __ATOMIC_RELEASE);
+            allocated_new_chunk = true;
+        }
+        memcpy(ch + in_chunk, data + src_pos, step);
+        cur += (uint64_t)step; rem -= step; src_pos += step;
+    }
+    bool need_jit = (__atomic_load_n(&pf->has_jit_tb, __ATOMIC_ACQUIRE) != 0U);
+    if (allocated_new_chunk || need_jit) machine_sync_flush_all_harts(m, need_jit);
+}
+
+/* Platform VRAM hooks (the C framebuffer device currently owns its own linear buffer;
+ * these hooks let future shared-VRAM integration drive the native JIT fast path). */
+uint32_t ocriscv_machine_configure_vram(ocriscv_machine_t *machine, uint64_t base_addr,
+                                        uint32_t width, uint32_t height, uint32_t aperture_bytes,
+                                        bool clear_memory) {
+    (void)machine; (void)base_addr; (void)width; (void)height;
+    (void)aperture_bytes; (void)clear_memory;
+    return 0U;
+}
+
+uint32_t *ocriscv_machine_vram_pixels(ocriscv_machine_t *machine, uint32_t *out_width,
+                                      uint32_t *out_height, uint64_t *out_aperture_bytes) {
+    (void)machine;
+    if (out_width) *out_width = 0;
+    if (out_height) *out_height = 0;
+    if (out_aperture_bytes) *out_aperture_bytes = 0;
+    return NULL;
+}
+
+void ocriscv_machine_vram_mark_written(ocriscv_machine_t *machine, bool has_writes) {
+    (void)machine; (void)has_writes;
+}
+
+void ocriscv_flush_tlb(ocriscv_machine_t *machine, uint32_t hart) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL) return;
+    tlb_flush(ctx);
+    rv64_softmmu_sync_active(ctx);
+}
+void ocriscv_flush_jit(ocriscv_machine_t *machine, uint32_t hart) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx != NULL && ctx->jit != NULL) rv64_jit_flush(ctx);
+}
+void ocriscv_set_hart_state(ocriscv_machine_t *machine, uint32_t hart, int state) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx != NULL) ctx->hart_state = (uint32_t)state;
+}
+int ocriscv_get_hart_state(const ocriscv_machine_t *machine, uint32_t hart) {
+    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+    return ctx != NULL ? (int)ctx->hart_state : -1;
+}
+
+void ocriscv_set_host_sbi_enabled(ocriscv_machine_t *machine, bool enabled) {
+    if (machine == NULL || machine->m == NULL) return;
+    for (uint32_t h = 0; h < machine->m->num_harts; ++h) {
+        if (machine->m->harts[h] != NULL) {
+            machine->m->harts[h]->host_sbi_enabled = enabled ? 1 : 0;
+        }
+    }
+}
+
+void ocriscv_boot_supervisor(ocriscv_machine_t *machine, uint32_t hart, uint64_t entry_pc,
+                             uint64_t dtb_pa) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL) return;
+    cpu_reset(ctx, entry_pc);
+    ctx->misa = (2ULL << 62) | (1ULL << 0) | (1ULL << 2) | (1ULL << 3) | (1ULL << 5) |
+                (1ULL << 8) | (1ULL << 12) | (1ULL << 18) | (1ULL << 20) | (1ULL << 21);
+    ctx->medeleg = 0xB1FFULL;
+    ctx->mideleg = (1ULL << 1) | (1ULL << 5) | (1ULL << 9);
+    ctx->mcounteren = 0x7ULL;
+    ctx->satp = 0ULL;
+    ctx->privilege = RV_PRIV_S;
+    ctx->host_sbi_enabled = 1;
+    ctx->regs[10] = 0ULL;
+    ctx->regs[11] = dtb_pa;
+    tlb_flush(ctx);
+    rv64_softmmu_sync_active(ctx);
+    if (ctx->jit != NULL) rv64_jit_flush(ctx);
+}
+
+
+/* ============================================================================
+ * Pure-C VM snapshot export/import (OCRSNAP1 binary container)
+ * ========================================================================== */
+typedef struct snap_buf { uint8_t *data; size_t len, cap; bool fail; } snap_buf_t;
+static void snap_put(snap_buf_t *b, const void *src, size_t n) {
+    if (b->fail) return;
+    if (n > SIZE_MAX - b->len) { b->fail = true; return; }
+    size_t need = b->len + n;
+    if (need > b->cap) {
+        size_t nc = b->cap ? b->cap : 4096U;
+        while (nc < need) { if (nc > SIZE_MAX / 2U) { nc = need; break; } nc *= 2U; }
+        uint8_t *nd = (uint8_t *)realloc(b->data, nc);
+        if (!nd) { b->fail = true; return; }
+        b->data = nd; b->cap = nc;
+    }
+    if (n > 0) memcpy(b->data + b->len, src, n);
+    b->len += n;
+}
+static void snap_put_u8(snap_buf_t *b, uint8_t v) { snap_put(b, &v, 1); }
+static void snap_put_u32(snap_buf_t *b, uint32_t v) { uint8_t x[4]={(uint8_t)v,(uint8_t)(v>>8),(uint8_t)(v>>16),(uint8_t)(v>>24)}; snap_put(b,x,4); }
+static void snap_put_u64(snap_buf_t *b, uint64_t v) { uint8_t x[8]; for(int i=0;i<8;i++) x[i]=(uint8_t)(v>>(i*8)); snap_put(b,x,8); }
+typedef struct snap_rd { const uint8_t *data; size_t len, pos; bool fail; } snap_rd_t;
+static void snap_get(snap_rd_t *r, void *dst, size_t n) {
+    if (r->fail || r->pos > r->len || n > r->len - r->pos) { r->fail = true; return; }
+    if (n > 0) memcpy(dst, r->data + r->pos, n);
+    r->pos += n;
+}
+static uint8_t snap_get_u8(snap_rd_t *r) { uint8_t v=0; snap_get(r,&v,1); return v; }
+static uint32_t snap_get_u32(snap_rd_t *r) { uint8_t x[4]={0}; snap_get(r,x,4); return (uint32_t)x[0]|((uint32_t)x[1]<<8)|((uint32_t)x[2]<<16)|((uint32_t)x[3]<<24); }
+static uint64_t snap_get_u64(snap_rd_t *r) { uint8_t x[8]={0}; snap_get(r,x,8); uint64_t v=0; for(int i=7;i>=0;i--) v=(v<<8)|x[i]; return v; }
+
+uint8_t *ocriscv_snapshot_export(ocriscv_machine_t *machine, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (machine == NULL || machine->m == NULL) return NULL;
+    rv64_machine_t *m = machine->m;
+    snap_buf_t b; memset(&b, 0, sizeof(b));
+    snap_put(&b, "OCRSNAP1", 8);
+    snap_put_u32(&b, 1U);
+    snap_put_u64(&b, m->ram_base);
+    snap_put_u64(&b, m->ram_size);
+    snap_put_u32(&b, m->num_harts);
+    uint32_t saved_pages = 0;
+    for (uint32_t i = 0; i < m->page_count; ++i) if (m->pages && m->pages[i] != NULL) saved_pages++;
+    snap_put_u32(&b, saved_pages);
+    if (m->pages) {
+        for (uint32_t i = 0; i < m->page_count; ++i) {
+            if (m->pages[i] == NULL) continue;
+            uint32_t plen = ram_page_length_m(m, i);
+            snap_put_u32(&b, i);
+            snap_put_u32(&b, plen);
+            snap_put(&b, m->pages[i], plen);
+        }
+    }
+    for (uint32_t h = 0; h < m->num_harts; ++h) {
+        rv64_cpu_t *c = m->harts[h];
+        if (c == NULL) { snap_put_u8(&b, 0); continue; }
+        snap_put_u8(&b, 1);
+        snap_put_u64(&b, c->pc);
+        snap_put(&b, c->regs, sizeof(c->regs));
+        snap_put(&b, c->fregs, sizeof(c->fregs));
+        snap_put_u32(&b, (uint32_t)c->privilege);
+        snap_put_u32(&b, (uint32_t)c->host_sbi_enabled);
+        snap_put_u32(&b, (uint32_t)c->res_valid);
+        snap_put_u32(&b, (uint32_t)c->pending_ecall_len);
+        snap_put_u32(&b, c->hart_state);
+        snap_put_u64(&b, c->res_addr);
+        snap_put_u64(&b, c->lr_res_val);
+        snap_put_u64(&b, c->mstatus);
+        snap_put_u64(&b, c->misa);
+        snap_put_u64(&b, c->medeleg);
+        snap_put_u64(&b, c->mideleg);
+        snap_put_u64(&b, c->mie);
+        snap_put_u64(&b, c->mtvec);
+        snap_put_u64(&b, c->mcounteren);
+        snap_put_u64(&b, c->mscratch);
+        snap_put_u64(&b, c->mepc);
+        snap_put_u64(&b, c->mcause);
+        snap_put_u64(&b, c->mtval);
+        snap_put_u64(&b, c->mip);
+        snap_put_u64(&b, c->mcycle);
+        snap_put_u64(&b, c->minstret);
+        snap_put_u64(&b, c->stvec);
+        snap_put_u64(&b, c->scounteren);
+        snap_put_u64(&b, c->sscratch);
+        snap_put_u64(&b, c->sepc);
+        snap_put_u64(&b, c->scause);
+        snap_put_u64(&b, c->stval);
+        snap_put_u64(&b, c->satp);
+        snap_put_u32(&b, c->fcsr);
+        snap_put(&b, c->vregs, sizeof(c->vregs));
+        snap_put_u64(&b, c->vstart);
+        snap_put_u64(&b, c->vl);
+        snap_put_u64(&b, c->vtype);
+        snap_put_u32(&b, c->vcsr);
+    }
+    if (b.fail) { free(b.data); return NULL; }
+    if (out_len) *out_len = b.len;
+    return b.data;
+}
+bool ocriscv_snapshot_import(ocriscv_machine_t *machine, const uint8_t *data, size_t len) {
+    if (machine == NULL || machine->m == NULL || data == NULL) return false;
+    rv64_machine_t *m = machine->m;
+    snap_rd_t r; memset(&r, 0, sizeof(r)); r.data = data; r.len = len;
+    char magic[8]; snap_get(&r, magic, 8);
+    if (r.fail || memcmp(magic, "OCRSNAP1", 8) != 0) return false;
+    uint32_t version = snap_get_u32(&r);
+    uint64_t ram_base = snap_get_u64(&r), ram_size = snap_get_u64(&r);
+    uint32_t num_harts = snap_get_u32(&r);
+    if (r.fail || version != 1U || ram_base != m->ram_base || ram_size != m->ram_size || num_harts != m->num_harts) return false;
+    uint32_t saved_pages = snap_get_u32(&r);
+    if (r.fail || saved_pages > m->page_count) return false;
+    ram_clear_m(m);
+    rv64_cpu_t *single_ctx = (m->num_harts == 1U) ? m->harts[0] : NULL;
+    for (uint32_t k = 0; k < saved_pages; ++k) {
+        uint32_t idx = snap_get_u32(&r), plen = snap_get_u32(&r);
+        if (r.fail || idx >= m->page_count || plen > RV_RAM_PAGE_SIZE || plen > r.len - r.pos) { ram_clear_m(m); return false; }
+        uint8_t *pg = ram_get_or_alloc_page_m(m, single_ctx, idx);
+        if (!pg) { ram_clear_m(m); return false; }
+        uint32_t expected = ram_page_length_m(m, idx);
+        uint32_t copy_len = plen < expected ? plen : expected;
+        if (copy_len > 0) memcpy(pg, r.data + r.pos, copy_len);
+        r.pos += plen;
+    }
+    for (uint32_t h = 0; h < num_harts; ++h) {
+        uint8_t present = snap_get_u8(&r);
+        if (r.fail) { ram_clear_m(m); return false; }
+        rv64_cpu_t *c = m->harts[h];
+        if (!present) continue;
+        if (!c) { ram_clear_m(m); return false; }
+        c->pc = snap_get_u64(&r);
+        snap_get(&r, c->regs, sizeof(c->regs));
+        snap_get(&r, c->fregs, sizeof(c->fregs));
+        c->privilege = (int32_t)snap_get_u32(&r);
+        c->host_sbi_enabled = (int32_t)snap_get_u32(&r);
+        c->res_valid = (int32_t)snap_get_u32(&r);
+        c->pending_ecall_len = (int32_t)snap_get_u32(&r);
+        c->hart_state = snap_get_u32(&r);
+        c->res_addr = snap_get_u64(&r);
+        c->lr_res_val = snap_get_u64(&r);
+        c->mstatus = snap_get_u64(&r);
+        c->misa = snap_get_u64(&r);
+        c->medeleg = snap_get_u64(&r);
+        c->mideleg = snap_get_u64(&r);
+        c->mie = snap_get_u64(&r);
+        c->mtvec = snap_get_u64(&r);
+        c->mcounteren = snap_get_u64(&r);
+        c->mscratch = snap_get_u64(&r);
+        c->mepc = snap_get_u64(&r);
+        c->mcause = snap_get_u64(&r);
+        c->mtval = snap_get_u64(&r);
+        c->mip = snap_get_u64(&r);
+        c->mcycle = snap_get_u64(&r);
+        c->minstret = snap_get_u64(&r);
+        c->stvec = snap_get_u64(&r);
+        c->scounteren = snap_get_u64(&r);
+        c->sscratch = snap_get_u64(&r);
+        c->sepc = snap_get_u64(&r);
+        c->scause = snap_get_u64(&r);
+        c->stval = snap_get_u64(&r);
+        c->satp = snap_get_u64(&r);
+        c->fcsr = snap_get_u32(&r);
+        snap_get(&r, c->vregs, sizeof(c->vregs));
+        c->vstart = snap_get_u64(&r);
+        c->vl = snap_get_u64(&r);
+        c->vtype = snap_get_u64(&r);
+        c->vcsr = snap_get_u32(&r);
+        if (r.fail) { ram_clear_m(m); return false; }
+    }
+    for (uint32_t h = 0; h < m->num_harts; ++h) {
+        if (!m->harts[h]) continue;
+        tlb_flush(m->harts[h]);
+        rv64_softmmu_sync_active(m->harts[h]);
+        if (m->harts[h]->jit) rv64_jit_flush(m->harts[h]);
+    }
+    return true;
+}
+bool ocriscv_snapshot_save_file(ocriscv_machine_t *machine, const char *path) {
+    if (!path) return false;
+    size_t len = 0;
+    uint8_t *blob = ocriscv_snapshot_export(machine, &len);
+    if (!blob) return false;
+    FILE *f = fopen(path, "wb");
+    if (!f) { free(blob); return false; }
+    bool ok = fwrite(blob, 1, len, f) == len && fclose(f) == 0;
+    if (!ok) fclose(f);
+    free(blob);
+    return ok;
+}
+bool ocriscv_snapshot_load_file(ocriscv_machine_t *machine, const char *path) {
+    if (!path) return false;
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
+    long end = ftell(f);
+    if (end <= 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return false; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)end);
+    if (!buf) { fclose(f); return false; }
+    bool ok = fread(buf, 1, (size_t)end, f) == (size_t)end;
+    fclose(f);
+    if (ok) ok = ocriscv_snapshot_import(machine, buf, (size_t)end);
+    free(buf);
+    return ok;
+}

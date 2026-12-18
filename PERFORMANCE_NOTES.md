@@ -94,6 +94,32 @@ x86-64 (verified on a real AMD Ryzen 7 7840H host and under `qemu-x86_64`):
   802.5ms -> 787.8ms (-1.8%). Guest digests and fallback=0 verified.
 
 Core / tooling architecture:
+- Pure-C full platform device foundation and standalone Linux boot client:
+  - Added `ocriscv_device_t` MMIO device-bus API to `libocriscv`
+    (`native/src/ocriscv_platform.c`) with device registration, reset/tick
+    fan-out and MMIO dispatch integrated into the pure-C control loop.
+  - Added pure-C implementations and public APIs for UART16550
+    (`ocriscv_uart.c`, FIFO/IRQ/loopback/query tracking), SiFive Syscon,
+    CLINT, Goldfish RTC (`ocriscv_basic_dev.c`), QEMU fw_cfg MMIO/DMA,
+    linear 32bpp framebuffer with dirty tiles/present callback
+    (`ocriscv_framebuffer.c`), and VirtIO-MMIO v2 block device with file/memory
+    backends (`ocriscv_virtio_block.c`).
+  - Extended the control loop with device-bus dispatch, full single-hart Host
+    SBI handling (legacy console/timer/IPI/fence/shutdown, BASE/TIME/sPI/RFNC/
+    HSM/SRST/DBCN/PMU probes), WFI timer-advance wait, and Syscon shutdown/reboot.
+  - Added pure-C Linux/A20OS boot loader (`ocriscv_boot.c`): raw RISC-V Image
+    and ELF64 loading, initrd placement, FDT generation at top-of-RAM, RV64GCV
+    supervisor CSR setup and ISO9660 `/boot/Image` extraction.
+  - `ocriscv-cli` now creates the same platform device set with `--iso/--kernel/
+    --initrd/--drive/--fb/--rtc/--fwcfg`, boots A20OS directly from
+    `A20OS-Disk.iso` + `A20OS.img` with no JVM, reaches the A20OS shell prompt
+    (`a20os:~#`), mounts the ext4 root via VirtIO block, and can dump
+    `--fb-out` PPM images.
+  - Added `native/tests/platform_test.c` covering UART IRQ/IRQ-disable, CLINT
+    registers/SBI timer, RTC alarm IRQ, fw_cfg selector/file directory/DMA,
+    framebuffer dirty/present and VirtIO block IN/OUT/IRQ; all C core/CLI tests
+    pass.
+
 - FDT construction, PLIC dispatch and the main control loop are now pure C in
   `libocriscv`:
   - `native/src/ocriscv_fdt.c` implements the complete QEMU-virt FDT v17

@@ -1,21 +1,58 @@
-/* Pure C platform control loop: reset init, UART16550, PLIC dispatch, CLINT/SBI/ECALL. */
-#include "../include/ocriscv.h"
+/* Pure-C platform control loop: device bus dispatch, reset init, SBI/ECALL, WFI. */
+#include "ocriscv_platform_internal.h"
 
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
+#define SBI_SUCCESS 0LL
+#define SBI_ERR_FAILED -1LL
+#define SBI_ERR_NOT_SUPPORTED -2LL
+#define SBI_ERR_INVALID_PARAM -3LL
+#define SBI_ERR_DENIED -4LL
+#define SBI_ERR_INVALID_ADDRESS -5LL
+#define SBI_ERR_ALREADY_AVAILABLE -6LL
+#define SBI_ERR_ALREADY_STARTED -7LL
+#define SBI_ERR_ALREADY_STOPPED -8LL
+
+#define SBI_EID_LEGACY_SET_TIMER 0x00ULL
+#define SBI_EID_LEGACY_CONSOLE_PUTCHAR 0x01ULL
+#define SBI_EID_LEGACY_CONSOLE_GETCHAR 0x02ULL
+#define SBI_EID_LEGACY_CLEAR_IPI 0x03ULL
+#define SBI_EID_LEGACY_SEND_IPI 0x04ULL
+#define SBI_EID_LEGACY_REMOTE_FENCE_I 0x05ULL
+#define SBI_EID_LEGACY_REMOTE_SFENCE_VMA 0x06ULL
+#define SBI_EID_LEGACY_REMOTE_SFENCE_VMA_ASID 0x07ULL
+#define SBI_EID_LEGACY_SHUTDOWN 0x08ULL
+#define SBI_EID_BASE 0x10ULL
+#define SBI_EID_TIME 0x54494D45ULL
+#define SBI_EID_SPI 0x00735049ULL
+#define SBI_EID_RFNC 0x52464E43ULL
+#define SBI_EID_HSM 0x0048534DULL
+#define SBI_EID_SRST 0x53525354ULL
+#define SBI_EID_DBCN 0x4442434EULL
+#define SBI_EID_PMU 0x00504D55ULL
+#define SBI_EID_SUSP 0x53555350ULL
+
+#define MIP_SSIP (1ULL << 1)
+#define MIP_SEIP (1ULL << 9)
+#define MIP_MEIP (1ULL << 11)
+
 struct ocriscv_control {
     ocriscv_machine_t *machine;
     ocriscv_plic_t *plic;
     bool owns_plic;
-    ocriscv_clint_t clint;
+    ocriscv_clint_t internal_clint;
+    ocriscv_clint_t *clint;
+    ocriscv_uart_t *uart;
+    ocriscv_syscon_t *syscon;
     uint64_t uart_base;
     uint64_t plic_base;
     int64_t max_steps;
     int32_t chunk_steps;
     bool enable_uart;
     bool enable_plic;
+    bool wfi_wait;
     ocriscv_uart_tx_fn uart_tx;
     void *uart_user;
 };
@@ -25,7 +62,7 @@ static void control_sync_plic_mips(ocriscv_control_t *control) {
     uint32_t nh = ocriscv_num_harts(control->machine);
     for (uint32_t h = 0; h < nh; ++h) {
         uint64_t wanted = ocriscv_plic_pending_mip_bits(control->plic, (int)h);
-        uint64_t ext_mask = OCRISCV_MIP_MEIP | OCRISCV_MIP_SEIP;
+        uint64_t ext_mask = MIP_MEIP | MIP_SEIP;
         uint64_t set_bits = wanted & ext_mask;
         uint64_t clear_bits = (~wanted) & ext_mask;
         if (set_bits != 0ULL || clear_bits != 0ULL) {
@@ -56,6 +93,9 @@ ocriscv_control_t *ocriscv_control_create(ocriscv_machine_t *machine,
     c->enable_plic = o->enable_plic;
     c->uart_tx = o->uart_tx;
     c->uart_user = o->uart_user;
+    c->uart = o->external_uart;
+    c->syscon = o->external_syscon;
+    c->wfi_wait = o->wfi_wait;
     if (o->external_plic != NULL) {
         c->plic = o->external_plic;
         c->owns_plic = false;
@@ -67,12 +107,13 @@ ocriscv_control_t *ocriscv_control_create(ocriscv_machine_t *machine,
         }
         c->owns_plic = true;
     }
-    c->clint.mtime = 0ULL;
-    c->clint.mtimecmp = UINT64_MAX;
-    c->clint.stimecmp = UINT64_MAX;
-    c->clint.sbi_timer_armed = 0;
-    c->clint.msip = 0;
-    c->clint.ticks_per_256_insns = 256;
+    c->internal_clint.mtime = 0ULL;
+    c->internal_clint.mtimecmp = UINT64_MAX;
+    c->internal_clint.stimecmp = UINT64_MAX;
+    c->internal_clint.sbi_timer_armed = 0;
+    c->internal_clint.msip = 0;
+    c->internal_clint.ticks_per_256_insns = 256;
+    c->clint = (o->external_clint != NULL) ? o->external_clint : &c->internal_clint;
     return c;
 }
 
@@ -87,7 +128,7 @@ ocriscv_plic_t *ocriscv_control_plic(const ocriscv_control_t *control) {
 }
 
 ocriscv_clint_t *ocriscv_control_clint(ocriscv_control_t *control) {
-    return control != NULL ? &control->clint : NULL;
+    return control != NULL ? control->clint : NULL;
 }
 
 void ocriscv_control_reset(ocriscv_control_t *control, uint64_t entry_pc) {
@@ -95,36 +136,39 @@ void ocriscv_control_reset(ocriscv_control_t *control, uint64_t entry_pc) {
     uint32_t nh = ocriscv_num_harts(control->machine);
     for (uint32_t h = 0; h < nh; ++h) {
         ocriscv_reset(control->machine, h, entry_pc);
-        ocriscv_update_mip_bits(control->machine, h, 0ULL,
-                                OCRISCV_MIP_MEIP | OCRISCV_MIP_SEIP);
+        ocriscv_update_mip_bits(control->machine, h, 0ULL, MIP_MEIP | MIP_SEIP);
     }
+    ocriscv_machine_reset_devices(control->machine);
     if (control->plic != NULL) ocriscv_plic_reset(control->plic);
-    control->clint.mtime = 0ULL;
-    control->clint.mtimecmp = UINT64_MAX;
-    control->clint.stimecmp = UINT64_MAX;
-    control->clint.sbi_timer_armed = 0;
-    control->clint.msip = 0;
+    if (control->clint != &control->internal_clint) {
+        /* External CLINT device reset refreshed its shared params; keep pointer valid. */
+    } else {
+        control->internal_clint.mtime = 0ULL;
+        control->internal_clint.mtimecmp = UINT64_MAX;
+        control->internal_clint.stimecmp = UINT64_MAX;
+        control->internal_clint.sbi_timer_armed = 0;
+        control->internal_clint.msip = 0;
+    }
 }
 
 static void control_emit_uart(ocriscv_control_t *c, uint8_t ch) {
-    if (c->uart_tx != NULL) c->uart_tx(c->uart_user, ch);
-}
-
-static uint64_t control_read_u32(ocriscv_plic_t *plic, uint64_t off) {
-    return (uint64_t)ocriscv_plic_read32(plic, off);
+    if (c->uart != NULL) {
+        ocriscv_uart_sbi_putchar(c->uart, ch);
+    } else if (c->uart_tx != NULL) {
+        c->uart_tx(c->uart_user, ch);
+    }
 }
 
 static uint64_t control_plic_read(ocriscv_plic_t *plic, uint64_t off, uint32_t width) {
     if (plic == NULL) return 0ULL;
     switch (width) {
-    case 1U: return (control_read_u32(plic, off & ~3ULL) >> ((off & 3ULL) * 8ULL)) & 0xFFULL;
-    case 2U: return (control_read_u32(plic, off & ~3ULL) >> ((off & 2ULL) * 8ULL)) & 0xFFFFULL;
-    case 4U: return control_read_u32(plic, off) & 0xFFFFFFFFULL;
+    case 1U: return ocriscv_plic_read8(plic, off);
+    case 2U: return ocriscv_plic_read16(plic, off);
+    case 4U: return ocriscv_plic_read32(plic, off);
     case 8U: return ocriscv_plic_read64(plic, off);
     default: return 0ULL;
     }
 }
-
 static void control_plic_write(ocriscv_plic_t *plic, uint64_t off, uint32_t width, uint64_t value) {
     if (plic == NULL) return;
     switch (width) {
@@ -134,6 +178,202 @@ static void control_plic_write(ocriscv_plic_t *plic, uint64_t off, uint32_t widt
     case 8U: ocriscv_plic_write64(plic, off, value); break;
     default: break;
     }
+}
+
+static bool control_sbi_extension_supported(uint64_t eid) {
+    if (eid >= SBI_EID_LEGACY_SET_TIMER && eid <= SBI_EID_LEGACY_SHUTDOWN) return true;
+    return eid == SBI_EID_BASE || eid == SBI_EID_TIME || eid == SBI_EID_SPI || eid == SBI_EID_RFNC ||
+           eid == SBI_EID_HSM || eid == SBI_EID_SRST || eid == SBI_EID_DBCN ||
+           eid == SBI_EID_PMU || eid == SBI_EID_SUSP;
+}
+
+static int64_t control_read_guest_u64(ocriscv_control_t *c, uint64_t addr, uint64_t *out) {
+    if (c == NULL || out == NULL) return SBI_ERR_INVALID_ADDRESS;
+    uint8_t b[8];
+    if (!ocriscv_ram_read(c->machine, addr, b, 8U)) return SBI_ERR_INVALID_ADDRESS;
+    uint64_t v = 0;
+    for (unsigned i = 0; i < 8; ++i) v |= (uint64_t)b[i] << (8U * i);
+    *out = v;
+    return SBI_SUCCESS;
+}
+
+static bool control_handle_sbi(ocriscv_control_t *c, ocriscv_control_result_t *out, bool *should_exit) {
+    *should_exit = false;
+    uint64_t eid = ocriscv_get_reg(c->machine, 0U, 17U);
+    uint64_t fid = ocriscv_get_reg(c->machine, 0U, 16U);
+    uint64_t a0 = ocriscv_get_reg(c->machine, 0U, 10U);
+    uint64_t a1 = ocriscv_get_reg(c->machine, 0U, 11U);
+    uint64_t a2 = ocriscv_get_reg(c->machine, 0U, 12U);
+    uint64_t a3 = ocriscv_get_reg(c->machine, 0U, 13U);
+    uint64_t a4 = ocriscv_get_reg(c->machine, 0U, 14U);
+    uint64_t ret0 = SBI_SUCCESS, ret1 = 0ULL;
+    bool advance = true;
+    ocriscv_clint_t *clint = c->clint;
+    if (eid == SBI_EID_LEGACY_SET_TIMER) {
+        if (clint) { clint->stimecmp = a0; clint->sbi_timer_armed = 1; }
+        ret0 = SBI_SUCCESS;
+    } else if (eid == SBI_EID_LEGACY_CONSOLE_PUTCHAR) {
+        control_emit_uart(c, (uint8_t)(a0 & 0xFFULL));
+        ret0 = SBI_SUCCESS;
+    } else if (eid == SBI_EID_LEGACY_CONSOLE_GETCHAR) {
+        int ch = c->uart != NULL ? ocriscv_uart_sbi_getchar(c->uart) : -1;
+        if (c->uart == NULL && ch == -1) ch = -1;
+        ret0 = (uint64_t)(int64_t)ch;
+    } else if (eid == SBI_EID_LEGACY_CLEAR_IPI) {
+        ocriscv_update_mip_bits(c->machine, 0U, 0ULL, MIP_SSIP);
+        ret0 = SBI_SUCCESS;
+    } else if (eid == SBI_EID_LEGACY_SEND_IPI) {
+        uint64_t mask = 0;
+        if (a0 != 0) (void)control_read_guest_u64(c, a0, &mask);
+        else mask = ~0ULL;
+        if (mask & 1ULL) ocriscv_update_mip_bits(c->machine, 0U, MIP_SSIP, 0ULL);
+        ret0 = SBI_SUCCESS;
+    } else if (eid == SBI_EID_LEGACY_REMOTE_FENCE_I || eid == SBI_EID_LEGACY_REMOTE_SFENCE_VMA ||
+               eid == SBI_EID_LEGACY_REMOTE_SFENCE_VMA_ASID) {
+        uint32_t nh = ocriscv_num_harts(c->machine);
+        for (uint32_t h = 0; h < nh; ++h) {
+            if (eid == SBI_EID_LEGACY_REMOTE_FENCE_I) ocriscv_flush_jit(c->machine, h);
+            ocriscv_flush_tlb(c->machine, h);
+        }
+        ret0 = SBI_SUCCESS;
+    } else if (eid == SBI_EID_LEGACY_SHUTDOWN) {
+        ret0 = SBI_SUCCESS;
+        out->exit_code = 0;
+        out->exit_value = 0;
+        *should_exit = true;
+    } else if (eid == SBI_EID_BASE) {
+        if (fid == 0) ret1 = 0x02000000ULL;
+        else if (fid == 1) ret1 = 0x4F435256ULL;
+        else if (fid == 2) ret1 = 0x00010000ULL;
+        else if (fid == 3) ret1 = control_sbi_extension_supported(a0) ? 1ULL : 0ULL;
+        else if (fid == 4 || fid == 5 || fid == 6) ret1 = 0ULL;
+        else ret0 = (uint64_t)SBI_ERR_NOT_SUPPORTED;
+    } else if (eid == SBI_EID_TIME) {
+        if (fid == 0) {
+            if (clint) { clint->stimecmp = a0; clint->sbi_timer_armed = 1; }
+            ret0 = SBI_SUCCESS;
+            ret1 = 0;
+        } else ret0 = (uint64_t)SBI_ERR_NOT_SUPPORTED;
+    } else if (eid == SBI_EID_SPI) {
+        if (fid == 0) {
+            uint32_t nh = ocriscv_num_harts(c->machine);
+            if (a1 != 0 && a1 != (uint64_t)-1LL && a1 >= nh) {
+                ret0 = (uint64_t)SBI_ERR_INVALID_PARAM;
+            } else {
+                if (a1 == (uint64_t)-1LL) {
+                    for (uint32_t h = 0; h < nh; ++h) ocriscv_update_mip_bits(c->machine, h, MIP_SSIP, 0ULL);
+                } else {
+                    for (uint32_t h = 0; h < nh; ++h) {
+                        uint64_t bit = (uint64_t)h - a1;
+                        if (bit < 64ULL && ((a0 >> bit) & 1ULL)) {
+                            ocriscv_update_mip_bits(c->machine, h, MIP_SSIP, 0ULL);
+                        }
+                    }
+                }
+                ret0 = SBI_SUCCESS;
+            }
+        } else ret0 = (uint64_t)SBI_ERR_NOT_SUPPORTED;
+    } else if (eid == SBI_EID_RFNC) {
+        if (fid > 6) ret0 = (uint64_t)SBI_ERR_NOT_SUPPORTED;
+        else {
+            uint32_t nh = ocriscv_num_harts(c->machine);
+            if (a1 != 0 && a1 != (uint64_t)-1LL && a1 >= nh) ret0 = (uint64_t)SBI_ERR_INVALID_PARAM;
+            else {
+                for (uint32_t h = 0; h < nh; ++h) {
+                    bool sel = (a1 == (uint64_t)-1LL);
+                    if (!sel) {
+                        uint64_t bit = (uint64_t)h - a1;
+                        sel = (bit < 64ULL && ((a0 >> bit) & 1ULL));
+                    }
+                    if (sel) {
+                        if (fid == 0) ocriscv_flush_jit(c->machine, h);
+                        ocriscv_flush_tlb(c->machine, h);
+                    }
+                }
+                ret0 = SBI_SUCCESS;
+            }
+        }
+    } else if (eid == SBI_EID_HSM) {
+        if (fid == 0) {
+            if (a1 == 0 || (a1 & 3ULL) != 0ULL) ret0 = (uint64_t)SBI_ERR_INVALID_ADDRESS;
+            else if (a0 == 0) ret0 = (uint64_t)SBI_ERR_ALREADY_AVAILABLE;
+            else if (a0 >= ocriscv_num_harts(c->machine)) ret0 = (uint64_t)SBI_ERR_INVALID_PARAM;
+            else {
+                ocriscv_reset(c->machine, (uint32_t)a0, a1);
+                ocriscv_set_hart_state(c->machine, (uint32_t)a0, 2);
+                ret0 = SBI_SUCCESS;
+            }
+        } else if (fid == 1) {
+            ret0 = SBI_SUCCESS;
+            out->exit_code = 0;
+            out->exit_value = 0;
+            *should_exit = true;
+        } else if (fid == 2) {
+            if (a0 >= ocriscv_num_harts(c->machine)) ret0 = (uint64_t)SBI_ERR_INVALID_PARAM;
+            else {
+                int st = ocriscv_get_hart_state(c->machine, (uint32_t)a0);
+                ret0 = SBI_SUCCESS;
+                ret1 = (st == 2) ? 0ULL : 1ULL;
+            }
+        } else if (fid == 3) {
+            ret0 = (uint64_t)SBI_ERR_NOT_SUPPORTED;
+        } else ret0 = (uint64_t)SBI_ERR_NOT_SUPPORTED;
+    } else if (eid == SBI_EID_SRST) {
+        if (fid != 0) ret0 = (uint64_t)SBI_ERR_NOT_SUPPORTED;
+        else if (a1 != 0 && a1 != 1) ret0 = (uint64_t)SBI_ERR_INVALID_PARAM;
+        else if (a0 == 0) {
+            ret0 = SBI_SUCCESS;
+            out->exit_code = 0;
+            out->exit_value = 0;
+            *should_exit = true;
+        } else if (a0 == 1 || a0 == 2) {
+            ret0 = SBI_SUCCESS;
+            out->exit_code = 0;
+            out->exit_value = a0;
+            out->reboot = true;
+            *should_exit = true;
+        } else ret0 = (uint64_t)SBI_ERR_INVALID_PARAM;
+    } else if (eid == SBI_EID_DBCN) {
+        if (fid != 0) ret0 = (uint64_t)SBI_ERR_NOT_SUPPORTED;
+        else {
+            uint64_t n = a0;
+            uint64_t base = a1 | (a2 << 32);
+            uint64_t written = 0;
+            while (written < n) {
+                uint8_t buf[512];
+                size_t chunk = (size_t)((n - written) > sizeof(buf) ? sizeof(buf) : (n - written));
+                if (!ocriscv_ram_read(c->machine, base + written, buf, chunk)) {
+                    if (written == 0) { ret0 = (uint64_t)SBI_ERR_INVALID_ADDRESS; ret1 = 0; }
+                    break;
+                }
+                for (size_t i = 0; i < chunk; ++i) control_emit_uart(c, buf[i]);
+                written += chunk;
+            }
+            if (ret0 == SBI_SUCCESS) { ret1 = written; }
+        }
+    } else if (eid == SBI_EID_PMU) {
+        if (fid == 0) { ret0 = SBI_SUCCESS; ret1 = 11; }
+        else if (fid == 1) {
+            if (a0 >= 11) ret0 = (uint64_t)SBI_ERR_INVALID_PARAM;
+            else {
+                ret0 = SBI_SUCCESS;
+                if (a0 == 0) ret1 = 0xC00ULL | (63ULL << 12);
+                else if (a0 == 1) ret1 = 0xC01ULL | (63ULL << 12);
+                else if (a0 == 2) ret1 = 0xC02ULL | (63ULL << 12);
+                else ret1 = (63ULL << 12) | (1ULL << 63);
+            }
+        } else if (fid == 5 || fid == 6) { ret0 = SBI_SUCCESS; ret1 = 0; }
+        else ret0 = (uint64_t)SBI_ERR_NOT_SUPPORTED;
+    } else if (eid == SBI_EID_SUSP) {
+        ret0 = (uint64_t)SBI_ERR_NOT_SUPPORTED;
+    } else {
+        ret0 = (uint64_t)SBI_ERR_NOT_SUPPORTED;
+    }
+    if (*should_exit) return true;
+    ocriscv_set_reg(c->machine, 0U, 10U, ret0);
+    ocriscv_set_reg(c->machine, 0U, 11U, ret1);
+    if (advance) ocriscv_advance_pc_after_ecall(c->machine, 0U);
+    return false;
 }
 
 int ocriscv_control_run(ocriscv_control_t *control, ocriscv_control_result_t *out) {
@@ -147,17 +387,28 @@ int ocriscv_control_run(ocriscv_control_t *control, ocriscv_control_result_t *ou
             out->max_steps_reached = true;
             return 0;
         }
+        ocriscv_machine_tick_devices(control->machine, ocriscv_host_monotonic_ns());
+        if (control->syscon != NULL) {
+            int act = ocriscv_syscon_requested_action(control->syscon);
+            if (act != OCRISCV_SYSCON_ACTION_NONE) {
+                out->steps_executed = total;
+                out->exit_code = 0;
+                out->exit_value = (uint64_t)act;
+                out->reboot = (act == OCRISCV_SYSCON_ACTION_REBOOT);
+                return 0;
+            }
+        }
         control_sync_plic_mips(control);
         int64_t remain = control->max_steps - total;
         int32_t chunk = control->chunk_steps;
         if ((int64_t)chunk > remain) chunk = (int32_t)remain;
         ocriscv_slice_result_t res;
-        int rc = ocriscv_run_slice(control->machine, 0U, chunk, &control->clint, &res);
+        int rc = ocriscv_run_slice(control->machine, 0U, chunk, control->clint, &res);
         total += res.steps_executed;
-        if (res.new_mtime > control->clint.mtime) control->clint.mtime = res.new_mtime;
+        if (res.new_mtime > control->clint->mtime) control->clint->mtime = res.new_mtime;
         if (res.timer_valid) {
-            control->clint.stimecmp = res.stimecmp;
-            control->clint.sbi_timer_armed = res.sbi_timer_armed;
+            control->clint->stimecmp = res.stimecmp;
+            control->clint->sbi_timer_armed = res.sbi_timer_armed;
         }
         if (rc == OCRISCV_EXIT_BUDGET) {
             if (res.steps_executed <= 0) {
@@ -173,12 +424,37 @@ int ocriscv_control_run(ocriscv_control_t *control, ocriscv_control_result_t *ou
             bool handled = false;
             uint64_t addr = res.mmio_phys_addr;
             uint32_t width = res.mmio_width;
-            if (control->enable_uart && control->uart_base != 0ULL &&
-                addr >= control->uart_base && addr < control->uart_base + 8ULL) {
+            /* 1) Registered platform devices first. */
+            if (is_read) {
+                if (ocriscv_machine_mmio_read(control->machine, addr, width, &value)) {
+                    handled = true;
+                }
+            } else {
+                if (ocriscv_machine_mmio_write(control->machine, addr, width, res.mmio_write_val)) {
+                    handled = true;
+                }
+            }
+            if (handled) {
+                control_sync_plic_mips(control);
+                if (control->syscon != NULL) {
+                    int act = ocriscv_syscon_requested_action(control->syscon);
+                    if (act != OCRISCV_SYSCON_ACTION_NONE) {
+                        bool trap = ocriscv_complete_mmio(control->machine, 0U, value, false, 0ULL, 0ULL);
+                        total++;
+                        (void)trap;
+                        out->steps_executed = total;
+                        out->exit_code = 0;
+                        out->exit_value = (uint64_t)act;
+                        out->reboot = (act == OCRISCV_SYSCON_ACTION_REBOOT);
+                        return 0;
+                    }
+                }
+            } else if (control->enable_uart && control->uart_base != 0ULL &&
+                       addr >= control->uart_base && addr < control->uart_base + 8ULL) {
                 uint64_t off = addr - control->uart_base;
                 if (is_read) {
-                    if (off == 5ULL) value = 0x60ULL; /* LSR: THRE | TEMT */
-                    else if (off == 2ULL) value = 0x01ULL; /* IIR: none pending */
+                    if (off == 5ULL) value = 0x60ULL;
+                    else if (off == 2ULL) value = 0x01ULL;
                     else value = 0ULL;
                 } else if (off == 0ULL) {
                     control_emit_uart(control, (uint8_t)(res.mmio_write_val & 0xFFULL));
@@ -191,11 +467,10 @@ int ocriscv_control_run(ocriscv_control_t *control, ocriscv_control_result_t *ou
                 else control_plic_write(control->plic, off, width, res.mmio_write_val);
                 handled = true;
                 control_sync_plic_mips(control);
-            } else if (addr >= 0x00100000ULL && addr < 0x00101000ULL) {
-                /* SiFive test/syscon: finisher writes request platform shutdown/reset. */
+            } else if (addr >= OCRISCV_SYSCON_BASE_ADDR && addr < OCRISCV_SYSCON_BASE_ADDR + OCRISCV_SYSCON_SIZE) {
                 if (!is_read) {
                     uint16_t v = (uint16_t)(res.mmio_write_val & 0xFFFFULL);
-                    if (v == 0x5555U) {
+                    if (v == 0x5555U || v == 0x3333U) {
                         out->steps_executed = total;
                         out->exit_code = 0;
                         out->exit_value = v;
@@ -231,26 +506,35 @@ int ocriscv_control_run(ocriscv_control_t *control, ocriscv_control_result_t *ou
             return out->exit_code;
         }
         if (rc == OCRISCV_EXIT_SBI_ECALL) {
-            uint64_t eid = ocriscv_get_reg(control->machine, 0U, 17U);
-            uint64_t a0 = ocriscv_get_reg(control->machine, 0U, 10U);
-            if (eid == 1ULL) {
-                control_emit_uart(control, (uint8_t)(a0 & 0xFFULL));
-                ocriscv_advance_pc_after_ecall(control->machine, 0U);
-                total++;
-                continue;
+            bool should_exit = false;
+            (void)control_handle_sbi(control, out, &should_exit);
+            total++;
+            if (should_exit) {
+                out->steps_executed = total;
+                return out->exit_code;
             }
-            if (eid == 0ULL) {
-                ocriscv_set_reg(control->machine, 0U, 10U, 0ULL);
-                ocriscv_advance_pc_after_ecall(control->machine, 0U);
-                total++;
-                continue;
-            }
-            out->steps_executed = total;
-            out->exit_value = a0;
-            out->exit_code = (int)(a0 & 0xFFULL);
-            return out->exit_code;
+            continue;
         }
         if (rc == OCRISCV_EXIT_WFI) {
+            if (!control->wfi_wait) {
+                out->steps_executed = total;
+                out->exit_code = 0;
+                out->wfi = true;
+                return 0;
+            }
+            control_sync_plic_mips(control);
+            uint64_t now = control->clint->mtime;
+            uint64_t next = UINT64_MAX;
+            if (control->clint->mtimecmp > now && control->clint->mtimecmp < next) next = control->clint->mtimecmp;
+            if (control->clint->sbi_timer_armed && control->clint->stimecmp > now &&
+                control->clint->stimecmp < next) next = control->clint->stimecmp;
+            uint64_t pending = control->plic != NULL ? (ocriscv_plic_pending_mip_bits(control->plic, 0) & (MIP_MEIP | MIP_SEIP)) : 0ULL;
+            if (pending != 0ULL) continue;
+            if (next != UINT64_MAX) {
+                control->clint->mtime = next;
+                ocriscv_set_reg(control->machine, 0U, 10U, ocriscv_get_reg(control->machine, 0U, 10U));
+                continue;
+            }
             out->steps_executed = total;
             out->exit_code = 0;
             out->wfi = true;

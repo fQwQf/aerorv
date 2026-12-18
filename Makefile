@@ -1,7 +1,8 @@
 # OC-RISC-V Native RV64GCV JNI Engine Makefile
 # Linux x86-64 / AArch64 (.so) and Windows x86-64 (.dll).
 
-SRC := src/ocriscv_native.c src/ocriscv_jit.c src/ocriscv_fdt.c src/ocriscv_plic.c src/ocriscv_control.c src/ocriscv_h264.c src/ocriscv_opus.c
+PLATFORM_SRC := src/ocriscv_platform.c src/ocriscv_uart.c src/ocriscv_basic_dev.c src/ocriscv_framebuffer.c src/ocriscv_pflash.c src/ocriscv_virtio_block.c src/ocriscv_virtio_console.c src/ocriscv_virtio_net.c src/ocriscv_virtio_input.c src/ocriscv_virtio_gpu.c src/ocriscv_virtio_sound.c src/ocriscv_virtio_scsi.c src/ocriscv_multiport.c src/ocriscv_gfx.c src/ocriscv_oc_value.c src/ocriscv_oc_bridge.c src/ocriscv_pci.c src/ocriscv_pci_devices.c src/ocriscv_ac97.c src/ocriscv_sb16.c src/ocriscv_hda.c src/ocriscv_storage_extra.c src/ocriscv_audio_channel.c src/ocriscv_usb.c src/ocriscv_xhci.c src/ocriscv_boot.c
+SRC := src/ocriscv_native.c src/ocriscv_jit.c src/ocriscv_fdt.c src/ocriscv_plic.c src/ocriscv_control.c $(PLATFORM_SRC) src/ocriscv_h264.c src/ocriscv_opus.c
 HDR := src/ocriscv_native.h src/ocriscv_jit.h src/ocriscv_h264.h src/ocriscv_opus.h include/ocriscv.h
 
 LINUX_OUT := ../src/main/resources/assets/ocriscv/natives/linux-x86_64/libocriscv_native.so
@@ -89,7 +90,7 @@ CORE_LIB := $(CORE_DIR)/libocriscv.a
 CORE_SO  := $(CORE_DIR)/libocriscv.so
 CLI_BIN  := $(CORE_DIR)/ocriscv-cli
 CORE_CFLAGS := -O3 -fomit-frame-pointer -fno-math-errno -std=c11 -Wall -Wextra \
-	-DOCRISCV_NO_JNI -fPIC -Iinclude
+	-DOCRISCV_NO_JNI -DOCRISCV_H264_NO_JNI -DOCRISCV_OPUS_NO_JNI -fPIC -Iinclude
 
 .PHONY: core cli test-core check-macos-hal
 check-macos-hal:
@@ -118,7 +119,12 @@ $(CORE_DIR)/ocriscv_control.o: src/ocriscv_control.c include/ocriscv.h
 	@mkdir -p $(CORE_DIR)
 	$(CC_LINUX) $(CORE_CFLAGS) -c $< -o $@
 
-CORE_OBJS := $(CORE_DIR)/ocriscv_native.o $(CORE_DIR)/ocriscv_jit.o $(CORE_DIR)/ocriscv_fdt.o $(CORE_DIR)/ocriscv_plic.o $(CORE_DIR)/ocriscv_control.o
+CORE_OBJS := $(CORE_DIR)/ocriscv_native.o $(CORE_DIR)/ocriscv_jit.o $(CORE_DIR)/ocriscv_fdt.o $(CORE_DIR)/ocriscv_plic.o $(CORE_DIR)/ocriscv_control.o \
+	$(patsubst src/%.c,$(CORE_DIR)/%.o,$(PLATFORM_SRC)) $(CORE_DIR)/ocriscv_h264.o $(CORE_DIR)/ocriscv_opus.o
+
+$(CORE_DIR)/%.o: src/%.c include/ocriscv.h src/ocriscv_h264.h src/ocriscv_opus.h
+	@mkdir -p $(CORE_DIR)
+	$(CC_LINUX) $(CORE_CFLAGS) -c $< -o $@
 
 $(CORE_LIB): $(CORE_OBJS)
 	$(AR) rcs $@ $^
@@ -134,6 +140,8 @@ test-core: core cli
 	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	$(CC_LINUX) $(CORE_CFLAGS) tests/core_api_test.c $(CORE_LIB) -lm -o "$$tmp/core_test"; \
 	"$$tmp/core_test"; \
+	$(CC_LINUX) $(CORE_CFLAGS) tests/platform_test.c $(CORE_LIB) -lm -o "$$tmp/platform_test"; \
+	"$$tmp/platform_test"; \
 	sh tests/run_core_cli_test.sh "$(CLI_BIN)"; \
 	echo "Core/CLI tests OK"
 
@@ -142,4 +150,4 @@ test-core: core cli
 test-jit:
 	@set -e; runner=$$(mktemp); trap 'rm -f "$$runner"' EXIT; \
 	$(CC_LINUX) $(CFLAGS_COMMON) -I"$(JAVA_HOME_LINUX)/include" -I"$(JAVA_HOME_LINUX)/include/linux" \
-		tests/jit_parity.c src/ocriscv_jit.c src/ocriscv_fdt.c src/ocriscv_plic.c src/ocriscv_control.c -lm -pthread -o "$$runner"; "$$runner"
+		tests/jit_parity.c src/ocriscv_jit.c src/ocriscv_fdt.c src/ocriscv_plic.c src/ocriscv_control.c $(PLATFORM_SRC) -lm -pthread -o "$$runner"; "$$runner"

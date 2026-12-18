@@ -9,6 +9,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "ocriscv_h264.h"
+#include "ocriscv_opus.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -123,6 +126,900 @@ void ocriscv_plic_import_state(ocriscv_plic_t *plic, const uint32_t priorities[6
                                const uint64_t enables[16], const uint32_t thresholds[16],
                                uint64_t levels, uint64_t pending, uint64_t claimed);
 
+/* ============================================================================
+ * Pure-C platform device model / machine bus API
+ *
+ * All guest-facing hardware and host-service cores are implemented in C here
+ * and exposed through this ABI so both the standalone C client and thin JNI
+ * bindings share one authoritative implementation.
+ * ========================================================================== */
+typedef struct ocriscv_machine ocriscv_machine_t;
+typedef struct ocriscv_device ocriscv_device_t;
+
+typedef struct ocriscv_device_ops {
+    uint64_t (*read)(void *ctx, uint64_t offset, uint32_t width);
+    void (*write)(void *ctx, uint64_t offset, uint32_t width, uint64_t value);
+    void (*reset)(void *ctx);
+    void (*tick)(void *ctx, uint64_t now_ns);
+} ocriscv_device_ops_t;
+
+struct ocriscv_device {
+    const ocriscv_device_ops_t *ops;
+    void *ctx;
+    uint64_t base;
+    uint64_t size;
+    const char *name;
+};
+
+bool ocriscv_machine_add_device(ocriscv_machine_t *machine, ocriscv_device_t *device);
+bool ocriscv_machine_remove_device(ocriscv_machine_t *machine, const ocriscv_device_t *device);
+void ocriscv_machine_reset_devices(ocriscv_machine_t *machine);
+void ocriscv_machine_tick_devices(ocriscv_machine_t *machine, uint64_t now_ns);
+bool ocriscv_machine_mmio_read(ocriscv_machine_t *machine, uint64_t phys_addr,
+                              uint32_t width, uint64_t *out_value);
+bool ocriscv_machine_mmio_write(ocriscv_machine_t *machine, uint64_t phys_addr,
+                               uint32_t width, uint64_t value);
+size_t ocriscv_machine_device_count(const ocriscv_machine_t *machine);
+ocriscv_device_t *ocriscv_machine_device_at(const ocriscv_machine_t *machine, size_t index);
+
+/* UART16550 (QEMU virt 0x10000000, IRQ 10) */
+#define OCRISCV_UART_BASE_ADDR 0x10000000ULL
+#define OCRISCV_UART_SIZE      0x1000ULL
+#define OCRISCV_UART_IRQ       10
+typedef struct ocriscv_uart ocriscv_uart_t;
+typedef void (*ocriscv_uart_tx_fn)(void *user, uint8_t ch);
+typedef void (*ocriscv_uart_query_fn)(void *user);
+
+ocriscv_uart_t *ocriscv_uart_create(ocriscv_plic_t *plic, int irq, uint64_t base_addr);
+void ocriscv_uart_destroy(ocriscv_uart_t *uart);
+ocriscv_device_t *ocriscv_uart_device(ocriscv_uart_t *uart);
+void ocriscv_uart_set_tx_callback(ocriscv_uart_t *uart, ocriscv_uart_tx_fn fn, void *user);
+void ocriscv_uart_set_tx_query_callback(ocriscv_uart_t *uart, ocriscv_uart_query_fn fn, void *user);
+void ocriscv_uart_set_irq(ocriscv_uart_t *uart, ocriscv_plic_t *plic, int irq);
+bool ocriscv_uart_push_rx(ocriscv_uart_t *uart, uint32_t byte);
+size_t ocriscv_uart_push_rx_bytes(ocriscv_uart_t *uart, const void *data, size_t len);
+int ocriscv_uart_poll_rx(ocriscv_uart_t *uart);
+size_t ocriscv_uart_rx_count(const ocriscv_uart_t *uart);
+size_t ocriscv_uart_tx_count(const ocriscv_uart_t *uart);
+size_t ocriscv_uart_available_rx_space(const ocriscv_uart_t *uart);
+size_t ocriscv_uart_drain_tx(ocriscv_uart_t *uart, void *dst, size_t cap);
+bool ocriscv_uart_is_fast_tx_safe(const ocriscv_uart_t *uart);
+bool ocriscv_uart_irq_asserted(const ocriscv_uart_t *uart);
+uint64_t ocriscv_uart_state_version(const ocriscv_uart_t *uart);
+void ocriscv_uart_sbi_putchar(ocriscv_uart_t *uart, uint8_t ch);
+int ocriscv_uart_sbi_getchar(ocriscv_uart_t *uart);
+
+/* SiFive test / Syscon finisher (0x100000) */
+#define OCRISCV_SYSCON_BASE_ADDR 0x00100000ULL
+#define OCRISCV_SYSCON_SIZE      0x1000ULL
+#define OCRISCV_SYSCON_ACTION_NONE     0
+#define OCRISCV_SYSCON_ACTION_SHUTDOWN 1
+#define OCRISCV_SYSCON_ACTION_REBOOT   2
+typedef struct ocriscv_syscon ocriscv_syscon_t;
+ocriscv_syscon_t *ocriscv_syscon_create(void);
+void ocriscv_syscon_destroy(ocriscv_syscon_t *syscon);
+ocriscv_device_t *ocriscv_syscon_device(ocriscv_syscon_t *syscon);
+int ocriscv_syscon_requested_action(const ocriscv_syscon_t *syscon);
+void ocriscv_syscon_clear_action(ocriscv_syscon_t *syscon);
+
+/* CLINT (0x2000000, 10 MHz) */
+#define OCRISCV_CLINT_BASE_ADDR 0x02000000ULL
+#define OCRISCV_CLINT_SIZE      0x00010000ULL
+typedef struct ocriscv_clint_dev ocriscv_clint_dev_t;
+ocriscv_clint_dev_t *ocriscv_clint_dev_create(uint32_t num_harts);
+void ocriscv_clint_dev_destroy(ocriscv_clint_dev_t *clint);
+ocriscv_device_t *ocriscv_clint_dev_device(ocriscv_clint_dev_t *clint);
+ocriscv_clint_t *ocriscv_clint_dev_hart_params(ocriscv_clint_dev_t *clint, uint32_t hart);
+uint64_t ocriscv_clint_dev_get_mtime(const ocriscv_clint_dev_t *clint);
+uint64_t ocriscv_clint_dev_get_mtimecmp(const ocriscv_clint_dev_t *clint, uint32_t hart);
+uint64_t ocriscv_clint_dev_get_stimecmp(const ocriscv_clint_dev_t *clint, uint32_t hart);
+int ocriscv_clint_dev_get_msip(const ocriscv_clint_dev_t *clint, uint32_t hart);
+bool ocriscv_clint_dev_sbi_timer_armed(const ocriscv_clint_dev_t *clint, uint32_t hart);
+void ocriscv_clint_dev_set_mtime(ocriscv_clint_dev_t *clint, uint64_t mtime);
+void ocriscv_clint_dev_set_mtimecmp(ocriscv_clint_dev_t *clint, uint32_t hart, uint64_t value);
+void ocriscv_clint_dev_set_sbi_timer(ocriscv_clint_dev_t *clint, uint32_t hart, uint64_t stimecmp);
+void ocriscv_clint_dev_set_msip(ocriscv_clint_dev_t *clint, uint32_t hart, int value);
+void ocriscv_clint_dev_set_sbi_ipi(ocriscv_clint_dev_t *clint, uint32_t hart, bool pending);
+bool ocriscv_clint_dev_sbi_ipi_pending(const ocriscv_clint_dev_t *clint, uint32_t hart);
+void ocriscv_clint_dev_tick(ocriscv_clint_dev_t *clint, uint64_t delta_ticks);
+
+/* Goldfish RTC (0x101000, IRQ 19) */
+#define OCRISCV_RTC_BASE_ADDR 0x00101000ULL
+#define OCRISCV_RTC_SIZE      0x1000ULL
+#define OCRISCV_RTC_IRQ       19
+typedef uint64_t (*ocriscv_nano_clock_fn)(void *user);
+typedef struct ocriscv_rtc ocriscv_rtc_t;
+ocriscv_rtc_t *ocriscv_rtc_create(ocriscv_plic_t *plic, int irq,
+                                  ocriscv_nano_clock_fn clock_fn, void *clock_user);
+void ocriscv_rtc_destroy(ocriscv_rtc_t *rtc);
+ocriscv_device_t *ocriscv_rtc_device(ocriscv_rtc_t *rtc);
+void ocriscv_rtc_set_clock(ocriscv_rtc_t *rtc, ocriscv_nano_clock_fn clock_fn, void *clock_user);
+void ocriscv_rtc_tick(ocriscv_rtc_t *rtc);
+
+/* QEMU fw_cfg MMIO (0x10100000, size 0x18) */
+#define OCRISCV_FWCFG_BASE_ADDR 0x10100000ULL
+#define OCRISCV_FWCFG_SIZE      0x18ULL
+typedef struct ocriscv_fwcfg ocriscv_fwcfg_t;
+ocriscv_fwcfg_t *ocriscv_fwcfg_create(ocriscv_machine_t *machine, int boot_menu_wait_ms,
+                                      bool nographic, uint32_t num_harts);
+void ocriscv_fwcfg_destroy(ocriscv_fwcfg_t *fwcfg);
+ocriscv_device_t *ocriscv_fwcfg_device(ocriscv_fwcfg_t *fwcfg);
+void ocriscv_fwcfg_set_boot_menu_wait(ocriscv_fwcfg_t *fwcfg, int wait_ms);
+void ocriscv_fwcfg_set_nographic(ocriscv_fwcfg_t *fwcfg, bool nographic);
+void ocriscv_fwcfg_set_num_harts(ocriscv_fwcfg_t *fwcfg, uint32_t num_harts);
+int ocriscv_fwcfg_put_file(ocriscv_fwcfg_t *fwcfg, const char *name, const void *data, size_t len);
+void ocriscv_fwcfg_remove_file(ocriscv_fwcfg_t *fwcfg, const char *name);
+
+/* Linear 32bpp framebuffer MMIO (0x50000000, 16 MiB) */
+#define OCRISCV_FB_BASE_ADDR 0x50000000ULL
+#define OCRISCV_FB_MAX_SIZE  0x01000000ULL
+#define OCRISCV_FB_MIN_WIDTH  64
+#define OCRISCV_FB_MIN_HEIGHT 64
+#define OCRISCV_FB_MAX_WIDTH  1920
+#define OCRISCV_FB_MAX_HEIGHT 1200
+#define OCRISCV_FB_TILE_SIZE  32
+typedef struct ocriscv_framebuffer ocriscv_framebuffer_t;
+typedef void (*ocriscv_fb_present_fn)(void *user, const uint32_t *xrgb, int width, int height,
+                                      int dirty_min_y, int dirty_max_y);
+ocriscv_framebuffer_t *ocriscv_framebuffer_create(ocriscv_machine_t *machine, uint64_t base_addr,
+                                                   int width, int height, int aperture_bytes);
+void ocriscv_framebuffer_destroy(ocriscv_framebuffer_t *fb);
+ocriscv_device_t *ocriscv_framebuffer_device(ocriscv_framebuffer_t *fb);
+int ocriscv_framebuffer_configure(ocriscv_framebuffer_t *fb, int width, int height, bool clear);
+int ocriscv_framebuffer_width(const ocriscv_framebuffer_t *fb);
+int ocriscv_framebuffer_height(const ocriscv_framebuffer_t *fb);
+int ocriscv_framebuffer_aperture_bytes(const ocriscv_framebuffer_t *fb);
+const uint32_t *ocriscv_framebuffer_pixels(const ocriscv_framebuffer_t *fb);
+uint32_t *ocriscv_framebuffer_pixels_mut(ocriscv_framebuffer_t *fb);
+void ocriscv_framebuffer_fill_rect(ocriscv_framebuffer_t *fb, int x, int y, int w, int h, uint32_t rgb24);
+void ocriscv_framebuffer_mark_all_dirty(ocriscv_framebuffer_t *fb);
+bool ocriscv_framebuffer_has_writes(const ocriscv_framebuffer_t *fb);
+void ocriscv_framebuffer_clear_writes(ocriscv_framebuffer_t *fb);
+void ocriscv_framebuffer_set_present_callback(ocriscv_framebuffer_t *fb, ocriscv_fb_present_fn fn, void *user);
+int ocriscv_framebuffer_present_if_dirty(ocriscv_framebuffer_t *fb, bool force_full);
+int ocriscv_framebuffer_drain_tiles(ocriscv_framebuffer_t *fb, uint64_t *out_bits, size_t max_bits);
+uint64_t ocriscv_framebuffer_mmio_read(ocriscv_framebuffer_t *fb, uint64_t offset, uint32_t width);
+void ocriscv_framebuffer_mmio_write(ocriscv_framebuffer_t *fb, uint64_t offset, uint32_t width, uint64_t value);
+
+/* --- Intel StrataFlash CFI01 parallel NOR flash (PFlash0/PFlash1) --- */
+#define OCRISCV_PFLASH0_BASE_ADDR 0x20000000ULL
+#define OCRISCV_PFLASH1_BASE_ADDR 0x22000000ULL
+#define OCRISCV_PFLASH_DEFAULT_SIZE (32U * 1024U * 1024U)
+#define OCRISCV_PFLASH_PAGE_SIZE 4096U
+#define OCRISCV_PFLASH_SECTOR_SIZE (256U * 1024U)
+#define OCRISCV_PFLASH_ZERO_PAGE_FLAG 0x1U
+#define OCRISCV_PFLASH_MODE_READ_ARRAY 0
+#define OCRISCV_PFLASH_MODE_READ_ID 1
+#define OCRISCV_PFLASH_MODE_CFI_QUERY 2
+#define OCRISCV_PFLASH_MODE_READ_STATUS 3
+typedef struct ocriscv_pflash ocriscv_pflash_t;
+ocriscv_pflash_t *ocriscv_pflash_create(ocriscv_machine_t *machine, int slot, uint64_t base_addr,
+                                        uint32_t size_bytes, bool read_only, uint8_t initial_fill);
+void ocriscv_pflash_destroy(ocriscv_pflash_t *pf);
+ocriscv_device_t *ocriscv_pflash_device(ocriscv_pflash_t *pf);
+bool ocriscv_pflash_is_array_mode(const ocriscv_pflash_t *pf);
+uint32_t ocriscv_pflash_cfi_mode(const ocriscv_pflash_t *pf);
+uint8_t ocriscv_pflash_status_register(const ocriscv_pflash_t *pf);
+bool ocriscv_pflash_is_read_only(const ocriscv_pflash_t *pf);
+uint32_t ocriscv_pflash_size(const ocriscv_pflash_t *pf);
+uint32_t ocriscv_pflash_allocated_page_count(const ocriscv_pflash_t *pf);
+bool ocriscv_pflash_is_dirty(const ocriscv_pflash_t *pf);
+void ocriscv_pflash_clear_dirty(ocriscv_pflash_t *pf);
+uint64_t ocriscv_pflash_dirty_generation(const ocriscv_pflash_t *pf);
+bool ocriscv_pflash_read_raw(const ocriscv_pflash_t *pf, uint64_t offset, void *dst, size_t len);
+bool ocriscv_pflash_write_raw(ocriscv_pflash_t *pf, uint64_t offset, const void *src, size_t len);
+bool ocriscv_pflash_fill(ocriscv_pflash_t *pf, uint64_t offset, uint64_t len, uint8_t fill_byte);
+bool ocriscv_pflash_erase_sector(ocriscv_pflash_t *pf, uint64_t sector_index);
+uint32_t ocriscv_pflash_crc32(ocriscv_pflash_t *pf);
+bool ocriscv_pflash_get_page(const ocriscv_pflash_t *pf, uint32_t page_index, uint8_t *dst, uint8_t *out_fill, bool *out_allocated);
+bool ocriscv_pflash_load_page(ocriscv_pflash_t *pf, uint32_t page_index, const uint8_t *src);
+
+/* --- VirtIO-MMIO block device + host block backends --- */
+#define OCRISCV_VIRTIO_BLK_BASE_ADDR 0x10001000ULL
+#define OCRISCV_VIRTIO_BLK_STRIDE    0x1000ULL
+#define OCRISCV_VIRTIO_BLK_SIZE      0x1000ULL
+#define OCRISCV_VIRTIO_BLK_BASE_IRQ  1
+#define OCRISCV_VIRTIO_BLK_MAX_SLOTS 8
+typedef struct ocriscv_block_backend ocriscv_block_backend_t;
+typedef struct ocriscv_virtio_block ocriscv_virtio_block_t;
+ocriscv_block_backend_t *ocriscv_block_backend_file_create(const char *path, bool read_only, int64_t fixed_size);
+ocriscv_block_backend_t *ocriscv_block_backend_memory_create(void *data, size_t len, bool read_only, bool take_ownership);
+void ocriscv_block_backend_destroy(ocriscv_block_backend_t *backend);
+uint64_t ocriscv_block_backend_size(const ocriscv_block_backend_t *backend);
+bool ocriscv_block_backend_is_read_only(const ocriscv_block_backend_t *backend);
+bool ocriscv_block_backend_read(ocriscv_block_backend_t *backend, uint64_t offset, void *dst, size_t len);
+bool ocriscv_block_backend_write(ocriscv_block_backend_t *backend, uint64_t offset, const void *src, size_t len);
+bool ocriscv_block_backend_flush(ocriscv_block_backend_t *backend);
+ocriscv_block_backend_t *ocriscv_block_backend_svhd_create(const char *path, uint64_t capacity_bytes, bool read_only);
+uint64_t ocriscv_block_backend_svhd_allocated_chunks(const ocriscv_block_backend_t *backend);
+ocriscv_virtio_block_t *ocriscv_virtio_block_create(ocriscv_machine_t *machine, ocriscv_plic_t *plic,
+                                                     int slot_index, uint64_t base_addr, int irq,
+                                                     ocriscv_block_backend_t *backend);
+void ocriscv_virtio_block_destroy(ocriscv_virtio_block_t *dev);
+ocriscv_device_t *ocriscv_virtio_block_device(ocriscv_virtio_block_t *dev);
+void ocriscv_virtio_block_set_plic(ocriscv_virtio_block_t *dev, ocriscv_plic_t *plic, int irq);
+void ocriscv_virtio_block_set_backend(ocriscv_virtio_block_t *dev, ocriscv_block_backend_t *backend);
+uint64_t ocriscv_virtio_block_completed_requests(const ocriscv_virtio_block_t *dev);
+typedef void (*ocriscv_virtio_block_irq_fn)(void *user, bool high);
+void ocriscv_virtio_block_set_interrupt_sink(ocriscv_virtio_block_t *dev, ocriscv_virtio_block_irq_fn fn, void *user);
+uint64_t ocriscv_virtio_block_read_reg(ocriscv_virtio_block_t *dev, uint64_t offset, uint32_t width);
+void ocriscv_virtio_block_write_reg(ocriscv_virtio_block_t *dev, uint64_t offset, uint32_t width, uint64_t value);
+void ocriscv_virtio_block_reset(ocriscv_virtio_block_t *dev);
+
+/* --- VirtIO console / net / input devices --- */
+#define OCRISCV_VIRTIO_CONSOLE_BASE_ADDR 0x1000B000ULL
+#define OCRISCV_VIRTIO_CONSOLE_IRQ 12
+#define OCRISCV_VIRTIO_NET_BASE_ADDR 0x10009000ULL
+#define OCRISCV_VIRTIO_NET_IRQ 9
+#define OCRISCV_VIRTIO_INPUT_KEYBOARD_BASE_ADDR 0x1000A000ULL
+#define OCRISCV_VIRTIO_INPUT_KEYBOARD_IRQ 11
+#define OCRISCV_VIRTIO_INPUT_POINTER_BASE_ADDR 0x10011000ULL
+#define OCRISCV_VIRTIO_INPUT_POINTER_IRQ 18
+typedef struct ocriscv_virtio_console ocriscv_virtio_console_t;
+typedef void (*ocriscv_console_tx_fn)(void *user, const uint8_t *data, size_t len);
+ocriscv_virtio_console_t *ocriscv_virtio_console_create(ocriscv_machine_t *machine, ocriscv_plic_t *plic,
+                                                         int irq, uint64_t base_addr, uint32_t cols, uint32_t rows);
+void ocriscv_virtio_console_destroy(ocriscv_virtio_console_t *c);
+ocriscv_device_t *ocriscv_virtio_console_device(ocriscv_virtio_console_t *c);
+void ocriscv_virtio_console_set_tx_callback(ocriscv_virtio_console_t *c, ocriscv_console_tx_fn fn, void *user);
+void ocriscv_virtio_console_set_size(ocriscv_virtio_console_t *c, uint32_t cols, uint32_t rows);
+size_t ocriscv_virtio_console_push_rx(ocriscv_virtio_console_t *c, const void *data, size_t len);
+size_t ocriscv_virtio_console_pending_rx(const ocriscv_virtio_console_t *c);
+size_t ocriscv_virtio_console_available_rx_space(const ocriscv_virtio_console_t *c);
+bool ocriscv_virtio_console_driver_ready(const ocriscv_virtio_console_t *c);
+
+typedef struct ocriscv_net_backend {
+    void *user;
+    bool (*on_guest_tx)(void *user, const uint8_t *frame, size_t len);
+    void (*poll)(void *user);
+    bool (*has_rx)(void *user);
+    size_t (*poll_rx)(void *user, uint8_t *buf, size_t cap);
+    void (*reset)(void *user);
+    void (*close)(void *user);
+} ocriscv_net_backend_t;
+typedef struct ocriscv_virtio_net ocriscv_virtio_net_t;
+ocriscv_virtio_net_t *ocriscv_virtio_net_create(ocriscv_machine_t *machine, ocriscv_plic_t *plic,
+                                                 int irq, uint64_t base_addr, ocriscv_net_backend_t *backend,
+                                                 const uint8_t mac[6]);
+void ocriscv_virtio_net_destroy(ocriscv_virtio_net_t *n);
+ocriscv_device_t *ocriscv_virtio_net_device(ocriscv_virtio_net_t *n);
+void ocriscv_virtio_net_init_link_up(ocriscv_virtio_net_t *n, bool up);
+void ocriscv_virtio_net_set_link_up(ocriscv_virtio_net_t *n, bool up);
+bool ocriscv_virtio_net_is_link_up(const ocriscv_virtio_net_t *n);
+void ocriscv_virtio_net_poll(ocriscv_virtio_net_t *n);
+void ocriscv_virtio_net_get_mac(const ocriscv_virtio_net_t *n, uint8_t out[6]);
+void ocriscv_virtio_net_set_mac(ocriscv_virtio_net_t *n, const uint8_t mac[6]);
+
+#define OCRISCV_VIRTIO_GPU_BASE_ADDR 0x1000C000ULL
+#define OCRISCV_VIRTIO_GPU_IRQ 13
+typedef struct ocriscv_virtio_gpu ocriscv_virtio_gpu_t;
+ocriscv_virtio_gpu_t *ocriscv_virtio_gpu_create(ocriscv_machine_t *machine, ocriscv_plic_t *plic,
+                                                int irq, uint64_t base_addr, uint32_t width, uint32_t height);
+void ocriscv_virtio_gpu_destroy(ocriscv_virtio_gpu_t *g);
+ocriscv_device_t *ocriscv_virtio_gpu_device(ocriscv_virtio_gpu_t *g);
+void ocriscv_virtio_gpu_set_present_callback(ocriscv_virtio_gpu_t *g, ocriscv_fb_present_fn fn, void *user);
+void ocriscv_virtio_gpu_set_display_size(ocriscv_virtio_gpu_t *g, uint32_t width, uint32_t height);
+uint32_t ocriscv_virtio_gpu_display_width(const ocriscv_virtio_gpu_t *g);
+uint32_t ocriscv_virtio_gpu_display_height(const ocriscv_virtio_gpu_t *g);
+bool ocriscv_virtio_gpu_driver_ready(const ocriscv_virtio_gpu_t *g);
+bool ocriscv_virtio_gpu_has_active_scanout(const ocriscv_virtio_gpu_t *g);
+bool ocriscv_virtio_gpu_has_visible_scanout(const ocriscv_virtio_gpu_t *g);
+bool ocriscv_virtio_gpu_get_scanout_pixel(const ocriscv_virtio_gpu_t *g, uint32_t x, uint32_t y, uint32_t *out);
+uint32_t ocriscv_virtio_gpu_scanout_width(const ocriscv_virtio_gpu_t *g);
+uint32_t ocriscv_virtio_gpu_scanout_height(const ocriscv_virtio_gpu_t *g);
+const uint32_t *ocriscv_virtio_gpu_presented_pixels(const ocriscv_virtio_gpu_t *g);
+uint32_t ocriscv_virtio_gpu_total_flushes(const ocriscv_virtio_gpu_t *g);
+uint32_t ocriscv_virtio_gpu_total_display_queries(const ocriscv_virtio_gpu_t *g);
+
+typedef enum ocriscv_input_role {
+    OCRISCV_INPUT_KEYBOARD = 0,
+    OCRISCV_INPUT_POINTER_TABLET = 1
+} ocriscv_input_role_t;
+typedef struct ocriscv_virtio_input ocriscv_virtio_input_t;
+ocriscv_virtio_input_t *ocriscv_virtio_input_create(ocriscv_machine_t *machine, ocriscv_plic_t *plic,
+                                                     int irq, uint64_t base_addr, ocriscv_input_role_t role);
+void ocriscv_virtio_input_destroy(ocriscv_virtio_input_t *in);
+ocriscv_device_t *ocriscv_virtio_input_device(ocriscv_virtio_input_t *in);
+bool ocriscv_virtio_input_driver_ready(const ocriscv_virtio_input_t *in);
+uint32_t ocriscv_virtio_input_pending_count(const ocriscv_virtio_input_t *in);
+void ocriscv_virtio_input_push_event(ocriscv_virtio_input_t *in, uint16_t type, uint16_t code, int32_t value);
+void ocriscv_virtio_input_push_key(ocriscv_virtio_input_t *in, uint32_t linux_key, bool pressed);
+bool ocriscv_virtio_input_is_key_pressed(const ocriscv_virtio_input_t *in, uint32_t key);
+void ocriscv_virtio_input_release_all_keys(ocriscv_virtio_input_t *in);
+void ocriscv_virtio_input_push_mouse_move(ocriscv_virtio_input_t *in, int32_t norm_x, int32_t norm_y);
+void ocriscv_virtio_input_push_mouse_button(ocriscv_virtio_input_t *in, uint32_t linux_btn, bool pressed);
+bool ocriscv_virtio_input_is_mouse_button_pressed(const ocriscv_virtio_input_t *in, uint32_t linux_btn);
+void ocriscv_virtio_input_release_all_buttons(ocriscv_virtio_input_t *in);
+void ocriscv_virtio_input_push_mouse_wheel(ocriscv_virtio_input_t *in, int32_t delta);
+void ocriscv_virtio_input_push_mouse_hwheel(ocriscv_virtio_input_t *in, int32_t delta);
+bool ocriscv_virtio_input_flush_events(ocriscv_virtio_input_t *in);
+
+/* --- VirtIO-MMIO sound device (virtio-snd, device ID 25) --- */
+#define OCRISCV_VIRTIO_SOUND_BASE_ADDR 0x10012000ULL
+#define OCRISCV_VIRTIO_SOUND_IRQ 20
+typedef struct ocriscv_audio_host {
+    void *user;
+    bool (*is_closed)(void *user);
+    bool (*write_playback_le)(void *user, const void *pcm, size_t bytes, uint32_t sample_rate, uint32_t channels);
+    size_t (*read_capture_le)(void *user, void *pcm, size_t bytes, uint32_t sample_rate, uint32_t channels);
+    void (*set_stream_active)(void *user, bool playback, bool capture);
+} ocriscv_audio_host_t;
+typedef struct ocriscv_virtio_sound ocriscv_virtio_sound_t;
+ocriscv_virtio_sound_t *ocriscv_virtio_sound_create(ocriscv_machine_t *machine, ocriscv_plic_t *plic,
+                                                    int irq, uint64_t base_addr, ocriscv_audio_host_t *host);
+void ocriscv_virtio_sound_destroy(ocriscv_virtio_sound_t *s);
+ocriscv_device_t *ocriscv_virtio_sound_device(ocriscv_virtio_sound_t *s);
+void ocriscv_virtio_sound_set_host(ocriscv_virtio_sound_t *s, ocriscv_audio_host_t *host);
+bool ocriscv_virtio_sound_poll(ocriscv_virtio_sound_t *s);
+bool ocriscv_virtio_sound_poll_at(ocriscv_virtio_sound_t *s, uint64_t now_ns);
+int ocriscv_virtio_sound_stream_state(const ocriscv_virtio_sound_t *s, int stream_id);
+bool ocriscv_virtio_sound_any_stream_running(const ocriscv_virtio_sound_t *s);
+bool ocriscv_virtio_sound_has_pending_transfers(const ocriscv_virtio_sound_t *s);
+int ocriscv_virtio_sound_playback_volume_left(const ocriscv_virtio_sound_t *s);
+int ocriscv_virtio_sound_playback_volume_right(const ocriscv_virtio_sound_t *s);
+bool ocriscv_virtio_sound_playback_switch_on(const ocriscv_virtio_sound_t *s);
+int ocriscv_virtio_sound_capture_volume(const ocriscv_virtio_sound_t *s);
+bool ocriscv_virtio_sound_capture_switch_on(const ocriscv_virtio_sound_t *s);
+uint64_t ocriscv_virtio_sound_control_requests(const ocriscv_virtio_sound_t *s);
+uint64_t ocriscv_virtio_sound_tx_transfers_completed(const ocriscv_virtio_sound_t *s);
+uint64_t ocriscv_virtio_sound_rx_transfers_completed(const ocriscv_virtio_sound_t *s);
+uint32_t ocriscv_virtio_sound_status(const ocriscv_virtio_sound_t *s);
+
+/* --- VirtIO-MMIO SCSI host adapter (device ID 8) --- */
+#define OCRISCV_VIRTIO_SCSI_BASE_ADDR 0x10010000ULL
+#define OCRISCV_VIRTIO_SCSI_IRQ 17
+#define OCRISCV_SCSI_MAX_TARGETS 24
+#define OCRISCV_SCSI_SECTOR_DISK 512U
+#define OCRISCV_SCSI_SECTOR_OPTICAL 2048U
+typedef enum ocriscv_scsi_target_kind {
+    OCRISCV_SCSI_TARGET_OPTICAL = 0,
+    OCRISCV_SCSI_TARGET_FLOPPY = 1,
+    OCRISCV_SCSI_TARGET_HDD = 2
+} ocriscv_scsi_target_kind_t;
+typedef struct ocriscv_virtio_scsi ocriscv_virtio_scsi_t;
+typedef void (*ocriscv_scsi_eject_fn)(void *user, int target);
+ocriscv_virtio_scsi_t *ocriscv_virtio_scsi_create(ocriscv_machine_t *machine, ocriscv_plic_t *plic,
+                                                   int irq, uint64_t base_addr);
+void ocriscv_virtio_scsi_destroy(ocriscv_virtio_scsi_t *s);
+ocriscv_device_t *ocriscv_virtio_scsi_device(ocriscv_virtio_scsi_t *s);
+void ocriscv_virtio_scsi_set_eject_callback(ocriscv_virtio_scsi_t *s, ocriscv_scsi_eject_fn fn, void *user);
+bool ocriscv_virtio_scsi_attach_target(ocriscv_virtio_scsi_t *s, int target, ocriscv_scsi_target_kind_t kind,
+                                        ocriscv_block_backend_t *backend, const char *product_id, const char *label,
+                                        bool optical_burner, bool emit_rescan);
+ocriscv_block_backend_t *ocriscv_virtio_scsi_detach_target(ocriscv_virtio_scsi_t *s, int target, bool emit_removed);
+ocriscv_block_backend_t *ocriscv_virtio_scsi_replace_media(ocriscv_virtio_scsi_t *s, int target,
+                                                            ocriscv_block_backend_t *new_backend,
+                                                            const char *label, bool flush_event);
+ocriscv_block_backend_t *ocriscv_virtio_scsi_eject_media(ocriscv_virtio_scsi_t *s, int target);
+ocriscv_block_backend_t *ocriscv_virtio_scsi_get_backend(ocriscv_virtio_scsi_t *s, int target);
+int ocriscv_virtio_scsi_target_count(const ocriscv_virtio_scsi_t *s);
+int ocriscv_virtio_scsi_find_free_target(const ocriscv_virtio_scsi_t *s, int start_target, int end_target);
+bool ocriscv_virtio_scsi_target_has_media(const ocriscv_virtio_scsi_t *s, int target);
+bool ocriscv_virtio_scsi_target_read_only(const ocriscv_virtio_scsi_t *s, int target);
+const char *ocriscv_virtio_scsi_target_product_id(const ocriscv_virtio_scsi_t *s, int target);
+void ocriscv_virtio_scsi_enqueue_event(ocriscv_virtio_scsi_t *s, uint32_t event_type, int target, int lun, uint32_t reason);
+void ocriscv_virtio_scsi_push_event(ocriscv_virtio_scsi_t *s, uint32_t event_type, int target, int lun, uint32_t reason);
+void ocriscv_virtio_scsi_poll_events(ocriscv_virtio_scsi_t *s);
+void ocriscv_virtio_scsi_poll(ocriscv_virtio_scsi_t *s);
+int ocriscv_virtio_scsi_pending_event_count(const ocriscv_virtio_scsi_t *s);
+bool ocriscv_virtio_scsi_pop_guest_eject(ocriscv_virtio_scsi_t *s, int *out_target);
+bool ocriscv_virtio_scsi_driver_ready(const ocriscv_virtio_scsi_t *s);
+uint32_t ocriscv_virtio_scsi_interrupt_status(const ocriscv_virtio_scsi_t *s);
+uint32_t ocriscv_virtio_scsi_status(const ocriscv_virtio_scsi_t *s);
+
+/* --- Hardware 2D Graphics Accelerator + VirtIO OCG1 graphics channel --- */
+#define OCRISCV_GFX_ACCEL_BASE_ADDR 0x1000E000ULL
+#define OCRISCV_GFX_ACCEL_IRQ 15
+#define OCRISCV_GFX_CHANNEL_BASE_ADDR 0x1000F000ULL
+#define OCRISCV_GFX_CHANNEL_IRQ 16
+#define OCRISCV_GFX_MAGIC_OCG1 0x3147434FU
+#define OCRISCV_GFX_PROTOCOL_VERSION 1U
+#define OCRISCV_GFX_MAX_PAYLOAD_BYTES (4U * 1024U * 1024U)
+#define OCRISCV_GFX_MAX_CURSOR_SIZE 64
+#define OCRISCV_GFX_OP_GET_INFO 0x01U
+#define OCRISCV_GFX_OP_CLEAR 0x02U
+#define OCRISCV_GFX_OP_FILL_RECT 0x03U
+#define OCRISCV_GFX_OP_COPY_RECT 0x04U
+#define OCRISCV_GFX_OP_DRAW_LINE 0x05U
+#define OCRISCV_GFX_OP_BLIT_RGBA 0x06U
+#define OCRISCV_GFX_OP_DRAW_TEXT 0x07U
+#define OCRISCV_GFX_OP_SET_CURSOR 0x08U
+#define OCRISCV_GFX_OP_PRESENT 0x09U
+#define OCRISCV_GFX_FMT_XRGB8888 0
+#define OCRISCV_GFX_FMT_ARGB8888 1
+#define OCRISCV_GFX_FMT_RGBA8888 2
+#define OCRISCV_GFX_FMT_RGBX8888 3
+#define OCRISCV_GFX_FMT_RGB565 4
+#define OCRISCV_GFX_FMT_RGB24 5
+#define OCRISCV_GFX_CAP_2D_ACCEL (1U << 0)
+#define OCRISCV_GFX_CAP_DOUBLE_BUFFER (1U << 1)
+#define OCRISCV_GFX_CAP_ALPHA_BLEND (1U << 2)
+#define OCRISCV_GFX_CAP_HW_CURSOR (1U << 3)
+#define OCRISCV_GFX_CAP_TEXT_8X16 (1U << 4)
+#define OCRISCV_GFX_CAP_TURBO_STREAM (1U << 5)
+#define OCRISCV_GFX_CAP_DMA_BLIT (1U << 6)
+#define OCRISCV_GFX_CAPS_ALL 0x7FU
+#define OCRISCV_GFX_ERR_OK 0
+#define OCRISCV_GFX_ERR_INVALID_OP (-1)
+#define OCRISCV_GFX_ERR_BAD_PAYLOAD (-2)
+#define OCRISCV_GFX_ERR_OUT_OF_RANGE (-3)
+#define OCRISCV_GFX_ERR_TOO_LARGE (-4)
+#define OCRISCV_GFX_ERR_DMA_FAULT (-5)
+#define OCRISCV_GFX_FLAG_WANT_REPLY 0x4000U
+#define OCRISCV_GFX_FLAG_REPLY 0x8000U
+#define OCRISCV_GFX_OPCODE_MASK 0x3FFFU
+typedef struct ocriscv_gfx_accel ocriscv_gfx_accel_t;
+ocriscv_gfx_accel_t *ocriscv_gfx_accel_create(ocriscv_machine_t *machine, ocriscv_plic_t *plic,
+                                               int irq, uint64_t base_addr, int width, int height);
+void ocriscv_gfx_accel_destroy(ocriscv_gfx_accel_t *g);
+ocriscv_device_t *ocriscv_gfx_accel_device(ocriscv_gfx_accel_t *g);
+void ocriscv_gfx_accel_set_hardware_enabled(ocriscv_gfx_accel_t *g, bool enabled);
+bool ocriscv_gfx_accel_is_hardware_enabled(const ocriscv_gfx_accel_t *g);
+void ocriscv_gfx_accel_set_turbo_mode(ocriscv_gfx_accel_t *g, bool turbo);
+bool ocriscv_gfx_accel_is_turbo_mode(const ocriscv_gfx_accel_t *g);
+bool ocriscv_gfx_accel_resize(ocriscv_gfx_accel_t *g, int width, int height);
+int ocriscv_gfx_accel_width(const ocriscv_gfx_accel_t *g);
+int ocriscv_gfx_accel_height(const ocriscv_gfx_accel_t *g);
+uint64_t ocriscv_gfx_accel_frame_count(const ocriscv_gfx_accel_t *g);
+uint64_t ocriscv_gfx_accel_total_draw_ops(const ocriscv_gfx_accel_t *g);
+uint64_t ocriscv_gfx_accel_total_tiles_flipped(const ocriscv_gfx_accel_t *g);
+uint64_t ocriscv_gfx_accel_total_tiles_skipped(const ocriscv_gfx_accel_t *g);
+int ocriscv_gfx_accel_last_present_dirty_tiles(const ocriscv_gfx_accel_t *g);
+int ocriscv_gfx_accel_last_present_skipped_tiles(const ocriscv_gfx_accel_t *g);
+bool ocriscv_gfx_accel_has_presented_frame(const ocriscv_gfx_accel_t *g);
+bool ocriscv_gfx_accel_has_back_dirty_tiles(const ocriscv_gfx_accel_t *g);
+bool ocriscv_gfx_accel_has_front_dirty_tiles(const ocriscv_gfx_accel_t *g);
+void ocriscv_gfx_accel_mark_front_all_dirty(ocriscv_gfx_accel_t *g);
+void ocriscv_gfx_accel_deactivate_presentation(ocriscv_gfx_accel_t *g);
+int ocriscv_gfx_accel_get_back_pixel_rgb24(const ocriscv_gfx_accel_t *g, int x, int y);
+int ocriscv_gfx_accel_get_front_pixel_rgb24(const ocriscv_gfx_accel_t *g, int x, int y);
+const uint32_t *ocriscv_gfx_accel_back_pixels(const ocriscv_gfx_accel_t *g);
+const uint32_t *ocriscv_gfx_accel_front_pixels(const ocriscv_gfx_accel_t *g);
+int ocriscv_gfx_accel_last_error(const ocriscv_gfx_accel_t *g);
+int ocriscv_gfx_accel_irq_status(const ocriscv_gfx_accel_t *g);
+void ocriscv_gfx_accel_clear(ocriscv_gfx_accel_t *g, uint32_t argb);
+void ocriscv_gfx_accel_fill_rect(ocriscv_gfx_accel_t *g, int x, int y, int w, int h, uint32_t argb, bool alpha_blend);
+void ocriscv_gfx_accel_copy_rect(ocriscv_gfx_accel_t *g, int sx, int sy, int dx, int dy, int w, int h);
+void ocriscv_gfx_accel_draw_line(ocriscv_gfx_accel_t *g, int x0, int y0, int x1, int y1, uint32_t argb, bool alpha_blend);
+int ocriscv_gfx_accel_blit_pixels(ocriscv_gfx_accel_t *g, int dst_x, int dst_y, int w, int h,
+                                  int stride_bytes, int format, const uint8_t *src, int src_len);
+void ocriscv_gfx_accel_draw_text(ocriscv_gfx_accel_t *g, int x, int y, uint32_t fg_rgb,
+                                 uint32_t bg_argb, int scale, const char *text);
+int ocriscv_gfx_accel_set_cursor(ocriscv_gfx_accel_t *g, bool visible, int x, int y, int w, int h,
+                                 int hot_x, int hot_y, const uint32_t *argb_pixels);
+bool ocriscv_gfx_accel_present(ocriscv_gfx_accel_t *g, bool vsync);
+void ocriscv_gfx_accel_set_present_callback(ocriscv_gfx_accel_t *g, ocriscv_fb_present_fn fn, void *user);
+bool ocriscv_gfx_accel_is_cursor_visible(const ocriscv_gfx_accel_t *g);
+int ocriscv_gfx_accel_cursor_x(const ocriscv_gfx_accel_t *g);
+int ocriscv_gfx_accel_cursor_y(const ocriscv_gfx_accel_t *g);
+int ocriscv_gfx_accel_cursor_width(const ocriscv_gfx_accel_t *g);
+int ocriscv_gfx_accel_cursor_height(const ocriscv_gfx_accel_t *g);
+
+typedef struct ocriscv_gfx_channel ocriscv_gfx_channel_t;
+ocriscv_gfx_channel_t *ocriscv_gfx_channel_create(ocriscv_machine_t *machine, ocriscv_plic_t *plic,
+                                                   int irq, uint64_t base_addr, ocriscv_gfx_accel_t *accel);
+void ocriscv_gfx_channel_destroy(ocriscv_gfx_channel_t *ch);
+ocriscv_device_t *ocriscv_gfx_channel_device(ocriscv_gfx_channel_t *ch);
+ocriscv_gfx_accel_t *ocriscv_gfx_channel_accelerator(ocriscv_gfx_channel_t *ch);
+uint64_t ocriscv_gfx_channel_frames_received(const ocriscv_gfx_channel_t *ch);
+uint64_t ocriscv_gfx_channel_frames_dropped(const ocriscv_gfx_channel_t *ch);
+int ocriscv_gfx_channel_pending_header_bytes(const ocriscv_gfx_channel_t *ch);
+int ocriscv_gfx_channel_pending_payload_bytes(const ocriscv_gfx_channel_t *ch);
+uint64_t ocriscv_gfx_channel_skip_payload_remaining(const ocriscv_gfx_channel_t *ch);
+bool ocriscv_gfx_channel_driver_ready(const ocriscv_gfx_channel_t *ch);
+bool ocriscv_gfx_channel_device_ready(const ocriscv_gfx_channel_t *ch);
+bool ocriscv_gfx_channel_port_ready(const ocriscv_gfx_channel_t *ch);
+bool ocriscv_gfx_channel_port_available(const ocriscv_gfx_channel_t *ch);
+bool ocriscv_gfx_channel_guest_port_open(const ocriscv_gfx_channel_t *ch);
+bool ocriscv_gfx_channel_host_port_open(const ocriscv_gfx_channel_t *ch);
+size_t ocriscv_gfx_channel_pending_rx_bytes(const ocriscv_gfx_channel_t *ch);
+void ocriscv_gfx_channel_set_port_available(ocriscv_gfx_channel_t *ch, bool available);
+void ocriscv_gfx_channel_poll(ocriscv_gfx_channel_t *ch);
+void ocriscv_gfx_channel_clear_pending_rx(ocriscv_gfx_channel_t *ch);
+bool ocriscv_gfx_channel_send_rx_bytes(ocriscv_gfx_channel_t *ch, const void *data, size_t len);
+size_t ocriscv_gfx_build_frame(void *dst, size_t cap, uint16_t opcode, uint32_t seq, const void *payload, size_t payload_len);
+
+/* --- OpenComputers value codec (OCV1 tagged tuple wire format) --- */
+#define OCRISCV_OC_TAG_NIL 0x00
+#define OCRISCV_OC_TAG_FALSE 0x01
+#define OCRISCV_OC_TAG_TRUE 0x02
+#define OCRISCV_OC_TAG_INT64 0x03
+#define OCRISCV_OC_TAG_DOUBLE 0x04
+#define OCRISCV_OC_TAG_STRING 0x05
+#define OCRISCV_OC_TAG_BYTES 0x06
+#define OCRISCV_OC_TAG_MAP 0x07
+#define OCRISCV_OC_TAG_ARRAY 0x08
+#define OCRISCV_OC_TAG_USERDATA 0x09
+typedef struct ocriscv_oc_value {
+    uint8_t tag;
+    union {
+        int64_t i64;
+        double f64;
+        struct { char *data; size_t len; } str;
+        struct { uint8_t *data; size_t len; } bytes;
+        struct { struct ocriscv_oc_value **keys; struct ocriscv_oc_value **vals; size_t count; size_t cap; } map;
+        struct { struct ocriscv_oc_value **items; size_t count; size_t cap; } array;
+        uint32_t handle;
+    } u;
+} ocriscv_oc_value_t;
+typedef struct ocriscv_oc_buf { uint8_t *data; size_t len; size_t cap; } ocriscv_oc_buf_t;
+ocriscv_oc_value_t *ocriscv_oc_value_nil(void);
+ocriscv_oc_value_t *ocriscv_oc_value_bool(bool v);
+ocriscv_oc_value_t *ocriscv_oc_value_int(int64_t v);
+ocriscv_oc_value_t *ocriscv_oc_value_double(double v);
+ocriscv_oc_value_t *ocriscv_oc_value_string(const char *s);
+ocriscv_oc_value_t *ocriscv_oc_value_bytes(const void *data, size_t len);
+ocriscv_oc_value_t *ocriscv_oc_value_array(void);
+ocriscv_oc_value_t *ocriscv_oc_value_map(void);
+ocriscv_oc_value_t *ocriscv_oc_value_userdata(uint32_t handle);
+void ocriscv_oc_value_destroy(ocriscv_oc_value_t *v);
+ocriscv_oc_value_t *ocriscv_oc_value_clone(const ocriscv_oc_value_t *v);
+bool ocriscv_oc_value_array_append(ocriscv_oc_value_t *arr, ocriscv_oc_value_t *item);
+bool ocriscv_oc_value_map_put(ocriscv_oc_value_t *map, ocriscv_oc_value_t *key, ocriscv_oc_value_t *val);
+void ocriscv_oc_buf_free(ocriscv_oc_buf_t *buf);
+bool ocriscv_oc_tuple_encode(const ocriscv_oc_value_t *const *values, size_t count, ocriscv_oc_buf_t *out);
+bool ocriscv_oc_tuple_decode(const uint8_t *data, size_t len, ocriscv_oc_value_t ***out_values, size_t *out_count);
+void ocriscv_oc_tuple_free(ocriscv_oc_value_t **values, size_t count);
+
+/* --- VirtIO OCB1 OpenComputers World Bridge channel --- */
+#define OCRISCV_OC_BRIDGE_BASE_ADDR 0x1000D000ULL
+#define OCRISCV_OC_BRIDGE_IRQ 14
+#define OCRISCV_OC_BRIDGE_MAGIC_OCB1 0x3142434FU
+#define OCRISCV_OC_BRIDGE_PROTOCOL_VERSION 1U
+#define OCRISCV_OC_BRIDGE_HEADER_BYTES 16U
+#define OCRISCV_OC_BRIDGE_MAX_PAYLOAD_BYTES (1024U * 1024U)
+#define OCRISCV_OC_BRIDGE_FLAG_REPLY 0x8000U
+#define OCRISCV_OC_BRIDGE_OPCODE_MASK 0x7FFFU
+#define OCRISCV_OC_OP_PING 0x01U
+#define OCRISCV_OC_OP_COMPUTER_INFO 0x02U
+#define OCRISCV_OC_OP_COMPUTER_BEEP 0x03U
+#define OCRISCV_OC_OP_COMPUTER_POWER 0x04U
+#define OCRISCV_OC_OP_COMPONENT_LIST 0x10U
+#define OCRISCV_OC_OP_COMPONENT_TYPE 0x11U
+#define OCRISCV_OC_OP_COMPONENT_SLOT 0x12U
+#define OCRISCV_OC_OP_COMPONENT_METHODS 0x13U
+#define OCRISCV_OC_OP_COMPONENT_DOC 0x14U
+#define OCRISCV_OC_OP_COMPONENT_INVOKE 0x15U
+#define OCRISCV_OC_OP_VALUE_INVOKE 0x16U
+#define OCRISCV_OC_OP_VALUE_METHODS 0x17U
+#define OCRISCV_OC_OP_VALUE_DISPOSE 0x18U
+#define OCRISCV_OC_OP_VALUE_CALL 0x19U
+#define OCRISCV_OC_OP_VALUE_APPLY 0x1AU
+#define OCRISCV_OC_OP_VALUE_UNAPPLY 0x1BU
+#define OCRISCV_OC_OP_VALUE_DOC 0x1CU
+#define OCRISCV_OC_OP_SIGNAL_PULL 0x20U
+#define OCRISCV_OC_OP_SIGNAL_PUSH 0x21U
+#define OCRISCV_OC_OP_SIGNAL_SUBSCRIBE 0x22U
+#define OCRISCV_OC_OP_SIGNAL_EVENT (OCRISCV_OC_OP_SIGNAL_SUBSCRIBE | OCRISCV_OC_BRIDGE_FLAG_REPLY)
+typedef struct ocriscv_oc_bridge_host {
+    void *user;
+    bool (*machine_available)(void *user);
+    /* Host returns owned freshly allocated values in out_results/out_count on success, or NULL
+     * out_error (malloc'd string) on failure. Bridge destroys results/error after encoding. */
+    bool (*dispatch)(void *user, uint16_t opcode, const ocriscv_oc_value_t *const *args, size_t argc,
+                     ocriscv_oc_value_t ***out_results, size_t *out_count, char **out_error);
+    bool (*signal_push)(void *user, const char *name, const ocriscv_oc_value_t *const *args, size_t argc);
+    void (*beep_tone)(void *user, int freq, int duration);
+    void (*beep_pattern)(void *user, const char *pattern);
+    void (*power)(void *user, bool reboot);
+    void (*on_close)(void *user);
+} ocriscv_oc_bridge_host_t;
+typedef struct ocriscv_oc_bridge ocriscv_oc_bridge_t;
+ocriscv_oc_bridge_t *ocriscv_oc_bridge_create(ocriscv_machine_t *machine, ocriscv_plic_t *plic,
+                                              int irq, uint64_t base_addr, ocriscv_oc_bridge_host_t *host);
+void ocriscv_oc_bridge_destroy(ocriscv_oc_bridge_t *b);
+ocriscv_device_t *ocriscv_oc_bridge_device(ocriscv_oc_bridge_t *b);
+void ocriscv_oc_bridge_set_host(ocriscv_oc_bridge_t *b, ocriscv_oc_bridge_host_t *host);
+bool ocriscv_oc_bridge_offer_signal(ocriscv_oc_bridge_t *b, const char *name,
+                                    const ocriscv_oc_value_t *const *args, size_t argc, bool flush_now);
+bool ocriscv_oc_bridge_poll_expired_signal_waits(ocriscv_oc_bridge_t *b, uint64_t now_ns, bool flush_now);
+uint64_t ocriscv_oc_bridge_requests_total(const ocriscv_oc_bridge_t *b);
+uint64_t ocriscv_oc_bridge_direct_calls(const ocriscv_oc_bridge_t *b);
+uint64_t ocriscv_oc_bridge_server_thread_calls(const ocriscv_oc_bridge_t *b);
+uint64_t ocriscv_oc_bridge_errors_total(const ocriscv_oc_bridge_t *b);
+uint64_t ocriscv_oc_bridge_signals_dropped(const ocriscv_oc_bridge_t *b);
+uint64_t ocriscv_oc_bridge_signals_pushed_async(const ocriscv_oc_bridge_t *b);
+uint64_t ocriscv_oc_bridge_frames_dropped(const ocriscv_oc_bridge_t *b);
+bool ocriscv_oc_bridge_is_signal_subscribed(const ocriscv_oc_bridge_t *b);
+size_t ocriscv_oc_bridge_queued_signal_count(const ocriscv_oc_bridge_t *b);
+size_t ocriscv_oc_bridge_pending_signal_wait_count(const ocriscv_oc_bridge_t *b);
+int ocriscv_oc_bridge_pending_header_bytes(const ocriscv_oc_bridge_t *b);
+int ocriscv_oc_bridge_pending_payload_bytes(const ocriscv_oc_bridge_t *b);
+bool ocriscv_oc_bridge_driver_ready(const ocriscv_oc_bridge_t *b);
+bool ocriscv_oc_bridge_device_ready(const ocriscv_oc_bridge_t *b);
+bool ocriscv_oc_bridge_port_ready(const ocriscv_oc_bridge_t *b);
+bool ocriscv_oc_bridge_guest_port_open(const ocriscv_oc_bridge_t *b);
+bool ocriscv_oc_bridge_host_port_open(const ocriscv_oc_bridge_t *b);
+size_t ocriscv_oc_bridge_pending_rx_bytes(const ocriscv_oc_bridge_t *b);
+void ocriscv_oc_bridge_set_port_available(ocriscv_oc_bridge_t *b, bool available);
+void ocriscv_oc_bridge_poll(ocriscv_oc_bridge_t *b);
+void ocriscv_oc_bridge_clear_pending_rx(ocriscv_oc_bridge_t *b);
+size_t ocriscv_oc_bridge_build_frame(void *dst, size_t cap, uint16_t opcode, uint32_t req_id,
+                                     const void *payload, size_t payload_len);
+
+/* --- Generic PCIe ECAM host bridge + PCI function model --- */
+#define OCRISCV_PCI_ECAM_BASE_ADDR 0x30000000ULL
+#define OCRISCV_PCI_ECAM_SIZE 0x10000000ULL
+#define OCRISCV_PCI_MMIO_BASE_ADDR 0x40000000ULL
+#define OCRISCV_PCI_MMIO_SIZE 0x10000000ULL
+#define OCRISCV_PCI_PIO_BASE_ADDR 0x03000000ULL
+#define OCRISCV_PCI_PIO_SIZE 0x00010000ULL
+#define OCRISCV_PCI_INTX_IRQ_BASE 32
+#define OCRISCV_PCI_MAX_SLOTS 32
+#define OCRISCV_PCI_CONFIGURE_SPACE_SIZE 4096U
+#define OCRISCV_PCI_CMD_IO_SPACE (1U << 0)
+#define OCRISCV_PCI_CMD_MEM_SPACE (1U << 1)
+#define OCRISCV_PCI_CMD_BUS_MASTER (1U << 2)
+#define OCRISCV_PCI_CMD_INTX_DISABLE (1U << 10)
+typedef struct ocriscv_pci_bus ocriscv_pci_bus_t;
+typedef struct ocriscv_pci_device ocriscv_pci_device_t;
+typedef struct ocriscv_pci_device_ops {
+    uint64_t (*read_bar)(void *ctx, int bar, uint64_t offset, uint32_t width);
+    void (*write_bar)(void *ctx, int bar, uint64_t offset, uint32_t width, uint64_t value);
+    void (*config_changed)(void *ctx, int offset, uint32_t width);
+    void (*reset)(void *ctx);
+} ocriscv_pci_device_ops_t;
+typedef struct ocriscv_legacy_io_ops {
+    void *user;
+    int base_port;
+    int size;
+    uint64_t (*read)(void *user, int offset, uint32_t width);
+    void (*write)(void *user, int offset, uint32_t width, uint64_t value);
+} ocriscv_legacy_io_ops_t;
+ocriscv_pci_bus_t *ocriscv_pci_bus_create(ocriscv_machine_t *machine, ocriscv_plic_t *plic);
+void ocriscv_pci_bus_destroy(ocriscv_pci_bus_t *bus);
+ocriscv_device_t *ocriscv_pci_bus_ecam_device(ocriscv_pci_bus_t *bus);
+ocriscv_device_t *ocriscv_pci_bus_mmio_device(ocriscv_pci_bus_t *bus);
+ocriscv_device_t *ocriscv_pci_bus_io_device(ocriscv_pci_bus_t *bus);
+ocriscv_pci_device_t *ocriscv_pci_device_create(uint16_t vendor_id, uint16_t device_id, uint8_t revision,
+                                                  uint32_t class_code, uint16_t subsys_vendor, uint16_t subsys_id,
+                                                  uint8_t interrupt_pin, const ocriscv_pci_device_ops_t *ops, void *ctx);
+void ocriscv_pci_device_destroy(ocriscv_pci_device_t *dev);
+void ocriscv_pci_device_define_memory_bar(ocriscv_pci_device_t *dev, int bar, uint32_t size);
+void ocriscv_pci_device_define_io_bar(ocriscv_pci_device_t *dev, int bar, uint32_t size);
+void ocriscv_pci_device_set_config_byte(ocriscv_pci_device_t *dev, int offset, uint8_t value);
+void ocriscv_pci_device_set_config_word(ocriscv_pci_device_t *dev, int offset, uint16_t value);
+void ocriscv_pci_device_set_config_dword(ocriscv_pci_device_t *dev, int offset, uint32_t value);
+void ocriscv_pci_device_set_capabilities_pointer(ocriscv_pci_device_t *dev, uint8_t offset);
+void ocriscv_pci_device_set_intx(ocriscv_pci_device_t *dev, bool asserted);
+bool ocriscv_pci_device_intx_asserted(const ocriscv_pci_device_t *dev);
+uint16_t ocriscv_pci_device_command(const ocriscv_pci_device_t *dev);
+uint64_t ocriscv_pci_device_bar_address(const ocriscv_pci_device_t *dev, int bar);
+uint32_t ocriscv_pci_device_bar_size(const ocriscv_pci_device_t *dev, int bar);
+bool ocriscv_pci_device_bar_is_io(const ocriscv_pci_device_t *dev, int bar);
+bool ocriscv_pci_bus_attach(ocriscv_pci_bus_t *bus, int slot, ocriscv_pci_device_t *dev);
+ocriscv_pci_device_t *ocriscv_pci_bus_detach(ocriscv_pci_bus_t *bus, int slot);
+ocriscv_pci_device_t *ocriscv_pci_bus_get_device(ocriscv_pci_bus_t *bus, int slot);
+void ocriscv_pci_bus_update_intx(ocriscv_pci_bus_t *bus);
+bool ocriscv_pci_bus_is_intx_line_high(const ocriscv_pci_bus_t *bus, int irq);
+int ocriscv_pci_bus_intx_irq_for(int slot, int pin);
+bool ocriscv_pci_bus_add_legacy_io(ocriscv_pci_bus_t *bus, const ocriscv_legacy_io_ops_t *ops);
+uint64_t ocriscv_pci_bus_ecam_accesses(const ocriscv_pci_bus_t *bus);
+uint64_t ocriscv_pci_bus_undecoded_mmio_accesses(const ocriscv_pci_bus_t *bus);
+
+/* --- VirtIO 1.0 modern PCI block device (1af4:1042, BAR4) --- */
+typedef struct ocriscv_virtio_pci_block ocriscv_virtio_pci_block_t;
+ocriscv_virtio_pci_block_t *ocriscv_virtio_pci_block_create(ocriscv_machine_t *machine, ocriscv_pci_bus_t *bus,
+                                                             int slot, ocriscv_block_backend_t *backend);
+void ocriscv_virtio_pci_block_destroy(ocriscv_virtio_pci_block_t *dev);
+ocriscv_pci_device_t *ocriscv_virtio_pci_block_pci_device(ocriscv_virtio_pci_block_t *dev);
+ocriscv_virtio_block_t *ocriscv_virtio_pci_block_core(ocriscv_virtio_pci_block_t *dev);
+
+/* --- Bochs VGA/VBE PCI display controller (1234:1111, BAR0 VRAM + BAR2 MMIO) --- */
+typedef struct ocriscv_bochs_display ocriscv_bochs_display_t;
+typedef void (*ocriscv_bochs_mode_fn)(void *user, int width, int height, int bpp);
+ocriscv_bochs_display_t *ocriscv_bochs_display_create(ocriscv_pci_bus_t *bus, int slot,
+                                                       ocriscv_framebuffer_t *framebuffer,
+                                                       int preferred_width, int preferred_height);
+void ocriscv_bochs_display_destroy(ocriscv_bochs_display_t *b);
+ocriscv_pci_device_t *ocriscv_bochs_display_pci_device(ocriscv_bochs_display_t *b);
+void ocriscv_bochs_display_set_mode_callback(ocriscv_bochs_display_t *b, ocriscv_bochs_mode_fn fn, void *user);
+void ocriscv_bochs_display_set_os_mode_set(ocriscv_bochs_display_t *b, bool set);
+bool ocriscv_bochs_display_is_os_mode_set(const ocriscv_bochs_display_t *b);
+bool ocriscv_bochs_display_is_display_enabled(const ocriscv_bochs_display_t *b);
+bool ocriscv_bochs_display_is_unblanked(const ocriscv_bochs_display_t *b);
+int ocriscv_bochs_display_active_width(const ocriscv_bochs_display_t *b);
+int ocriscv_bochs_display_active_height(const ocriscv_bochs_display_t *b);
+int ocriscv_bochs_display_active_bpp(const ocriscv_bochs_display_t *b);
+int ocriscv_bochs_display_mode_set_count(const ocriscv_bochs_display_t *b);
+void ocriscv_bochs_display_copy_edid(const ocriscv_bochs_display_t *b, uint8_t out[128]);
+
+/* --- Intel AC'97 PCI audio controller (8086:2415, slot 11) --- */
+#define OCRISCV_PCI_AC97_VENDOR_ID 0x8086U
+#define OCRISCV_PCI_AC97_DEVICE_ID 0x2415U
+#define OCRISCV_PCI_AC97_DEFAULT_SLOT 11
+#define OCRISCV_PCI_AC97_BAR_NAM 0
+#define OCRISCV_PCI_AC97_BAR_NABM 1
+#define OCRISCV_PCI_AC97_BAR_NAM_SIZE 256U
+#define OCRISCV_PCI_AC97_BAR_NABM_SIZE 64U
+typedef struct ocriscv_pci_ac97 ocriscv_pci_ac97_t;
+typedef uint64_t (*ocriscv_audio_clock_fn)(void *user);
+ocriscv_pci_ac97_t *ocriscv_pci_ac97_create(ocriscv_pci_bus_t *bus, int slot, ocriscv_machine_t *machine,
+                                             ocriscv_audio_host_t *host);
+void ocriscv_pci_ac97_destroy(ocriscv_pci_ac97_t *dev);
+ocriscv_pci_device_t *ocriscv_pci_ac97_pci_device(ocriscv_pci_ac97_t *dev);
+void ocriscv_pci_ac97_set_host(ocriscv_pci_ac97_t *dev, ocriscv_audio_host_t *host);
+void ocriscv_pci_ac97_set_clock(ocriscv_pci_ac97_t *dev, ocriscv_audio_clock_fn fn, void *user);
+void ocriscv_pci_ac97_poll(ocriscv_pci_ac97_t *dev);
+int ocriscv_pci_ac97_playback_sample_rate(const ocriscv_pci_ac97_t *dev);
+int ocriscv_pci_ac97_capture_sample_rate(const ocriscv_pci_ac97_t *dev);
+uint64_t ocriscv_pci_ac97_playback_frames_processed(const ocriscv_pci_ac97_t *dev);
+uint64_t ocriscv_pci_ac97_capture_frames_processed(const ocriscv_pci_ac97_t *dev);
+bool ocriscv_pci_ac97_has_active_streams(const ocriscv_pci_ac97_t *dev);
+
+/* --- Legacy ISA Sound Blaster 16 (I/O 0x220..0x22F + MMIO 0x10013000) --- */
+#define OCRISCV_SB16_BASE_ADDR 0x10013000ULL
+#define OCRISCV_SB16_IRQ 21
+#define OCRISCV_SB16_ISA_IO_BASE 0x0220U
+#define OCRISCV_SB16_ISA_IO_SIZE 0x10U
+typedef struct ocriscv_sb16 ocriscv_sb16_t;
+ocriscv_sb16_t *ocriscv_sb16_create(ocriscv_machine_t *machine, ocriscv_plic_t *plic, ocriscv_audio_host_t *host);
+void ocriscv_sb16_destroy(ocriscv_sb16_t *sb);
+ocriscv_device_t *ocriscv_sb16_device(ocriscv_sb16_t *sb);
+bool ocriscv_sb16_register_legacy_io(ocriscv_sb16_t *sb, ocriscv_pci_bus_t *bus);
+void ocriscv_sb16_set_host(ocriscv_sb16_t *sb, ocriscv_audio_host_t *host);
+void ocriscv_sb16_set_clock(ocriscv_sb16_t *sb, ocriscv_audio_clock_fn fn, void *user);
+void ocriscv_sb16_poll(ocriscv_sb16_t *sb);
+int ocriscv_sb16_output_sample_rate(const ocriscv_sb16_t *sb);
+int ocriscv_sb16_input_sample_rate(const ocriscv_sb16_t *sb);
+bool ocriscv_sb16_is_speaker_enabled(const ocriscv_sb16_t *sb);
+bool ocriscv_sb16_is_irq8_pending(const ocriscv_sb16_t *sb);
+bool ocriscv_sb16_is_irq16_pending(const ocriscv_sb16_t *sb);
+uint64_t ocriscv_sb16_playback_frames_processed(const ocriscv_sb16_t *sb);
+uint64_t ocriscv_sb16_capture_frames_processed(const ocriscv_sb16_t *sb);
+bool ocriscv_sb16_has_active_streams(const ocriscv_sb16_t *sb);
+
+/* --- Intel High Definition Audio PCI controller (8086:2668, slot 11) --- */
+#define OCRISCV_PCI_HDA_VENDOR_ID 0x8086U
+#define OCRISCV_PCI_HDA_DEVICE_ID 0x2668U
+#define OCRISCV_PCI_HDA_DEFAULT_SLOT 11
+#define OCRISCV_PCI_HDA_BAR_MMIO 0
+#define OCRISCV_PCI_HDA_BAR_MMIO_SIZE 16384U
+typedef struct ocriscv_pci_hda ocriscv_pci_hda_t;
+ocriscv_pci_hda_t *ocriscv_pci_hda_create(ocriscv_pci_bus_t *bus, int slot, ocriscv_machine_t *machine,
+                                           ocriscv_audio_host_t *host);
+void ocriscv_pci_hda_destroy(ocriscv_pci_hda_t *dev);
+ocriscv_pci_device_t *ocriscv_pci_hda_pci_device(ocriscv_pci_hda_t *dev);
+void ocriscv_pci_hda_set_host(ocriscv_pci_hda_t *dev, ocriscv_audio_host_t *host);
+void ocriscv_pci_hda_set_clock(ocriscv_pci_hda_t *dev, ocriscv_audio_clock_fn fn, void *user);
+void ocriscv_pci_hda_poll(ocriscv_pci_hda_t *dev);
+int ocriscv_pci_hda_playback_sample_rate(const ocriscv_pci_hda_t *dev);
+int ocriscv_pci_hda_capture_sample_rate(const ocriscv_pci_hda_t *dev);
+uint64_t ocriscv_pci_hda_playback_frames_processed(const ocriscv_pci_hda_t *dev);
+uint64_t ocriscv_pci_hda_capture_frames_processed(const ocriscv_pci_hda_t *dev);
+bool ocriscv_pci_hda_has_active_streams(const ocriscv_pci_hda_t *dev);
+int ocriscv_pci_hda_decode_format_sample_rate(int fmt);
+int ocriscv_pci_hda_decode_format_channels(int fmt);
+int ocriscv_pci_hda_decode_format_bytes_per_sample(int fmt);
+
+/* --- Pure-C USB device cores (UAC 1.0 audio, mass-storage BOT) --- */
+#define OCRISCV_USB_VID 0x0627U
+#define OCRISCV_USB_AUDIO_PID 0x0003U
+#define OCRISCV_USB_MSD_DISK_PID 0x0010U
+#define OCRISCV_USB_MSD_CDROM_PID 0x0011U
+#define OCRISCV_USB_PORT_SPEED_FULL 1
+typedef struct ocriscv_usb_device ocriscv_usb_device_t;
+typedef struct ocriscv_usb_audio ocriscv_usb_audio_t;
+typedef struct ocriscv_usb_mass_storage ocriscv_usb_mass_storage_t;
+ocriscv_usb_audio_t *ocriscv_usb_audio_create(ocriscv_audio_host_t *host);
+void ocriscv_usb_audio_destroy(ocriscv_usb_audio_t *a);
+ocriscv_usb_device_t *ocriscv_usb_audio_device(ocriscv_usb_audio_t *a);
+void ocriscv_usb_audio_set_host(ocriscv_usb_audio_t *a, ocriscv_audio_host_t *host);
+int ocriscv_usb_audio_configuration(const ocriscv_usb_audio_t *a);
+int ocriscv_usb_audio_playback_alt(const ocriscv_usb_audio_t *a);
+int ocriscv_usb_audio_capture_alt(const ocriscv_usb_audio_t *a);
+int ocriscv_usb_audio_playback_rate(const ocriscv_usb_audio_t *a);
+int ocriscv_usb_audio_capture_rate(const ocriscv_usb_audio_t *a);
+int16_t ocriscv_usb_audio_speaker_vol_left(const ocriscv_usb_audio_t *a);
+int16_t ocriscv_usb_audio_speaker_vol_right(const ocriscv_usb_audio_t *a);
+bool ocriscv_usb_audio_speaker_muted(const ocriscv_usb_audio_t *a);
+uint64_t ocriscv_usb_audio_stalled_control_transfers(const ocriscv_usb_audio_t *a);
+ocriscv_usb_mass_storage_t *ocriscv_usb_mass_storage_create(ocriscv_block_backend_t *backend, uint32_t sector_size,
+                                                             bool removable, bool cdrom);
+void ocriscv_usb_mass_storage_destroy(ocriscv_usb_mass_storage_t *m);
+ocriscv_usb_device_t *ocriscv_usb_mass_storage_device(ocriscv_usb_mass_storage_t *m);
+uint64_t ocriscv_usb_mass_storage_completed_commands(const ocriscv_usb_mass_storage_t *m);
+int ocriscv_usb_device_port_speed(const ocriscv_usb_device_t *d);
+void ocriscv_usb_device_reset(ocriscv_usb_device_t *d, bool clear_host_live_state);
+void ocriscv_usb_device_set_address(ocriscv_usb_device_t *d, int address);
+int ocriscv_usb_device_get_address(const ocriscv_usb_device_t *d);
+int ocriscv_usb_device_control(ocriscv_usb_device_t *d, int bm_request_type, int b_request, int w_value,
+                               int w_index, int w_length, const uint8_t *out_data, size_t out_len,
+                               uint8_t *resp, size_t resp_cap);
+bool ocriscv_usb_device_is_bulk_in_ready(const ocriscv_usb_device_t *d, int dci);
+bool ocriscv_usb_device_bulk_out(ocriscv_usb_device_t *d, int dci, const uint8_t *data, size_t len);
+int ocriscv_usb_device_bulk_in(ocriscv_usb_device_t *d, int dci, uint8_t *dst, size_t max_len);
+int ocriscv_usb_device_isoch_out(ocriscv_usb_device_t *d, int dci, const uint8_t *data, size_t len);
+int ocriscv_usb_device_isoch_in(ocriscv_usb_device_t *d, int dci, uint8_t *dst, size_t max_len);
+bool ocriscv_usb_device_is_isoch_active(const ocriscv_usb_device_t *d, int dci);
+void ocriscv_usb_device_endpoint_reset(ocriscv_usb_device_t *d, int dci);
+
+/* --- Pure-C xHCI USB PCI host controller (1b36:000d, slot 10) --- */
+#define OCRISCV_PCI_XHCI_VENDOR_ID 0x1B36U
+#define OCRISCV_PCI_XHCI_DEVICE_ID 0x000DU
+#define OCRISCV_PCI_XHCI_DEFAULT_SLOT 10
+#define OCRISCV_XHCI_BAR_MMIO 0
+#define OCRISCV_XHCI_BAR_MMIO_SIZE 0x4000U
+#define OCRISCV_XHCI_MAX_PORTS 13
+typedef struct ocriscv_xhci_usb ocriscv_xhci_usb_t;
+ocriscv_xhci_usb_t *ocriscv_xhci_usb_create(ocriscv_pci_bus_t *bus, int slot, ocriscv_machine_t *machine);
+void ocriscv_xhci_usb_destroy(ocriscv_xhci_usb_t *x);
+ocriscv_pci_device_t *ocriscv_xhci_usb_pci_device(ocriscv_xhci_usb_t *x);
+void ocriscv_xhci_usb_set_clock(ocriscv_xhci_usb_t *x, ocriscv_audio_clock_fn fn, void *user);
+bool ocriscv_xhci_usb_attach_port_device(ocriscv_xhci_usb_t *x, int port, ocriscv_usb_device_t *dev);
+ocriscv_usb_device_t *ocriscv_xhci_usb_detach_port_device(ocriscv_xhci_usb_t *x, int port);
+void ocriscv_xhci_usb_poll(ocriscv_xhci_usb_t *x);
+int ocriscv_xhci_usb_event_count(const ocriscv_xhci_usb_t *x);
+
+/* --- Pure-C Linux kernel/initrd/FDT boot loader + ISO9660 helper --- */
+typedef struct ocriscv_linux_boot_config {
+    const void *kernel;
+    size_t kernel_len;
+    const void *initrd;
+    size_t initrd_len;
+    const char *bootargs;
+    int32_t virtio_blk_count;
+    uint32_t fdt_flags;          /* OCRISCV_FDT_* */
+    uint64_t framebuffer_base;
+    uint32_t framebuffer_width;
+    uint32_t framebuffer_height;
+    uint32_t num_harts;          /* 0 => machine hart count */
+    bool clear_ram;
+} ocriscv_linux_boot_config_t;
+
+typedef struct ocriscv_linux_boot_result {
+    uint64_t entry_pc;
+    uint64_t dtb_addr;
+    uint64_t initrd_start;
+    uint64_t initrd_end;
+    uint64_t kernel_end;
+} ocriscv_linux_boot_result_t;
+
+bool ocriscv_boot_linux_image(ocriscv_machine_t *machine, uint32_t hart,
+                              const ocriscv_linux_boot_config_t *config,
+                              ocriscv_linux_boot_result_t *out_result);
+/* Extract a file (case-insensitive, ';1' suffix tolerated) from an ISO9660 image.
+ * Returns a malloc'd buffer (caller frees) or NULL. */
+uint8_t *ocriscv_iso9660_read_file(const char *iso_path, const char *iso_file, size_t *out_len);
+typedef struct ocriscv_iso_entry {
+    char name[256];
+    bool is_dir;
+    uint32_t lba;
+    uint32_t size;
+} ocriscv_iso_entry_t;
+int ocriscv_iso9660_list(const char *iso_path, const char *dir_path, ocriscv_iso_entry_t *out, size_t max_entries);
+
+/* --- Pure-C host audio channel, mixer ring and IMA-ADPCM codec --- */
+typedef struct ocriscv_audio_channel ocriscv_audio_channel_t;
+ocriscv_audio_channel_t *ocriscv_audio_channel_create(uint32_t capacity_frames);
+void ocriscv_audio_channel_destroy(ocriscv_audio_channel_t *ch);
+void ocriscv_audio_channel_set_stream_active(ocriscv_audio_channel_t *ch, bool playback, bool capture);
+bool ocriscv_audio_channel_is_playback_active(const ocriscv_audio_channel_t *ch);
+bool ocriscv_audio_channel_is_capture_active(const ocriscv_audio_channel_t *ch);
+void ocriscv_audio_channel_close(ocriscv_audio_channel_t *ch);
+bool ocriscv_audio_channel_is_closed(const ocriscv_audio_channel_t *ch);
+void ocriscv_audio_channel_reset(ocriscv_audio_channel_t *ch);
+int ocriscv_audio_channel_write_playback_le(ocriscv_audio_channel_t *ch, const void *pcm, size_t bytes,
+                                            uint32_t sample_rate, uint32_t channels);
+int ocriscv_audio_channel_write_playback_frames(ocriscv_audio_channel_t *ch, const int16_t *pcm, size_t frames,
+                                                 uint32_t sample_rate, uint32_t channels);
+size_t ocriscv_audio_channel_read_playback_frames(ocriscv_audio_channel_t *ch, int16_t *dst_stereo, size_t max_frames);
+size_t ocriscv_audio_channel_available_playback_frames(const ocriscv_audio_channel_t *ch);
+int ocriscv_audio_channel_push_capture_frames(ocriscv_audio_channel_t *ch, const int16_t *pcm, size_t frames, uint32_t channels);
+size_t ocriscv_audio_channel_read_capture_frames(ocriscv_audio_channel_t *ch, int16_t *dst, size_t frames,
+                                                 uint32_t sample_rate, uint32_t channels);
+size_t ocriscv_audio_channel_read_capture_bytes_le(ocriscv_audio_channel_t *ch, void *dst, size_t bytes,
+                                                   uint32_t sample_rate, uint32_t channels);
+size_t ocriscv_audio_channel_available_capture_frames(const ocriscv_audio_channel_t *ch);
+bool ocriscv_audio_channel_make_host(ocriscv_audio_channel_t *ch, ocriscv_audio_host_t *out_host);
+void ocriscv_audio_channel_host_bind(ocriscv_audio_channel_t *ch, ocriscv_audio_host_t *host);
+int ocriscv_ima_adpcm_encoded_size(int frame_samples_per_ch, int channels);
+int ocriscv_ima_adpcm_encode_frame(const int16_t *pcm, int pcm_offset, int frame_samples_per_ch, int channels,
+                                   uint8_t *out, int out_cap);
+int ocriscv_ima_adpcm_decode_frame(const uint8_t *in, int in_len, int frame_samples_per_ch, int channels,
+                                   int16_t *pcm_out, int pcm_capacity);
+int ocriscv_ima_adpcm_decode_silence(int16_t *pcm_out, int frame_samples_per_ch, int channels);
+
 /* Pure-C platform control loop (UART16550, PLIC dispatch, CLINT time, SBI/ECALL). */
 #define OCRISCV_CONTROL_DEFAULT_UART 0x10000000ULL
 #define OCRISCV_CONTROL_DEFAULT_CHUNK 1048576
@@ -139,6 +1036,11 @@ typedef struct ocriscv_control_options {
     bool enable_plic;
     ocriscv_uart_tx_fn uart_tx;
     void *uart_user;
+    /* Optional device-backed platform hooks (NULL keeps the standalone fallback). */
+    ocriscv_clint_t *external_clint;
+    ocriscv_uart_t *external_uart;
+    ocriscv_syscon_t *external_syscon;
+    bool wfi_wait;               /* true: WFI waits/advances for timer/IRQ instead of returning */
 } ocriscv_control_options_t;
 
 typedef struct ocriscv_control_result {
@@ -152,6 +1054,7 @@ typedef struct ocriscv_control_result {
     bool unhandled_mmio;
     bool unhandled_trap;
     bool wfi;
+    bool reboot;
 } ocriscv_control_result_t;
 
 typedef struct ocriscv_control ocriscv_control_t;
@@ -174,6 +1077,9 @@ void ocriscv_reset(ocriscv_machine_t *machine, uint32_t hart, uint64_t entry_pc)
 bool ocriscv_ram_read(const ocriscv_machine_t *machine, uint64_t phys_addr, void *dst, size_t len);
 bool ocriscv_ram_write(ocriscv_machine_t *machine, uint64_t phys_addr, const void *src, size_t len);
 bool ocriscv_ram_zero(ocriscv_machine_t *machine, uint64_t phys_addr, size_t len);
+uint64_t ocriscv_ram_base(const ocriscv_machine_t *machine);
+uint64_t ocriscv_ram_size(const ocriscv_machine_t *machine);
+void ocriscv_ram_clear(ocriscv_machine_t *machine);
 
 /* Per-hart architectural state helpers */
 uint64_t ocriscv_get_reg(const ocriscv_machine_t *machine, uint32_t hart, uint32_t index);
@@ -197,6 +1103,20 @@ void ocriscv_set_mip(ocriscv_machine_t *machine, uint32_t hart, uint64_t mip);
 void ocriscv_update_mip_bits(ocriscv_machine_t *machine, uint32_t hart,
                              uint64_t set_bits, uint64_t clear_bits);
 uint64_t ocriscv_get_mip(const ocriscv_machine_t *machine, uint32_t hart);
+void ocriscv_set_host_sbi_enabled(ocriscv_machine_t *machine, bool enabled);
+void ocriscv_flush_tlb(ocriscv_machine_t *machine, uint32_t hart);
+void ocriscv_flush_jit(ocriscv_machine_t *machine, uint32_t hart);
+void ocriscv_set_hart_state(ocriscv_machine_t *machine, uint32_t hart, int state);
+int ocriscv_get_hart_state(const ocriscv_machine_t *machine, uint32_t hart);
+/* Reset a hart into Supervisor mode with Host SBI enabled and a0=0, a1=dtb_pa. */
+void ocriscv_boot_supervisor(ocriscv_machine_t *machine, uint32_t hart, uint64_t entry_pc,
+                             uint64_t dtb_pa);
+
+/* --- Pure-C VM snapshot export/import (OCRSNAP1 container) --- */
+uint8_t *ocriscv_snapshot_export(ocriscv_machine_t *machine, size_t *out_len);
+bool ocriscv_snapshot_import(ocriscv_machine_t *machine, const uint8_t *data, size_t len);
+bool ocriscv_snapshot_save_file(ocriscv_machine_t *machine, const char *path);
+bool ocriscv_snapshot_load_file(ocriscv_machine_t *machine, const char *path);
 
 #ifdef __cplusplus
 }

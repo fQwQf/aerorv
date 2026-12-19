@@ -93,7 +93,12 @@ bool ocriscv_ram_read(const ocriscv_machine_t *machine, uint64_t phys_addr, void
         return ram_in_bounds_m(m, phys_addr, 0ULL) || len == 0U;
     }
     if (!ram_in_bounds_m(m, phys_addr, (uint64_t)len)) {
-        return false;
+        const rv64_aux_mem_slot_t *asl = aux_mem_find_const_m(m, phys_addr, (uint64_t)len);
+        if (asl == NULL) {
+            return false;
+        }
+        memcpy(dst, asl->data + (phys_addr - asl->base), len);
+        return true;
     }
     uint8_t *out = (uint8_t *)dst;
     uint64_t cur = phys_addr - m->ram_base;
@@ -122,10 +127,16 @@ bool ocriscv_ram_write(ocriscv_machine_t *machine, uint64_t phys_addr, const voi
     }
     rv64_machine_t *m = machine->m;
     if (len == 0U) {
-        return ram_in_bounds_m(m, phys_addr, 0ULL);
+        return ram_in_bounds_m(m, phys_addr, 0ULL) || aux_mem_find_const_m(m, phys_addr, 0ULL) != NULL;
     }
     if (!ram_in_bounds_m(m, phys_addr, (uint64_t)len)) {
-        return false;
+        rv64_aux_mem_slot_t *asl = aux_mem_find_m(m, phys_addr, (uint64_t)len);
+        if (asl == NULL) {
+            return false;
+        }
+        memcpy(asl->data + (phys_addr - asl->base), src, len);
+        aux_mem_flush_jit_m(m, asl);
+        return true;
     }
     rv64_cpu_t *single_ctx = (m->num_harts == 1U) ? m->harts[0] : NULL;
     const uint8_t *in = (const uint8_t *)src;
@@ -162,10 +173,16 @@ bool ocriscv_ram_zero(ocriscv_machine_t *machine, uint64_t phys_addr, size_t len
     }
     rv64_machine_t *m = machine->m;
     if (len == 0U) {
-        return ram_in_bounds_m(m, phys_addr, 0ULL);
+        return ram_in_bounds_m(m, phys_addr, 0ULL) || aux_mem_find_const_m(m, phys_addr, 0ULL) != NULL;
     }
     if (!ram_in_bounds_m(m, phys_addr, (uint64_t)len)) {
-        return false;
+        rv64_aux_mem_slot_t *asl = aux_mem_find_m(m, phys_addr, (uint64_t)len);
+        if (asl == NULL) {
+            return false;
+        }
+        memset(asl->data + (phys_addr - asl->base), 0, len);
+        aux_mem_flush_jit_m(m, asl);
+        return true;
     }
     rv64_cpu_t *single_ctx = (m->num_harts == 1U) ? m->harts[0] : NULL;
     uint64_t cur = phys_addr - m->ram_base;
@@ -604,9 +621,10 @@ bool ocriscv_set_hart_profile(ocriscv_machine_t *machine, uint32_t hart, const c
     rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
     if (ctx == NULL || profile_or_isa == NULL || profile_or_isa[0] == '\0') return false;
 
-    /* Extract leading profile name up to ',' / '+' / '-' if present */
+    /* Extract leading profile name up to ',' / '+' first so hyphenated names
+     * (sifive-u74, thead-c906, thead-c910, mcu-m) resolve intact. */
     const char *sep = profile_or_isa;
-    while (*sep != '\0' && *sep != ',' && *sep != '+' && *sep != '-') sep++;
+    while (*sep != '\0' && *sep != ',' && *sep != '+') sep++;
     size_t head_len = (size_t)(sep - profile_or_isa);
     ocriscv_isa_config_t cfg = ctx->isa;
     bool matched_profile = false;
@@ -618,6 +636,18 @@ bool ocriscv_set_hart_profile(ocriscv_machine_t *machine, uint32_t hart, const c
         if (prof != NULL) {
             cfg = prof->isa;
             matched_profile = true;
+        } else {
+            const char *dash = strchr(head, '-');
+            if (dash != NULL && dash > head) {
+                size_t dlen = (size_t)(dash - head);
+                head[dlen] = '\0';
+                prof = ocriscv_find_cpu_profile(head);
+                if (prof != NULL) {
+                    cfg = prof->isa;
+                    sep = profile_or_isa + dlen;
+                    matched_profile = true;
+                }
+            }
         }
     }
     if (matched_profile) {
@@ -674,6 +704,129 @@ uint64_t ocriscv_read_csr_debug(const ocriscv_machine_t *machine, uint32_t hart,
     uint64_t val = 0ULL, tc = 0ULL, tv = 0ULL;
     if (csr_read(ctx, (int)(csr & 0xFFFU), RV_PRIV_M, &val, &tc, &tv)) return val;
     return 0ULL;
+}
+
+
+static bool aux_mem_snapshot_save(void *user, uint8_t **out_data, size_t *out_len) {
+    if (out_data) *out_data = NULL;
+    if (out_len) *out_len = 0U;
+    ocriscv_machine_t *machine = (ocriscv_machine_t *)user;
+    if (machine == NULL || machine->m == NULL) return false;
+    rv64_machine_t *m = machine->m;
+    size_t total = 8U;
+    for (uint32_t i = 0U; i < m->aux_mem_count; ++i) {
+        total += 8U + 8U + 4U + (size_t)m->aux_mem[i].size;
+    }
+    uint8_t *buf = (uint8_t *)malloc(total);
+    if (buf == NULL) return false;
+    write_le32(buf + 0U, 0x4155584DU); /* 'AUXM' */
+    write_le32(buf + 4U, m->aux_mem_count);
+    size_t pos = 8U;
+    for (uint32_t i = 0U; i < m->aux_mem_count; ++i) {
+        const rv64_aux_mem_slot_t *sl = &m->aux_mem[i];
+        write_le64(buf + pos, sl->base); pos += 8U;
+        write_le64(buf + pos, sl->size); pos += 8U;
+        write_le32(buf + pos, (uint32_t)sl->read_only); pos += 4U;
+        memcpy(buf + pos, sl->data, (size_t)sl->size);
+        pos += (size_t)sl->size;
+    }
+    *out_data = buf;
+    *out_len = total;
+    return true;
+}
+
+static bool aux_mem_snapshot_load(void *user, const uint8_t *data, size_t len) {
+    ocriscv_machine_t *machine = (ocriscv_machine_t *)user;
+    if (machine == NULL || machine->m == NULL || data == NULL || len < 8U) return false;
+    if (read_le32(data + 0U) != 0x4155584DU) return false;
+    uint32_t cnt = read_le32(data + 4U);
+    rv64_machine_t *m = machine->m;
+    if (cnt > RV_MAX_AUX_MEM_SLOTS) return false;
+    size_t pos = 8U;
+    for (uint32_t i = 0U; i < cnt; ++i) {
+        if (len - pos < 20U) return false;
+        uint64_t base = read_le64(data + pos); pos += 8U;
+        uint64_t size = read_le64(data + pos); pos += 8U;
+        uint32_t ro = read_le32(data + pos); pos += 4U;
+        (void)ro;
+        if (size > (uint64_t)(len - pos)) return false;
+        rv64_aux_mem_slot_t *sl = aux_mem_find_m(m, base, size);
+        if (sl == NULL || sl->base != base || sl->size != size) return false;
+        memcpy(sl->data, data + pos, (size_t)size);
+        aux_mem_flush_jit_m(m, sl);
+        pos += (size_t)size;
+    }
+    return true;
+}
+
+bool ocriscv_machine_add_memory_region(ocriscv_machine_t *machine, uint64_t base, uint64_t size,
+                                       bool read_only, const char *name) {
+    if (machine == NULL || machine->m == NULL) return false;
+    rv64_machine_t *m = machine->m;
+    if (m->aux_mem_count >= RV_MAX_AUX_MEM_SLOTS) return false;
+    if (size < 4096ULL || (base & 0xFFFULL) != 0ULL || (size & 0xFFFULL) != 0ULL) return false;
+    if (base + size < base || size > (256ULL * 1024ULL * 1024ULL)) return false;
+
+    /* Check non-overlap with primary DDR and existing auxiliary slots */
+    if (m->ram_size > 0ULL) {
+        uint64_t r0 = m->ram_base, r1 = m->ram_base + m->ram_size;
+        if (base < r1 && (base + size) > r0) return false;
+    }
+    for (uint32_t i = 0U; i < m->aux_mem_count; ++i) {
+        uint64_t s0 = m->aux_mem[i].base, s1 = s0 + m->aux_mem[i].size;
+        if (base < s1 && (base + size) > s0) return false;
+    }
+
+    uint8_t *buf = (uint8_t *)calloc(1U, (size_t)size);
+    if (buf == NULL) return false;
+
+    uint32_t idx = m->aux_mem_count;
+    rv64_aux_mem_slot_t *sl = &m->aux_mem[idx];
+    sl->base = base;
+    sl->size = size;
+    sl->data = buf;
+    sl->read_only = read_only ? 1U : 0U;
+    sl->has_jit_tb = 0U;
+    memset(sl->name, 0, sizeof(sl->name));
+    if (name != NULL && name[0] != '\0') {
+        size_t nl = strlen(name);
+        if (nl >= sizeof(sl->name)) nl = sizeof(sl->name) - 1U;
+        memcpy(sl->name, name, nl);
+    } else {
+        const char *def_name = read_only ? "rom" : "sram";
+        memcpy(sl->name, def_name, strlen(def_name));
+    }
+    m->aux_mem_count = idx + 1U;
+
+    if (idx == 0U) {
+        (void)ocriscv_snapshot_register(machine, "core.aux_mem", machine,
+                                        aux_mem_snapshot_save, aux_mem_snapshot_load);
+    }
+    for (uint32_t h = 0U; h < m->num_harts; ++h) {
+        if (m->harts[h] != NULL) {
+            rv64_softmmu_flush_all(m->harts[h]);
+        }
+    }
+    return true;
+}
+
+size_t ocriscv_machine_memory_region_count(const ocriscv_machine_t *machine) {
+    if (machine == NULL || machine->m == NULL) return 0U;
+    return (size_t)machine->m->aux_mem_count;
+}
+
+bool ocriscv_machine_memory_region_at(const ocriscv_machine_t *machine, size_t index,
+                                      uint64_t *out_base, uint64_t *out_size,
+                                      bool *out_read_only, const char **out_name) {
+    if (machine == NULL || machine->m == NULL || index >= (size_t)machine->m->aux_mem_count) {
+        return false;
+    }
+    const rv64_aux_mem_slot_t *sl = &machine->m->aux_mem[index];
+    if (out_base) *out_base = sl->base;
+    if (out_size) *out_size = sl->size;
+    if (out_read_only) *out_read_only = (sl->read_only != 0U);
+    if (out_name) *out_name = sl->name;
+    return true;
 }
 
 #endif /* OCRISCV_CORE_API_H */

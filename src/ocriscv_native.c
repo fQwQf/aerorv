@@ -473,6 +473,20 @@ RV_INLINE int guest_load(rv64_cpu_t *ctx, uint64_t va, int width, bool is_signed
         }
     }
 
+    if (RV_UNLIKELY(ctx->machine->aux_mem_count > 0U)) {
+        const rv64_aux_mem_slot_t *asl = aux_mem_find_const_m(ctx->machine, pa, (uint64_t)width);
+        if (asl != NULL) {
+            const uint8_t *ap = asl->data + (pa - asl->base);
+            switch (width) {
+                case 1: *out_val = ap[0]; break;
+                case 2: *out_val = read_le16(ap); break;
+                case 4: *out_val = read_le32(ap); break;
+                default: *out_val = read_le64(ap); break;
+            }
+            return STEP_OK;
+        }
+    }
+
 mmio_handoff:
     {
         rv64_machine_t *fam = ctx->machine;
@@ -592,6 +606,27 @@ RV_INLINE int guest_store(rv64_cpu_t *ctx, uint64_t va, int width, uint64_t val,
         if (vram_resolve_offset(ctx, pa, (uint64_t)width, &voff)) {
             invalidate_reservation(ctx, pa, (uint64_t)width);
             vram_write(ctx, voff, width, val);
+            return STEP_OK;
+        }
+    }
+
+    if (RV_UNLIKELY(ctx->machine->aux_mem_count > 0U)) {
+        rv64_aux_mem_slot_t *asl = aux_mem_find_m(ctx->machine, pa, (uint64_t)width);
+        if (asl != NULL) {
+            if (asl->read_only != 0U) {
+                *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
+                *trap_tval = pa;
+                return STEP_TRAP;
+            }
+            invalidate_reservation(ctx, pa, (uint64_t)width);
+            uint8_t *ap = asl->data + (pa - asl->base);
+            switch (width) {
+                case 1: ap[0] = (uint8_t)val; break;
+                case 2: write_le16(ap, (uint16_t)val); break;
+                case 4: write_le32(ap, (uint32_t)val); break;
+                default: write_le64(ap, val); break;
+            }
+            aux_mem_flush_jit_m(ctx->machine, asl);
             return STEP_OK;
         }
     }

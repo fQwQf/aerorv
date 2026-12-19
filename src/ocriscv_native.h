@@ -400,6 +400,17 @@ typedef struct rv64_pflash_slot {
     uint8_t   _pad[2];
 } rv64_pflash_slot_t;
 
+#define RV_MAX_AUX_MEM_SLOTS 4U
+
+typedef struct rv64_aux_mem_slot {
+    uint64_t base;
+    uint64_t size;
+    uint8_t *data;
+    uint8_t  read_only;
+    uint8_t  has_jit_tb;
+    char     name[32];
+} rv64_aux_mem_slot_t;
+
 /*
  * Shared MTTCG machine state across 1..RV_MAX_HARTS harts.
  * Owned by the native handle returned from NativeCpuBridge.create / createMachine.
@@ -492,6 +503,10 @@ typedef struct rv64_machine {
     ocriscv_custom_csr_read_fn custom_csr_read;
     ocriscv_custom_csr_write_fn custom_csr_write;
     void *custom_csr_user;
+
+    /* Auxiliary physical memory slots (BootROM / Tightly-Coupled SRAM / L2-LIM) */
+    uint32_t aux_mem_count;
+    rv64_aux_mem_slot_t aux_mem[RV_MAX_AUX_MEM_SLOTS];
 } rv64_machine_t;
 
 #define RV_FAST_UART_RING_SIZE 131072U
@@ -731,6 +746,7 @@ int64_t rv64_jit_sha256_schedule(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_c
 int64_t rv64_jit_sha256_loadswap(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_count, uint64_t tb_pc);
 int64_t rv64_jit_mem_loop(rv64_cpu_t *ctx, uint64_t budget, uint64_t meta);
 int64_t rv64_jit_byte_scan_loop(rv64_cpu_t *ctx, uint64_t budget, uint64_t meta);
+const uint8_t *rv64_aux_mem_resolve_exec_page(rv64_cpu_t *ctx, uint64_t pa_page_base, uint32_t *out_slot, uint32_t *out_page_4k);
 
 #ifdef __cplusplus
 }

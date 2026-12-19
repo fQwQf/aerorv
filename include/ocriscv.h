@@ -1707,6 +1707,58 @@ bool ocriscv_register_custom_csr(ocriscv_machine_t *machine,
                                  void *user);
 uint64_t ocriscv_read_csr_debug(const ocriscv_machine_t *machine, uint32_t hart, uint32_t csr);
 
+/* --- Multi-Slot Physical Memory Regions (SRAM / BootROM alongside Primary DDR) --- */
+#define OCRISCV_MAX_AUX_MEM_REGIONS 4U
+
+bool ocriscv_machine_add_memory_region(ocriscv_machine_t *machine, uint64_t base, uint64_t size,
+                                       bool read_only, const char *name);
+size_t ocriscv_machine_memory_region_count(const ocriscv_machine_t *machine);
+bool ocriscv_machine_memory_region_at(const ocriscv_machine_t *machine, size_t index,
+                                      uint64_t *out_base, uint64_t *out_size,
+                                      bool *out_read_only, const char **out_name);
+
+/* --- Declarative Board Topologies (--machine presets) --- */
+#define OCRISCV_BOARD_MAX_MEM_REGIONS   4U
+#define OCRISCV_BOARD_MAX_HART_PROFILES 8U
+
+#define OCRISCV_BOARD_FEAT_PLIC   (1U << 0)
+#define OCRISCV_BOARD_FEAT_CLINT  (1U << 1)
+#define OCRISCV_BOARD_FEAT_UART   (1U << 2)
+#define OCRISCV_BOARD_FEAT_SYSCON (1U << 3)
+#define OCRISCV_BOARD_FEAT_RTC    (1U << 4)
+#define OCRISCV_BOARD_FEAT_FWCFG  (1U << 5)
+#define OCRISCV_BOARD_FEAT_DMA    (1U << 6)
+#define OCRISCV_BOARD_FEAT_PCI    (1U << 7)
+
+typedef struct ocriscv_mem_region_desc {
+    const char *name;
+    uint64_t base;
+    uint64_t size;
+    bool read_only;
+} ocriscv_mem_region_desc_t;
+
+typedef struct ocriscv_board_desc {
+    const char *name;
+    const char *description;
+    const char *default_cpu_profile;
+    const char *hart_cpu_profiles[OCRISCV_BOARD_MAX_HART_PROFILES];
+    uint32_t default_harts;
+    uint64_t ram_base;
+    uint64_t default_ram_size;
+    uint64_t reset_vector;
+    uint64_t uart_base;
+    uint32_t features;
+    uint32_t aux_mem_count;
+    ocriscv_mem_region_desc_t aux_mem[OCRISCV_BOARD_MAX_MEM_REGIONS];
+} ocriscv_board_desc_t;
+
+size_t ocriscv_board_count(void);
+const ocriscv_board_desc_t *ocriscv_board_at(size_t index);
+const ocriscv_board_desc_t *ocriscv_board_find(const char *name);
+bool ocriscv_board_apply_machine(const ocriscv_board_desc_t *board,
+                                 ocriscv_machine_t *machine,
+                                 const char *cpu_override);
+
 /* --- Pure-C VM snapshot export/import (OCRSNAP1 container, version 2) --- */
 typedef bool (*ocriscv_snapshot_save_fn)(void *user, uint8_t **out_data, size_t *out_len);
 typedef bool (*ocriscv_snapshot_load_fn)(void *user, const uint8_t *data, size_t len);

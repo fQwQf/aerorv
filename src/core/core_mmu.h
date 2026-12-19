@@ -81,12 +81,18 @@ static bool mmu_walk_paged(rv64_cpu_t *ctx, uint64_t va, uint64_t vpn, uint32_t 
         uint64_t vpn_part = (va >> (12 + level * 9)) & 0x1FFULL;
         uint64_t pte_addr = table_base + (vpn_part << 3);
 
-        if (RV_UNLIKELY(!ram_in_bounds(ctx, pte_addr, 8ULL))) {
-            *trap_cause = mmu_access_fault_cause(acc);
-            *trap_tval = va;
-            return false;
+        uint64_t pte = 0ULL;
+        if (RV_LIKELY(ram_in_bounds(ctx, pte_addr, 8ULL))) {
+            pte = ram_read_u64_off(ctx, pte_addr - ctx->machine->ram_base);
+        } else {
+            const rv64_aux_mem_slot_t *asl = aux_mem_find_const_m(ctx->machine, pte_addr, 8ULL);
+            if (asl == NULL) {
+                *trap_cause = mmu_access_fault_cause(acc);
+                *trap_tval = va;
+                return false;
+            }
+            pte = read_le64(asl->data + (pte_addr - asl->base));
         }
-        uint64_t pte = ram_read_u64_off(ctx, pte_addr - ctx->machine->ram_base);
 
         if ((pte & RV_PTE_RESERVED_MASK) != 0ULL) {
             *trap_cause = mmu_page_fault_cause(acc);
@@ -456,7 +462,10 @@ uint8_t *rv64_softmmu_fill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
                     if (pf_hp != NULL) {
                         hp = (uint8_t *)(uintptr_t)pf_hp;
                     } else {
-                        return NULL;
+                        hp = aux_mem_resolve_page_m(m, pa_page, false);
+                        if (hp == NULL) {
+                            return NULL;
+                        }
                     }
                 }
             }
@@ -484,7 +493,10 @@ uint8_t *rv64_softmmu_fill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
                 if (pf_hp != NULL) {
                     hp = (uint8_t *)(uintptr_t)pf_hp;
                 } else {
-                    return NULL;
+                    hp = aux_mem_resolve_page_m(m, pa_page, false);
+                    if (hp == NULL) {
+                        return NULL;
+                    }
                 }
             }
         }
@@ -563,6 +575,9 @@ uint8_t *rv64_softmmu_fill_w(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
                     mapped_vram = true;
                 }
             }
+            if (hp == NULL && !is_sc) {
+                hp = aux_mem_resolve_page_m(m, pa_page, true);
+            }
             if (hp == NULL) {
                 return NULL;
             }
@@ -610,6 +625,9 @@ uint8_t *rv64_softmmu_fill_w(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
                     hp = ((uint8_t *)m->vram_pixels) + vram_off;
                     mapped_vram = true;
                 }
+            }
+            if (hp == NULL && !is_sc) {
+                hp = aux_mem_resolve_page_m(m, pa_page, true);
             }
             if (hp == NULL) {
                 return NULL;

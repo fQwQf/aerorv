@@ -718,4 +718,100 @@ static void ram_clear_m(rv64_machine_t *m) {
     }
 }
 
+
+/* ============================================================================
+ * Auxiliary Physical Memory Slots (BootROM / SRAM / L2-LIM)
+ * ========================================================================== */
+
+static inline rv64_aux_mem_slot_t *aux_mem_find_m(rv64_machine_t *m, uint64_t phys_addr, uint64_t len) {
+    if (RV_LIKELY(m == NULL || m->aux_mem_count == 0U)) {
+        return NULL;
+    }
+    for (uint32_t i = 0U; i < m->aux_mem_count; ++i) {
+        rv64_aux_mem_slot_t *sl = &m->aux_mem[i];
+        if (sl->data != NULL && sl->size >= len &&
+            phys_addr >= sl->base && (phys_addr - sl->base) <= (sl->size - len)) {
+            return sl;
+        }
+    }
+    return NULL;
+}
+
+static inline const rv64_aux_mem_slot_t *aux_mem_find_const_m(const rv64_machine_t *m, uint64_t phys_addr, uint64_t len) {
+    if (RV_LIKELY(m == NULL || m->aux_mem_count == 0U)) {
+        return NULL;
+    }
+    for (uint32_t i = 0U; i < m->aux_mem_count; ++i) {
+        const rv64_aux_mem_slot_t *sl = &m->aux_mem[i];
+        if (sl->data != NULL && sl->size >= len &&
+            phys_addr >= sl->base && (phys_addr - sl->base) <= (sl->size - len)) {
+            return sl;
+        }
+    }
+    return NULL;
+}
+
+static inline uint8_t *aux_mem_resolve_page_m(rv64_machine_t *m, uint64_t pa_page_base, bool for_write) {
+    rv64_aux_mem_slot_t *sl = aux_mem_find_m(m, pa_page_base, 4096ULL);
+    if (sl == NULL) {
+        return NULL;
+    }
+    if (for_write) {
+        if (sl->read_only != 0U || __atomic_load_n(&sl->has_jit_tb, __ATOMIC_ACQUIRE) != 0U) {
+            return NULL;
+        }
+    }
+    return sl->data + (pa_page_base - sl->base);
+}
+
+static inline void aux_mem_flush_jit_m(rv64_machine_t *m, rv64_aux_mem_slot_t *sl) {
+    uint8_t mask = __atomic_load_n(&sl->has_jit_tb, __ATOMIC_ACQUIRE);
+    if (mask == 0U || m == NULL) {
+        return;
+    }
+    for (uint32_t h = 0U; h < m->num_harts; ++h) {
+        if (((mask >> h) & 1U) != 0U && m->harts[h] != NULL) {
+            rv64_jit_flush(m->harts[h]);
+        }
+    }
+}
+
+const uint8_t *rv64_aux_mem_resolve_exec_page(rv64_cpu_t *ctx, uint64_t pa_page_base,
+                                              uint32_t *out_slot, uint32_t *out_page_4k) {
+    if (ctx == NULL || ctx->machine == NULL || ctx->machine->aux_mem_count == 0U) {
+        return NULL;
+    }
+    rv64_machine_t *m = ctx->machine;
+    for (uint32_t i = 0U; i < m->aux_mem_count; ++i) {
+        rv64_aux_mem_slot_t *sl = &m->aux_mem[i];
+        if (sl->data != NULL && sl->size >= 4096ULL &&
+            pa_page_base >= sl->base && (pa_page_base - sl->base) <= (sl->size - 4096ULL)) {
+            uint64_t off = pa_page_base - sl->base;
+            uint8_t bit = (uint8_t)(1U << ctx->hart_id);
+            uint8_t prev = __atomic_fetch_or(&sl->has_jit_tb, bit, __ATOMIC_SEQ_CST);
+            if (sl->read_only == 0U && prev == 0U) {
+                /* Drop any fast-path softmmu_w entry on writable SRAM so future stores trap to SMC check */
+                for (uint32_t h = 0U; h < m->num_harts; ++h) {
+                    if (m->harts[h] != NULL) {
+                        rv64_softmmu_flush_all(m->harts[h]);
+                    }
+                }
+            }
+            if (out_slot != NULL) *out_slot = i;
+            if (out_page_4k != NULL) *out_page_4k = (uint32_t)(off >> 12);
+            return sl->data + off;
+        }
+    }
+    return NULL;
+}
+
+static void aux_mem_destroy_all_m(rv64_machine_t *m) {
+    if (m == NULL) return;
+    for (uint32_t i = 0U; i < RV_MAX_AUX_MEM_SLOTS; ++i) {
+        free(m->aux_mem[i].data);
+        memset(&m->aux_mem[i], 0, sizeof(m->aux_mem[i]));
+    }
+    m->aux_mem_count = 0U;
+}
+
 #endif /* OCRISCV_CORE_APERTURES_H */

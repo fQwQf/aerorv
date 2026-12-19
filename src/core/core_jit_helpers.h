@@ -13,6 +13,9 @@ RV_INLINE bool fetch16_phys(const rv64_cpu_t *ctx, uint64_t pa, uint16_t *out_ha
     }
     if ((pa & 1ULL) == 0ULL) {
         const uint8_t *pf_page = pflash_resolve_read_page(ctx, pa & ~0xFFFULL);
+        if (pf_page == NULL) {
+            pf_page = aux_mem_resolve_page_m(ctx->machine, pa & ~0xFFFULL, false);
+        }
         if (pf_page != NULL) {
             *out_half = read_le16(pf_page + (pa & 0xFFFULL));
             return true;
@@ -61,6 +64,9 @@ RV_INLINE bool fetch_insn(rv64_cpu_t *ctx, uint32_t *out_insn, int *out_len,
         /* Fast M-mode / Bare PFlash XIP fetch path (same 4 KiB page) */
         {
             const uint8_t *pf_page = pflash_resolve_read_page(ctx, pc & ~0xFFFULL);
+            if (pf_page == NULL) {
+                pf_page = aux_mem_resolve_page_m(ctx->machine, pc & ~0xFFFULL, false);
+            }
             if (pf_page != NULL) {
                 uint32_t poff = (uint32_t)(pc & 0xFFFULL);
                 low16 = read_le16(pf_page + poff);
@@ -694,6 +700,7 @@ static void destroy_machine(rv64_machine_t *m) {
     }
     vram_destroy_m(m);
     pflash_destroy_all_m(m);
+    aux_mem_destroy_all_m(m);
     ram_clear_m(m);
     free(m->pages);
     m->pages = NULL;

@@ -6,7 +6,7 @@ INC_DIRS := -Iinclude -Isrc -Isrc/core -Isrc/bus -Isrc/boards \
 
 BUS_SRC := src/bus/ocriscv_platform.c src/bus/ocriscv_plic.c src/bus/ocriscv_pci.c
 BOARDS_SRC := src/boards/ocriscv_fdt.c src/boards/ocriscv_boot.c src/boards/ocriscv_uefi.c \
-	src/boards/ocriscv_control.c src/boards/ocriscv_snapshot_devices.c
+	src/boards/ocriscv_control.c src/boards/ocriscv_snapshot_devices.c src/boards/ocriscv_board.c
 VIRTIO_SRC := src/devices/virtio/ocriscv_virtio_block.c src/devices/virtio/ocriscv_virtio_console.c \
 	src/devices/virtio/ocriscv_virtio_net.c src/devices/virtio/ocriscv_virtio_input.c \
 	src/devices/virtio/ocriscv_virtio_gpu.c src/devices/virtio/ocriscv_virtio_sound.c \
@@ -157,6 +157,8 @@ test-core: core cli
 	"$$tmp/core_test"; \
 	$(CC_LINUX) $(CORE_CFLAGS) tests/platform_test.c $(CORE_LIB) -lm -o "$$tmp/platform_test"; \
 	"$$tmp/platform_test"; \
+	$(CC_LINUX) $(CORE_CFLAGS) tests/hw_extensibility_test.c $(CORE_LIB) -lm -o "$$tmp/hw_ext_test"; \
+	"$$tmp/hw_ext_test"; \
 	sh tests/run_core_cli_test.sh "$(CLI_BIN)"; \
 	echo "Core/CLI tests OK"
 

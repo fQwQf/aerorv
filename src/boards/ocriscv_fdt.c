@@ -2,6 +2,7 @@
 #include "ocriscv.h"
 
 #include <stdint.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -498,6 +499,28 @@ uint8_t *ocriscv_fdt_build_for_machine(const ocriscv_machine_t *machine,
             const ocriscv_device_t *dev = ocriscv_machine_device_at(machine, di);
             if (dev != NULL && dev->ops != NULL && dev->ops->emit_fdt != NULL) {
                 dev->ops->emit_fdt(dev->ctx, dev, &w);
+            }
+        }
+    }
+    if (machine != NULL) {
+        size_t aux_n = ocriscv_machine_memory_region_count(machine);
+        for (size_t ai = 0U; ai < aux_n; ++ai) {
+            uint64_t abase = 0ULL, asize = 0ULL;
+            bool aro = false;
+            const char *aname = NULL;
+            if (ocriscv_machine_memory_region_at(machine, ai, &abase, &asize, &aro, &aname)) {
+                snprintf(node, sizeof(node), "%s@%" PRIx64, aro ? "rom" : "sram", abase);
+                w_begin_node(&w, node);
+                w_prop_string(&w, "compatible", aro ? "mtd-rom" : "mmio-sram");
+                uint64_t areg[2] = { abase, asize };
+                w_prop_u64_arr(&w, "reg", areg, 2U);
+                if (aname != NULL && aname[0] != '\0') {
+                    w_prop_string(&w, "label", aname);
+                }
+                if (aro) {
+                    w_prop_empty(&w, "no-map");
+                }
+                w_end_node(&w);
             }
         }
     }

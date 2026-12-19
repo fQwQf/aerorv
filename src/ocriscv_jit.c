@@ -469,6 +469,9 @@ static void rv64_jit_flush_body(rv64_cpu_t *ctx) {
     for (uint32_t s = 0U; s < RV_MAX_PFLASH_SLOTS; s++) {
         __atomic_fetch_and(&m->pflash[s].has_jit_tb, clear_mask, __ATOMIC_SEQ_CST);
     }
+    for (uint32_t s = 0U; s < m->aux_mem_count; s++) {
+        __atomic_fetch_and(&m->aux_mem[s].has_jit_tb, clear_mask, __ATOMIC_SEQ_CST);
+    }
     if (ctx->jit == NULL) {
         return;
     }
@@ -1219,6 +1222,14 @@ static bool jit_resolve_fetch_page(rv64_cpu_t *ctx, uint64_t va, uint32_t flags,
                 *out_limit_4k = 4096U;
                 return true;
             }
+            const uint8_t *aux_hp = rv64_aux_mem_resolve_exec_page(ctx, pa & ~0xFFFULL, &pf_slot, &pf_p4k);
+            if (aux_hp != NULL) {
+                *out_pa = pa;
+                *out_host_page = aux_hp;
+                *out_ram_page_4k = RV_JIT_ROM_PAGE_FLAG | ((2U + pf_slot) << 26) | (pf_p4k & 0x03FFFFFFU);
+                *out_limit_4k = 4096U;
+                return true;
+            }
             *out_trap_cause = RV_CAUSE_INSN_ACCESS_FAULT;
             *out_trap_tval = pa;
             return false;
@@ -1269,6 +1280,14 @@ static bool jit_resolve_fetch_page(rv64_cpu_t *ctx, uint64_t va, uint32_t flags,
             *out_pa = va;
             *out_host_page = pf_hp;
             *out_ram_page_4k = RV_JIT_ROM_PAGE_FLAG | (pf_slot << 28) | pf_p4k;
+            *out_limit_4k = 4096U;
+            return true;
+        }
+        const uint8_t *aux_hp = rv64_aux_mem_resolve_exec_page(ctx, va & ~0xFFFULL, &pf_slot, &pf_p4k);
+        if (aux_hp != NULL) {
+            *out_pa = va;
+            *out_host_page = aux_hp;
+            *out_ram_page_4k = RV_JIT_ROM_PAGE_FLAG | ((2U + pf_slot) << 26) | (pf_p4k & 0x03FFFFFFU);
             *out_limit_4k = 4096U;
             return true;
         }

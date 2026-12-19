@@ -3,6 +3,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "ocriscv_platform_internal.h"
+#include "../sbi/ocriscv_sbi.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -16,34 +17,7 @@
 #include <time.h>
 #endif
 
-#define SBI_SUCCESS 0LL
-#define SBI_ERR_FAILED -1LL
-#define SBI_ERR_NOT_SUPPORTED -2LL
-#define SBI_ERR_INVALID_PARAM -3LL
-#define SBI_ERR_DENIED -4LL
-#define SBI_ERR_INVALID_ADDRESS -5LL
-#define SBI_ERR_ALREADY_AVAILABLE -6LL
-#define SBI_ERR_ALREADY_STARTED -7LL
-#define SBI_ERR_ALREADY_STOPPED -8LL
-
-#define SBI_EID_LEGACY_SET_TIMER 0x00ULL
-#define SBI_EID_LEGACY_CONSOLE_PUTCHAR 0x01ULL
-#define SBI_EID_LEGACY_CONSOLE_GETCHAR 0x02ULL
-#define SBI_EID_LEGACY_CLEAR_IPI 0x03ULL
-#define SBI_EID_LEGACY_SEND_IPI 0x04ULL
-#define SBI_EID_LEGACY_REMOTE_FENCE_I 0x05ULL
-#define SBI_EID_LEGACY_REMOTE_SFENCE_VMA 0x06ULL
-#define SBI_EID_LEGACY_REMOTE_SFENCE_VMA_ASID 0x07ULL
-#define SBI_EID_LEGACY_SHUTDOWN 0x08ULL
-#define SBI_EID_BASE 0x10ULL
-#define SBI_EID_TIME 0x54494D45ULL
-#define SBI_EID_SPI 0x00735049ULL
-#define SBI_EID_RFNC 0x52464E43ULL
-#define SBI_EID_HSM 0x0048534DULL
-#define SBI_EID_SRST 0x53525354ULL
-#define SBI_EID_DBCN 0x4442434EULL
-#define SBI_EID_PMU 0x00504D55ULL
-#define SBI_EID_SUSP 0x53555350ULL
+/* SBI v3.0 protocol handled by modular subsystem in native/src/sbi/ */
 
 #define MIP_SSIP (1ULL << 1)
 #define MIP_STIP (1ULL << 5)
@@ -250,6 +224,7 @@ static void control_emit_uart(ocriscv_control_t *c, uint8_t ch) {
 
 static size_t control_drain_input_locked(ocriscv_control_t *c) {
     if (c == NULL || c->input_count == 0U) return 0U;
+    if (c->console_uart == NULL && c->console_vcon == NULL) return 0U;
     uint8_t tmp[512];
     size_t total = 0U;
     while (c->input_count > 0U) {
@@ -257,7 +232,9 @@ static size_t control_drain_input_locked(ocriscv_control_t *c) {
         if (take > (uint32_t)sizeof(tmp)) take = (uint32_t)sizeof(tmp);
         uint8_t *ring = c->input_ring;
         uint32_t head = c->input_head;
-        for (uint32_t i = 0U; i < take; ++i) tmp[i] = ring[head + i];
+        for (uint32_t i = 0U; i < take; ++i) {
+            tmp[i] = ring[(head + i) % CONTROL_INPUT_RING_SIZE];
+        }
         c->input_head = (head + take) % CONTROL_INPUT_RING_SIZE;
         c->input_count -= take;
         if (c->console_uart != NULL) (void)ocriscv_uart_push_rx_bytes(c->console_uart, tmp, take);
@@ -383,22 +360,7 @@ static void control_sync_clint_mtime(ocriscv_control_t *c, uint64_t mtime) {
     for (uint32_t h = 0; h < 8U; ++h) c->internal_harts[h].mtime = mtime;
     if (c->clint == &c->internal_harts[0]) { /* clint aliases internal_harts[0] */ }
 }
-static bool control_sbi_extension_supported(uint64_t eid) {
-    if (eid <= SBI_EID_LEGACY_SHUTDOWN) return true;
-    return eid == SBI_EID_BASE || eid == SBI_EID_TIME || eid == SBI_EID_SPI || eid == SBI_EID_RFNC ||
-           eid == SBI_EID_HSM || eid == SBI_EID_SRST || eid == SBI_EID_DBCN ||
-           eid == SBI_EID_PMU || eid == SBI_EID_SUSP;
-}
 
-static int64_t control_read_guest_u64(ocriscv_control_t *c, uint64_t addr, uint64_t *out) {
-    if (c == NULL || out == NULL) return SBI_ERR_INVALID_ADDRESS;
-    uint8_t b[8];
-    if (!ocriscv_ram_read(c->machine, addr, b, 8U)) return SBI_ERR_INVALID_ADDRESS;
-    uint64_t v = 0;
-    for (unsigned i = 0; i < 8; ++i) v |= (uint64_t)b[i] << (8U * i);
-    *out = v;
-    return SBI_SUCCESS;
-}
 
 #if !defined(_WIN32)
 static void control_mt_stop_locked(ocriscv_control_t *c, control_mt_shared_t *sh) {
@@ -476,208 +438,93 @@ static void control_apply_fences(ocriscv_control_t *c, uint32_t self, uint32_t s
 #endif
 }
 
+typedef struct control_sbi_bridge {
+    ocriscv_control_t *ctl;
+    bool mt;
+} control_sbi_bridge_t;
+
+static ocriscv_clint_t *control_sbi_cb_clint(void *u, uint32_t hart) {
+    return control_clint_for(((control_sbi_bridge_t *)u)->ctl, hart);
+}
+static void control_sbi_cb_putc(void *u, uint8_t ch) {
+    control_emit_uart(((control_sbi_bridge_t *)u)->ctl, ch);
+}
+static int control_sbi_cb_getc(void *u) {
+    ocriscv_control_t *c = ((control_sbi_bridge_t *)u)->ctl;
+    if (c == NULL) return -1;
+    if (c->uart != NULL) {
+        if (c->input_count > 0U && (c->console_uart == NULL || c->console_uart == c->uart)) {
+            (void)control_drain_input_locked(c);
+        }
+        return ocriscv_uart_sbi_getchar(c->uart);
+    }
+    if (c->input_ring != NULL && c->input_count > 0U) {
+        uint8_t ch = c->input_ring[c->input_head];
+        c->input_head = (c->input_head + 1U) % CONTROL_INPUT_RING_SIZE;
+        c->input_count--;
+        return (int)ch;
+    }
+    return -1;
+}
+static void control_sbi_cb_rfence(void *u, uint32_t self, uint32_t selected,
+                                  uint32_t rmask, uint64_t va, uint64_t size) {
+    control_sbi_bridge_t *br = (control_sbi_bridge_t *)u;
+    control_apply_fences(br->ctl, self, selected, rmask, va, size, br->mt);
+}
+static void control_sbi_cb_hart_started(void *u, uint32_t target) {
+    control_sbi_bridge_t *br = (control_sbi_bridge_t *)u;
+#if !defined(_WIN32)
+    ocriscv_control_t *c = br->ctl;
+    if (br->mt && c != NULL) {
+        if (c->mt != NULL && c->max_steps < INT64_MAX && target < 32U) {
+            c->mt->pending_start_mask |= (1U << target);
+        }
+        pthread_cond_broadcast(&c->cv);
+    }
+#else
+    (void)br; (void)target;
+#endif
+}
+static void control_sbi_cb_hart_stopped(void *u, uint32_t stopped_hart) {
+    control_sbi_bridge_t *br = (control_sbi_bridge_t *)u;
+    (void)stopped_hart;
+#if !defined(_WIN32)
+    if (br->mt && br->ctl != NULL) {
+        pthread_cond_broadcast(&br->ctl->cv);
+    }
+#else
+    (void)br;
+#endif
+}
+
 static bool control_handle_sbi(ocriscv_control_t *c, uint32_t hart, ocriscv_control_result_t *out,
                                bool *should_exit, bool mt) {
     *should_exit = false;
-    uint64_t eid = ocriscv_get_reg(c->machine, hart, 17U);
-    uint64_t fid = ocriscv_get_reg(c->machine, hart, 16U);
-    uint64_t a0 = ocriscv_get_reg(c->machine, hart, 10U);
-    uint64_t a1 = ocriscv_get_reg(c->machine, hart, 11U);
-    uint64_t a2 = ocriscv_get_reg(c->machine, hart, 12U);
-    uint64_t ret0 = SBI_SUCCESS, ret1 = 0ULL;
-    bool advance = true;
-    ocriscv_clint_t *clint = control_clint_for(c, hart);
-    if (eid == SBI_EID_LEGACY_SET_TIMER) {
-        if (clint) { clint->stimecmp = a0; clint->sbi_timer_armed = 1; }
-        ret0 = SBI_SUCCESS;
-    } else if (eid == SBI_EID_LEGACY_CONSOLE_PUTCHAR) {
-        control_emit_uart(c, (uint8_t)(a0 & 0xFFULL));
-        ret0 = SBI_SUCCESS;
-    } else if (eid == SBI_EID_LEGACY_CONSOLE_GETCHAR) {
-        int ch = c->uart != NULL ? ocriscv_uart_sbi_getchar(c->uart) : -1;
-        if (c->uart == NULL && ch == -1) ch = -1;
-        ret0 = (uint64_t)(int64_t)ch;
-    } else if (eid == SBI_EID_LEGACY_CLEAR_IPI) {
-        ocriscv_update_mip_bits(c->machine, hart, 0ULL, MIP_SSIP);
-        ret0 = SBI_SUCCESS;
-    } else if (eid == SBI_EID_LEGACY_SEND_IPI) {
-        uint64_t mask = 0;
-        if (a0 != 0) (void)control_read_guest_u64(c, a0, &mask);
-        else mask = ~0ULL;
-        for (uint32_t h = 0; h < ocriscv_num_harts(c->machine); ++h)
-            if (h < 64U && ((mask >> h) & 1ULL)) ocriscv_update_mip_bits(c->machine, h, MIP_SSIP, 0ULL);
-        ret0 = SBI_SUCCESS;
-    } else if (eid == SBI_EID_LEGACY_REMOTE_FENCE_I || eid == SBI_EID_LEGACY_REMOTE_SFENCE_VMA ||
-               eid == SBI_EID_LEGACY_REMOTE_SFENCE_VMA_ASID) {
-        uint32_t nh = ocriscv_num_harts(c->machine);
-        uint32_t selected = (nh >= 32U) ? 0xFFFFFFFFU : ((1U << nh) - 1U);
-        uint32_t rmask = (eid == SBI_EID_LEGACY_REMOTE_FENCE_I)
-                             ? (OCRISCV_RFENCE_FENCE_I | OCRISCV_RFENCE_SFENCE_VMA_ALL)
-                             : OCRISCV_RFENCE_SFENCE_VMA_ALL;
-        control_apply_fences(c, hart, selected, rmask, 0ULL, 0ULL, mt);
-        ret0 = SBI_SUCCESS;
-    } else if (eid == SBI_EID_LEGACY_SHUTDOWN) {
-        ret0 = SBI_SUCCESS;
+    control_sbi_bridge_t bridge = { .ctl = c, .mt = mt };
+    const ocriscv_sbi_platform_ops_t ops = {
+        .platform_user   = &bridge,
+        .get_hart_clint  = control_sbi_cb_clint,
+        .console_putc    = control_sbi_cb_putc,
+        .console_getc    = control_sbi_cb_getc,
+        .apply_rfence    = control_sbi_cb_rfence,
+        .on_hart_started = control_sbi_cb_hart_started,
+        .on_hart_stopped = control_sbi_cb_hart_stopped,
+    };
+    uint64_t exit_val = 0ULL;
+    ocriscv_sbi_outcome_t outcome = ocriscv_sbi_dispatch(c->machine, hart, &ops, &exit_val);
+    if (outcome == OCRISCV_SBI_OUTCOME_SHUTDOWN) {
         out->exit_code = 0;
-        out->exit_value = 0;
+        out->exit_value = exit_val;
         *should_exit = true;
-    } else if (eid == SBI_EID_BASE) {
-        if (fid == 0) ret1 = 0x02000000ULL;
-        else if (fid == 1) ret1 = 0x4F435256ULL;
-        else if (fid == 2) ret1 = 0x00010000ULL;
-        else if (fid == 3) ret1 = control_sbi_extension_supported(a0) ? 1ULL : 0ULL;
-        else if (fid == 4 || fid == 5 || fid == 6) ret1 = 0ULL;
-        else ret0 = (uint64_t)SBI_ERR_NOT_SUPPORTED;
-    } else if (eid == SBI_EID_TIME) {
-        if (fid == 0) {
-            if (clint) { clint->stimecmp = a0; clint->sbi_timer_armed = 1; }
-            ret0 = SBI_SUCCESS;
-            ret1 = 0;
-        } else ret0 = (uint64_t)SBI_ERR_NOT_SUPPORTED;
-    } else if (eid == SBI_EID_SPI) {
-        if (fid == 0) {
-            uint32_t nh = ocriscv_num_harts(c->machine);
-            if (a1 != 0 && a1 != (uint64_t)-1LL && a1 >= nh) {
-                ret0 = (uint64_t)SBI_ERR_INVALID_PARAM;
-            } else {
-                if (a1 == (uint64_t)-1LL) {
-                    for (uint32_t h = 0; h < nh; ++h) ocriscv_update_mip_bits(c->machine, h, MIP_SSIP, 0ULL);
-                } else {
-                    for (uint32_t h = 0; h < nh; ++h) {
-                        if (h < a1) continue;
-                        uint64_t bit = (uint64_t)h - a1;
-                        if (bit < 64ULL && ((a0 >> bit) & 1ULL)) {
-                            ocriscv_update_mip_bits(c->machine, h, MIP_SSIP, 0ULL);
-                        }
-                    }
-                }
-                ret0 = SBI_SUCCESS;
-            }
-        } else ret0 = (uint64_t)SBI_ERR_NOT_SUPPORTED;
-    } else if (eid == SBI_EID_RFNC) {
-        if (fid > 6) ret0 = (uint64_t)SBI_ERR_NOT_SUPPORTED;
-        else {
-            uint32_t nh = ocriscv_num_harts(c->machine);
-            if (a1 != 0 && a1 != (uint64_t)-1LL && a1 >= nh) ret0 = (uint64_t)SBI_ERR_INVALID_PARAM;
-            else {
-                uint32_t selected = 0U;
-                for (uint32_t h = 0; h < nh; ++h) {
-                    bool sel = (a1 == (uint64_t)-1LL);
-                    if (!sel) {
-                        uint64_t bit = (uint64_t)h - a1;
-                        sel = (bit < 64ULL && ((a0 >> bit) & 1ULL));
-                    }
-                    if (sel) selected |= (1U << h);
-                }
-                uint32_t rmask = OCRISCV_RFENCE_SFENCE_VMA_ALL |
-                                 ((fid == 0) ? OCRISCV_RFENCE_FENCE_I : 0U);
-                control_apply_fences(c, hart, selected, rmask, 0ULL, 0ULL, mt);
-                ret0 = SBI_SUCCESS;
-            }
-        }
-    } else if (eid == SBI_EID_HSM) {
-        if (fid == 0) {
-            uint32_t target = (uint32_t)a0;
-            if (a1 == 0 || (a1 & 1ULL) != 0ULL) ret0 = (uint64_t)SBI_ERR_INVALID_ADDRESS;
-            else if (a0 >= ocriscv_num_harts(c->machine)) ret0 = (uint64_t)SBI_ERR_INVALID_PARAM;
-            else if (ocriscv_get_hart_state(c->machine, target) == 2 ||
-                     ocriscv_get_hart_state(c->machine, target) == 3)
-                ret0 = (uint64_t)SBI_ERR_ALREADY_AVAILABLE;
-            else {
-                ocriscv_boot_supervisor(c->machine, target, a1, 0ULL);
-                ocriscv_set_reg(c->machine, target, 10U, (uint64_t)target);
-                ocriscv_set_reg(c->machine, target, 11U, a2);
-                ocriscv_update_mip_bits(c->machine, target, 0ULL, MIP_SSIP | MIP_STIP | MIP_SEIP);
-                ocriscv_set_hart_state(c->machine, target, 2);
-#if !defined(_WIN32)
-                if (mt) {
-                    if (c->mt != NULL && c->max_steps < INT64_MAX) {
-                        c->mt->pending_start_mask |= (1U << target);
-                    }
-                    pthread_cond_broadcast(&c->cv);
-                }
-#endif
-                ret0 = SBI_SUCCESS;
-            }
-        } else if (fid == 1) {
-            ret0 = SBI_SUCCESS;
-            ocriscv_set_hart_state(c->machine, hart, 1);
-            bool any_started = false;
-            for (uint32_t h = 0; h < ocriscv_num_harts(c->machine); ++h)
-                if (ocriscv_get_hart_state(c->machine, h) == 2) any_started = true;
-            if (!any_started) {
-                out->exit_code = 0;
-                out->exit_value = 0;
-                *should_exit = true;
-            }
-#if !defined(_WIN32)
-            if (mt) pthread_cond_broadcast(&c->cv);
-#endif
-        } else if (fid == 2) {
-            if (a0 >= ocriscv_num_harts(c->machine)) ret0 = (uint64_t)SBI_ERR_INVALID_PARAM;
-            else {
-                int st = ocriscv_get_hart_state(c->machine, (uint32_t)a0);
-                ret0 = SBI_SUCCESS;
-                ret1 = (st == 2) ? 0ULL : 1ULL;
-            }
-        } else if (fid == 3) {
-            ret0 = (uint64_t)SBI_ERR_NOT_SUPPORTED;
-        } else ret0 = (uint64_t)SBI_ERR_NOT_SUPPORTED;
-    } else if (eid == SBI_EID_SRST) {
-        if (fid != 0) ret0 = (uint64_t)SBI_ERR_NOT_SUPPORTED;
-        else if (a1 != 0 && a1 != 1) ret0 = (uint64_t)SBI_ERR_INVALID_PARAM;
-        else if (a0 == 0) {
-            ret0 = SBI_SUCCESS;
-            out->exit_code = 0;
-            out->exit_value = 0;
-            *should_exit = true;
-        } else if (a0 == 1 || a0 == 2) {
-            ret0 = SBI_SUCCESS;
-            out->exit_code = 0;
-            out->exit_value = a0;
-            out->reboot = true;
-            *should_exit = true;
-        } else ret0 = (uint64_t)SBI_ERR_INVALID_PARAM;
-    } else if (eid == SBI_EID_DBCN) {
-        if (fid != 0) ret0 = (uint64_t)SBI_ERR_NOT_SUPPORTED;
-        else {
-            uint64_t n = a0;
-            uint64_t base = a1 | (a2 << 32);
-            uint64_t written = 0;
-            while (written < n) {
-                uint8_t buf[512];
-                size_t chunk = (size_t)((n - written) > sizeof(buf) ? sizeof(buf) : (n - written));
-                if (!ocriscv_ram_read(c->machine, base + written, buf, chunk)) {
-                    if (written == 0) { ret0 = (uint64_t)SBI_ERR_INVALID_ADDRESS; ret1 = 0; }
-                    break;
-                }
-                for (size_t i = 0; i < chunk; ++i) control_emit_uart(c, buf[i]);
-                written += chunk;
-            }
-            if (ret0 == SBI_SUCCESS) { ret1 = written; }
-        }
-    } else if (eid == SBI_EID_PMU) {
-        if (fid == 0) { ret0 = SBI_SUCCESS; ret1 = 11; }
-        else if (fid == 1) {
-            if (a0 >= 11) ret0 = (uint64_t)SBI_ERR_INVALID_PARAM;
-            else {
-                ret0 = SBI_SUCCESS;
-                if (a0 == 0) ret1 = 0xC00ULL | (63ULL << 12);
-                else if (a0 == 1) ret1 = 0xC01ULL | (63ULL << 12);
-                else if (a0 == 2) ret1 = 0xC02ULL | (63ULL << 12);
-                else ret1 = (63ULL << 12) | (1ULL << 63);
-            }
-        } else if (fid == 5 || fid == 6) { ret0 = SBI_SUCCESS; ret1 = 0; }
-        else ret0 = (uint64_t)SBI_ERR_NOT_SUPPORTED;
-    } else if (eid == SBI_EID_SUSP) {
-        ret0 = (uint64_t)SBI_ERR_NOT_SUPPORTED;
-    } else {
-        ret0 = (uint64_t)SBI_ERR_NOT_SUPPORTED;
+        return true;
     }
-    if (*should_exit) return true;
-    ocriscv_set_reg(c->machine, hart, 10U, ret0);
-    ocriscv_set_reg(c->machine, hart, 11U, ret1);
-    if (advance) ocriscv_advance_pc_after_ecall(c->machine, hart);
+    if (outcome == OCRISCV_SBI_OUTCOME_REBOOT) {
+        out->exit_code = 0;
+        out->exit_value = exit_val;
+        out->reboot = true;
+        *should_exit = true;
+        return true;
+    }
     return false;
 }
 

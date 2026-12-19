@@ -30,6 +30,9 @@ static const rv64_cpu_t *ocriscv_hart_ptr_const(const ocriscv_machine_t *machine
     return machine->m->harts[hart];
 }
 
+static bool sbi_v3_snapshot_save(void *user, uint8_t **out_data, size_t *out_len);
+static bool sbi_v3_snapshot_load(void *user, const uint8_t *data, size_t len);
+
 ocriscv_machine_t *ocriscv_create(uint64_t ram_base, uint64_t ram_size, uint32_t num_harts) {
     if (ram_size > RV_MAX_NATIVE_RAM_BYTES) {
         return NULL;
@@ -51,6 +54,9 @@ ocriscv_machine_t *ocriscv_create(uint64_t ram_base, uint64_t ram_size, uint32_t
     }
     handle->m = m;
     m->public_handle = handle;
+    m->sbi_impl_id = OCRISCV_SBI_IMPL_ID_DEFAULT;
+    m->sbi_impl_version = OCRISCV_SBI_IMPL_VERSION_3_0;
+    (void)ocriscv_snapshot_register(handle, "sbi_v3", handle, sbi_v3_snapshot_save, sbi_v3_snapshot_load);
     return handle;
 }
 
@@ -563,9 +569,32 @@ void ocriscv_set_host_sbi_enabled(ocriscv_machine_t *machine, bool enabled) {
     if (machine == NULL || machine->m == NULL) return;
     for (uint32_t h = 0; h < machine->m->num_harts; ++h) {
         if (machine->m->harts[h] != NULL) {
-            machine->m->harts[h]->host_sbi_enabled = enabled ? 1 : 0;
+            machine->m->harts[h]->host_sbi_enabled = enabled ? 2 : 0;
         }
     }
+}
+
+void ocriscv_set_sbi_identity(ocriscv_machine_t *machine, uint64_t impl_id, uint64_t impl_version) {
+    if (machine == NULL || machine->m == NULL) return;
+    machine->m->sbi_impl_id = impl_id;
+    machine->m->sbi_impl_id_set = 1U;
+    if (impl_version != 0ULL) machine->m->sbi_impl_version = impl_version;
+}
+
+uint64_t ocriscv_get_sbi_impl_id(const ocriscv_machine_t *machine) {
+    if (machine == NULL || machine->m == NULL) return OCRISCV_SBI_IMPL_ID_DEFAULT;
+    if (machine->m->sbi_impl_id != 0ULL || machine->m->sbi_impl_id_set != 0U) return machine->m->sbi_impl_id;
+    return OCRISCV_SBI_IMPL_ID_DEFAULT;
+}
+
+void ocriscv_sbi_stats(const ocriscv_machine_t *machine, uint32_t hart,
+                       uint64_t *out_fastpath_calls, uint64_t *out_slowpath_calls) {
+    if (out_fastpath_calls) *out_fastpath_calls = 0ULL;
+    if (out_slowpath_calls) *out_slowpath_calls = 0ULL;
+    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+    if (ctx == NULL) return;
+    if (out_fastpath_calls) *out_fastpath_calls = ctx->sbi.fastpath_calls;
+    if (out_slowpath_calls) *out_slowpath_calls = ctx->sbi.slowpath_calls;
 }
 
 void ocriscv_boot_supervisor(ocriscv_machine_t *machine, uint32_t hart, uint64_t entry_pc,
@@ -581,7 +610,7 @@ void ocriscv_boot_supervisor(ocriscv_machine_t *machine, uint32_t hart, uint64_t
     ctx->satp = 0ULL;
     if ((ctx->isa.priv_mask & OCRISCV_PRIV_S) != 0U) {
         ctx->privilege = RV_PRIV_S;
-        ctx->host_sbi_enabled = 1;
+        ctx->host_sbi_enabled = 2;
     } else {
         ctx->privilege = RV_PRIV_M;
         ctx->host_sbi_enabled = 0;
@@ -836,6 +865,138 @@ bool ocriscv_machine_memory_region_at(const ocriscv_machine_t *machine, size_t i
     if (out_size) *out_size = sl->size;
     if (out_read_only) *out_read_only = (sl->read_only != 0U);
     if (out_name) *out_name = sl->name;
+    return true;
+}
+
+
+/* ============================================================================
+ * Internal Cross-TU Bridges & Snapshot Codec for Modular SBI v3.0 Subsystem
+ * ========================================================================== */
+
+bool ocriscv_phys_range_valid_internal(const ocriscv_machine_t *machine, uint64_t pa, uint64_t len, bool need_write) {
+    if (machine == NULL || machine->m == NULL) return false;
+    return rv64_sbi_phys_check_range_m(machine->m, pa, len, need_write);
+}
+
+bool ocriscv_phys_read_ro_internal(const ocriscv_machine_t *machine, uint64_t pa, void *dst, size_t len) {
+    if (machine == NULL || machine->m == NULL || machine->m->harts[0] == NULL) return false;
+    return rv64_sbi_phys_read_m(machine->m->harts[0], pa, dst, len);
+}
+
+void ocriscv_sbi_record_pmu_fw_internal(ocriscv_machine_t *machine, uint32_t hart, uint32_t fw_event_code) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx != NULL) rv64_sbi_record_pmu_fw_event(ctx, fw_event_code);
+}
+
+void ocriscv_sbi_count_slowpath_internal(ocriscv_machine_t *machine, uint32_t hart) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx != NULL) ctx->sbi.slowpath_calls++;
+}
+
+void ocriscv_sbi_resume_non_retentive_internal(ocriscv_machine_t *machine, uint32_t hart,
+                                               uint64_t resume_addr, uint64_t opaque) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL) return;
+    uint8_t saved_mis = ctx->sbi.fwft_misaligned_deleg;
+    uint8_t saved_ad = ctx->sbi.fwft_pte_ad_hw;
+    uint32_t saved_lock = ctx->sbi.fwft_lock_mask;
+    uint64_t saved_pmu_sh = ctx->sbi.pmu_shmem_pa;
+    uint64_t saved_sta_sh = ctx->sbi.sta_shmem_pa;
+    uint32_t saved_sta_seq = ctx->sbi.sta_sequence;
+
+    ctx->satp = 0ULL;
+    csr_set_mstatus(ctx, ctx->mstatus & ~RV_MSTATUS_SIE);
+    ctx->privilege = RV_PRIV_S;
+    ctx->pc = resume_addr;
+    ctx->regs[10] = (uint64_t)hart; /* a0 = hartid */
+    ctx->regs[11] = opaque;         /* a1 = opaque */
+
+    ctx->sbi.fwft_misaligned_deleg = saved_mis;
+    ctx->sbi.fwft_pte_ad_hw = saved_ad;
+    ctx->sbi.fwft_lock_mask = saved_lock;
+    ctx->sbi.pmu_shmem_pa = saved_pmu_sh;
+    ctx->sbi.sta_shmem_pa = saved_sta_sh;
+    ctx->sbi.sta_sequence = saved_sta_seq;
+    const uint64_t mis_bits = (1ULL << RV_CAUSE_LOAD_MISALIGNED) | (1ULL << RV_CAUSE_STORE_MISALIGNED);
+    if (saved_mis != 0U) ctx->medeleg |= mis_bits;
+    else ctx->medeleg &= ~mis_bits;
+
+    tlb_flush(ctx);
+    rv64_softmmu_sync_active(ctx);
+    if (ctx->jit != NULL) rv64_jit_flush(ctx);
+}
+
+void ocriscv_sbi_service_local_internal(ocriscv_machine_t *machine, uint32_t hart,
+                                        uint64_t eid, uint64_t fid,
+                                        int64_t *out_err, uint64_t *out_val) {
+    *out_err = OCRISCV_SBI_ERR_NOT_SUPPORTED;
+    *out_val = 0ULL;
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL) return;
+    if (eid == OCRISCV_SBI_EID_BASE) {
+        const rv64_machine_t *m = ctx->machine;
+        *out_err = OCRISCV_SBI_SUCCESS;
+        switch (fid) {
+            case OCRISCV_SBI_BASE_GET_SPEC_VERSION: *out_val = OCRISCV_SBI_SPEC_VERSION; break;
+            case OCRISCV_SBI_BASE_GET_IMPL_ID:      *out_val = ocriscv_get_sbi_impl_id(machine); break;
+            case OCRISCV_SBI_BASE_GET_IMPL_VERSION: *out_val = (m && m->sbi_impl_version) ? m->sbi_impl_version : OCRISCV_SBI_IMPL_VERSION_3_0; break;
+            case OCRISCV_SBI_BASE_PROBE_EXT:        *out_val = rv64_sbi_probe_ext_m(m, ctx->regs[10]); break;
+            case OCRISCV_SBI_BASE_GET_MVENDORID:    *out_val = ctx->isa.mvendorid; break;
+            case OCRISCV_SBI_BASE_GET_MARCHID:      *out_val = ctx->isa.marchid; break;
+            case OCRISCV_SBI_BASE_GET_MIMPID:       *out_val = ctx->isa.mimpid; break;
+            default: *out_err = OCRISCV_SBI_ERR_NOT_SUPPORTED; break;
+        }
+    } else if (eid == OCRISCV_SBI_EID_PMU) {
+        rv64_sbi_handle_pmu_fast(ctx, fid, out_err, out_val);
+    } else if (eid == OCRISCV_SBI_EID_FWFT) {
+        rv64_sbi_handle_fwft_fast(ctx, fid, out_err, out_val);
+    } else if (eid == OCRISCV_SBI_EID_STA) {
+        rv64_sbi_handle_sta_fast(ctx, fid, out_err, out_val);
+    }
+}
+
+static bool sbi_v3_snapshot_save(void *user, uint8_t **out_data, size_t *out_len) {
+    if (out_data) *out_data = NULL;
+    if (out_len) *out_len = 0U;
+    ocriscv_machine_t *machine = (ocriscv_machine_t *)user;
+    if (machine == NULL || machine->m == NULL) return false;
+    rv64_machine_t *m = machine->m;
+    size_t hdr = 24U;
+    size_t per_hart = sizeof(rv64_sbi_hart_state_t);
+    size_t total = hdr + (size_t)m->num_harts * per_hart;
+    uint8_t *buf = (uint8_t *)calloc(1U, total);
+    if (buf == NULL) return false;
+    write_le32(buf + 0U, 0x53424933U); /* 'SBI3' */
+    write_le32(buf + 4U, m->num_harts);
+    write_le64(buf + 8U, m->sbi_impl_id);
+    write_le64(buf + 16U, m->sbi_impl_version);
+    for (uint32_t h = 0U; h < m->num_harts; ++h) {
+        if (m->harts[h] != NULL) {
+            memcpy(buf + hdr + (size_t)h * per_hart, &m->harts[h]->sbi, per_hart);
+        }
+    }
+    *out_data = buf;
+    *out_len = total;
+    return true;
+}
+
+static bool sbi_v3_snapshot_load(void *user, const uint8_t *data, size_t len) {
+    ocriscv_machine_t *machine = (ocriscv_machine_t *)user;
+    if (machine == NULL || machine->m == NULL || data == NULL || len < 24U) return false;
+    if (read_le32(data + 0U) != 0x53424933U) return false;
+    uint32_t nh = read_le32(data + 4U);
+    rv64_machine_t *m = machine->m;
+    if (nh != m->num_harts) return false;
+    size_t per_hart = sizeof(rv64_sbi_hart_state_t);
+    if (len < 24U + (size_t)nh * per_hart) return false;
+    m->sbi_impl_id = read_le64(data + 8U);
+    m->sbi_impl_version = read_le64(data + 16U);
+    m->sbi_impl_id_set = 1U;
+    for (uint32_t h = 0U; h < nh; ++h) {
+        if (m->harts[h] != NULL) {
+            memcpy(&m->harts[h]->sbi, data + 24U + (size_t)h * per_hart, per_hart);
+        }
+    }
     return true;
 }
 

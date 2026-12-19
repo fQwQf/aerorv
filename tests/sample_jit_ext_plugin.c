@@ -838,6 +838,32 @@ static void mini_destroy_hart(void *hart_priv, void *backend_user) {
 #define MINI_BACKEND_SUPPORTED 0
 #endif
 
+
+/* ============================================================================
+ * 4. Pluggable Custom Firmware SBI v3.0 Extension: `ext-sbi-fw-calc` (0x0A000042)
+ * ========================================================================== */
+
+static uint64_t ext_sbi_fw_probe(ocriscv_machine_t *machine, uint32_t eid, void *user) {
+    (void)machine; (void)user;
+    return (eid == 0x0A000042U) ? 0x30042ULL : 0ULL;
+}
+
+static int64_t ext_sbi_fw_handle(ocriscv_machine_t *machine, uint32_t hart,
+                                 uint32_t eid, uint32_t fid,
+                                 const uint64_t args[6], uint64_t *out_value,
+                                 void *user) {
+    (void)machine; (void)eid; (void)user;
+    if (fid == 0U) {
+        *out_value = args[0] * args[1] + args[2];
+        return 0LL; /* SBI_SUCCESS */
+    }
+    if (fid == 1U) {
+        *out_value = ((uint64_t)hart << 32) | (args[0] ^ 0x5B1300ULL);
+        return 0LL;
+    }
+    return -2LL; /* SBI_ERR_NOT_SUPPORTED */
+}
+
 /* ============================================================================
  * Plugin Entry Point (`ocriscv_plugin_init`)
  * ========================================================================== */
@@ -900,6 +926,21 @@ OCRISCV_PLUGIN_EXPORT bool ocriscv_plugin_init(const ocriscv_host_api_t *host,
         return false;
     }
 #endif
+
+    /* 4. Register external custom Firmware SBI v3.0 extension (0x0A000042) */
+    if (host->struct_size >= offsetof(ocriscv_host_api_t, register_sbi_extension) + sizeof(void *) &&
+        host->register_sbi_extension != NULL) {
+        ocriscv_sbi_ext_t sbi_ext;
+        memset(&sbi_ext, 0, sizeof(sbi_ext));
+        sbi_ext.name      = "ext-sbi-fw-calc";
+        sbi_ext.eid_start = 0x0A000042U;
+        sbi_ext.eid_end   = 0x0A000042U;
+        sbi_ext.probe     = ext_sbi_fw_probe;
+        sbi_ext.handle    = ext_sbi_fw_handle;
+        if (!host->register_sbi_extension(&sbi_ext)) {
+            return false;
+        }
+    }
 
     return true;
 }

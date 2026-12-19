@@ -47,6 +47,9 @@ typedef struct {
     bool raw;
     bool jit;
     bool jit_stats;
+    bool sbi_id_set;
+    bool supervisor_mode;
+    uint64_t sbi_impl_id;
     bool trace;
     bool base_explicit;
     bool ram_explicit;
@@ -397,6 +400,17 @@ static void cli_print_jit_stats(FILE *out, const ocriscv_machine_t *m) {
                 ocriscv_jit_idiom_is_enabled(i) ? "on " : "off",
                 id->name, ocriscv_jit_idiom_matches(i));
     }
+    if (m != NULL) {
+        uint64_t sbi_fast = 0ULL, sbi_slow = 0ULL;
+        uint32_t nh = ocriscv_num_harts(m);
+        for (uint32_t h = 0U; h < nh; ++h) {
+            uint64_t hf = 0ULL, hs = 0ULL;
+            ocriscv_sbi_stats(m, h, &hf, &hs);
+            sbi_fast += hf; sbi_slow += hs;
+        }
+        fprintf(out, "  sbi   [v3.0] impl_id=0x%" PRIx64 " tier1_zero_exit=%" PRIu64 " tier2_platform=%" PRIu64 "\n",
+                ocriscv_get_sbi_impl_id(m), sbi_fast, sbi_slow);
+    }
 }
 
 static void cli_print_machines(FILE *out) {
@@ -503,6 +517,7 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
         else if (strcmp(a, "--jit-list-idioms") == 0) { cli_print_jit_idioms(stdout); exit(0); }
         else if (strcmp(a, "--jit-list-backends") == 0) { cli_print_jit_backends(stdout); exit(0); }
         else if (strcmp(a, "--jit-stats") == 0) { o->jit_stats = true; }
+        else if (strcmp(a, "--supervisor") == 0) { o->supervisor_mode = true; }
         else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) { usage(stdout, argv[0]); exit(0); }
         else if (strcmp(a, "--base") == 0 || strcmp(a, "--entry") == 0 ||
                  strcmp(a, "--ram") == 0 || strcmp(a, "--max-steps") == 0 ||
@@ -520,7 +535,7 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
                  strcmp(a, "--virtio-pci-blk") == 0 || strcmp(a, "--audio-out") == 0 ||
                  strcmp(a, "--audio-in") == 0 || strcmp(a, "--snapshot-save") == 0 ||
                  strcmp(a, "--snapshot-load") == 0 || strcmp(a, "--disk-info") == 0 ||
-                 strcmp(a, "--iso-list") == 0 || strcmp(a, "--machine") == 0 || strcmp(a, "-M") == 0 || strcmp(a, "--cpu") == 0 || strcmp(a, "--sram") == 0 || strcmp(a, "--rom") == 0 || strcmp(a, "--plugin") == 0 || strcmp(a, "--plugin-dir") == 0 || strcmp(a, "--board-file") == 0 || strcmp(a, "--board-dtb") == 0 || strcmp(a, "--jit-disable-pass") == 0 || strcmp(a, "--jit-enable-pass") == 0 || strcmp(a, "--jit-only-passes") == 0 || strcmp(a, "--jit-disable-idiom") == 0 || strcmp(a, "--jit-enable-idiom") == 0 || strcmp(a, "--jit-backend") == 0) {
+                 strcmp(a, "--iso-list") == 0 || strcmp(a, "--machine") == 0 || strcmp(a, "-M") == 0 || strcmp(a, "--cpu") == 0 || strcmp(a, "--sram") == 0 || strcmp(a, "--rom") == 0 || strcmp(a, "--plugin") == 0 || strcmp(a, "--plugin-dir") == 0 || strcmp(a, "--board-file") == 0 || strcmp(a, "--board-dtb") == 0 || strcmp(a, "--jit-disable-pass") == 0 || strcmp(a, "--jit-enable-pass") == 0 || strcmp(a, "--jit-only-passes") == 0 || strcmp(a, "--jit-disable-idiom") == 0 || strcmp(a, "--jit-enable-idiom") == 0 || strcmp(a, "--jit-backend") == 0 || strcmp(a, "--sbi-impl-id") == 0) {
             const char *v = NULL;
             if (inline_v != NULL) {
                 v = inline_v;
@@ -659,6 +674,9 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
                 if (o->machine_name == NULL) o->machine_name = bname;
             } else if (strcmp(a, "--board-dtb") == 0) {
                 o->board_dtb_path = v;
+            } else if (strcmp(a, "--sbi-impl-id") == 0) {
+                if (!parse_u64(v, &o->sbi_impl_id)) return false;
+                o->sbi_id_set = true;
             } else if (strcmp(a, "--machine") == 0 || strcmp(a, "-M") == 0) {
                 if (strcmp(v, "help") == 0 || strcmp(v, "?") == 0) { cli_print_machines(stdout); exit(0); }
                 size_t vl = strlen(v);
@@ -1290,6 +1308,7 @@ int main(int argc, char **argv) {
         free(file); free(kernel); free(initrd);
         return 2;
     }
+    if (opts.sbi_id_set) { ocriscv_set_sbi_identity(m, opts.sbi_impl_id, 0ULL); }
     ocriscv_set_jit_enabled(m, opts.jit);
     const ocriscv_board_desc_t *active_board = ocriscv_board_find(opts.machine_name ? opts.machine_name : "virt");
     uint32_t board_features = active_board ? active_board->features : (OCRISCV_BOARD_FEAT_PLIC | OCRISCV_BOARD_FEAT_CLINT | OCRISCV_BOARD_FEAT_UART | OCRISCV_BOARD_FEAT_SYSCON);
@@ -1670,7 +1689,13 @@ int main(int argc, char **argv) {
         }
     } else {
         ocriscv_control_reset(ctl, opts.entry);
-        if (!opts.linux_mode && !opts.edk2_mode && opts.num_harts > 1U) {
+        if (opts.supervisor_mode && !opts.linux_mode && !opts.edk2_mode) {
+            ocriscv_boot_supervisor(m, 0U, opts.entry, 0ULL);
+            ocriscv_set_hart_state(m, 0U, 2);
+            for (uint32_t hh = 1U; hh < opts.num_harts; ++hh) {
+                ocriscv_set_hart_state(m, hh, 1);
+            }
+        } else if (!opts.linux_mode && !opts.edk2_mode && opts.num_harts > 1U) {
             for (uint32_t hh = 0; hh < opts.num_harts; ++hh) {
                 ocriscv_set_reg(m, hh, 10U, (uint64_t)hh);
                 ocriscv_set_pc(m, hh, opts.entry);

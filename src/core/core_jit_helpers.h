@@ -511,6 +511,8 @@ int64_t rv64_jit_helper_amo_slow(rv64_cpu_t *ctx, uint64_t insn64, uint64_t insn
 
 static uint64_t rv64_clint_live_refresh_time(rv64_cpu_t *ctx, rv64_clint_live_t *clint);
 
+#include "../sbi/sbi_fastpath.h"
+
 int64_t rv64_jit_helper_ecall(rv64_cpu_t *ctx, uint64_t insn_len, uint64_t retired_before,
                              uint64_t r12_tb_start) {
     if (ctx->privilege == RV_PRIV_U) {
@@ -518,51 +520,9 @@ int64_t rv64_jit_helper_ecall(rv64_cpu_t *ctx, uint64_t insn_len, uint64_t retir
     }
     if (ctx->privilege == RV_PRIV_S) {
         if (ctx->host_sbi_enabled != 0) {
-            /* C-level bypass for high-frequency SBI queries and timer programming. */
-            uint64_t eid = ctx->regs[17];
-            uint64_t fid = ctx->regs[16];
-            if (eid == 0x10ULL && fid <= 3ULL) {
-                uint64_t value = 0ULL;
-                if (fid == 0ULL) value = 0x02000000ULL;      /* SBI_SPEC_VERSION 2.0 */
-                else if (fid == 1ULL) value = 0x4F435256ULL; /* "OCRV" */
-                else if (fid == 2ULL) value = 0x00010000ULL; /* 1.0 */
-                else {
-                    uint64_t a0 = ctx->regs[10];
-                    bool ok = (a0 <= 0x08ULL) ||
-                              a0 == 0x10ULL || a0 == 0x54494D45ULL || a0 == 0x00735049ULL ||
-                              a0 == 0x52464E43ULL || a0 == 0x0048534DULL ||
-                              a0 == 0x53525354ULL || a0 == 0x4442434EULL ||
-                              a0 == 0x00504D55ULL || a0 == 0x53555350ULL;
-                    value = ok ? 1ULL : 0ULL;
-                }
-                ctx->regs[10] = 0ULL; /* SBI_SUCCESS */
-                ctx->regs[11] = value;
-                ctx->pc += insn_len;
+            int64_t r12_after = (int64_t)r12_tb_start - (int64_t)(retired_before + 1ULL);
+            if (rv64_sbi_try_fast_ecall(ctx, insn_len, ctx->jit_clint_live, r12_after, true)) {
                 return (int64_t)(retired_before + 1ULL);
-            }
-            if (eid == 0x00ULL || (eid == 0x54494D45ULL && fid == 0ULL)) {
-                rv64_clint_live_t *clint = ctx->jit_clint_live;
-                if (clint != NULL && clint->has_clint) {
-                    uint64_t target = ctx->regs[10];
-                    int64_t r12_after = (int64_t)r12_tb_start - (int64_t)(retired_before + 1ULL);
-                    rv64_clint_flush_steps(ctx, r12_after);
-                    if (eid == 0x54494D45ULL) {
-                        ctx->regs[10] = 0ULL;
-                        ctx->regs[11] = 0ULL;
-                    } else {
-                        ctx->regs[10] = 0ULL;
-                    }
-                    ctx->pc += insn_len;
-                    (void)rv64_clint_live_refresh_time(ctx, clint);
-                    clint->stimecmp = target;
-                    clint->sbi_timer_armed = true;
-                    clint_sync_to_cpu(ctx, clint->mtime, clint->mtimecmp,
-                                      clint->stimecmp, clint->sbi_timer_armed, clint->msip);
-                    if ((rv64_mip_load_atomic(ctx) & ctx->mie) != 0ULL) {
-                        ctx->jit_check_irq = 1U;
-                    }
-                    return (int64_t)(retired_before + 1ULL);
-                }
             }
             ctx->pending_ecall_len = (int32_t)insn_len;
             ctx->jit_exit_code = RV_EXIT_SBI_ECALL;
@@ -1243,6 +1203,39 @@ static int32_t run_hart_slice_core_raw(
             break;
         }
         if (st == STEP_SBI_ECALL) {
+            rv64_clint_live_t icl;
+            icl.has_clint = has_clint;
+            icl.sbi_timer_armed = sbi_timer_armed;
+            icl.msip = msip;
+            icl.clint_accum = clint_accum;
+            icl.mtime = mtime;
+            icl.mtimecmp = mtimecmp;
+            icl.stimecmp = stimecmp;
+            icl.ticks_per_256 = ticks_per_256;
+            icl.jit_budget_base = 0;
+            ctx->jit_clint_live = &icl;
+            ctx->time_value = mtime;
+            bool fast_ok = rv64_sbi_try_fast_ecall(
+                ctx, (uint64_t)(uint32_t)ctx->pending_ecall_len, &icl, 0, false);
+            ctx->jit_clint_live = NULL;
+            if (fast_ok) {
+                steps++;
+                ctx->mcycle++;
+                ctx->minstret++;
+                clint_accum++;
+                mtime = icl.mtime;
+                if (icl.stimecmp != stimecmp || icl.sbi_timer_armed != sbi_timer_armed) {
+                    stimecmp = icl.stimecmp;
+                    sbi_timer_armed = icl.sbi_timer_armed;
+                    sbi_timer_dirty = true;
+                }
+                if (RV_UNLIKELY(clint_accum >= 256U)) {
+                    clint_accum -= 256U;
+                    if (has_clint) mtime += ticks_per_256;
+                }
+                if (has_clint) clint_sync_to_cpu(ctx, mtime, mtimecmp, stimecmp, sbi_timer_armed, msip);
+                continue;
+            }
             exit_code = RV_EXIT_SBI_ECALL;
             break;
         }

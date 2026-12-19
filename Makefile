@@ -1,9 +1,10 @@
 # OC-RISC-V Native RV64GCV Engine & Standalone Core Makefile
 # Linux x86-64 / AArch64 (.so), Windows x86-64 (.dll), libocriscv.{a,so}, and ocriscv-cli.
 
-INC_DIRS := -Iinclude -Isrc -Isrc/core -Isrc/bus -Isrc/boards \
+INC_DIRS := -Iinclude -Isrc -Isrc/core -Isrc/sbi -Isrc/bus -Isrc/boards \
 	-Isrc/devices/virtio -Isrc/devices/pci -Isrc/devices/soc -Isrc/devices/oc -Isrc/backends
 
+SBI_SRC := src/sbi/ocriscv_sbi.c
 BUS_SRC := src/bus/ocriscv_platform.c src/bus/ocriscv_plic.c src/bus/ocriscv_pci.c
 BOARDS_SRC := src/boards/ocriscv_fdt.c src/boards/ocriscv_boot.c src/boards/ocriscv_uefi.c \
 	src/boards/ocriscv_control.c src/boards/ocriscv_snapshot_devices.c src/boards/ocriscv_board.c \
@@ -24,13 +25,13 @@ BACKEND_SRC := src/backends/ocriscv_disk_images.c src/backends/ocriscv_storage_e
 	src/backends/ocriscv_net_posix.c src/backends/ocriscv_audio_channel.c
 MEDIA_SRC := src/backends/ocriscv_h264.c src/backends/ocriscv_opus.c
 
-PLATFORM_SRC := $(BUS_SRC) $(BOARDS_SRC) $(VIRTIO_SRC) $(PCI_DEV_SRC) $(SOC_DEV_SRC) $(OC_DEV_SRC) $(BACKEND_SRC)
+PLATFORM_SRC := $(SBI_SRC) $(BUS_SRC) $(BOARDS_SRC) $(VIRTIO_SRC) $(PCI_DEV_SRC) $(SOC_DEV_SRC) $(OC_DEV_SRC) $(BACKEND_SRC)
 SRC := src/ocriscv_native.c src/ocriscv_jit.c $(PLATFORM_SRC) $(MEDIA_SRC)
 
 CORE_MOD_HDR := $(wildcard src/core/*.h)
 JNI_HDR := $(wildcard src/jni/*.h)
 JIT_MOD_HDR := $(wildcard src/jit/*.h src/jit/passes/*.h src/jit/batch/*.h src/jit/arch/*/*.h)
-SUBSYS_HDR := $(wildcard src/bus/*.h src/boards/*.h src/devices/*/*.h src/backends/*.h)
+SUBSYS_HDR := $(wildcard src/sbi/*.h src/bus/*.h src/boards/*.h src/devices/*/*.h src/backends/*.h)
 HDR := src/ocriscv_native.h src/ocriscv_jit.h include/ocriscv.h include/ocriscv_plugin.h $(CORE_MOD_HDR) $(JNI_HDR) $(JIT_MOD_HDR) $(SUBSYS_HDR)
 
 LINUX_OUT := ../src/main/resources/assets/ocriscv/natives/linux-x86_64/libocriscv_native.so
@@ -166,6 +167,8 @@ test-core: core cli
 	$(CC_LINUX) -O2 -std=c11 -Wall -Wextra -shared -fPIC -Iinclude tests/sample_jit_ext_plugin.c -o "$$tmp/jit_ext_plugin.so"; \
 	$(CC_LINUX) $(CORE_CFLAGS) tests/pluggable_jit_test.c $(CORE_LIB) -lm -ldl -o "$$tmp/pluggable_jit_test"; \
 	"$$tmp/pluggable_jit_test" "$$tmp/jit_ext_plugin.so"; \
+	$(CC_LINUX) $(CORE_CFLAGS) tests/sbi_v3_conformance_test.c $(CORE_LIB) -lm -ldl -o "$$tmp/sbi_v3_test"; \
+	"$$tmp/sbi_v3_test" "$$tmp/jit_ext_plugin.so"; \
 	sh tests/run_core_cli_test.sh "$(CLI_BIN)"; \
 	echo "Core/CLI tests OK"
 

@@ -41,6 +41,7 @@ ocriscv-soc-plugin-template/
 ├── CMakeLists.txt             # 跨平台 CMake 构建脚本（支持 GCC / Clang / MSVC）
 └── README.md                  # 快速上手说明
 
+
 ```
 
 ## 3. `ocriscv_host_api_t`（ABI v1）接口速查表
@@ -111,6 +112,7 @@ OCRISCV_PLUGIN_EXPORT bool ocriscv_plugin_init(const ocriscv_host_api_t *host,
     return true;
 }
 
+
 ```
 
 ### 第二步：实现 MMIO 寄存器组、安全 DMA 与 PLIC 电平中断
@@ -140,12 +142,14 @@ if (!host->fdt_prop_read_u32(ctx, "vendor,seed", &seed) && ctx->args != NULL) {
     if (p != NULL) seed = (uint32_t)strtoull(p + 5, NULL, 0);
 }
 
+
 ```
 
 这样同一个 `.so`/`.dll` 插件既能配合轻量级 `.board` 文件使用：
 
 ```
 device = vendor,crc-timer-v1@0x10030000:0x1000:irq=28:seed=0xFFFFFFFF
+
 
 ```
 
@@ -159,6 +163,7 @@ crc-timer@10030000 {
     interrupts = <28>;
     vendor,seed = <0xffffffff>;
 };
+
 
 ```
 
@@ -211,6 +216,7 @@ ocriscv-cli --plugin ./build/vendor_soc_plugin.so \
             --board-dtb ./build/vendor-demo.dtb \
             --raw ./build/guest_smoke.bin
 
+
 ```
 
 ## 6. 常见问题排查清单
@@ -223,7 +229,6 @@ ocriscv-cli --plugin ./build/vendor_soc_plugin.so \
 
 * **自定义地址的 SRAM 性能低于预期**：通过 `host->add_memory_region`（或 `.board` 的 `sram =` / `.dtb` 的 `"mmio-sram"`）注册的 `4 KiB` 对齐内存区域会进入 SoftMMU 快表并由 JIT 直接内联访存；若地址或大小未按 `4 KiB` 对齐，引擎会自动回退为普通 MMIO 窗口访问。
 
-
 ## 7. 零损失可插拔 JIT 优化 Pass、循环习语与动态宿主机后端扩展
 
 自第 12 次架构升级起，单头文件 `ocriscv_plugin.h`（ABI v1 第 5 能力组）进一步开放了 **JIT 编译管线全链路插件化接口**。第三方插件无需修改或重编译模拟器核心，即可动态注入新的 **Pass-1.5 微 IR 优化策略**、**TB 循环/宏习语原生加速器**，乃至按需加载全新的**宿主机原生代码生成（JIT Codegen）后端**。
@@ -233,30 +238,36 @@ ocriscv-cli --plugin ./build/vendor_soc_plugin.so \
 为确保将每一项优化拆分为独立插件模块后不会引入任何运行期或编译期损耗，引擎严格隔离了三个执行时域并配以四项微架构保障：
 
 1. **三时域解耦**：
+
    * **装载与配置期（Init-Time）**：插件通过 `host->register_jit_opt_pass`、`register_jit_idiom`、`register_jit_backend` 注册扩展，管理器仅在此时按 `phase_order` 预排序生成紧凑活跃表。
+
    * **翻译块编译期（TB Compile-Time）**：Pass-1 在统计寄存器热度的同一次循环内零额外扫描计算出 64 位特征掩码 `tb_traits` 与 `load_clobber_mask`；Pass-1.5 仅当 `(tb_traits & req_tb_traits) == req_tb_traits` 且宿主机后端支持 `req_target_caps` 时才唤醒对应 Pass。
+
    * **客户机执行期（Guest Execution-Time）**：所有优化均在编译期固化为原生宿主机器码与直接块间跳转（Direct TB Chaining），客户机热循环内**零虚表分发、零特征位检查（`0.00%` 执行期损耗）**。
+
 2. **统一原地可重写微 IR（`state[]` + `ocriscv_jit_superop_t sop[]`）**：彻底取代早期按具体优化硬编码的多组平行侧表与三角交叉参数，所有内置及外部融合 Pass 共享每条指令 1 字节状态机（`NORMAL = 0`、`DEAD_SKIP = 1`、`LIVE_TEMP = 2`、`SUPEROP_HEAD = 3`）与统一 16 字节 `sop[]` 槽位（仅按需惰性清零 `state[0..count-1]`，永不对 `sop[]` 做整块 `memset`）。
+
 3. **每核 L1 热缓存 `scratch_plan`**：微 IR 计划缓冲区常驻于每个 Hart 独占的 `rv64_jit_state_t` 堆结构中，消除了每次编译 TB 时 `6.7 KiB` 的栈帧探测与 `.rodata` 冷页读取。
+
 4. **自适应去虚拟化内联快路径**：当默认 9 项内置 Pass、5 项内置习语与内置宿主后端处于未修改状态时，编译管线自动走编译期常量折叠的 `static inline` 直接内联路径（零函数指针间接调用）；一旦 CLI 开关（如 `--jit-disable-pass`）或外部 `.so`/`.dll` 插件修改了管线，自动无缝切换至动态排序表分发。
 
 ### 7.2 扩展接口速查表（`ocriscv_host_api_t` 第 5 组）
 
-| 函数指针成员 | 参数说明 | 用途与调用时机 |
-| ----- | ----- | ----- |
-| `host->register_jit_opt_pass(&pass)` | `ocriscv_jit_opt_pass_t`（含 `phase_order`、`req_tb_traits`、`req_target_caps`、`run`） | 在 `ocriscv_plugin_init` 中注册 Pass-1.5 微 IR 优化 Pass；按 `phase_order` 自动插入内置阶段（`100..300`）之间 |
-| `host->register_jit_idiom(&idiom)` | `ocriscv_jit_idiom_t`（含 `match`、`exec`、`loop_only`、`req_host_caps`） | 注册 TB 循环或非循环宏习语原生 C/SIMD 加速器；外部插件习语优先于内置通用内存习语匹配 |
-| `host->register_jit_backend(&backend)` | `ocriscv_jit_backend_t`（含 `init_hart`、`compile_tb`、`patch_chain`） | 注册新的宿主机原生机器码 JIT 后端（如 `riscv64`、`loongarch64` 或定制分层后端） |
-| `host->select_jit_backend(name)` | 后端名称（如 `"mini-native-jit"` 或 `"auto"`） | 切换后续新建虚拟机的活跃 JIT 代码生成后端 |
-| `host->get_jit_core_abi()` | 返回 `const ocriscv_jit_core_abi_t *` | 获取 `rv64_cpu_t` 关键字段偏移、`run_opt_passes`、`match_idiom`、`os_publish_code`（跨平台 W^X 与 I-Cache 刷新 HAL）及 `step_guest_insn` 回退执行器 |
-| `host->jit_cpu_regs(cpu_ctx)` | 返回 `uint64_t[32]` 通用寄存器数组基址 | 供外部习语加速器的 `exec` 函数直接批量读写客户机寄存器 |
-| `host->jit_cpu_translate_ram(cpu_ctx, va, is_write, &page_rem)` | 返回当前 `4 KiB` 物理页对应的宿主机指针及页内剩余字节数 | 供外部习语加速器在 Sv39/Sv48/Sv57 或物理模式下跨页安全执行 SIMD/批量访存（自动维护 Dirty 位、SMC 失效与 LR/SC 预约清除） |
+| 函数指针成员 | 参数说明 | 用途与调用时机 | 
+| ----- | ----- | ----- | 
+| `host->register_jit_opt_pass(&pass)` | `ocriscv_jit_opt_pass_t`（含 `phase_order`、`req_tb_traits`、`req_target_caps`、`run`） | 在 `ocriscv_plugin_init` 中注册 Pass-1.5 微 IR 优化 Pass；按 `phase_order` 自动插入内置阶段（`100..300`）之间 | 
+| `host->register_jit_idiom(&idiom)` | `ocriscv_jit_idiom_t`（含 `match`、`exec`、`loop_only`、`req_host_caps`） | 注册 TB 循环或非循环宏习语原生 C/SIMD 加速器；外部插件习语优先于内置通用内存习语匹配 | 
+| `host->register_jit_backend(&backend)` | `ocriscv_jit_backend_t`（含 `init_hart`、`compile_tb`、`patch_chain`） | 注册新的宿主机原生机器码 JIT 后端（如 `riscv64`、`loongarch64` 或定制分层后端） | 
+| `host->select_jit_backend(name)` | 后端名称（如 `"mini-native-jit"` 或 `"auto"`） | 切换后续新建虚拟机的活跃 JIT 代码生成后端 | 
+| `host->get_jit_core_abi()` | 返回 `const ocriscv_jit_core_abi_t *` | 获取 `rv64_cpu_t` 关键字段偏移、`run_opt_passes`、`match_idiom`、`os_publish_code`（跨平台 W^X 与 I-Cache 刷新 HAL）及 `step_guest_insn` 回退执行器 | 
+| `host->jit_cpu_regs(cpu_ctx)` | 返回 `uint64_t[32]` 通用寄存器数组基址 | 供外部习语加速器的 `exec` 函数直接批量读写客户机寄存器 | 
+| `host->jit_cpu_translate_ram(cpu_ctx, va, is_write, &page_rem)` | 返回当前 `4 KiB` 物理页对应的宿主机指针及页内剩余字节数 | 供外部习语加速器在 Sv39/Sv48/Sv57 或物理模式下跨页安全执行 SIMD/批量访存（自动维护 Dirty 位、SMC 失效与 LR/SC 预约清除） | 
 
 ### 7.3 实战一：像插件一样编写零损失 Pass-1.5 指令融合优化
 
 下面展示如何编写一个在 `phase_order = 205` 运行的外部常量折叠融合 Pass（参考完整示例 `native/tests/sample_jit_ext_plugin.c`）：它将连续同寄存器的 `ADDI / ADDIW / XORI / ORI / ANDI` 折叠为单条 32 位立即数超指令 `OCRISCV_JIT_SOP_ALU_IMM32`，突破 RISC-V 12 位立即数限制：
 
-```c
+```
 #include "ocriscv_plugin.h"
 #include <string.h>
 
@@ -288,14 +299,15 @@ static uint32_t my_fold_alu_imm_run(ocriscv_jit_opt_ctx_t *ctx, void *user) {
         memset(&plan->sop[i + 1U], 0, sizeof(plan->sop[i + 1U]));
         plan->sop[i + 1U].kind   = OCRISCV_JIT_SOP_ALU_IMM32;
         plan->sop[i + 1U].dst    = a->rd;
-        plan->sop[i + 1U].src1   = a->rs1;
-        plan->sop[i + 1U].aux    = 0U; /* ADD */
-        plan->sop[i + 1U].imm32  = (int32_t)sum;
+        plan->sop[i + 1U].src0   = a->rs1;
+        plan->sop[i + 1U].imm0   = 0U; /* ADD */
+        plan->sop[i + 1U].simm32 = (int32_t)sum;
         plan->has_any_superop    = true;
         hits++;
     }
     return hits;
 }
+
 ```
 
 在 `ocriscv_plugin_init` 中通过 `req_tb_traits = OCRISCV_JIT_TRAIT_ALU_IMM2 | OCRISCV_JIT_TRAIT_LEN_GE_2` 与 `req_target_caps = OCRISCV_JIT_CAP_ALU_IMM32` 注册后，不含两条以上立即数算术指令的 TB 在编译期只需 1 条按位与即可跳过该 Pass，而内置 x86-64 与 AArch64 后端均会自动将 `OCRISCV_JIT_SOP_ALU_IMM32` 降级为单条宿主原生指令。
@@ -303,6 +315,7 @@ static uint32_t my_fold_alu_imm_run(ocriscv_jit_opt_ctx_t *ctx, void *user) {
 ### 7.4 实战二：注册 TB 循环习语加速器与动态宿主机 JIT 后端
 
 * **TB 循环习语（`ocriscv_jit_idiom_t`）**：实现 `.match` 在编译期识别目标循环指令序列并返回循环退出地址 `*out_exit_pc` 与自定义紧凑元数据 `*out_meta`；实现 `.exec(cpu_ctx, budget, meta)` 在运行期通过 `host->jit_cpu_translate_ram` 以页为单位直接获取宿主机内存指针执行原生批处理。若循环跑完返回正消耗步数 `+steps`（JIT 自动直跳链接至 `exit_pc`），若因剩余时间片 `budget` 不足或遇到 MMIO 页提前退出则返回 `-steps`（停留在循环起始 PC 继续精确执行）。
+
 * **动态宿主机 JIT 后端（`ocriscv_jit_backend_t`）**：操作系统可执行内存映射与 W^X 保护已剥离至独立 HAL（`jit_os_mem.h`），外部后端只需向 `arena->write_base` 发射宿主机机器码，调用 `core_abi->run_opt_passes` 复用全部内置与第三方 Pass-1.5 优化，并在生成完毕后调用 `core_abi->os_publish_code(arena, start_off, len)` 完成跨平台双视图同步与 I-Cache 失效。
 
 ### 7.5 JIT 管线内省、消融开关与遥测 CLI 命令
@@ -320,4 +333,48 @@ ocriscv-cli --jit-only-passes=none app.elf
 
 # 3. 动态加载外部 .so/.dll 作为活跃宿主机 JIT 代码生成后端并输出命中统计
 ocriscv-cli --jit-backend=./build/jit_ext_plugin.so:mini-native-jit --jit-stats app.elf
+
+```
+
+## 8. 可插拔 RISC-V SBI v3.0 固件与厂商扩展（Custom SBI Extension ABI）
+
+内置 Host-SBI 已完整对齐 **RISC-V SBI v3.0 正式批准规范**（Spec Version `0x03000000`，覆盖 `BASE`、`TIME`、`sPI`、`RFNC`、`HSM`、`SRST`、`PMU v3.0`、`DBCN`、`SUSP`、`STA`、`FWFT` 含硬件 `Svadu` 页表 A/D 自动更新及 Legacy `0x00..0x08`）。外部插件无需改动核心源码，即可通过 `ocriscv_host_api_t` 第 6 组接口在实验段（`0x08000000..0x08FFFFFF`）、厂商段（`0x09000000..0x09FFFFFF`）或固件段（`0x0A000000..0x0AFFFFFF`）注册自定义 SBI 扩展：
+
+```c
+static uint64_t my_sbi_probe(ocriscv_machine_t *m, uint32_t eid, void *user) {
+    (void)m; (void)user;
+    return (eid == 0x0A000042U) ? 0x30042ULL : 0ULL; /* Tier-1 BASE.probe_ext 直接返回非零探测值 */
+}
+
+static int64_t my_sbi_handle(ocriscv_machine_t *m, uint32_t hart,
+                             uint32_t eid, uint32_t fid,
+                             const uint64_t args[6], uint64_t *out_value, void *user) {
+    (void)m; (void)hart; (void)eid; (void)user;
+    if (fid == 0U) {
+        *out_value = args[0] * args[1] + args[2];
+        return 0LL; /* SBI_SUCCESS */
+    }
+    return -2LL; /* SBI_ERR_NOT_SUPPORTED */
+}
+
+/* 在 ocriscv_plugin_init 中注册： */
+if (host->struct_size >= offsetof(ocriscv_host_api_t, register_sbi_extension) + sizeof(void *) &&
+    host->register_sbi_extension != NULL) {
+    ocriscv_sbi_ext_t ext = {
+        .name      = "ext-sbi-fw-calc",
+        .eid_start = 0x0A000042U,
+        .eid_end   = 0x0A000042U,
+        .probe     = my_sbi_probe,
+        .handle    = my_sbi_handle,
+        .user      = NULL,
+    };
+    host->register_sbi_extension(&ext);
+}
+```
+
+配套 CLI 验证与遥测选项：
+
+```bash
+# 以 S-mode 直接引导裸机 ELF/--raw 固件（自动启用内置 Host-SBI v3.0），自定义 Implementation ID 并输出 Tier-1/Tier-2 统计
+ocriscv-cli --supervisor --sbi-impl-id=12 --plugin ./build/jit_ext_plugin.so --jit-stats firmware_s_mode.elf
 ```

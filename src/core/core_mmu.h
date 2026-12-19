@@ -71,6 +71,31 @@ RV_INLINE uint8_t *mmu_resolve_host_page(rv64_cpu_t *ctx, uint64_t pa_page_base,
     return NULL;
 }
 
+static bool mmu_hw_update_pte_ad(rv64_cpu_t *ctx, uint64_t pte_addr, uint64_t set_bits, uint64_t *io_pte) {
+    rv64_machine_t *m = ctx->machine;
+    if (RV_LIKELY(ram_in_bounds(ctx, pte_addr, 8ULL))) {
+        uint64_t off = pte_addr - m->ram_base;
+        uint32_t pidx = (uint32_t)(off >> RV_RAM_PAGE_SHIFT);
+        uint32_t poff = (uint32_t)(off & RV_RAM_PAGE_MASK);
+        uint8_t *pg = ram_get_or_alloc_page_m(m, ctx, pidx);
+        if (pg == NULL) return false;
+        uint64_t cur = read_le64(pg + poff);
+        cur |= set_bits;
+        write_le64(pg + poff, cur);
+        *io_pte = cur;
+        return true;
+    }
+    rv64_aux_mem_slot_t *asl = aux_mem_find_m(m, pte_addr, 8ULL);
+    if (asl != NULL && !asl->read_only) {
+        uint8_t *p = asl->data + (pte_addr - asl->base);
+        uint64_t cur = read_le64(p) | set_bits;
+        write_le64(p, cur);
+        *io_pte = cur;
+        return true;
+    }
+    return false;
+}
+
 static bool mmu_walk_paged(rv64_cpu_t *ctx, uint64_t va, uint64_t vpn, uint32_t tlb_idx,
                            uint64_t satp, int top_level, int acc, int eff_priv, uint64_t mstatus,
                            uint64_t *out_pa, uint8_t **out_host_page,
@@ -128,6 +153,20 @@ static bool mmu_walk_paged(rv64_cpu_t *ctx, uint64_t va, uint64_t vpn, uint32_t 
         }
 
         uint8_t flags = (uint8_t)(pte & 0xFFULL);
+        if (RV_UNLIKELY(ctx->sbi.fwft_pte_ad_hw != 0U)) {
+            uint8_t hyp_flags = (uint8_t)(flags | RV_PTE_A | ((acc == RV_ACC_STORE) ? RV_PTE_D : 0U));
+            if (mmu_check_perms(hyp_flags, acc, eff_priv, mstatus)) {
+                uint64_t need_ad = RV_PTE_A | ((acc == RV_ACC_STORE) ? RV_PTE_D : 0ULL);
+                if ((pte & need_ad) != need_ad) {
+                    if (!mmu_hw_update_pte_ad(ctx, pte_addr, need_ad, &pte)) {
+                        *trap_cause = mmu_access_fault_cause(acc);
+                        *trap_tval = va;
+                        return false;
+                    }
+                    flags = (uint8_t)(pte & 0xFFULL);
+                }
+            }
+        }
         if (!mmu_check_perms(flags, acc, eff_priv, mstatus)) {
             *trap_cause = mmu_page_fault_cause(acc);
             *trap_tval = va;
@@ -765,10 +804,24 @@ RV_INLINE void invalidate_reservation(rv64_cpu_t *ctx, uint64_t phys_addr, uint6
  * Trap & Interrupt Delivery (Exact RiscVCpu.java Parity)
  * ========================================================================== */
 
+RV_INLINE void rv64_sbi_record_pmu_fw_event(rv64_cpu_t *ctx, uint32_t fw_event_code);
+
 static int handle_trap(rv64_cpu_t *ctx, uint64_t cause, uint64_t tval) {
     set_reservation_valid(ctx, 0);
     bool is_interrupt = (cause & RV_INTERRUPT_BIT) != 0ULL;
     uint64_t cause_code = cause & ~RV_INTERRUPT_BIT;
+    if (RV_UNLIKELY(!is_interrupt && ctx->sbi.pmu_fw_active_count != 0U)) {
+        if (cause_code == RV_CAUSE_LOAD_MISALIGNED)
+            rv64_sbi_record_pmu_fw_event(ctx, OCRISCV_SBI_PMU_FW_MISALIGNED_LOAD);
+        else if (cause_code == RV_CAUSE_STORE_MISALIGNED)
+            rv64_sbi_record_pmu_fw_event(ctx, OCRISCV_SBI_PMU_FW_MISALIGNED_STORE);
+        else if (cause_code == RV_CAUSE_LOAD_ACCESS_FAULT)
+            rv64_sbi_record_pmu_fw_event(ctx, OCRISCV_SBI_PMU_FW_ACCESS_LOAD);
+        else if (cause_code == RV_CAUSE_STORE_ACCESS_FAULT)
+            rv64_sbi_record_pmu_fw_event(ctx, OCRISCV_SBI_PMU_FW_ACCESS_STORE);
+        else if (cause_code == RV_CAUSE_ILLEGAL_INSN)
+            rv64_sbi_record_pmu_fw_event(ctx, OCRISCV_SBI_PMU_FW_ILLEGAL_INSN);
+    }
 
     bool delegate_to_s = false;
     if (ctx->privilege <= RV_PRIV_S && cause_code < 64ULL) {

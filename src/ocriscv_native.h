@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include "sbi/sbi_spec.h"
 
 #ifndef OCRISCV_ISA_TYPES_DEFINED
 #define OCRISCV_ISA_TYPES_DEFINED
@@ -507,6 +508,12 @@ typedef struct rv64_machine {
     /* Auxiliary physical memory slots (BootROM / Tightly-Coupled SRAM / L2-LIM) */
     uint32_t aux_mem_count;
     rv64_aux_mem_slot_t aux_mem[RV_MAX_AUX_MEM_SLOTS];
+
+    /* Ratified RISC-V SBI v3.0 SEE Implementation Identity */
+    uint64_t sbi_impl_id;
+    uint64_t sbi_impl_version;
+    uint8_t  sbi_impl_id_set;
+    uint8_t  _sbi_id_pad[7];
 } rv64_machine_t;
 
 #define RV_FAST_UART_RING_SIZE 131072U
@@ -690,6 +697,9 @@ typedef struct rv64_cpu {
     uint64_t thead_sxstatus;
     uint64_t thead_shcr;
     uint64_t thead_scer;
+
+    /* Per-hart Ratified RISC-V SBI v3.0 Runtime State (PMU, FWFT, STA) */
+    rv64_sbi_hart_state_t sbi;
 } rv64_cpu_t;
 
 /* Shared internal helpers exported from ocriscv_native.c for ocriscv_jit.c */
@@ -749,6 +759,18 @@ int64_t rv64_jit_byte_scan_loop(rv64_cpu_t *ctx, uint64_t budget, uint64_t meta)
 const uint8_t *rv64_aux_mem_resolve_exec_page(rv64_cpu_t *ctx, uint64_t pa_page_base, uint32_t *out_slot, uint32_t *out_page_4k);
 int rv64_jit_step_guest_insn(rv64_cpu_t *ctx, uint32_t insn, uint64_t pc, uint8_t len);
 uint8_t *rv64_jit_translate_ram(rv64_cpu_t *ctx, uint64_t guest_va, bool is_write, uint32_t *out_page_rem);
+
+/* Internal cross-TU bridges for modular SBI v3.0 subsystem (`native/src/sbi/`) */
+uint64_t ocriscv_sbi_probe_custom_internal(const ocriscv_machine_t *machine, uint64_t eid);
+bool ocriscv_phys_range_valid_internal(const ocriscv_machine_t *machine, uint64_t pa, uint64_t len, bool need_write);
+bool ocriscv_phys_read_ro_internal(const ocriscv_machine_t *machine, uint64_t pa, void *dst, size_t len);
+void ocriscv_sbi_record_pmu_fw_internal(ocriscv_machine_t *machine, uint32_t hart, uint32_t fw_event_code);
+void ocriscv_sbi_resume_non_retentive_internal(ocriscv_machine_t *machine, uint32_t hart,
+                                               uint64_t resume_addr, uint64_t opaque);
+void ocriscv_sbi_service_local_internal(ocriscv_machine_t *machine, uint32_t hart,
+                                        uint64_t eid, uint64_t fid,
+                                        int64_t *out_err, uint64_t *out_val);
+void ocriscv_sbi_count_slowpath_internal(ocriscv_machine_t *machine, uint32_t hart);
 
 #ifdef __cplusplus
 }

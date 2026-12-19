@@ -1283,6 +1283,7 @@ static const ocriscv_host_api_t k_host_api = {
     .register_jit_backend = ocriscv_register_jit_backend,
     .jit_cpu_regs = ocriscv_jit_cpu_regs,
     .jit_cpu_translate_ram = ocriscv_jit_cpu_translate_ram,
+    .register_sbi_extension = ocriscv_register_sbi_extension,
 };
 
 #define MAX_LOADED_PLUGINS 64U

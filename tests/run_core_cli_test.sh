@@ -178,5 +178,34 @@ jout=$("$cli" --harts=1 --jit-backend="$tmp/cli_jit_ext.so:mini-native-jit" --ji
 [ "$jout" = "P" ] || { echo "CLI --jit-backend mini-native-jit output mismatch: $jout" >&2; exit 1; }
 grep -q "backend=mini-native-jit" "$tmp/jit_stats.txt"
 echo "CLI_PLUGGABLE_JIT_BACKEND_OK"
+# SBI v3.0 CLI --sbi-impl-id + custom plugin SBI extension + Tier-1/Tier-2 telemetry check
+python3 - "$tmp/sbi_v3_cli.bin" << 'PYSBI'
+import struct, sys
+def lui(rd, imm20): return ((imm20 & 0xfffff) << 12) | (rd << 7) | 0x37
+def addi(rd, rs1, imm): return ((imm & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | 0x13
+def bne(rs1, rs2, off):
+    u = off & 0x1fff
+    return (((u >> 12) & 1) << 31) | (((u >> 5) & 0x3f) << 25) | (rs2 << 20) | (rs1 << 15) | (1 << 12) | (((u >> 1) & 0xf) << 8) | (((u >> 11) & 1) << 7) | 0x63
+prog = [
+    # 1. BASE get_spec_version (EID=0x10, FID=0) -> expect 0x03000000
+    addi(17, 0, 0x10), addi(16, 0, 0), 0x73,
+    lui(5, 0x03000), bne(11, 5, 48),
+    # 2. BASE get_impl_id (EID=0x10, FID=1) -> expect --sbi-impl-id=12
+    addi(17, 0, 0x10), addi(16, 0, 1), 0x73,
+    addi(5, 0, 12), bne(11, 5, 32),
+    # 3. Custom plugin SBI 0x0A000042 FID 0: 6*7+0 == 42 -> print '*' (42) via DBCN write_byte
+    lui(17, 0x0A000), addi(17, 17, 0x042), addi(16, 0, 0),
+    addi(10, 0, 6), addi(11, 0, 7), addi(12, 0, 0), 0x73,
+    addi(10, 11, 0), lui(17, 0x44424), addi(17, 17, 0x34E), addi(16, 0, 2), 0x73,
+    # 4. SRST shutdown (exit 0) -> on failure jump lands after this with exit 9
+    lui(17, 0x53525), addi(17, 17, 0x354), addi(16, 0, 0), addi(10, 0, 0), addi(11, 0, 0), 0x73,
+    addi(10, 0, 9), 0x73,
+]
+open(sys.argv[1], "wb").write(b"".join(struct.pack("<I", w) for w in prog))
+PYSBI
+sout=$("$cli" --sbi-impl-id=12 --plugin "$tmp/cli_jit_ext.so" --jit-stats --supervisor --raw "$tmp/sbi_v3_cli.bin" 2>"$tmp/sbi_stats.txt")
+[ "$sout" = "*" ] || { echo "CLI SBI v3.0 output mismatch: $sout" >&2; exit 1; }
+grep -q "tier1_zero_exit=2 tier2_platform=3" "$tmp/sbi_stats.txt" || { echo "CLI SBI fastpath stat mismatch" >&2; cat "$tmp/sbi_stats.txt" >&2; exit 1; }
+echo "CLI_SBI_V3_CONFORMANCE_OK"
 make -s -C examples/soc_plugin_template test clean OCRISCV_CLI="$(cd "$(dirname "$cli")" && pwd)/$(basename "$cli")"
 echo "CLI_SMOKE_TEST_OK"

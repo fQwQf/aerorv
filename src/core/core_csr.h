@@ -6,6 +6,7 @@
  * ========================================================================== */
 
 static void csr_set_mstatus(rv64_cpu_t *ctx, uint64_t value);
+static inline void rv64_sbi_hart_reset(rv64_cpu_t *ctx, bool preserve_fwft);
 
 static void csr_reset(rv64_cpu_t *ctx) {
     if (ctx->isa.ext_mask == 0ULL) {
@@ -79,6 +80,7 @@ static void cpu_reset(rv64_cpu_t *ctx, uint64_t entry_pc) {
     ctx->rfence_req_seq = 0ULL;
     ctx->rfence_ack_seq = 0ULL;
     ctx->vram_w_seen_gen = 0U;
+    rv64_sbi_hart_reset(ctx, false);
     tlb_flush(ctx);
     rv64_jit_flush(ctx);
 }

@@ -1607,6 +1607,10 @@ void ocriscv_update_mip_bits(ocriscv_machine_t *machine, uint32_t hart,
                              uint64_t set_bits, uint64_t clear_bits);
 uint64_t ocriscv_get_mip(const ocriscv_machine_t *machine, uint32_t hart);
 void ocriscv_set_host_sbi_enabled(ocriscv_machine_t *machine, bool enabled);
+void ocriscv_set_sbi_identity(ocriscv_machine_t *machine, uint64_t impl_id, uint64_t impl_version);
+uint64_t ocriscv_get_sbi_impl_id(const ocriscv_machine_t *machine);
+void ocriscv_sbi_stats(const ocriscv_machine_t *machine, uint32_t hart,
+                       uint64_t *out_fastpath_calls, uint64_t *out_slowpath_calls);
 void ocriscv_flush_tlb(ocriscv_machine_t *machine, uint32_t hart);
 void ocriscv_flush_jit(ocriscv_machine_t *machine, uint32_t hart);
 /* Thread-safe remote TLB/JIT fence queue for MTTCG control/device code. */
@@ -2171,6 +2175,31 @@ bool ocriscv_select_jit_backend(const char *name_or_plugin_path);
 uint64_t *ocriscv_jit_cpu_regs(void *cpu_ctx);
 uint8_t *ocriscv_jit_cpu_translate_ram(void *cpu_ctx, uint64_t guest_va,
                                        bool is_write, uint32_t *out_page_rem);
+
+#ifndef OCRISCV_SBI_EXT_TYPES_DEFINED
+#define OCRISCV_SBI_EXT_TYPES_DEFINED
+
+/* Pluggable Custom / Vendor / Firmware RISC-V SBI v3.0 Extension Descriptor */
+typedef uint64_t (*ocriscv_sbi_ext_probe_fn)(ocriscv_machine_t *machine, uint32_t eid, void *user);
+typedef int64_t  (*ocriscv_sbi_ext_handle_fn)(ocriscv_machine_t *machine, uint32_t hart,
+                                              uint32_t eid, uint32_t fid,
+                                              const uint64_t args[6],
+                                              uint64_t *out_value, void *user);
+
+typedef struct ocriscv_sbi_ext {
+    const char               *name;
+    uint32_t                  eid_start;
+    uint32_t                  eid_end;
+    ocriscv_sbi_ext_probe_fn  probe;  /* Optional: NULL returns 1 in BASE probe_extension */
+    ocriscv_sbi_ext_handle_fn handle; /* Required: returns 0 (SBI_SUCCESS) or negative SBI_ERR_* */
+    void                     *user;
+} ocriscv_sbi_ext_t;
+
+#endif /* OCRISCV_SBI_EXT_TYPES_DEFINED */
+
+bool ocriscv_register_sbi_extension(const ocriscv_sbi_ext_t *ext);
+size_t ocriscv_sbi_extension_count(void);
+const ocriscv_sbi_ext_t *ocriscv_sbi_extension_at(size_t index);
 
 /* --- Pure-C VM snapshot export/import (OCRSNAP1 container, version 2) --- */
 typedef bool (*ocriscv_snapshot_save_fn)(void *user, uint8_t **out_data, size_t *out_len);

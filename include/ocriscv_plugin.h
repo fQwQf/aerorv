@@ -493,6 +493,27 @@ typedef struct ocriscv_jit_backend {
 
 #endif /* OCRISCV_JIT_EXT_TYPES_DEFINED */
 
+#ifndef OCRISCV_SBI_EXT_TYPES_DEFINED
+#define OCRISCV_SBI_EXT_TYPES_DEFINED
+
+/* Pluggable Custom / Vendor / Firmware RISC-V SBI v3.0 Extension Descriptor */
+typedef uint64_t (*ocriscv_sbi_ext_probe_fn)(ocriscv_machine_t *machine, uint32_t eid, void *user);
+typedef int64_t  (*ocriscv_sbi_ext_handle_fn)(ocriscv_machine_t *machine, uint32_t hart,
+                                              uint32_t eid, uint32_t fid,
+                                              const uint64_t args[6],
+                                              uint64_t *out_value, void *user);
+
+typedef struct ocriscv_sbi_ext {
+    const char               *name;
+    uint32_t                  eid_start;
+    uint32_t                  eid_end;
+    ocriscv_sbi_ext_probe_fn  probe;  /* Optional: NULL returns 1 in BASE probe_extension */
+    ocriscv_sbi_ext_handle_fn handle; /* Required: returns 0 (SBI_SUCCESS) or negative SBI_ERR_* */
+    void                     *user;
+} ocriscv_sbi_ext_t;
+
+#endif /* OCRISCV_SBI_EXT_TYPES_DEFINED */
+
 typedef struct ocriscv_host_api {
     uint32_t abi_version;
     uint32_t struct_size;
@@ -547,6 +568,9 @@ typedef struct ocriscv_host_api {
     uint64_t *(*jit_cpu_regs)(void *cpu_ctx);
     uint8_t *(*jit_cpu_translate_ram)(void *cpu_ctx, uint64_t guest_va,
                                       bool is_write, uint32_t *out_page_rem);
+
+    /* 6. Pluggable Custom / Vendor RISC-V SBI v3.0 Extensions */
+    bool (*register_sbi_extension)(const ocriscv_sbi_ext_t *ext);
 } ocriscv_host_api_t;
 
 typedef bool (*ocriscv_plugin_init_fn)(const ocriscv_host_api_t *host, const char *plugin_args);

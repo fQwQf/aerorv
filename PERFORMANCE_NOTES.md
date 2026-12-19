@@ -6,6 +6,46 @@ x86-64 changes are also verified under `qemu-x86_64`.
 
 ## Landed
 
+## Modular Two-Tier Pure-C11 RISC-V SBI v3.0 Subsystem & Hardware Svadu Fast-Path (`0013`)
+
+Architecture & ratified RISC-V SBI v3.0 compliance (`0013`):
+- **Eliminated 3-Way SBI Fragmentation into Dedicated `native/src/sbi/` Subsystem**: Replaced the
+  215-line monolithic SBI block in `native/src/boards/ocriscv_control.c` and partial C fast-path in
+  `native/src/core/core_jit_helpers.h` with a cohesive two-tier pure-C11 architecture:
+  - `native/src/sbi/sbi_spec.h`: Ratified RISC-V SBI v3.0 (`0x03000000`) constants, all 15 standard
+    error codes (`0..-14`), and per-hart `rv64_sbi_hart_state_t` appended at the tail of `rv64_cpu_t`
+    (preserving all hot JIT offsets).
+  - `native/src/sbi/sbi_fastpath.h`: Unified **Tier-1 Hart-Local Zero-VM-Exit** inline fast-path
+    (`rv64_sbi_try_fast_ecall`) shared identically by Native Host JIT (`x86_64` / `aarch64`) and
+    Pure-C Interpreter (`run_slice_internal`). Services `BASE (0x10, FID 0..6)`, `TIME (0x54494D45)`,
+    `Legacy SET_TIMER (0x00)` & `CLEAR_IPI (0x03)` (preserving `a1`), `PMU (0x00504D55, FID 0..8 incl.
+    4 KiB snapshot shmem & SBI v3.0 batch sbi_pmu_event_get_info)`, `FWFT (0x46574654, FID 0..1:
+    MISALIGNED_EXC_DELEG, hardware Svadu PTE_AD_HW_UPDATING, and LOCK)`, and `STA (0x00535441, 64B
+    aligned struct sbi_sta_struct)` completely in-place without VM-exit loop unwinds, MTTCG mutex
+    acquisitions, or JNI transitions.
+  - `native/src/sbi/ocriscv_sbi.h` & `ocriscv_sbi.c`: Decoupled **Tier-2 Platform/Cross-Hart**
+    dispatcher via `ocriscv_sbi_platform_ops_t` covering `sPI`, `RFNC (FID 0..6)`, `HSM (FID 0..3 incl.
+    retentive & non-retentive suspend preserving FWFT state/locks)`, `SRST`, `DBCN (FID 0..2 across
+    DDR RAM, SRAM, BootROM & PFlash)`, `SUSP (SUSPEND_TO_RAM)`, Legacy `0x00..0x0F`, and dynamic
+    plugin custom SBI extensions (`host->register_sbi_extension` / `ocriscv_register_sbi_extension`).
+- **Hardware `Svadu` (`PTE_AD_HW_UPDATING`) & Conformance Bug Fixes**:
+  - Wired `ctx->sbi.fwft_pte_ad_hw` into `mmu_walk_paged` slow path (`native/src/core/core_mmu.h`,
+    zero cost on TLB/SoftMMU hit) to atomically update leaf `PTE.A` / `PTE.D` bits in physical RAM.
+  - Fixed RV64 `DBCN` `a1 | (a2 << 32)` address corruption, Legacy `a1` clobbering, `hart_mask == 0`
+    & `hart_mask_base == 0` edge cases, non-retentive resume `a0`/`a1` preservation, and standalone
+    console input ring premature draining.
+  - Added `"sbi_v3"` VM snapshot codec, `--supervisor` & `--sbi-impl-id` CLI flags, and `sbi_v3_conformance_test.c`
+    verified across x86-64, `qemu-aarch64`, freestanding Clang RV64GC S-mode ELF, and Linux 6.12.120-0-lts
+    (`dmesg`: `SBI specification v3.0 detected`, `TIME`, `IPI`, `RFNC`, `SRST`, `DBCN`, `HSM`, `SUSP`,
+    `riscv-pmu-sbi: 8 firmware and 3 hardware counters`, `SBI PMU snapshot detected`; `24,969 / 24,970`
+    = `99.996%` runtime SBI calls serviced in Tier-1 Zero-VM-Exit fast-path).
+- **6-Round ABBA Head-to-Head Medians (`Commit 12 [7c46c83]` -> `Commit 13 [Modular SBI v3.0]`, 6-0 sweep)**:
+  - `BOOT_SHELL` 568.54 ms -> 544.91 ms (-4.16%), `PY_20K` 320.38 ms -> 294.20 ms (-8.17%),
+    `PY_1M` 532.48 ms -> 519.29 ms (-2.48%), `SQLITE` 191.68 ms -> 173.62 ms (-9.42%),
+    `SHA256_50` 804.95 ms -> 784.12 ms (-2.59%), `DISK_32M` 213.46 ms -> 208.55 ms (-2.30%),
+    `C_INT_MEM` 197.22 ms -> 191.43 ms (-2.94%), `TOTAL_STD` 2642.67 ms -> 2542.51 ms (-3.79%),
+    `ALL_BENCH` 2972.13 ms -> 2871.02 ms (-3.40%).
+
 ## Zero-Overhead Pluggable JIT Pipeline, Unified Rewritable Micro-IR & Dynamic Host Backend ABI (`0012`)
 
 Architecture & software-engineering separation (`0012`):

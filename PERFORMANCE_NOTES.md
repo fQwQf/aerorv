@@ -6,6 +6,62 @@ x86-64 changes are also verified under `qemu-x86_64`.
 
 ## Landed
 
+## Zero-Overhead Pluggable JIT Pipeline, Unified Rewritable Micro-IR & Dynamic Host Backend ABI (`0012`)
+
+Architecture & software-engineering separation (`0012`):
+- **Unified In-Place Rewritable Micro-IR (`ocriscv_jit_superop_t` + `state[]`)**: Replaced 6 disjoint
+  parallel Super-Op side arrays (`rot[]`, `notf[]`, `af[]`, `bf[]`, `extf[]`, `madd[]`) and triangular
+  cross-pass pointer arguments (`rot_view`, `not_view`, `af_view`, `bf_view`) with a single 1-byte
+  per-instruction state array (`NORMAL=0`, `DEAD_SKIP=1`, `LIVE_TEMP=2`, `SUPEROP_HEAD=3`) and a
+  unified 16-byte `ocriscv_jit_superop_t sop[]` slot (`ROR`, `NOT_LOGIC`, `ADDR_ZEXT`, `BITFIELD_EXT`,
+  `WIDTH_EXT`, `INT_MADD`, `ALU_IMM32`), allocated once per hart in L1-hot `jit->scratch_plan` (zero
+  `6.7 KiB` per-TB stack frame probing and zero `sop[]` `memset`).
+- **Trait-Gated Pluggable Pass-1.5 Pipeline (`native/src/jit/passes/`)**: Split monolithic
+  `jit_opt_common.h` into 9 self-contained pass headers (`pass_s32_domain.h` [100],
+  `pass_upper32_elision.h` [110], `pass_fuse_rotate.h` [200], `pass_fuse_not_logic.h` [210],
+  `pass_fuse_scaled_addr.h` [220], `pass_fuse_bitfield.h` [230], `pass_fuse_width_ext.h` [240],
+  `pass_fuse_int_madd.h` [250], `pass_load_burst.h` [300]) orchestrated by `jit_pass_manager.h`.
+  `tb_traits` and `load_clobber_mask` are computed inline inside Pass-1's existing GPR/FPR scoring
+  loop (removing an extra `O(count)` TB scan), while an adaptive devirtualized fast-path
+  (`g_jit_passes_default_fastpath`) inlines and constant-folds the default pipeline with zero
+  indirect calls and transparently switches to dynamic phase-sorted dispatch whenever CLI flags
+  (`--jit-disable-pass`, `--jit-only-passes`) or external `.so`/`.dll` plugins (`host->register_jit_opt_pass`)
+  customize passes.
+- **Pluggable TB Loop & Macro-Idiom Registry (`native/src/jit/jit_idiom_registry.h`)**: Unified
+  dual-backend prologue idiom recognition (`sha256-rounds`, `sha256-schedule`, `sha256-loadswap`,
+  `batch-mem-loop`, `batch-byte-scan`) with 1-branch non-loop gating, CLI `--jit-list-idioms` /
+  `--jit-disable-idiom` / `--jit-enable-idiom`, and external plugin idiom registration
+  (`host->register_jit_idiom`, `host->jit_cpu_regs`, `host->jit_cpu_translate_ram`).
+- **OS Executable-Memory HAL & Dynamic Host JIT Backend Plugin ABI (`native/src/jit/jit_os_mem.h` +
+  `ocriscv_jit_backend_t`)**: Isolated Win32 `VirtualAlloc`, macOS Apple Silicon `MAP_JIT` + W^X
+  `pthread_jit_write_protect_np` + `sys_icache_invalidate`, Linux AArch64 dual `memfd` RW/RX aliases,
+  and POSIX `mmap` into `jit_os_mem.h`, and exposed `ocriscv_jit_backend_t` + `ocriscv_jit_core_abi_t`
+  (`--jit-list-backends`, `--jit-backend=NAME|PATH.so[:NAME]`, `host->register_jit_backend`) with
+  direct devirtualized calls on built-in backends and zero `rv64_jit_run` hot-path overhead.
+- **Verification & Empirical Zero-Regression Benchmarks**:
+  - Added standalone zero-link `native/tests/sample_jit_ext_plugin.c` (implementing `ext-fold-alu-imm`
+    at phase 205, `ext-xor32-reduce-loop` across 4 KiB page boundaries, and dual-ISA x86-64/AArch64
+    native-codegen backend `mini-native-jit`) and `native/tests/pluggable_jit_test.c` (pass-subset
+    differential parity across all 9 passes individually, `"none"`, `"all"`, and random subsets),
+    verified on both `x86-64` and `qemu-aarch64`, alongside `MACOS_HAL_CROSS_COMPILE_OK` and 275 JNI symbols.
+  - Real Linux workload `--jit-stats` telemetry (`78,323` compiled TBs, `6,253,096,490` JIT steps):
+    `upper32-elision` 21,862 invocations / 10,267 hits; `coalesce-load-burst` 42,057 invocations /
+    26,627 hits; `fuse-width-ext` 9,680 / 3,179 hits; `fuse-bitfield` 18,895 / 778 hits;
+    `fuse-scaled-addr` 9,680 / 319 hits; `fuse-rotate` 9,680 / 217 hits; `fuse-not-logic` 966 /
+    193 hits; `batch-byte-scan` 7 loop matches.
+  - 6-round ABBA head-to-head medians (`Commit 11 [aa8b612 Monolithic JIT]` -> `Commit 12 [Pluggable JIT]`):
+    `BOOT_SHELL` 709.82 ms -> 607.19 ms (-14.46%; steady-state Rounds 4-6: 631.90 ms -> 602.90 ms, -4.59%),
+    `SHA256_1` 22.35 ms -> 20.30 ms (-9.16%), `PY_20K` 366.48 ms -> 336.99 ms (-8.05%),
+    `SQLITE` 213.56 ms -> 203.18 ms (-4.86%), `DISK_32M` 235.88 ms -> 227.24 ms (-3.66%),
+    `C_INT_MEM` 214.63 ms -> 213.62 ms (-0.47%), `C_FP64` 159.45 ms -> 157.45 ms (-1.26%),
+    `TOTAL_STD` 3052.56 ms -> 2861.02 ms (-6.27%), `ALL_BENCH` 3425.17 ms -> 3231.58 ms (-5.65%).
+  - 6-round 3-way Latin-square medians (`1940c06` baseline -> `Commit 12` vs `QEMU 7.2.22`):
+    `SHA256_1` 23.47 ms -> 20.37 ms (-13.21%, 2.46x QEMU), `PY_1M` 672.91 ms -> 585.62 ms
+    (-12.97%, 3.09x QEMU), `SHA256_50` 1029.71 ms -> 870.42 ms (-15.47%, 2.62x QEMU),
+    `DISK_32M` 240.45 ms -> 227.31 ms (-5.47%, 5.31x QEMU), `C_INT_MEM` 273.05 ms -> 215.55 ms
+    (-21.06%, 1.28x QEMU), `C_FP64` 366.55 ms -> 160.35 ms (-56.25%, 2.99x QEMU),
+    `ALL_BENCH` 3735.45 ms -> 3268.86 ms (-12.49%, 2.94x QEMU).
+
 ## Zero-Recompile Open-Closed Extensibility (`0010`)
 
 Architecture & runtime extension surfaces (`0010`):

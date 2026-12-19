@@ -214,6 +214,14 @@ static void jit_detect_cpu_features(rv64_jit_state_t *jit) {
     jit->has_lzcnt  = has_lzcnt_bit;
     jit->has_tzcnt  = has_tzcnt_bit;
     jit->has_sha2   = rv64_host_has_sha2();
+    jit->host_caps  = OCRISCV_HOST_CAP_SIMD128 |
+                      (jit->has_bmi2   ? OCRISCV_HOST_CAP_BMI2   : 0ULL) |
+                      (jit->has_avx    ? OCRISCV_HOST_CAP_AVX    : 0ULL) |
+                      (jit->has_fma3   ? OCRISCV_HOST_CAP_FMA3   : 0ULL) |
+                      (jit->has_sha2   ? OCRISCV_HOST_CAP_SHA2   : 0ULL) |
+                      (jit->has_popcnt ? OCRISCV_HOST_CAP_POPCNT : 0ULL) |
+                      (jit->has_lzcnt  ? OCRISCV_HOST_CAP_LZCNT  : 0ULL) |
+                      (jit->has_tzcnt  ? OCRISCV_HOST_CAP_TZCNT  : 0ULL);
 }
 
 /* ============================================================================

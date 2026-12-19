@@ -256,6 +256,16 @@ bool ocriscv_is_jit_active(const ocriscv_machine_t *machine, uint32_t hart) {
     return ctx != NULL && ctx->jit != NULL;
 }
 
+int32_t ocriscv_jit_compiled_blocks(const ocriscv_machine_t *machine, uint32_t hart) {
+    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+    return (ctx != NULL) ? rv64_jit_compiled_blocks(ctx) : 0;
+}
+
+uint64_t ocriscv_jit_exec_steps(const ocriscv_machine_t *machine, uint32_t hart) {
+    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+    return (ctx != NULL) ? ctx->jit_exec_steps : 0ULL;
+}
+
 int ocriscv_run_slice(ocriscv_machine_t *machine, uint32_t hart, int32_t max_steps,
                       const ocriscv_clint_t *clint, ocriscv_slice_result_t *out) {
     if (out != NULL) {

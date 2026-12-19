@@ -37,16 +37,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if RV_JIT_SUPPORTED
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#elif defined(__linux__) || defined(__APPLE__)
-#include <sys/mman.h>
-#endif
-#endif
+
 
 #if defined(__GNUC__) || defined(__clang__)
 #define JIT_LIKELY(x)   __builtin_expect(!!(x), 1)
@@ -69,15 +60,49 @@ _Static_assert(offsetof(rv64_softmmu_entry_t, tag) == 0, "rv64_softmmu_entry_t.t
 _Static_assert(offsetof(rv64_softmmu_entry_t, addend) == 8, "rv64_softmmu_entry_t.addend offset");
 _Static_assert(RV_JIT_A64 || RV_JIT_MAX_TB_INSNS <= 127U, "RV_JIT_MAX_TB_INSNS must fit in signed int8");
 
+static rv64_jit_plugin_load_hook_fn g_jit_plugin_load_hook = NULL;
+void rv64_jit_set_plugin_load_hook(rv64_jit_plugin_load_hook_fn hook) {
+    g_jit_plugin_load_hook = hook;
+}
+
+uint64_t *ocriscv_jit_cpu_regs(void *cpu_ctx) {
+    if (cpu_ctx == NULL) return NULL;
+    return ((rv64_cpu_t *)cpu_ctx)->regs;
+}
+
+uint8_t *ocriscv_jit_cpu_translate_ram(void *cpu_ctx, uint64_t guest_va,
+                                       bool is_write, uint32_t *out_page_rem) {
+    return rv64_jit_translate_ram((rv64_cpu_t *)cpu_ctx, guest_va, is_write, out_page_rem);
+}
+
 #if RV_JIT_SUPPORTED
+#include "jit/jit_os_mem.h"
 #include "jit/jit_ir.h"
 
 #if RV_JIT_A64
 #include "jit/arch/aarch64/jit_a64_emit.h"
-#else
+#elif RV_JIT_X64
 #include "jit/arch/x86_64/jit_x64_emit.h"
 #include "jit/arch/x86_64/jit_x64_tramp.h"
+#else
+enum { JIT_MAX_SLOW_STUBS = 256 };
+static inline void jit_detect_cpu_features(rv64_jit_state_t *jit) {
+    jit->has_sha2 = rv64_host_has_sha2();
+    jit->host_caps = jit->has_sha2 ? OCRISCV_HOST_CAP_SHA2 : 0ULL;
+}
+static inline void jit_set_chain(rv64_jit_state_t *jit, uint32_t off, uint32_t target) {
+    (void)jit; (void)off; (void)target;
+}
 #endif
+
+static inline void jit_dispatch_set_chain(rv64_jit_state_t *jit, uint32_t off, uint32_t target) {
+    if (JIT_LIKELY(jit->backend_is_builtin)) {
+        jit_set_chain(jit, off, target);
+    } else if (jit->backend != NULL && jit->backend->patch_chain != NULL) {
+        jit->backend->patch_chain(&jit->arena, jit->backend_priv, off, target,
+                                  jit->backend->backend_user);
+    }
+}
 
 /* ============================================================================
  * Lifecycle, Allocation, SATP-Tagging, Cross-Chain Unlinking & Flush
@@ -99,7 +124,7 @@ static void jit_unlink_cross_chains(rv64_jit_state_t *jit) {
         return;
     }
     for (uint32_t i = 0U; i < jit->cross_chain_cnt; i++) {
-        jit_set_chain(jit, jit->cross_chains[i].patch_off, 0U);
+        jit_dispatch_set_chain(jit, jit->cross_chains[i].patch_off, 0U);
     }
     jit->cross_chain_cnt = 0U;
 }
@@ -112,7 +137,7 @@ static void jit_unlink_cross_chains_va_page(rv64_jit_state_t *jit, uint64_t va_p
     for (uint32_t i = 0U; i < jit->cross_chain_cnt; i++) {
         if (jit->cross_chains[i].target_va_page == va_page ||
             jit->cross_chains[i].source_va_page == va_page) {
-            jit_set_chain(jit, jit->cross_chains[i].patch_off, 0U);
+            jit_dispatch_set_chain(jit, jit->cross_chains[i].patch_off, 0U);
         } else {
             if (out != i) {
                 jit->cross_chains[out] = jit->cross_chains[i];
@@ -170,6 +195,9 @@ static inline void jit_update_l1_tag(rv64_cpu_t *ctx) {
     ctx->jit_l1_tag = (jit->va_gen << 32) | (uint64_t)satp_id;
 }
 
+static const ocriscv_jit_backend_t *jit_resolve_active_backend_internal(bool *out_is_builtin);
+static const ocriscv_jit_core_abi_t *jit_get_core_abi_internal(void);
+
 bool rv64_jit_ensure_init(rv64_cpu_t *ctx) {
     if (ctx == NULL || ctx->machine == NULL || ctx->jit_enabled == 0 || ctx->jit_failed != 0) {
         return false;
@@ -185,34 +213,21 @@ bool rv64_jit_ensure_init(rv64_cpu_t *ctx) {
         return false;
     }
 
+    bool is_builtin_be = false;
+    const ocriscv_jit_backend_t *be = jit_resolve_active_backend_internal(&is_builtin_be);
+    if (be == NULL || be->init_hart == NULL || be->compile_tb == NULL) {
+        free(jit);
+        ctx->jit_failed = 1;
+        return false;
+    }
+
     uint32_t code_alloc = (ctx->hart_id == 0U) ? RV_JIT_CODE_CAP : RV_JIT_SECONDARY_CODE_CAP;
-#if defined(_WIN32)
-    void *mem = VirtualAlloc(NULL, code_alloc, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (mem == NULL) {
+    jit->code_alloc_size = code_alloc;
+    if (!rv64_jit_os_alloc(jit, code_alloc)) {
         free(jit);
         ctx->jit_failed = 1;
         return false;
     }
-#elif RV_JIT_A64
-    void *mem = a64_map(jit, code_alloc);
-    if (mem == MAP_FAILED) {
-        free(jit);
-        ctx->jit_failed = 1;
-        return false;
-    }
-#elif defined(__linux__)
-    void *mem = mmap(NULL, code_alloc, PROT_READ | PROT_WRITE | PROT_EXEC,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mem == MAP_FAILED) {
-        free(jit);
-        ctx->jit_failed = 1;
-        return false;
-    }
-#else
-    free(jit);
-    ctx->jit_failed = 1;
-    return false;
-#endif
 
     jit->tb_pool = (rv64_tb_t *)calloc(RV_JIT_MAX_TBS, sizeof(rv64_tb_t));
     jit->phys_ht_head = (int32_t *)malloc(RV_JIT_PHYS_HT_SIZE * sizeof(int32_t));
@@ -232,14 +247,7 @@ bool rv64_jit_ensure_init(rv64_cpu_t *ctx) {
         free(jit->cross_chains);
         free(jit->ss_table);
         free(jit->page_tb_head);
-#if defined(_WIN32)
-        VirtualFree(mem, 0, MEM_RELEASE);
-#elif defined(__linux__) || defined(__APPLE__)
-        munmap(mem, code_alloc);
-#if RV_JIT_A64 && defined(__linux__)
-        munmap(jit->writable, code_alloc);
-#endif
-#endif
+        rv64_jit_os_free(jit);
         free(jit);
         ctx->jit_failed = 1;
         return false;
@@ -254,17 +262,10 @@ bool rv64_jit_ensure_init(rv64_cpu_t *ctx) {
     memset(jit->l1_va_page_filter, 0, sizeof(jit->l1_va_page_filter));
     memset(jit->satp_cache, 0, sizeof(jit->satp_cache));
 
-    jit->code_buf = (uint8_t *)mem;
-    jit->code_alloc_size = code_alloc;
     jit->code_cap = code_alloc - RV_JIT_SS_CODE_CAP;
     jit->ss_code_base = code_alloc - RV_JIT_SS_CODE_CAP;
     jit->ss_code_used = 0U;
     jit->page_tb_head_len = pages_4k;
-    if (jit->tb_pool != NULL) {
-        for (uint32_t i = 0U; i < jit->tb_alloc_used; i++) {
-            jit->tb_pool[i].valid = 0U;
-        }
-    }
     jit->tb_alloc_used = 0U;
     jit->cross_chain_cnt = 0U;
     jit->cross_chain_cap = RV_JIT_MAX_CROSS_CHAINS;
@@ -274,18 +275,52 @@ bool rv64_jit_ensure_init(rv64_cpu_t *ctx) {
     jit->flush_gen = 1ULL;
     jit->smc_gen = 1ULL;
     jit->is_smp = (ctx->num_harts > 1U);
-#if RV_JIT_A64
     jit->flush_cnt = 0U;
     jit->flush_pending = false;
-#if defined(__APPLE__)
-    /* MAP_JIT regions are per-thread W^X protected on Apple Silicon; start
-     * with writes enabled so trampoline/TB generation can populate code. */
-    a64_jit_write_protect(false);
-#endif
-#endif
 
     jit_detect_cpu_features(jit);
-    jit_emit_trampoline(jit);
+
+    jit->backend = be;
+    jit->backend_is_builtin = is_builtin_be;
+    jit->max_tb_insns = (be->max_tb_insns > 0U && be->max_tb_insns <= OCRISCV_JIT_IR_MAX_INSNS)
+        ? be->max_tb_insns : (uint16_t)RV_JIT_MAX_TB_INSNS;
+    jit->retry_insns = (be->retry_insns > 0U && be->retry_insns <= jit->max_tb_insns)
+        ? be->retry_insns : 1U;
+    jit->max_tb_bytes = (be->max_tb_bytes >= 4096U) ? be->max_tb_bytes : RV_JIT_MAX_TB_BYTES;
+    jit->supports_tier0 = be->supports_tier0;
+    jit->allow_tail_self_loop = be->allow_tail_self_loop;
+    jit->tier0_entry_patch_disp = be->tier0_entry_patch_disp;
+
+    jit->arena.jit_handle = jit;
+    jit->arena.exec_base  = jit->code_buf;
+    jit->arena.write_base = jit->writable;
+    jit->arena.alloc_size = code_alloc;
+    jit->arena.main_cap   = jit->code_cap;
+    jit->arena.is_smp     = jit->is_smp;
+    jit->arena.host_caps  = jit->host_caps;
+
+    uint32_t tramp_end = 0U;
+    ocriscv_jit_enter_fn enter_fn = NULL;
+    void *hart_priv = NULL;
+    if (!be->init_hart(&jit->arena, jit_get_core_abi_internal(), be->backend_user,
+                       &tramp_end, &enter_fn, &hart_priv) ||
+        enter_fn == NULL || tramp_end > jit->code_cap) {
+        free(jit->tb_pool);
+        free(jit->phys_ht_head);
+        free(jit->l1_cache);
+        free(jit->icache);
+        free(jit->cross_chains);
+        free(jit->ss_table);
+        free(jit->page_tb_head);
+        rv64_jit_os_free(jit);
+        free(jit);
+        ctx->jit_failed = 1;
+        return false;
+    }
+    jit->trampoline_end = tramp_end;
+    jit->code_used = tramp_end;
+    jit->backend_priv = hart_priv;
+    memcpy(&jit->enter_fn, &enter_fn, sizeof(jit->enter_fn));
 
     ctx->jit = jit;
     ctx->jit_l1_cache = jit->l1_cache;
@@ -310,16 +345,10 @@ void rv64_jit_destroy(rv64_cpu_t *ctx) {
             }
         }
     }
-    if (jit->code_buf != NULL) {
-#if defined(_WIN32)
-        VirtualFree(jit->code_buf, 0, MEM_RELEASE);
-#elif defined(__linux__) || defined(__APPLE__)
-        munmap(jit->code_buf, jit->code_alloc_size);
-#if RV_JIT_A64 && defined(__linux__)
-        munmap(jit->writable, jit->code_alloc_size);
-#endif
-#endif
+    if (jit->backend != NULL && jit->backend->destroy_hart != NULL) {
+        jit->backend->destroy_hart(jit->backend_priv, jit->backend->backend_user);
     }
+    rv64_jit_os_free(jit);
     free(jit->tb_pool);
     free(jit->phys_ht_head);
     free(jit->l1_cache);
@@ -1201,15 +1230,426 @@ static uint8_t jit_classify_insn(const rv64_cpu_t *ctx, const rv64_jit_state_t *
     }
 }
 
-#include "jit/batch/jit_batch_match.h"
-
+#include "jit/jit_idiom_registry.h"
 #include "jit/jit_opt_common.h"
 
 #if RV_JIT_A64
 #include "jit/arch/aarch64/jit_a64_translate.h"
-#else
+#elif RV_JIT_X64
 #include "jit/arch/x86_64/jit_x64_translate.h"
 #endif
+
+/* ============================================================================
+ * Pluggable JIT Core Services ABI, Pass/Idiom Introspection & Backend Registry
+ * ========================================================================== */
+
+static void jit_core_os_publish_code(void *jit_handle, uint32_t from_off, uint32_t to_off) {
+    if (jit_handle == NULL) return;
+    rv64_jit_os_publish_range((rv64_jit_state_t *)jit_handle, from_off, to_off);
+}
+
+static int jit_core_step_guest_insn(void *cpu_ctx, uint32_t insn, uint64_t pc, uint8_t len) {
+    return rv64_jit_step_guest_insn((rv64_cpu_t *)cpu_ctx, insn, pc, len);
+}
+
+static const ocriscv_jit_core_abi_t k_ocriscv_jit_core_abi = {
+    .abi_version                 = OCRISCV_PLUGIN_ABI_VERSION,
+    .sizeof_cpu                  = (uint32_t)sizeof(rv64_cpu_t),
+    .off_regs                    = (uint32_t)offsetof(rv64_cpu_t, regs),
+    .off_fregs                   = (uint32_t)offsetof(rv64_cpu_t, fregs),
+    .off_vregs                   = (uint32_t)offsetof(rv64_cpu_t, vregs),
+    .off_pc                      = (uint32_t)offsetof(rv64_cpu_t, pc),
+    .off_cur_va_page             = (uint32_t)offsetof(rv64_cpu_t, cur_va_page),
+    .off_privilege               = (uint32_t)offsetof(rv64_cpu_t, privilege),
+    .off_mstatus                 = (uint32_t)offsetof(rv64_cpu_t, mstatus),
+    .off_satp                    = (uint32_t)offsetof(rv64_cpu_t, satp),
+    .off_async_exit_flags        = (uint32_t)offsetof(rv64_cpu_t, async_exit_flags),
+    .off_softmmu_r_active        = (uint32_t)offsetof(rv64_cpu_t, softmmu_r_active),
+    .off_softmmu_w_fast          = (uint32_t)offsetof(rv64_cpu_t, softmmu_w_fast),
+    .off_jit_l1_cache            = (uint32_t)offsetof(rv64_cpu_t, jit_l1_cache),
+    .off_jit_l1_tag              = (uint32_t)offsetof(rv64_cpu_t, jit_l1_tag),
+    .off_jit_icache              = (uint32_t)offsetof(rv64_cpu_t, jit_icache),
+    .off_jit_exit_code           = (uint32_t)offsetof(rv64_cpu_t, jit_exit_code),
+    .off_jit_need_interp         = (uint32_t)offsetof(rv64_cpu_t, jit_need_interp),
+    .off_jit_last_patch_off      = (uint32_t)offsetof(rv64_cpu_t, jit_last_patch_off),
+    .off_jit_last_patch_flags    = (uint32_t)offsetof(rv64_cpu_t, jit_last_patch_flags),
+    .off_jit_last_patch_pa_page  = (uint32_t)offsetof(rv64_cpu_t, jit_last_patch_pa_page),
+    .off_jit_last_patch_is_cross = (uint32_t)offsetof(rv64_cpu_t, jit_last_patch_is_cross),
+    .run_opt_passes              = jit_run_opt_pipeline,
+    .match_idiom                 = jit_match_registered_idiom,
+    .os_publish_code             = jit_core_os_publish_code,
+    .step_guest_insn             = jit_core_step_guest_insn,
+};
+
+static const ocriscv_jit_core_abi_t *jit_get_core_abi_internal(void) {
+    return &k_ocriscv_jit_core_abi;
+}
+
+#define OCRISCV_MAX_JIT_BACKENDS 16U
+
+typedef struct {
+    ocriscv_jit_backend_t desc;
+    char                 *owned_name;
+    char                 *owned_arch;
+    char                 *owned_desc;
+    bool                  is_builtin;
+} jit_backend_slot_t;
+
+static jit_backend_slot_t g_jit_backends[OCRISCV_MAX_JIT_BACKENDS];
+static uint32_t           g_jit_backend_count = 0U;
+static int32_t            g_active_backend_idx = -1;
+static bool               g_jit_backends_initialized = false;
+
+static void jit_ensure_builtin_backends(void) {
+    if (JIT_LIKELY(g_jit_backends_initialized)) return;
+    g_jit_backends_initialized = true;
+#if RV_JIT_A64
+    g_jit_backends[0].desc = k_ocriscv_jit_backend_aarch64;
+    g_jit_backends[0].is_builtin = true;
+    g_jit_backend_count = 1U;
+    g_active_backend_idx = 0;
+#elif RV_JIT_X64
+    g_jit_backends[0].desc = k_ocriscv_jit_backend_x86_64;
+    g_jit_backends[0].is_builtin = true;
+    g_jit_backend_count = 1U;
+    g_active_backend_idx = 0;
+#endif
+}
+
+static const ocriscv_jit_backend_t *jit_resolve_active_backend_internal(bool *out_is_builtin) {
+    jit_ensure_builtin_backends();
+    if (g_active_backend_idx < 0 || (uint32_t)g_active_backend_idx >= g_jit_backend_count) {
+        if (out_is_builtin != NULL) *out_is_builtin = false;
+        return NULL;
+    }
+    if (out_is_builtin != NULL) {
+        *out_is_builtin = g_jit_backends[g_active_backend_idx].is_builtin;
+    }
+    return &g_jit_backends[g_active_backend_idx].desc;
+}
+
+bool ocriscv_register_jit_backend(const ocriscv_jit_backend_t *backend) {
+    if (backend == NULL || backend->name == NULL || backend->name[0] == '\0' ||
+        backend->init_hart == NULL || backend->compile_tb == NULL) {
+        return false;
+    }
+    jit_ensure_builtin_backends();
+    for (uint32_t i = 0U; i < g_jit_backend_count; ++i) {
+        if (jit_streq_ci(g_jit_backends[i].desc.name, backend->name)) {
+            if (g_jit_backends[i].is_builtin) return false;
+            free(g_jit_backends[i].owned_arch);
+            free(g_jit_backends[i].owned_desc);
+            char *keep_name = g_jit_backends[i].owned_name;
+            g_jit_backends[i].desc = *backend;
+            g_jit_backends[i].owned_name = keep_name;
+            g_jit_backends[i].owned_arch = jit_strdup_local(backend->host_arch != NULL ? backend->host_arch : "custom");
+            g_jit_backends[i].owned_desc = jit_strdup_local(backend->description != NULL ? backend->description : "");
+            g_jit_backends[i].desc.name = g_jit_backends[i].owned_name;
+            g_jit_backends[i].desc.host_arch = g_jit_backends[i].owned_arch;
+            g_jit_backends[i].desc.description = g_jit_backends[i].owned_desc;
+            return true;
+        }
+    }
+    if (g_jit_backend_count >= OCRISCV_MAX_JIT_BACKENDS) return false;
+    jit_backend_slot_t *slot = &g_jit_backends[g_jit_backend_count];
+    memset(slot, 0, sizeof(*slot));
+    slot->desc = *backend;
+    slot->owned_name = jit_strdup_local(backend->name);
+    slot->owned_arch = jit_strdup_local(backend->host_arch != NULL ? backend->host_arch : "custom");
+    slot->owned_desc = jit_strdup_local(backend->description != NULL ? backend->description : "");
+    slot->desc.name = slot->owned_name;
+    slot->desc.host_arch = slot->owned_arch;
+    slot->desc.description = slot->owned_desc;
+    slot->is_builtin = false;
+    if (g_active_backend_idx < 0) {
+        g_active_backend_idx = (int32_t)g_jit_backend_count;
+    }
+    g_jit_backend_count++;
+    return true;
+}
+
+size_t ocriscv_jit_backend_count(void) {
+    jit_ensure_builtin_backends();
+    return (size_t)g_jit_backend_count;
+}
+
+const ocriscv_jit_backend_t *ocriscv_jit_backend_at(size_t index) {
+    jit_ensure_builtin_backends();
+    if (index >= (size_t)g_jit_backend_count) return NULL;
+    return &g_jit_backends[index].desc;
+}
+
+const ocriscv_jit_backend_t *ocriscv_jit_active_backend(void) {
+    return jit_resolve_active_backend_internal(NULL);
+}
+
+static bool jit_looks_like_plugin_path(const char *s) {
+    if (s == NULL) return false;
+    if (strchr(s, '/') != NULL || strchr(s, '\\') != NULL) return true;
+    size_t n = strlen(s);
+    if (n > 3U && jit_streq_ci(s + n - 3U, ".so")) return true;
+    if (n > 4U && jit_streq_ci(s + n - 4U, ".dll")) return true;
+    if (n > 6U && jit_streq_ci(s + n - 6U, ".dylib")) return true;
+    return false;
+}
+
+bool ocriscv_select_jit_backend(const char *name_or_plugin_path) {
+    if (name_or_plugin_path == NULL || name_or_plugin_path[0] == '\0') return false;
+    jit_ensure_builtin_backends();
+    if (jit_streq_ci(name_or_plugin_path, "auto") || jit_streq_ci(name_or_plugin_path, "default")) {
+        if (g_jit_backend_count == 0U) return false;
+        g_active_backend_idx = 0;
+        return true;
+    }
+    for (uint32_t i = 0U; i < g_jit_backend_count; ++i) {
+        if (jit_streq_ci(g_jit_backends[i].desc.name, name_or_plugin_path)) {
+            g_active_backend_idx = (int32_t)i;
+            return true;
+        }
+    }
+    if (g_jit_plugin_load_hook != NULL) {
+        const char *scan = (name_or_plugin_path[0] != '\0' && name_or_plugin_path[1] == ':')
+            ? (name_or_plugin_path + 2) : name_or_plugin_path;
+        const char *colon = strchr(scan, ':');
+        char *path_part = NULL;
+        const char *arg_part = "";
+        if (colon != NULL) {
+            size_t pl = (size_t)(colon - name_or_plugin_path);
+            path_part = (char *)malloc(pl + 1U);
+            if (path_part == NULL) return false;
+            memcpy(path_part, name_or_plugin_path, pl);
+            path_part[pl] = '\0';
+            arg_part = colon + 1;
+        }
+        const char *use_path = (path_part != NULL) ? path_part : name_or_plugin_path;
+        bool ok = false;
+        if (jit_looks_like_plugin_path(use_path)) {
+            uint32_t before = g_jit_backend_count;
+            if (g_jit_plugin_load_hook(use_path, arg_part)) {
+                if (arg_part[0] != '\0') {
+                    for (uint32_t i = 0U; i < g_jit_backend_count; ++i) {
+                        if (jit_streq_ci(g_jit_backends[i].desc.name, arg_part)) {
+                            g_active_backend_idx = (int32_t)i;
+                            ok = true;
+                            break;
+                        }
+                    }
+                }
+                if (!ok && g_jit_backend_count > before) {
+                    g_active_backend_idx = (int32_t)(g_jit_backend_count - 1U);
+                    ok = true;
+                }
+            }
+        }
+        free(path_part);
+        if (ok) return true;
+    }
+    return false;
+}
+
+bool ocriscv_register_jit_opt_pass(const ocriscv_jit_opt_pass_t *pass) {
+    if (pass == NULL || pass->name == NULL || pass->name[0] == '\0' || pass->run == NULL) {
+        return false;
+    }
+    jit_ensure_builtin_passes();
+    uint32_t before = g_jit_pass_count;
+    bool existed = false;
+    for (uint32_t i = 0U; i < before; ++i) {
+        if (jit_streq_ci(g_jit_pass_slots[i].desc.name, pass->name)) {
+            existed = true;
+            break;
+        }
+    }
+    if (!existed && before >= OCRISCV_MAX_JIT_OPT_PASSES) return false;
+    jit_insert_pass_internal(pass, true);
+    jit_rebuild_active_passes();
+    return true;
+}
+
+size_t ocriscv_jit_opt_pass_count(void) {
+    jit_ensure_builtin_passes();
+    return (size_t)g_jit_pass_count;
+}
+
+const ocriscv_jit_opt_pass_t *ocriscv_jit_opt_pass_at(size_t index) {
+    jit_ensure_builtin_passes();
+    if (index >= (size_t)g_jit_pass_count) return NULL;
+    return &g_jit_pass_slots[index].desc;
+}
+
+bool ocriscv_jit_opt_pass_is_enabled(size_t index) {
+    jit_ensure_builtin_passes();
+    if (index >= (size_t)g_jit_pass_count) return false;
+    return g_jit_pass_slots[index].enabled;
+}
+
+static bool jit_set_one_pass_token(const char *tok, size_t len, bool enabled) {
+    while (len > 0U && (tok[0] == ' ' || tok[0] == '\t')) { tok++; len--; }
+    while (len > 0U && (tok[len - 1U] == ' ' || tok[len - 1U] == '\t')) { len--; }
+    if (len == 0U) return true;
+    if (jit_strneq_ci(tok, len, "all")) {
+        for (uint32_t i = 0U; i < g_jit_pass_count; ++i) {
+            g_jit_pass_slots[i].enabled = enabled;
+        }
+        return true;
+    }
+    if (jit_strneq_ci(tok, len, "none")) {
+        if (enabled) {
+            for (uint32_t i = 0U; i < g_jit_pass_count; ++i) {
+                g_jit_pass_slots[i].enabled = false;
+            }
+        }
+        return true;
+    }
+    for (uint32_t i = 0U; i < g_jit_pass_count; ++i) {
+        if (jit_strneq_ci(tok, len, g_jit_pass_slots[i].desc.name)) {
+            g_jit_pass_slots[i].enabled = enabled;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ocriscv_jit_opt_pass_set_enabled(const char *csv_names, bool enabled) {
+    if (csv_names == NULL || csv_names[0] == '\0') return false;
+    jit_ensure_builtin_passes();
+    const char *p = csv_names;
+    bool all_ok = true;
+    while (*p != '\0') {
+        const char *comma = strchr(p, ',');
+        size_t len = (comma != NULL) ? (size_t)(comma - p) : strlen(p);
+        if (!jit_set_one_pass_token(p, len, enabled)) all_ok = false;
+        if (comma == NULL) break;
+        p = comma + 1;
+    }
+    jit_rebuild_active_passes();
+    return all_ok;
+}
+
+bool ocriscv_jit_opt_pass_set_only_csv(const char *csv_names) {
+    if (csv_names == NULL) return false;
+    jit_ensure_builtin_passes();
+    for (uint32_t i = 0U; i < g_jit_pass_count; ++i) {
+        g_jit_pass_slots[i].enabled = false;
+    }
+    if (csv_names[0] == '\0' || jit_streq_ci(csv_names, "none")) {
+        jit_rebuild_active_passes();
+        return true;
+    }
+    return ocriscv_jit_opt_pass_set_enabled(csv_names, true);
+}
+
+void ocriscv_jit_opt_pass_stats(size_t index, uint64_t *out_invocations, uint64_t *out_hits) {
+    jit_ensure_builtin_passes();
+    if (index >= (size_t)g_jit_pass_count) {
+        if (out_invocations != NULL) *out_invocations = 0ULL;
+        if (out_hits != NULL) *out_hits = 0ULL;
+        return;
+    }
+    if (out_invocations != NULL) *out_invocations = g_jit_pass_slots[index].invocations;
+    if (out_hits != NULL) *out_hits = g_jit_pass_slots[index].hits;
+}
+
+void ocriscv_jit_opt_pass_reset_stats(void) {
+    jit_ensure_builtin_passes();
+    for (uint32_t i = 0U; i < g_jit_pass_count; ++i) {
+        g_jit_pass_slots[i].invocations = 0ULL;
+        g_jit_pass_slots[i].hits = 0ULL;
+    }
+}
+
+bool ocriscv_register_jit_idiom(const ocriscv_jit_idiom_t *idiom) {
+    if (idiom == NULL || idiom->name == NULL || idiom->name[0] == '\0' || idiom->match == NULL ||
+        (idiom->exec == NULL && idiom->raw_fn_addr == 0U)) {
+        return false;
+    }
+    jit_ensure_builtin_idioms();
+    uint32_t before = g_jit_idiom_count;
+    bool existed = false;
+    for (uint32_t i = 0U; i < before; ++i) {
+        if (jit_streq_ci(g_jit_idiom_slots[i].desc.name, idiom->name)) {
+            existed = true;
+            break;
+        }
+    }
+    if (!existed && before >= OCRISCV_MAX_JIT_IDIOMS) return false;
+    jit_insert_idiom_internal(idiom, true);
+    jit_rebuild_active_idioms();
+    return true;
+}
+
+size_t ocriscv_jit_idiom_count(void) {
+    jit_ensure_builtin_idioms();
+    return (size_t)g_jit_idiom_count;
+}
+
+const ocriscv_jit_idiom_t *ocriscv_jit_idiom_at(size_t index) {
+    jit_ensure_builtin_idioms();
+    if (index >= (size_t)g_jit_idiom_count) return NULL;
+    return &g_jit_idiom_slots[index].desc;
+}
+
+bool ocriscv_jit_idiom_is_enabled(size_t index) {
+    jit_ensure_builtin_idioms();
+    if (index >= (size_t)g_jit_idiom_count) return false;
+    return g_jit_idiom_slots[index].enabled;
+}
+
+static bool jit_set_one_idiom_token(const char *tok, size_t len, bool enabled) {
+    while (len > 0U && (tok[0] == ' ' || tok[0] == '\t')) { tok++; len--; }
+    while (len > 0U && (tok[len - 1U] == ' ' || tok[len - 1U] == '\t')) { len--; }
+    if (len == 0U) return true;
+    if (jit_strneq_ci(tok, len, "all")) {
+        for (uint32_t i = 0U; i < g_jit_idiom_count; ++i) {
+            g_jit_idiom_slots[i].enabled = enabled;
+        }
+        return true;
+    }
+    if (jit_strneq_ci(tok, len, "none")) {
+        if (enabled) {
+            for (uint32_t i = 0U; i < g_jit_idiom_count; ++i) {
+                g_jit_idiom_slots[i].enabled = false;
+            }
+        }
+        return true;
+    }
+    for (uint32_t i = 0U; i < g_jit_idiom_count; ++i) {
+        if (jit_strneq_ci(tok, len, g_jit_idiom_slots[i].desc.name)) {
+            g_jit_idiom_slots[i].enabled = enabled;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ocriscv_jit_idiom_set_enabled(const char *csv_names, bool enabled) {
+    if (csv_names == NULL || csv_names[0] == '\0') return false;
+    jit_ensure_builtin_idioms();
+    const char *p = csv_names;
+    bool all_ok = true;
+    while (*p != '\0') {
+        const char *comma = strchr(p, ',');
+        size_t len = (comma != NULL) ? (size_t)(comma - p) : strlen(p);
+        if (!jit_set_one_idiom_token(p, len, enabled)) all_ok = false;
+        if (comma == NULL) break;
+        p = comma + 1;
+    }
+    jit_rebuild_active_idioms();
+    return all_ok;
+}
+
+uint64_t ocriscv_jit_idiom_matches(size_t index) {
+    jit_ensure_builtin_idioms();
+    if (index >= (size_t)g_jit_idiom_count) return 0ULL;
+    return g_jit_idiom_slots[index].matches;
+}
+
+void ocriscv_jit_idiom_reset_stats(void) {
+    jit_ensure_builtin_idioms();
+    for (uint32_t i = 0U; i < g_jit_idiom_count; ++i) {
+        g_jit_idiom_slots[i].matches = 0ULL;
+    }
+}
 
 static inline uint32_t jit_phys_hash(uint64_t pa_pc, uint32_t flags) {
     uint64_t x = (pa_pc >> 1) ^ (pa_pc >> 17) ^ ((uint64_t)flags * 2654435761ULL);
@@ -1380,30 +1820,26 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
     if (out_fetch_cause != NULL) *out_fetch_cause = 0ULL;
     if (out_fetch_tval != NULL) *out_fetch_tval = 0ULL;
 
+    if (max_insns > jit->max_tb_insns) {
+        max_insns = jit->max_tb_insns;
+    }
     /* Pre-flush code cache if full BEFORE marking SMC code-page bits & fetching guest instructions
      * so another hart cannot modify the page between Pass 1 fetch and TB installation! */
     if (!is_single_step) {
         uint32_t next_off = (jit->code_used + 15U) & ~15U;
-        if (jit->code_used + RV_JIT_MAX_TB_BYTES > jit->code_cap ||
-            next_off + RV_JIT_MAX_TB_BYTES > jit->code_cap ||
+        if (jit->code_used + jit->max_tb_bytes > jit->code_cap ||
+            next_off + jit->max_tb_bytes > jit->code_cap ||
             jit->tb_alloc_used >= RV_JIT_MAX_TBS) {
             rv64_jit_flush(ctx);
         }
     }
     bool tb_tier0 = false;
     rv64_tb_t *hot_tb = NULL;
-#if RV_JIT_A64
-    /* Probe with the cold window; only TBs actually truncated by the window
-     * take the Tier-0 cheap-compile path. Short/cold code ending naturally
-     * before the window is compiled once through the normal Tier-1 compiler. */
-    bool allow_tier0 = !is_single_step && (jit->force_tier1 == 0U) &&
+    bool allow_tier0 = jit->supports_tier0 && !is_single_step && (jit->force_tier1 == 0U) &&
                        (max_insns > RV_JIT_TIER0_MAX_INSNS);
     if (allow_tier0) {
         max_insns = RV_JIT_TIER0_MAX_INSNS;
     }
-#else
-    (void)hot_tb;
-#endif
     {
         rv64_machine_t *m_pre = ctx->machine;
         uint8_t my_bit_pre = (uint8_t)(1U << ctx->hart_id);
@@ -1423,7 +1859,7 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
     /* ========================================================================
      * PASS 1: Decode, Trace-Inline Unconditional JAL, Analyze Reg & FP Usage
      * ====================================================================== */
-    jit_insn_t insns[RV_JIT_MAX_TB_INSNS];
+    jit_insn_t insns[OCRISCV_JIT_IR_MAX_INSNS];
     uint16_t count = 0U;
     uint64_t cur_pc = start_pc;
     uint64_t page_base_va = start_pc & ~0xFFFULL;
@@ -1631,23 +2067,19 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
     if (count == 0U) {
         return false;
     }
-#if RV_JIT_A64
-    tb_tier0 = allow_tier0 && (count == RV_JIT_TIER0_MAX_INSNS) && !ended_with_term;
-    if (tb_tier0 && jit->tb_alloc_used < RV_JIT_MAX_TBS) {
-        hot_tb = &jit->tb_pool[jit->tb_alloc_used];
-    } else if (tb_tier0) {
-        tb_tier0 = false;
+    if (allow_tier0) {
+        tb_tier0 = (count == RV_JIT_TIER0_MAX_INSNS) && !ended_with_term;
+        if (tb_tier0 && jit->tb_alloc_used < RV_JIT_MAX_TBS) {
+            hot_tb = &jit->tb_pool[jit->tb_alloc_used];
+        } else {
+            tb_tier0 = false;
+        }
     }
-#endif
 
-    /* Detect Self-Loop TB (never for cross-page 0xFFE; A64 partial-tail TBs may loop
-     * to consume their remaining budget in one dispatch). */
+    /* Detect Self-Loop TB (never for cross-page 0xFFE; backends with allow_tail_self_loop
+     * may loop in partial-tail TBs to consume remaining budget in one dispatch). */
     bool is_self_loop = false;
-#if RV_JIT_A64
-    if (!is_cross_page_tb) {
-#else
-    if (!is_cross_page_tb && !is_single_step) {
-#endif
+    if (!is_cross_page_tb && (jit->allow_tail_self_loop || !is_single_step)) {
         const jit_insn_t *last = &insns[count - 1U];
         if (last->ikind == IKIND_INLINE && last->opcode == 0x63U) {
             uint64_t taken_pc = last->pc + (uint64_t)jit_imm_b(last->insn);
@@ -1674,28 +2106,78 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
     memset(fpr_d_written, 0, sizeof(fpr_d_written));
     memset(fpr_used_s, 0, sizeof(fpr_used_s));
 
+    uint64_t tb_traits = 0ULL;
+    uint32_t load_clobber_mask = 0U;
+    uint32_t trait_imm_shifts = 0U;
+    uint32_t trait_loads = 0U;
+    uint32_t trait_alu_imm = 0U;
+    if (is_self_loop) tb_traits |= OCRISCV_JIT_TRAIT_SELF_LOOP;
+    if (count >= 2U)  tb_traits |= OCRISCV_JIT_TRAIT_LEN_GE_2;
+    if (count >= 3U)  tb_traits |= OCRISCV_JIT_TRAIT_LEN_GE_3;
+
     for (uint16_t i = 0U; i < count; i++) {
         const jit_insn_t *in = &insns[i];
         if (in->ikind == IKIND_ILLEGAL || in->ikind == IKIND_SYS_HELPER) {
+            if (in->opcode == 0x0BU || in->opcode == 0x2BU ||
+                in->opcode == 0x5BU || in->opcode == 0x7BU) {
+                tb_traits |= OCRISCV_JIT_TRAIT_CUSTOM_OP;
+            }
             continue;
         }
         uint32_t op = in->opcode;
         switch (op) {
-            case 0x37U: case 0x17U:
+            case 0x37U:
+                tb_traits |= OCRISCV_JIT_TRAIT_WORD_PROD;
                 if (in->rd) { gpr_score[in->rd]++; gpr_written[in->rd] = true; }
                 break;
-            case 0x13U: case 0x1BU:
+            case 0x17U:
+                if (in->rd) { gpr_score[in->rd]++; gpr_written[in->rd] = true; }
+                break;
+            case 0x13U:
                 if (in->rs1) gpr_score[in->rs1] += 2U;
                 if (in->rd)  { gpr_score[in->rd] += 2U; gpr_written[in->rd] = true; }
+                if (in->f3 == 1U || in->f3 == 5U) {
+                    trait_imm_shifts++;
+                } else {
+                    if (in->f3 == 0U || in->f3 == 4U || in->f3 == 6U || in->f3 == 7U) {
+                        trait_alu_imm++;
+                    }
+                    if (in->f3 == 4U && (in->insn >> 20) == 0xFFFU) {
+                        tb_traits |= OCRISCV_JIT_TRAIT_NOT_IMM;
+                    }
+                }
                 break;
-            case 0x33U: case 0x3BU:
+            case 0x1BU:
+                tb_traits |= OCRISCV_JIT_TRAIT_WORD_PROD;
+                if (in->rs1) gpr_score[in->rs1] += 2U;
+                if (in->rd)  { gpr_score[in->rd] += 2U; gpr_written[in->rd] = true; }
+                if (in->f3 == 1U || in->f3 == 5U) {
+                    trait_imm_shifts++;
+                } else if (in->f3 == 0U) {
+                    trait_alu_imm++;
+                }
+                break;
+            case 0x33U:
                 if (in->rs1) gpr_score[in->rs1] += 2U;
                 if (in->rs2) gpr_score[in->rs2] += 2U;
                 if (in->rd)  { gpr_score[in->rd] += 2U; gpr_written[in->rd] = true; }
+                if (in->f7 == 0x01U && in->f3 == 0U) tb_traits |= OCRISCV_JIT_TRAIT_MUL;
+                break;
+            case 0x3BU:
+                tb_traits |= OCRISCV_JIT_TRAIT_WORD_PROD;
+                if (in->rs1) gpr_score[in->rs1] += 2U;
+                if (in->rs2) gpr_score[in->rs2] += 2U;
+                if (in->rd)  { gpr_score[in->rd] += 2U; gpr_written[in->rd] = true; }
+                if (in->f7 == 0x01U && in->f3 == 0U) tb_traits |= OCRISCV_JIT_TRAIT_MUL;
                 break;
             case 0x03U:
+                trait_loads++;
                 if (in->rs1) gpr_score[in->rs1] += 2U;
-                if (in->rd)  { gpr_score[in->rd] += 2U; gpr_written[in->rd] = true; }
+                if (in->rd)  {
+                    gpr_score[in->rd] += 2U;
+                    gpr_written[in->rd] = true;
+                    load_clobber_mask |= (1U << in->rd);
+                }
                 break;
             case 0x23U:
                 if (in->rs1) gpr_score[in->rs1] += 2U;
@@ -1833,16 +2315,21 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
         tb_buf_cap = jit->ss_code_base + RV_JIT_SS_CODE_CAP;
     } else {
         /* Flush code cache if running low on code bytes or TB descriptors */
-        if (jit->code_used + RV_JIT_MAX_TB_BYTES > jit->code_cap || jit->tb_alloc_used >= RV_JIT_MAX_TBS) {
+        if (jit->code_used + jit->max_tb_bytes > jit->code_cap || jit->tb_alloc_used >= RV_JIT_MAX_TBS) {
             rv64_jit_flush(ctx);
         }
         tb_start_off = (jit->code_used + 15U) & ~15U;
-        if (tb_start_off + RV_JIT_MAX_TB_BYTES > jit->code_cap) {
+        if (tb_start_off + jit->max_tb_bytes > jit->code_cap) {
             rv64_jit_flush(ctx);
             tb_start_off = (jit->code_used + 15U) & ~15U;
         }
         tb_buf_cap = jit->code_cap;
     }
+
+    if (trait_imm_shifts >= 1U) tb_traits |= OCRISCV_JIT_TRAIT_IMM_SHIFT1;
+    if (trait_imm_shifts >= 2U) tb_traits |= OCRISCV_JIT_TRAIT_IMM_SHIFT2;
+    if (trait_loads >= 2U)      tb_traits |= OCRISCV_JIT_TRAIT_MULTI_LOAD;
+    if (trait_alu_imm >= 2U)    tb_traits |= OCRISCV_JIT_TRAIT_ALU_IMM2;
 
     jit_tb_front_t front;
     front.insns = insns;
@@ -1852,6 +2339,10 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
     front.page_base_va = page_base_va;
     front.ram_page_4k = ram_page_4k;
     front.flags = flags;
+    front.load_clobber_mask = load_clobber_mask;
+    front.tb_traits = tb_traits;
+    front.compile_vtype_hint = ctx->vtype;
+    front.tb_traits_valid = true;
     front.ended_with_term = ended_with_term;
     front.is_cross_page_tb = is_cross_page_tb;
     front.is_self_loop = is_self_loop;
@@ -1864,16 +2355,23 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
     front.fpr_d_score = fpr_d_score;
     front.fpr_d_written = fpr_d_written;
     front.fpr_used_s = fpr_used_s;
+    front.hot_tb_ptr = hot_tb;
 
+    uint32_t tb_end_off;
 #if RV_JIT_A64
-    (void)front;
-    uint32_t tb_end_off = a64_compile(jit, ctx, insns, count, flags, ram_page_4k, gpr_score,
-                                      is_self_loop, is_cross_page_tb, is_single_step,
-                                      tb_start_off, tb_buf_cap, ctx->vtype, tb_tier0, hot_tb);
-#else
-    (void)tb_tier0;
-    uint32_t tb_end_off = x64_compile(jit, ctx, &front, tb_start_off, tb_buf_cap);
+    if (JIT_LIKELY(jit->backend_is_builtin)) {
+        tb_end_off = a64_compile(jit, ctx, &front, tb_start_off, tb_buf_cap, tb_tier0);
+    } else
+#elif RV_JIT_X64
+    if (JIT_LIKELY(jit->backend_is_builtin)) {
+        tb_end_off = x64_compile(jit, ctx, &front, tb_start_off, tb_buf_cap);
+    } else
 #endif
+    {
+        tb_end_off = jit->backend->compile_tb(&jit->arena, jit->backend_priv, ctx,
+                                               &front, tb_start_off, tb_buf_cap,
+                                               tb_tier0, jit->backend->backend_user);
+    }
     if (!tb_end_off) return false;
     /* Mark shared physical code page hart-bitmask for cross-hart SMC invalidation! */
     rv64_machine_t *m = ctx->machine;
@@ -1986,9 +2484,10 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
                                  const uint8_t *host_page, uint32_t ram_page_4k,
                                  uint32_t limit_4k, uint32_t flags,
                                  uint64_t *out_fetch_cause, uint64_t *out_fetch_tval) {
+    rv64_jit_state_t *jit = ctx->jit;
     rv64_tb_t *tb = NULL;
     if (jit_compile_tb_core(ctx, start_pc, start_pa, host_page, ram_page_4k, limit_4k, flags,
-                            RV_JIT_MAX_TB_INSNS, false, &tb, NULL, out_fetch_cause, out_fetch_tval)) {
+                            jit->max_tb_insns, false, &tb, NULL, out_fetch_cause, out_fetch_tval)) {
         return tb;
     }
     /* If fetch faulted on 0xFFE high16, propagate immediately */
@@ -1996,22 +2495,12 @@ static rv64_tb_t *jit_compile_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t st
         return NULL;
     }
     /* Compile-overflow retry with a smaller block that is guaranteed to fit. */
-#if RV_JIT_A64
-    uint16_t retry_insns = 32U;
-#else
-    uint16_t retry_insns = 1U;
-#endif
     (void)jit_compile_tb_core(ctx, start_pc, start_pa, host_page, ram_page_4k, limit_4k, flags,
-                              retry_insns, false, &tb, NULL, out_fetch_cause, out_fetch_tval);
+                              jit->retry_insns, false, &tb, NULL, out_fetch_cause, out_fetch_tval);
     return tb;
 }
 
-#if RV_JIT_A64
-/* Promote a hot Tier-0 physical TB to a full Tier-1 TB. The old Tier-0 code
- * entry (after its BTI landing pad) is patched to branch into the new code so
- * already-patched direct chains and stale L1/IC entries keep working without
- * O(32K) cache scans; the dispatcher clears a stale L1 entry only if its old
- * instruction count makes a budget-tail call exit with zero progress. */
+/* Promote a hot Tier-0 physical TB to a full Tier-1 TB. */
 static void jit_tier_upgrade(rv64_cpu_t *ctx, uint64_t va) {
     rv64_jit_state_t *jit = ctx->jit;
     if (JIT_UNLIKELY(jit == NULL || va == 0ULL)) return;
@@ -2034,23 +2523,15 @@ static void jit_tier_upgrade(rv64_cpu_t *ctx, uint64_t va) {
     uint64_t old_flush_gen = jit->flush_gen;
     jit->force_tier1 = 1U;
     rv64_tb_t *new_tb = NULL;
-    bool ok = jit_compile_tb_core(ctx, va, pa, hp, p4k, lim, flags, RV_JIT_MAX_TB_INSNS,
+    bool ok = jit_compile_tb_core(ctx, va, pa, hp, p4k, lim, flags, jit->max_tb_insns,
                                   false, &new_tb, NULL, &tc, &tv);
     jit->force_tier1 = 0U;
     if (!ok || new_tb == NULL) return;
-    if (jit->flush_gen != old_flush_gen) return; /* old code was flushed; new TB is live */
+    if (jit->flush_gen != old_flush_gen) return;
     uint32_t old_off = (uint32_t)(old_tb->code - jit->code_buf);
     uint32_t new_off = (uint32_t)(new_tb->code - jit->code_buf);
-    /* Offset 0 is the Tier-0 BTI landing pad (bti j); patch the hot-check
-     * instruction after it so indirect branches still land on a valid pad. */
-    jit_set_chain(jit, old_off + 4U, new_off);
-    /* L1/IC entries still pointing at old code are safe for full-budget
-     * entries (they execute the entry branch above). If a stale insn_count
-     * makes a target TB exit with zero progress, the dispatcher clears that
-     * L1 entry and next lookup adopts the fresh Tier-1 descriptor; no O(32K)
-     * cache scans are needed on upgrade. */
+    jit_dispatch_set_chain(jit, old_off + (uint32_t)jit->tier0_entry_patch_disp, new_off);
 }
-#endif
 
 static uint8_t *jit_get_or_compile_ss_tb(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t start_pa,
                                          const uint8_t *host_page, uint32_t ram_page_4k,
@@ -2058,26 +2539,14 @@ static uint8_t *jit_get_or_compile_ss_tb(rv64_cpu_t *ctx, uint64_t start_pc, uin
                                          int64_t budget_limit,
                                          uint64_t *out_fetch_cause, uint64_t *out_fetch_tval) {
     rv64_jit_state_t *jit = ctx->jit;
-#if RV_JIT_A64
-    /* A64 partial-tail TBs keep normal chainable exits so later same-page branches can
-     * patch directly to full/suffix TB code; cross-page exits stay unlinked. */
     uint32_t ss_flags = base_flags;
     uint32_t want = (budget_limit > 0) ? (uint32_t)budget_limit : 1U;
-    if (want > RV_JIT_TAIL_MAX_INSNS) {
-        want = RV_JIT_TAIL_MAX_INSNS;
-    }
-#else
-    /* x86-64 partial-tail TB cache: cache a multi-instruction TB covering the
-     * remaining slice budget instead of single-stepping one 1-insn TB per step. */
-    uint32_t ss_flags = base_flags;
-    uint32_t want = (budget_limit > 0) ? (uint32_t)budget_limit : 1U;
-    if (want > RV_JIT_MAX_TB_INSNS) {
-        want = RV_JIT_MAX_TB_INSNS;
+    if (want > jit->max_tb_insns) {
+        want = jit->max_tb_insns;
     }
     if (want > RV_JIT_TAIL_MAX_INSNS) {
         want = RV_JIT_TAIL_MAX_INSNS;
     }
-#endif
     for (;;) {
         uint32_t ss_idx = jit_ss_index(start_pa, ss_flags, (uint16_t)want);
         rv64_ss_tb_t *ss = &jit->ss_table[ss_idx];
@@ -2166,7 +2635,7 @@ static void jit_try_patch_chain(rv64_cpu_t *ctx, rv64_jit_state_t *jit,
     if (pending_patch_is_cross == 0U) {
         if (target_is_single_page && (!target_has_pa_page1 || target_pa_page1 == pending_patch_pa_page)) {
             uint32_t target_off = (uint32_t)(target_code - jit->code_buf);
-            jit_set_chain(jit, pending_patch_off, target_off);
+            jit_dispatch_set_chain(jit, pending_patch_off, target_off);
         }
         return;
     }
@@ -2204,7 +2673,7 @@ static void jit_try_patch_chain(rv64_cpu_t *ctx, rv64_jit_state_t *jit,
         }
         if (jit->cross_chain_cnt < jit->cross_chain_cap) {
             uint32_t target_off = (uint32_t)(target_code - jit->code_buf);
-            jit_set_chain(jit, pending_patch_off, target_off);
+            jit_dispatch_set_chain(jit, pending_patch_off, target_off);
             jit->cross_chains[jit->cross_chain_cnt].patch_off = pending_patch_off;
             jit->cross_chains[jit->cross_chain_cnt].source_va_page = src_vp;
             jit->cross_chains[jit->cross_chain_cnt].target_va_page = target_pc & ~0xFFFULL;
@@ -2212,11 +2681,10 @@ static void jit_try_patch_chain(rv64_cpu_t *ctx, rv64_jit_state_t *jit,
             return;
         }
     }
-#if !RV_JIT_A64
-    if (jit->chain_l1_cross_off != 0U) {
-        jit_set_chain(jit, pending_patch_off + 15U, jit->chain_l1_cross_off);
+    if (jit->backend != NULL && jit->backend->patch_cross_l1_fallback != NULL) {
+        jit->backend->patch_cross_l1_fallback(&jit->arena, jit->backend_priv,
+                                              pending_patch_off, jit->backend->backend_user);
     }
-#endif
 }
 
 /* ============================================================================
@@ -2293,15 +2761,13 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_l
             jit_update_l1_tag(ctx);
             flags = jit_compute_flags(ctx);
         }
-#if RV_JIT_A64
-        if (JIT_UNLIKELY(ctx->jit_tier_va != 0ULL)) {
+        if (jit->supports_tier0 && JIT_UNLIKELY(ctx->jit_tier_va != 0ULL)) {
             uint64_t tier_va = ctx->jit_tier_va;
             ctx->jit_tier_va = 0ULL;
             pending_patch_off = 0U;
             jit_tier_upgrade(ctx, tier_va);
             continue;
         }
-#endif
 
         uint64_t pc = ctx->pc;
         if (JIT_UNLIKELY((pc & (((ctx->isa.ext_mask & OCRISCV_EXT_C) != 0ULL) ? 1ULL : 3ULL)) != 0ULL)) {
@@ -2480,17 +2946,10 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_l
         ctx->jit_need_interp = 0U;
         pending_flush_gen = jit->flush_gen;
         pending_smc_gen = jit->smc_gen;
-#if RV_JIT_A64
-        a64_flush_pending(jit);
-#endif
-
-#if RV_JIT_A64
-        a64_jit_write_protect(true);
-#endif
+        rv64_jit_os_flush_icache(jit);
+        rv64_jit_os_write_protect(true);
         int64_t next_budget = jit->enter_fn(ctx, budget, entry_code);
-#if RV_JIT_A64
-        a64_jit_write_protect(false);
-#endif
+        rv64_jit_os_write_protect(false);
         int64_t executed = budget - next_budget;
         budget = next_budget;
 
@@ -2511,11 +2970,7 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_l
         if (JIT_UNLIKELY(executed == 0)) {
             /* Chained into another TB whose entry budget check exited with budget < tb2->insn_count */
             pending_patch_off = 0U;
-#if RV_JIT_A64
-            if (budget > 0) {
-                /* Also handles a Tier-0->Tier-1 patched entry reached with a
-                 * stale L1 insn_count: drop that L1 entry so the next lookup
-                 * adopts the Tier-1 descriptor and picks the tail-cache path. */
+            if (jit->supports_tier0 && budget > 0) {
                 uint64_t p = ctx->pc;
                 uint32_t idx = (uint32_t)(((p >> 1) ^ (p >> 15) ^ (p >> 29) ^
                                            (uint32_t)ctx->jit_l1_tag) & RV_JIT_L1_MASK);
@@ -2524,7 +2979,6 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_l
                     e->tag = 0ULL;
                 }
             }
-#endif
             continue;
         }
 
@@ -2588,5 +3042,27 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_l
 }
 bool rv64_jit_is_active(rv64_cpu_t *ctx) { (void)ctx; return false; }
 int32_t rv64_jit_compiled_blocks(const rv64_cpu_t *ctx) { (void)ctx; return 0; }
+bool ocriscv_register_jit_opt_pass(const ocriscv_jit_opt_pass_t *p) { (void)p; return false; }
+size_t ocriscv_jit_opt_pass_count(void) { return 0U; }
+const ocriscv_jit_opt_pass_t *ocriscv_jit_opt_pass_at(size_t i) { (void)i; return NULL; }
+bool ocriscv_jit_opt_pass_is_enabled(size_t i) { (void)i; return false; }
+bool ocriscv_jit_opt_pass_set_enabled(const char *n, bool e) { (void)n; (void)e; return false; }
+bool ocriscv_jit_opt_pass_set_only_csv(const char *c) { (void)c; return false; }
+void ocriscv_jit_opt_pass_stats(size_t i, uint64_t *inv, uint64_t *hits) {
+    (void)i; if (inv) *inv = 0ULL; if (hits) *hits = 0ULL;
+}
+void ocriscv_jit_opt_pass_reset_stats(void) {}
+bool ocriscv_register_jit_idiom(const ocriscv_jit_idiom_t *id) { (void)id; return false; }
+size_t ocriscv_jit_idiom_count(void) { return 0U; }
+const ocriscv_jit_idiom_t *ocriscv_jit_idiom_at(size_t i) { (void)i; return NULL; }
+bool ocriscv_jit_idiom_is_enabled(size_t i) { (void)i; return false; }
+bool ocriscv_jit_idiom_set_enabled(const char *n, bool e) { (void)n; (void)e; return false; }
+uint64_t ocriscv_jit_idiom_matches(size_t i) { (void)i; return 0ULL; }
+void ocriscv_jit_idiom_reset_stats(void) {}
+bool ocriscv_register_jit_backend(const ocriscv_jit_backend_t *b) { (void)b; return false; }
+size_t ocriscv_jit_backend_count(void) { return 0U; }
+const ocriscv_jit_backend_t *ocriscv_jit_backend_at(size_t i) { (void)i; return NULL; }
+const ocriscv_jit_backend_t *ocriscv_jit_active_backend(void) { return NULL; }
+bool ocriscv_select_jit_backend(const char *n) { (void)n; return false; }
 
 #endif /* RV_JIT_SUPPORTED */

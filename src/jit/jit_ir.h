@@ -1,13 +1,15 @@
 /*
- * OC-RISC-V JIT Shared Micro-Array IR, Target Capabilities & Optimization Plan
+ * OC-RISC-V JIT Shared Rewritable Micro-Array IR, Target Capabilities & Plan
  *
- * Defines the architecture-independent representation between Pass-1 frontend
- * decoding/tracing and Pass-2 ISA-specific lowering (x86-64 and AArch64).
+ * Bridges Pass-1 frontend decoding/tracing, the pluggable Pass-1.5 optimization
+ * pass pipeline (`src/jit/passes/`), the loop idiom registry, and static/dynamic
+ * ISA codegen backends (`x86_64`, `aarch64`, and external `.so`/`.dll` plugins).
  */
 #ifndef OCRISCV_JIT_IR_H
 #define OCRISCV_JIT_IR_H
 
 #include "../ocriscv_jit.h"
+#include "ocriscv_plugin.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -89,27 +91,9 @@ static inline bool jit_vec_aligned_group(uint32_t reg, uint32_t nreg) {
 }
 
 /* ============================================================================
- * Translation Block Flags & Decoded Instruction Micro-Array
+ * Translation Block Flags & Unified Rewritable IR Aliases
  * ========================================================================== */
 
-/* TB flag bit layout (ALL bits are invariant across JIT-translated ops; fits in 20 bits):
- *   bits 0..1  : ctx->privilege (0=U, 1=S, 3=M)
- *   bit  2     : mstatus.MPRV
- *   bit  3     : mstatus.SUM
- *   bit  4     : mstatus.MXR
- *   bits 5..6  : mstatus.MPP (0..3)
- *   bit  7     : Sv39 enabled in satp ((satp >> 60) == 8)
- *   bit  8     : FP enabled ((mstatus & FS_MASK) != 0)
- *   bits 9..11 : FP dynamic rounding mode frm ((fcsr >> 5) & 7)
- *   bit  12    : CSR_TIME readable inline (counteren permits)
- *   bit  13    : mstatus.TSR (trap SRET in S-mode)
- *   bit  14    : mstatus.TVM (trap SFENCE.VMA / SATP in S-mode)
- *   bit  15    : Delegated U-mode ECALL inline eligible
- *   bit  16    : mstatus.TW (trap WFI in S-mode)
- *   bit  17    : CLINT actively ticking (jit_clint_ticking != 0)
- *   bit  18    : Single-step / budget-tail TB (TB_FLAG_SINGLE_STEP)
- *   bit  19    : Vector enabled ((mstatus & VS_MASK) != 0)
- */
 #define TB_FLAG_MPRV          (1U << 2)
 #define TB_FLAG_SUM           (1U << 3)
 #define TB_FLAG_MXR           (1U << 4)
@@ -170,11 +154,11 @@ static inline uint32_t jit_eff_rm(uint32_t rm_field, uint32_t flags) {
 }
 
 enum {
-    IKIND_INLINE     = 0,
-    IKIND_FP_MID     = 1,
-    IKIND_SYS_HELPER = 2,
-    IKIND_ILLEGAL    = 3,
-    IKIND_VEC_MID    = 4
+    IKIND_INLINE     = OCRISCV_IKIND_INLINE,
+    IKIND_FP_MID     = OCRISCV_IKIND_FP_MID,
+    IKIND_SYS_HELPER = OCRISCV_IKIND_SYS_HELPER,
+    IKIND_ILLEGAL    = OCRISCV_IKIND_ILLEGAL,
+    IKIND_VEC_MID    = OCRISCV_IKIND_VEC_MID,
 };
 
 enum {
@@ -182,104 +166,16 @@ enum {
     SLOW_KIND_LD        = 1,
     SLOW_KIND_ST        = 2,
     SLOW_KIND_AMO       = 3,
-    SLOW_KIND_VEC       = 4
+    SLOW_KIND_VEC       = 4,
 };
 
 #define JIT_MAX_SLOW_STUBS 96
 
-typedef struct {
-    uint64_t pc;
-    uint32_t insn;
-    uint16_t page_off;     /* offset within cur_va_page (0..0xFFE) */
-    uint16_t jal_link_off; /* offset within cur_va_page for inlined JAL link */
-    uint8_t  len;
-    uint8_t  opcode;
-    uint8_t  rd, rs1, rs2, rs3;
-    uint8_t  f3, f7;
-    uint8_t  ikind;        /* IKIND_INLINE / IKIND_FP_MID / IKIND_SYS_HELPER / IKIND_ILLEGAL / IKIND_VEC_MID */
-    bool     is_inlined_jal;
-} jit_insn_t;
-
-/* Pass-1 Frontend summary passed uniformly to backend translators. */
-typedef struct {
-    const jit_insn_t *insns;
-    uint16_t count;
-    uint64_t start_pc;
-    uint64_t cur_pc;
-    uint64_t page_base_va;
-    uint32_t ram_page_4k;
-    uint32_t flags;
-    bool     ended_with_term;
-    bool     is_cross_page_tb;
-    bool     is_self_loop;
-    bool     is_single_step;
-    bool     tb_uses_fp_flags;
-    bool     tb_writes_fp;
-    bool     has_slow_before_first_fp_write;
-    uint16_t *gpr_score;
-    const bool *gpr_written;
-    const uint16_t *fpr_d_score;
-    const bool *fpr_d_written;
-    const bool *fpr_used_s;
-} jit_tb_front_t;
-
-/* ============================================================================
- * Backend Target Capability Descriptor & Pass-1.5 Super-Op Annotations
- * ========================================================================== */
-
-typedef struct {
-    uint64_t ext_zero_mask;       /* bit w (1..63): single-insn zero-extract of low w bits */
-    uint64_t ext_sign_mask;       /* bit w (1..63): single-insn sign-extract of low w bits */
-    uint8_t  not_combine_mask;    /* bit f3 (4=XNOR, 6=ORN, 7=ANDN) */
-    uint8_t  max_addr_zext_shift; /* max k for base + (zext32(idx) << k) */
-    bool     has_ror;             /* non-adjacent 2-shift + combine -> ROR */
-    bool     has_addr_zext;       /* SLLI 32 + SRLI (32-k) + ADD -> zext scaled add */
-    bool     has_bitfield_extract;/* SRLI/SRAI + ANDI mask -> bitfield extract */
-    bool     has_int_madd;        /* MUL/MULW + ADD/ADDW -> MADD */
-    bool     has_load_burst;      /* coalesce contiguous same-base 0x03 loads */
-} jit_target_caps_t;
-
-typedef struct { uint8_t valid, src, sh, w; } jit_rot_fuse_t;
-typedef struct { uint8_t valid, src, other, op; } jit_not_fuse_t;
-typedef struct { uint8_t valid, idx, base, shift; } jit_addr_fuse_t;
-typedef struct { uint8_t valid, src, dst, shift, width, w; } jit_bf_fuse_t;
-typedef struct { uint8_t valid, src, width, arith; } jit_ext_fuse_t;
-typedef struct { uint8_t valid, a, b, acc, w; } jit_madd_fuse_t;
-
-/* Contiguous same-base integer GPR load burst (`len >= 2` at burst head):
- * one single SoftMMU bounds/tag check validates `[base + min_off .. base + max_last]`
- * within a single 4 KiB page and emits `len` direct `[host_min + rel_off]` loads. */
-typedef struct {
-    uint8_t  len;      /* >= 2 at burst head, 0 otherwise */
-    uint8_t  member;   /* 1 for non-head members covered by an earlier burst head */
-    uint8_t  base;     /* shared rs1 (1..31) */
-    int16_t  min_off;  /* minimum byte offset from base */
-    uint16_t span;     /* (max_last - min_off + 1), in 1..4096 */
-} jit_load_burst_t;
-
-typedef struct {
-    uint32_t         s32_before[RV_JIT_MAX_TB_INSNS];
-    uint8_t          omit_ext[RV_JIT_MAX_TB_INSNS];
-    uint8_t          skip[RV_JIT_MAX_TB_INSNS]; /* 0=normal, 1=omit dead temp, 2=live temp reserved */
-    jit_rot_fuse_t   rot[RV_JIT_MAX_TB_INSNS];
-    jit_not_fuse_t   notf[RV_JIT_MAX_TB_INSNS];
-    jit_addr_fuse_t  af[RV_JIT_MAX_TB_INSNS];
-    jit_bf_fuse_t    bf[RV_JIT_MAX_TB_INSNS];
-    jit_ext_fuse_t   extf[RV_JIT_MAX_TB_INSNS];
-    jit_madd_fuse_t  madd[RV_JIT_MAX_TB_INSNS];
-    jit_load_burst_t burst[RV_JIT_MAX_TB_INSNS];
-    uint32_t         load_clobber_mask; /* GPRs written by 0x03 loads inside this TB */
-    bool             has_s32;
-    bool             has_omit_ext;
-    bool             has_skip;
-    bool             has_rot;
-    bool             has_notf;
-    bool             has_af;
-    bool             has_bf;
-    bool             has_extf;
-    bool             has_madd;
-    bool             has_burst;
-    bool             has_any_superop;
-} jit_opt_plan_t;
+typedef ocriscv_jit_insn_t        jit_insn_t;
+typedef ocriscv_jit_superop_t     jit_superop_t;
+typedef ocriscv_jit_load_burst_t  jit_load_burst_t;
+typedef ocriscv_jit_target_caps_t jit_target_caps_t;
+typedef ocriscv_jit_opt_plan_t    jit_opt_plan_t;
+typedef ocriscv_jit_tb_front_t    jit_tb_front_t;
 
 #endif /* OCRISCV_JIT_IR_H */

@@ -1,0 +1,209 @@
+/*
+ * Shared Stateless Instruction Trait & Post-Rewrite IR Dataflow Helpers
+ * for OC-RISC-V Pluggable Pass-1.5 Optimization Passes.
+ */
+#ifndef OCRISCV_JIT_PASS_HELPERS_H
+#define OCRISCV_JIT_PASS_HELPERS_H
+
+#include "../jit_ir.h"
+#include <string.h>
+
+typedef struct {
+    bool     w;
+    bool     left;
+    bool     arith;
+    unsigned sh;
+} jit_shift_desc_t;
+
+static inline void ocriscv_jit_opt_ensure_state(ocriscv_jit_opt_ctx_t *ctx) {
+    if (!ctx->plan->has_state) {
+        memset(ctx->plan->state, 0, ctx->count);
+        ctx->plan->has_state = true;
+    }
+}
+
+static inline void ocriscv_jit_opt_ensure_omit_ext(ocriscv_jit_opt_ctx_t *ctx) {
+    if (!ctx->plan->has_omit_ext) {
+        memset(ctx->plan->omit_ext, 0, ctx->count);
+        ctx->plan->has_omit_ext = true;
+    }
+}
+
+static inline void ocriscv_jit_opt_emit_superop(ocriscv_jit_opt_ctx_t *ctx,
+                                                unsigned idx,
+                                                uint8_t kind, uint8_t dst,
+                                                uint8_t src0, uint8_t src1, uint8_t src2,
+                                                uint8_t imm0, uint8_t imm1, uint8_t flags,
+                                                int32_t simm32) {
+    ocriscv_jit_opt_ensure_state(ctx);
+    ctx->plan->state[idx] = OCRISCV_JIT_IR_SUPEROP_HEAD;
+    ocriscv_jit_superop_t *s = &ctx->plan->sop[idx];
+    s->kind = kind;
+    s->dst = dst;
+    s->src0 = src0;
+    s->src1 = src1;
+    s->src2 = src2;
+    s->imm0 = imm0;
+    s->imm1 = imm1;
+    s->flags = flags;
+    s->simm32 = simm32;
+    ctx->plan->has_any_superop = true;
+}
+
+static inline uint8_t jit_ir_state_at(const jit_opt_plan_t *plan, unsigned idx) {
+    return plan->has_state ? plan->state[idx] : OCRISCV_JIT_IR_NORMAL;
+}
+
+static inline bool jit_ir_is_unclaimed(const jit_opt_plan_t *plan, unsigned idx) {
+    return !plan->has_state || plan->state[idx] == OCRISCV_JIT_IR_NORMAL;
+}
+
+static inline bool jit_opt_insn_has_superop(const jit_opt_plan_t *plan, unsigned idx) {
+    return plan->has_state && plan->state[idx] != OCRISCV_JIT_IR_NORMAL;
+}
+
+static inline bool jit_decode_shift(const jit_insn_t *in, jit_shift_desc_t *out) {
+    if (in->ikind != IKIND_INLINE) return false;
+    if (in->opcode != 0x13U && in->opcode != 0x1BU) return false;
+    if (in->f3 != 1U && in->f3 != 5U) return false;
+    bool w = (in->opcode == 0x1BU);
+    unsigned f6 = (in->insn >> 26) & 0x3FU;
+    if (w && ((in->insn >> 25) & 1U)) return false;
+    unsigned sh = (in->insn >> 20) & (w ? 31U : 63U);
+    if (in->f3 == 1U) {
+        if (f6 != 0U) return false;
+        out->left = true;
+        out->arith = false;
+    } else {
+        if (f6 == 0U) {
+            out->left = false;
+            out->arith = false;
+        } else if (f6 == 0x10U) {
+            out->left = false;
+            out->arith = true;
+        } else {
+            return false;
+        }
+    }
+    out->w = w;
+    out->sh = sh;
+    return true;
+}
+
+static inline bool jit_decode_combine(const jit_insn_t *in, bool *w, unsigned *f3) {
+    if (in->ikind != IKIND_INLINE) return false;
+    if (in->opcode != 0x33U && in->opcode != 0x3BU) return false;
+    *w = (in->opcode == 0x3BU);
+    *f3 = in->f3;
+    if (in->f3 == 0U) return in->f7 == 0U || in->f7 == 0x20U;
+    if (*w) return false;
+    if (in->f3 == 4U || in->f3 == 6U || in->f3 == 7U) return in->f7 == 0U;
+    return false;
+}
+
+static inline bool jit_state_observing(const jit_insn_t *in) {
+    switch (in->opcode) {
+    case 0x03U: case 0x23U: case 0x2FU: case 0x07U: case 0x27U:
+    case 0x53U: case 0x57U: case 0x43U: case 0x47U: case 0x4BU: case 0x4FU:
+    case 0x73U:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static inline bool jit_pure_alu(const jit_insn_t *in) {
+    if (in->ikind != IKIND_INLINE) return false;
+    switch (in->opcode) {
+    case 0x13U: case 0x17U: case 0x1BU: case 0x33U: case 0x37U: case 0x3BU:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static inline bool jit_reads_gpr(const jit_insn_t *in, unsigned g) {
+    switch (in->opcode) {
+    case 0x13U: case 0x1BU: return in->rs1 == g;
+    case 0x33U: case 0x3BU: return in->rs1 == g || in->rs2 == g;
+    case 0x03U: case 0x67U: return in->rs1 == g;
+    case 0x23U: case 0x2FU: case 0x63U: return in->rs1 == g || in->rs2 == g;
+    case 0x37U: case 0x17U: case 0x6FU: return false;
+    default: return true;
+    }
+}
+
+static inline bool jit_writes_gpr(const jit_insn_t *in, unsigned g) {
+    switch (in->opcode) {
+    case 0x37U: case 0x17U: case 0x6FU:
+    case 0x13U: case 0x1BU: case 0x33U: case 0x3BU:
+        return in->rd == g;
+    default:
+        return false;
+    }
+}
+
+/* Post-rewrite IR GPR dataflow queries: transparently respect `DEAD_SKIP` and
+ * `SUPEROP_HEAD` from ANY upstream pass (built-in or external plugin) without
+ * cross-pass side-array coupling. */
+static inline bool jit_ir_reads_gpr(const jit_insn_t *insns, const jit_opt_plan_t *plan,
+                                    unsigned idx, unsigned g) {
+    if (g == 0U) return false;
+    if (plan != NULL && plan->has_state) {
+        uint8_t st = plan->state[idx];
+        if (st == OCRISCV_JIT_IR_DEAD_SKIP) return false;
+        if (st == OCRISCV_JIT_IR_SUPEROP_HEAD) {
+            const jit_superop_t *s = &plan->sop[idx];
+            return s->src0 == g || s->src1 == g || s->src2 == g;
+        }
+    }
+    return jit_reads_gpr(&insns[idx], g);
+}
+
+static inline bool jit_ir_writes_gpr(const jit_insn_t *insns, const jit_opt_plan_t *plan,
+                                     unsigned idx, unsigned g) {
+    if (g == 0U) return false;
+    if (plan != NULL && plan->has_state) {
+        uint8_t st = plan->state[idx];
+        if (st == OCRISCV_JIT_IR_DEAD_SKIP) return false;
+        if (st == OCRISCV_JIT_IR_SUPEROP_HEAD) {
+            return plan->sop[idx].dst == g;
+        }
+    }
+    return jit_writes_gpr(&insns[idx], g);
+}
+
+static inline bool jit_reg_dead_after(const jit_insn_t *insns, unsigned count,
+                                      unsigned start, unsigned g) {
+    if (g == 0U) return true;
+    for (unsigned k = start; k < count; ++k) {
+        const jit_insn_t *in = &insns[k];
+        if (in->ikind != IKIND_INLINE) return false;
+        if (jit_reads_gpr(in, g)) return false;
+        if (jit_state_observing(in)) return false;
+        if (in->opcode == 0x63U || in->opcode == 0x67U ||
+            (in->opcode == 0x6FU && !in->is_inlined_jal)) return false;
+        if (jit_writes_gpr(in, g)) return true;
+    }
+    return false;
+}
+
+static inline bool jit_ir_reg_dead_after(const jit_insn_t *insns, const jit_opt_plan_t *plan,
+                                         unsigned count, unsigned start, unsigned g) {
+    if (g == 0U) return true;
+    for (unsigned k = start; k < count; ++k) {
+        if (plan != NULL && plan->has_state && plan->state[k] == OCRISCV_JIT_IR_DEAD_SKIP) {
+            continue;
+        }
+        const jit_insn_t *in = &insns[k];
+        if (in->ikind != IKIND_INLINE) return false;
+        if (jit_ir_reads_gpr(insns, plan, k, g)) return false;
+        if (jit_state_observing(in)) return false;
+        if (in->opcode == 0x63U || in->opcode == 0x67U ||
+            (in->opcode == 0x6FU && !in->is_inlined_jal)) return false;
+        if (jit_ir_writes_gpr(insns, plan, k, g)) return true;
+    }
+    return false;
+}
+
+#endif /* OCRISCV_JIT_PASS_HELPERS_H */

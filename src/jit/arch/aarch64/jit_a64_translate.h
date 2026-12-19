@@ -536,7 +536,7 @@ static unsigned a64_try_fuse_alu(a64_t *b, const jit_insn_t *insns, unsigned i,
     if (cb->rs1 == sh1->rd && cb->rs2 == sh1->rd) return 0;
     unsigned other = (cb->rs1 == sh1->rd) ? cb->rs2 : cb->rs1;
     if (cf3 == 0 && cb->f7 == 0x20 && cb->rs2 != sh1->rd) return 0;
-    if (cb->rd != sh1->rd && !jit_reg_dead_after(insns, count, i + 2u, sh1->rd)) return 0;
+    if (cb->rd != sh1->rd && !jit_ir_reg_dead_after(insns, plan, count, i + 2u, sh1->rd)) return 0;
     int d = b->slot[cb->rd] ? b->slot[cb->rd] : 0;
     int rm = read_gpr(b, sh1->rs1, 2);
     int rn = read_gpr(b, other, 1);
@@ -549,19 +549,21 @@ static unsigned a64_try_fuse_alu(a64_t *b, const jit_insn_t *insns, unsigned i,
 
 static inline jit_target_caps_t a64_target_caps(void) {
     jit_target_caps_t caps;
+    caps.cap_mask = OCRISCV_JIT_CAP_ROR |
+                    OCRISCV_JIT_CAP_NOT_COMBINE |
+                    OCRISCV_JIT_CAP_ADDR_ZEXT |
+                    OCRISCV_JIT_CAP_BITFIELD_EXT |
+                    OCRISCV_JIT_CAP_WIDTH_EXT |
+                    OCRISCV_JIT_CAP_INT_MADD |
+                    OCRISCV_JIT_CAP_ALU_IMM32;
     caps.ext_zero_mask = ~1ULL; /* UBFX supports widths 1..63 */
     caps.ext_sign_mask = ~1ULL; /* SBFX supports widths 1..63 */
     caps.not_combine_mask = (uint8_t)((1U << 4) | (1U << 6) | (1U << 7)); /* EON / ORN / BIC */
     caps.max_addr_zext_shift = 4U; /* ADD Xd, Xn, Wm, UXTW #0..4 */
-    caps.has_ror = true;
-    caps.has_addr_zext = true;
-    caps.has_bitfield_extract = true;
-    caps.has_int_madd = true;
-    caps.has_load_burst = false;
     return caps;
 }
 
-static void a64_emit_sha256_sched_accel(a64_t *b, uint64_t exit_pc, unsigned count) {
+static void a64_emit_loop_idiom_accel(a64_t *b, const ocriscv_jit_idiom_match_t *im) {
     if (!b->jit->is_smp) {
         memop(b, true, 4, CTX, CPU_OFF(async_exit_flags), 2);
     } else {
@@ -573,42 +575,14 @@ static void a64_emit_sha256_sched_accel(a64_t *b, uint64_t exit_pc, unsigned cou
     sync_regs(b);
     mov(b, 0, CTX);
     mov(b, 1, BUD);
-    imm(b, 2, count);
-    call(b, (uintptr_t)rv64_jit_sha256_schedule);
+    imm(b, 2, im->meta);
+    if (im->is_4arg_pc) mov(b, 3, PC);
+    call(b, im->fn_addr);
     cmp(b, 0, ZR);
     uint32_t partial_br = label(b, LT);
     uint32_t fail_br = label(b, EQ);
     rrr(b, 0xcb000000, BUD, BUD, 0);
-    a64_exit_chain_no_sync(b, exit_pc);
-    bind(b, partial_br);
-    rrr(b, 0xcb000000, 1, ZR, 0); /* x1 = -x0 (steps) */
-    rrr(b, 0xcb000000, BUD, BUD, 1);
-    bind(b, fail_br);
-    for (unsigned g = 1U; g < 32U; ++g) {
-        if (b->slot[g]) ld(b, b->slot[g], rv_reg_off((unsigned)g));
-    }
-    bind(b, skip_br);
-}
-
-static void a64_emit_batch_loop_accel(a64_t *b, uintptr_t fn, uint64_t exit_pc, unsigned count, uint64_t meta) {
-    if (!b->jit->is_smp) {
-        memop(b, true, 4, CTX, CPU_OFF(async_exit_flags), 2);
-    } else {
-        addi(b, 6, CTX, CPU_OFF(async_exit_flags));
-        rr(b, 0x88dffc00, 4, 6);
-    }
-    cmp(b, 4, ZR);
-    uint32_t skip_br = label(b, NE);
-    sync_regs(b);
-    mov(b, 0, CTX);
-    mov(b, 1, BUD);
-    imm(b, 2, meta);
-    call(b, fn);
-    cmp(b, 0, ZR);
-    uint32_t partial_br = label(b, LT);
-    uint32_t fail_br = label(b, EQ);
-    rrr(b, 0xcb000000, BUD, BUD, 0);
-    a64_exit_chain_no_sync(b, exit_pc);
+    a64_exit_chain_no_sync(b, im->exit_pc);
     bind(b, partial_br);
     rrr(b, 0xcb000000, 1, ZR, 0);
     rrr(b, 0xcb000000, BUD, BUD, 1);
@@ -616,64 +590,42 @@ static void a64_emit_batch_loop_accel(a64_t *b, uintptr_t fn, uint64_t exit_pc, 
     for (unsigned g = 1U; g < 32U; ++g) {
         if (b->slot[g]) ld(b, b->slot[g], rv_reg_off((unsigned)g));
     }
-    (void)count;
     bind(b, skip_br);
 }
 
-static void a64_emit_sha256_accel(a64_t *b, uint64_t exit_pc, unsigned count) {
-    /* Respect pending asynchronous exits before taking the accelerated path. */
-    if (!b->jit->is_smp) {
-        memop(b, true, 4, CTX, CPU_OFF(async_exit_flags), 2);
-    } else {
-        addi(b, 6, CTX, CPU_OFF(async_exit_flags));
-        rr(b, 0x88dffc00, 4, 6);
-    }
-    cmp(b, 4, ZR);
-    uint32_t skip_br = label(b, NE);
-    sync_regs(b);
+static void a64_emit_nonloop_idiom_accel(a64_t *b, const ocriscv_jit_idiom_match_t *im) {
     mov(b, 0, CTX);
     mov(b, 1, BUD);
-    imm(b, 2, count);
-    call(b, (uintptr_t)rv64_jit_sha256_rounds);
+    imm(b, 2, im->meta);
+    if (im->is_4arg_pc) mov(b, 3, PC);
+    call(b, im->fn_addr);
     cmp(b, 0, ZR);
-    uint32_t partial_br = label(b, LT);
-    uint32_t fail_br = label(b, EQ);
+    uint32_t fail_br = label(b, 13 /* LE */);
     rrr(b, 0xcb000000, BUD, BUD, 0);
-    a64_exit_chain_no_sync(b, exit_pc);
-    bind(b, partial_br);
-    rrr(b, 0xcb000000, 1, ZR, 0); /* x1 = -x0 (steps) */
-    rrr(b, 0xcb000000, BUD, BUD, 1);
-    bind(b, fail_br);
-    for (unsigned g = 1U; g < 32U; ++g) {
-        if (b->slot[g]) ld(b, b->slot[g], rv_reg_off((unsigned)g));
-    }
-    bind(b, skip_br);
-}
-
-static void a64_emit_sha256_loadswap_accel(a64_t *b, uint64_t exit_pc, unsigned count) {
-    mov(b, 0, CTX);
-    mov(b, 1, BUD);
-    imm(b, 2, count);
-    mov(b, 3, PC);
-    call(b, (uintptr_t)rv64_jit_sha256_loadswap);
-    cmp(b, 0, ZR);
-    uint32_t fail_br = label(b, EQ);
-    rrr(b, 0xcb000000, BUD, BUD, 0);
-    a64_exit_chain_no_sync(b, exit_pc);
+    a64_exit_chain_no_sync(b, im->exit_pc);
     bind(b, fail_br);
 }
 
-static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx, const jit_insn_t *insns, unsigned count,
-                            uint32_t flags, uint32_t page, uint16_t *score, bool loop,
-                            bool unlinked, bool partial, uint32_t start, uint32_t cap, uint64_t vtype,
-                            bool tier0, rv64_tb_t *hot_tb) {
+static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx,
+                            const jit_tb_front_t *front,
+                            uint32_t start, uint32_t cap, bool tier0) {
+    const jit_insn_t *insns = front->insns;
+    unsigned count = front->count;
+    uint32_t flags = front->flags;
+    uint32_t page = front->ram_page_4k;
+    uint16_t *score = front->gpr_score;
+    bool loop = front->is_self_loop;
+    bool unlinked = front->is_cross_page_tb;
+    bool partial = front->is_single_step;
+    uint64_t vtype = front->compile_vtype_hint;
+    rv64_tb_t *hot_tb = (rv64_tb_t *)front->hot_tb_ptr;
     a64_t code = {.jit=jit, .pos=start, .cap=cap, .start=insns->pc, .flags=flags,
                   .page=page, .unlinked=unlinked, .partial=partial, .s32_before=NULL};
     a64_t *b = &code;
-    uint64_t sha_load_exit_pc = 0ULL;
-    bool sha_load_accel = !loop && ctx != NULL &&
-                          jit_match_sha256_loadswap(ctx, insns, count, loop, flags,
-                                                    &sha_load_exit_pc);
+    ocriscv_jit_idiom_match_t idiom_match = {0};
+    bool has_idiom = jit_match_registered_idiom(ctx, insns, count, loop, flags,
+                                                insns->pc, jit->host_caps, jit->is_smp,
+                                                &idiom_match);
     word(b, 0xd503249f); /* bti j */
     if (tier0 && hot_tb != NULL) {
         /* Lightweight execution heat counter for Tier-0 -> Tier-1 promotion.
@@ -692,7 +644,7 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx, const jit_in
     }
     if (!loop) {
         guard(b, count, false);
-        if (sha_load_accel) a64_emit_sha256_loadswap_accel(b, sha_load_exit_pc, count);
+        if (has_idiom) a64_emit_nonloop_idiom_accel(b, &idiom_match);
     }
     static const int pinned_slots[] = {
         22, 23, 24, 25, 26, 27, 28, 29, 10, 11, 12, 13, 14, 15,
@@ -810,123 +762,122 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx, const jit_in
             ++k;
         }
     }
-    uint64_t sha_exit_pc = 0ULL;
-    bool sha_round_accel = loop && jit->has_sha2 && !jit->is_smp &&
-                           jit_match_sha256_round_loop(insns, count, loop, &sha_exit_pc);
-    bool sha_sched_accel = !sha_round_accel && loop && jit->has_sha2 && !jit->is_smp &&
-                           jit_match_sha256_schedule_loop(insns, count, loop, &sha_exit_pc);
-    jit_mem_loop_t a64_mem_ml;
-    bool a64_mem_loop_accel = !sha_round_accel && !sha_sched_accel && loop && !jit->is_smp &&
-                              jit_match_mem_loop(insns, count, loop, &a64_mem_ml);
-    jit_scan_loop_t a64_scan_sl;
-    bool a64_scan_loop_accel = !sha_round_accel && !sha_sched_accel && !a64_mem_loop_accel &&
-                               loop && !jit->is_smp &&
-                               jit_match_byte_scan_loop(insns, count, loop, &a64_scan_sl);
     if (loop) {
         pin_doubles(b, insns, count);
-        if (sha_round_accel) a64_emit_sha256_accel(b, sha_exit_pc, count);
-        else if (sha_sched_accel) a64_emit_sha256_sched_accel(b, sha_exit_pc, count);
-        else if (a64_mem_loop_accel) {
-            a64_emit_batch_loop_accel(b, (uintptr_t)rv64_jit_mem_loop, a64_mem_ml.exit_pc, count,
-                                      jit_mem_loop_meta(&a64_mem_ml, count));
-        } else if (a64_scan_loop_accel) {
-            a64_emit_batch_loop_accel(b, (uintptr_t)rv64_jit_byte_scan_loop, a64_scan_sl.exit_pc, count,
-                                      jit_scan_loop_meta(&a64_scan_sl, count));
-        }
+        if (has_idiom) a64_emit_loop_idiom_accel(b, &idiom_match);
         b->loop = b->pos;
         guard(b, count, true);
     }
     bool lazy_sxtw = lazy_ok;
     jit_target_caps_t caps = a64_target_caps();
-    jit_opt_plan_t plan;
-    jit_build_opt_plan(insns, count, &caps, lazy_sxtw, tier0, &plan);
-    b->s32_before = plan.has_s32 ? plan.s32_before : NULL;
-    const uint8_t *omit_ext = plan.has_omit_ext ? plan.omit_ext : k_jit_empty_opt_plan.omit_ext;
-    const uint8_t *skip_rot = plan.has_skip ? plan.skip : k_jit_empty_opt_plan.skip;
-    const jit_rot_fuse_t *rot = plan.has_rot ? plan.rot : k_jit_empty_opt_plan.rot;
-    const jit_not_fuse_t *notf = plan.has_notf ? plan.notf : k_jit_empty_opt_plan.notf;
-    const jit_addr_fuse_t *af = plan.has_af ? plan.af : k_jit_empty_opt_plan.af;
-    const jit_bf_fuse_t *bf = plan.has_bf ? plan.bf : k_jit_empty_opt_plan.bf;
-    const jit_ext_fuse_t *extf = plan.has_extf ? plan.extf : k_jit_empty_opt_plan.extf;
-    const jit_madd_fuse_t *madd = plan.has_madd ? plan.madd : k_jit_empty_opt_plan.madd;
+    jit_opt_plan_t *plan_ptr = &jit->scratch_plan;
+    jit_run_opt_pipeline(insns, count, &caps, lazy_sxtw, tier0,
+                         front->tb_traits, front->load_clobber_mask,
+                         front->tb_traits_valid, plan_ptr);
+    b->s32_before = plan_ptr->has_s32 ? plan_ptr->s32_before : NULL;
+    const uint8_t *omit_ext = plan_ptr->has_omit_ext ? plan_ptr->omit_ext : k_jit_zero_u8;
+    const uint8_t *state_arr = plan_ptr->has_state ? plan_ptr->state : k_jit_zero_u8;
     uint8_t next_cache_slot = 0U;
     for (unsigned i = 0; i < count; ++i) {
         const jit_insn_t *in = &insns[i];
-        if (skip_rot[i] == 1u) continue;
+        uint8_t istate = state_arr[i];
+        if (istate == OCRISCV_JIT_IR_DEAD_SKIP) continue;
         b->omit_sxtw = omit_ext[i] != 0;
         uint64_t next = in->pc + in->len;
-        if (rot[i].valid) {
-            int d = b->slot[in->rd] ? b->slot[in->rd] : 0;
-            int n = read_gpr(b, rot[i].src, 1);
-            a64_emit_ror(b, rot[i].w != 0, d, n, rot[i].sh);
-            if (rot[i].w && !omit_ext[i]) rr(b, 0x93407c00, d, d);
-            write_gpr(b, in->rd, d);
-            if (i + 1u == count) direct(b, next, count);
-            continue;
-        }
-        if (notf[i].valid) {
-            int d = b->slot[in->rd] ? b->slot[in->rd] : 0;
-            int rn = read_gpr(b, notf[i].other, 1);
-            int rm = read_gpr(b, notf[i].src, 2);
-            uint32_t base = notf[i].op == 7 ? 0x8a200000u :
-                            notf[i].op == 6 ? 0xaa200000u : 0xca200000u;
-            rrr(b, base, d, rn, rm);
-            write_gpr(b, in->rd, d);
-            if (i + 1u == count) direct(b, next, count);
-            continue;
-        }
-        if (af[i].valid) {
-            int d = b->slot[in->rd] ? b->slot[in->rd] : 0;
-            int rn;
-            if (af[i].base == 0u) {
-                /* Extended-register ADD encodes Rn=31 as SP, not XZR. */
-                mov(b, 1, ZR);
-                rn = 1;
-            } else {
-                rn = read_gpr(b, af[i].base, 1);
+        if (istate == OCRISCV_JIT_IR_SUPEROP_HEAD) {
+            const jit_superop_t *s = &plan_ptr->sop[i];
+            switch (s->kind) {
+            case OCRISCV_JIT_SOP_ROR: {
+                int d = b->slot[s->dst] ? b->slot[s->dst] : 0;
+                int n = read_gpr(b, s->src0, 1);
+                bool is_w = (s->flags & 1U) != 0U;
+                a64_emit_ror(b, is_w, d, n, s->imm0);
+                if (is_w && !omit_ext[i]) rr(b, 0x93407c00, d, d);
+                write_gpr(b, s->dst, d);
+                break;
             }
-            int rm;
-            if (af[i].idx == 0u) rm = ZR;
-            else if (b->slot[af[i].idx]) rm = b->slot[af[i].idx];
-            else { ld(b, 2, rv_reg_off(af[i].idx)); rm = 2; }
-            word(b, 0x8b200000u | ((uint32_t)rm << 16) | (2u << 13) |
-                     ((uint32_t)af[i].shift << 10) |
-                     ((uint32_t)rn << 5) | (uint32_t)d);
-            write_gpr(b, in->rd, d);
-            if (i + 1u == count) direct(b, next, count);
-            continue;
-        }
-        if (bf[i].valid) {
-            int d = b->slot[bf[i].dst] ? b->slot[bf[i].dst] : 0;
-            int n = read_gpr(b, bf[i].src, 1);
-            uint32_t base = bf[i].w ? 0x53000000u : 0xd3400000u;
-            word(b, base | ((uint32_t)bf[i].shift << 16) |
-                     ((uint32_t)(bf[i].shift + bf[i].width - 1U) << 10) |
-                     ((uint32_t)n << 5) | (uint32_t)d);
-            write_gpr(b, bf[i].dst, d);
-            if (i + 1u == count) direct(b, next, count);
-            continue;
-        }
-        if (extf[i].valid) {
-            int d = b->slot[in->rd] ? b->slot[in->rd] : 0;
-            int n = read_gpr(b, extf[i].src, 1);
-            uint32_t base = extf[i].arith ? 0x93400000u : 0xd3400000u;
-            word(b, base | ((uint32_t)(extf[i].width - 1U) << 10) |
-                     ((uint32_t)n << 5) | (uint32_t)d);
-            write_gpr(b, in->rd, d);
-            if (i + 1u == count) direct(b, next, count);
-            continue;
-        }
-        if (madd[i].valid) {
-            int d = b->slot[in->rd] ? b->slot[in->rd] : 0;
-            int rn = read_gpr(b, madd[i].a, 1);
-            int rm = read_gpr(b, madd[i].b, 2);
-            int ra = read_gpr(b, madd[i].acc, 3);
-            uint32_t base = madd[i].w ? 0x1b000000u : 0x9b000000u;
-            word(b, base | ((uint32_t)rm << 16) | ((uint32_t)ra << 10) |
-                     ((uint32_t)rn << 5) | (uint32_t)d);
-            if (madd[i].w && !omit_ext[i]) rr(b, 0x93407c00, d, d);
-            write_gpr(b, in->rd, d);
+            case OCRISCV_JIT_SOP_NOT_LOGIC: {
+                int d = b->slot[s->dst] ? b->slot[s->dst] : 0;
+                int rn = read_gpr(b, s->src1, 1);
+                int rm = read_gpr(b, s->src0, 2);
+                uint32_t base = (s->imm0 == 7U) ? 0x8a200000u :
+                                (s->imm0 == 6U) ? 0xaa200000u : 0xca200000u;
+                rrr(b, base, d, rn, rm);
+                write_gpr(b, s->dst, d);
+                break;
+            }
+            case OCRISCV_JIT_SOP_SCALED_ADDR_UW: {
+                int d = b->slot[s->dst] ? b->slot[s->dst] : 0;
+                int rn;
+                if (s->src0 == 0u) {
+                    mov(b, 1, ZR);
+                    rn = 1;
+                } else {
+                    rn = read_gpr(b, s->src0, 1);
+                }
+                int rm;
+                if (s->src1 == 0u) rm = ZR;
+                else if (b->slot[s->src1]) rm = b->slot[s->src1];
+                else { ld(b, 2, rv_reg_off(s->src1)); rm = 2; }
+                word(b, 0x8b200000u | ((uint32_t)rm << 16) | (2u << 13) |
+                         ((uint32_t)s->imm0 << 10) |
+                         ((uint32_t)rn << 5) | (uint32_t)d);
+                write_gpr(b, s->dst, d);
+                break;
+            }
+            case OCRISCV_JIT_SOP_BITFIELD_EXT: {
+                int d = b->slot[s->dst] ? b->slot[s->dst] : 0;
+                int n = read_gpr(b, s->src0, 1);
+                uint32_t base = (s->flags & 1U) ? 0x53000000u : 0xd3400000u;
+                word(b, base | ((uint32_t)s->imm0 << 16) |
+                         ((uint32_t)(s->imm0 + s->imm1 - 1U) << 10) |
+                         ((uint32_t)n << 5) | (uint32_t)d);
+                write_gpr(b, s->dst, d);
+                break;
+            }
+            case OCRISCV_JIT_SOP_WIDTH_EXT: {
+                int d = b->slot[s->dst] ? b->slot[s->dst] : 0;
+                int n = read_gpr(b, s->src0, 1);
+                uint32_t base = (s->flags & 1U) ? 0x93400000u : 0xd3400000u;
+                word(b, base | ((uint32_t)(s->imm0 - 1U) << 10) |
+                         ((uint32_t)n << 5) | (uint32_t)d);
+                write_gpr(b, s->dst, d);
+                break;
+            }
+            case OCRISCV_JIT_SOP_INT_MADD: {
+                int d = b->slot[s->dst] ? b->slot[s->dst] : 0;
+                int rn = read_gpr(b, s->src0, 1);
+                int rm = read_gpr(b, s->src1, 2);
+                int ra = read_gpr(b, s->src2, 3);
+                bool is_w = (s->flags & 1U) != 0U;
+                uint32_t base = is_w ? 0x1b000000u : 0x9b000000u;
+                word(b, base | ((uint32_t)rm << 16) | ((uint32_t)ra << 10) |
+                         ((uint32_t)rn << 5) | (uint32_t)d);
+                if (is_w && !omit_ext[i]) rr(b, 0x93407c00, d, d);
+                write_gpr(b, s->dst, d);
+                break;
+            }
+            case OCRISCV_JIT_SOP_ALU_IMM32: {
+                if (s->dst != 0U) {
+                    int d = b->slot[s->dst] ? b->slot[s->dst] : 0;
+                    int rn = read_gpr(b, s->src0, 1);
+                    bool is_w = (s->flags & 1U) != 0U;
+                    uint32_t sf = is_w ? 0u : 0x80000000u;
+                    uint64_t imm_val = is_w ? (uint64_t)(uint32_t)s->simm32
+                                            : (uint64_t)(int64_t)s->simm32;
+                    imm(b, 2, imm_val);
+                    uint32_t op_base = (s->imm0 == 0U) ? 0x0b000000u :
+                                       (s->imm0 == 4U) ? 0x4a000000u :
+                                       (s->imm0 == 6U) ? 0x2a000000u : 0x0a000000u;
+                    rrr(b, sf | op_base, d, rn, 2);
+                    if (is_w && !omit_ext[i]) rr(b, 0x93407c00, d, d);
+                    write_gpr(b, s->dst, d);
+                }
+                break;
+            }
+            default:
+                break;
+            }
             if (i + 1u == count) direct(b, next, count);
             continue;
         }
@@ -938,7 +889,7 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx, const jit_in
          * directly. For a single-bit mask emit a TBZ/TBNZ on the source (still
          * materializing rd for architectural liveness); for other encodable
          * masks use ANDS flags + conditional branch, eliminating the compare. */
-        if (i + 1u < count && skip_rot[i] == 0u && skip_rot[i + 1u] == 0u &&
+        if (i + 1u < count && state_arr[i] == OCRISCV_JIT_IR_NORMAL && state_arr[i + 1u] == OCRISCV_JIT_IR_NORMAL &&
             in->ikind == IKIND_INLINE && in->opcode == 0x13 && in->f3 == 7 &&
             in->rd != 0u && in->rs1 != 0u &&
             insns[i + 1u].ikind == IKIND_INLINE && insns[i + 1u].opcode == 0x63 &&
@@ -986,8 +937,8 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx, const jit_in
             }
         }
         /* Peephole fusions before generic per-op lowering. */
-        unsigned fused = (skip_rot[i] == 0u)
-            ? a64_try_fuse_alu(b, insns, i, count, &plan) : 0u;
+        unsigned fused = (state_arr[i] == OCRISCV_JIT_IR_NORMAL)
+            ? a64_try_fuse_alu(b, insns, i, count, plan_ptr) : 0u;
         if (fused) {
             i += fused - 1;
             if (i + 1 == count) {
@@ -1331,3 +1282,61 @@ done:
     a64_publish(jit, start, b->pos);
     return b->pos;
 }
+
+static bool a64_backend_init_hart(const ocriscv_jit_code_arena_t *arena,
+                                  const ocriscv_jit_core_abi_t *core_abi,
+                                  void *backend_user,
+                                  uint32_t *out_trampoline_end,
+                                  ocriscv_jit_enter_fn *out_enter_fn,
+                                  void **out_hart_priv) {
+    (void)core_abi;
+    (void)backend_user;
+    rv64_jit_state_t *jit = (rv64_jit_state_t *)arena->jit_handle;
+    jit_emit_trampoline(jit);
+    *out_trampoline_end = jit->trampoline_end;
+    memcpy(out_enter_fn, &jit->enter_fn, sizeof(*out_enter_fn));
+    *out_hart_priv = jit;
+    return true;
+}
+
+static uint32_t a64_backend_compile_tb(const ocriscv_jit_code_arena_t *arena,
+                                       void *hart_priv,
+                                       void *cpu_ctx,
+                                       const ocriscv_jit_tb_front_t *front,
+                                       uint32_t tb_start_off,
+                                       uint32_t tb_buf_cap,
+                                       bool is_tier0,
+                                       void *backend_user) {
+    (void)arena;
+    (void)backend_user;
+    return a64_compile((rv64_jit_state_t *)hart_priv, (rv64_cpu_t *)cpu_ctx,
+                       front, tb_start_off, tb_buf_cap, is_tier0);
+}
+
+static void a64_backend_patch_chain(const ocriscv_jit_code_arena_t *arena,
+                                    void *hart_priv,
+                                    uint32_t patch_off,
+                                    uint32_t target_off,
+                                    void *backend_user) {
+    (void)arena;
+    (void)backend_user;
+    jit_set_chain((rv64_jit_state_t *)hart_priv, patch_off, target_off);
+}
+
+static const ocriscv_jit_backend_t k_ocriscv_jit_backend_aarch64 = {
+    .name                     = "aarch64",
+    .host_arch                = "aarch64",
+    .description              = "Built-in AAPCS64 Tier-0/Tier-1 optimizing DBT (NEON + ARMv8-SHA2 + 19-GPR pinning)",
+    .max_tb_insns             = 255U,
+    .retry_insns              = 32U,
+    .max_tb_bytes             = 262144U,
+    .supports_tier0           = true,
+    .allow_tail_self_loop     = true,
+    .tier0_entry_patch_disp   = 4U,
+    .init_hart                = a64_backend_init_hart,
+    .destroy_hart             = NULL,
+    .compile_tb               = a64_backend_compile_tb,
+    .patch_chain              = a64_backend_patch_chain,
+    .patch_cross_l1_fallback  = NULL,
+    .backend_user             = NULL,
+};

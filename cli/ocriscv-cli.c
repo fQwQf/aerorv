@@ -46,6 +46,7 @@ typedef struct {
     int64_t clint_ticks;
     bool raw;
     bool jit;
+    bool jit_stats;
     bool trace;
     bool base_explicit;
     bool ram_explicit;
@@ -146,6 +147,16 @@ static void usage(FILE *out, const char *prog) {
         "  --dma             attach SoC scatter/CRC32 DMA engine (0x10014000, IRQ 22)\n"
         "  --harts N         hart count 1..8 (default 1)\n"
         "  --no-jit          disable the JIT and use the C interpreter\n"
+        "  --jit-list-passes     list built-in + plugin Pass-1.5 JIT optimization passes\n"
+        "  --jit-disable-pass P  disable comma-separated optimization pass(es) (or 'all')\n"
+        "  --jit-enable-pass P   enable comma-separated optimization pass(es) (or 'all')\n"
+        "  --jit-only-passes P   enable ONLY comma-separated optimization pass(es) (or 'none')\n"
+        "  --jit-list-idioms     list built-in + plugin TB loop/macro-idiom accelerators\n"
+        "  --jit-disable-idiom I disable comma-separated idiom accelerator(s) (or 'all')\n"
+        "  --jit-enable-idiom I  enable comma-separated idiom accelerator(s) (or 'all')\n"
+        "  --jit-list-backends   list built-in + plugin host JIT codegen backends\n"
+        "  --jit-backend B       select JIT backend by name or external .so/.dll plugin path\n"
+        "  --jit-stats           print JIT backend, pass & idiom hit telemetry on exit\n"
         "  -i, --interactive use host stdin raw console and event-driven WFI sleeps\n"
         "  --no-interactive  disable automatic interactive console on a TTY\n"
         "  --trace           print slice/MMIO/trap diagnostics to stderr\n"
@@ -321,6 +332,73 @@ static void cli_print_cpus(FILE *out) {
     }
 }
 
+
+static void cli_print_jit_passes(FILE *out) {
+    size_t n = ocriscv_jit_opt_pass_count();
+    fprintf(out, "Available JIT Pass-1.5 optimization passes (%zu):\n", n);
+    for (size_t i = 0U; i < n; ++i) {
+        const ocriscv_jit_opt_pass_t *p = ocriscv_jit_opt_pass_at(i);
+        bool en = ocriscv_jit_opt_pass_is_enabled(i);
+        fprintf(out, "  [%s] phase=%-3u %-22s traits=0x%03" PRIx64 " caps=0x%02" PRIx64 "  %s\n",
+                en ? "on " : "off", p->phase_order, p->name,
+                p->req_tb_traits, p->req_target_caps,
+                p->description != NULL ? p->description : "");
+    }
+}
+
+static void cli_print_jit_idioms(FILE *out) {
+    size_t n = ocriscv_jit_idiom_count();
+    fprintf(out, "Available JIT TB loop & macro-idiom accelerators (%zu):\n", n);
+    for (size_t i = 0U; i < n; ++i) {
+        const ocriscv_jit_idiom_t *id = ocriscv_jit_idiom_at(i);
+        bool en = ocriscv_jit_idiom_is_enabled(i);
+        fprintf(out, "  [%s] %-22s %-8s caps=0x%02" PRIx64 "  %s\n",
+                en ? "on " : "off", id->name,
+                id->loop_only ? "loop" : "non-loop",
+                id->req_host_caps,
+                id->description != NULL ? id->description : "");
+    }
+}
+
+static void cli_print_jit_backends(FILE *out) {
+    size_t n = ocriscv_jit_backend_count();
+    const ocriscv_jit_backend_t *act = ocriscv_jit_active_backend();
+    fprintf(out, "Available host JIT codegen backends (%zu):\n", n);
+    for (size_t i = 0U; i < n; ++i) {
+        const ocriscv_jit_backend_t *b = ocriscv_jit_backend_at(i);
+        bool is_act = (act != NULL && act->name != NULL && strcmp(act->name, b->name) == 0);
+        fprintf(out, "  %-9s %-16s arch=%-8s max_insns=%-3u tier0=%s  %s\n",
+                is_act ? "[active]" : "",
+                b->name, b->host_arch != NULL ? b->host_arch : "custom",
+                (unsigned)b->max_tb_insns, b->supports_tier0 ? "yes" : "no ",
+                b->description != NULL ? b->description : "");
+    }
+}
+
+static void cli_print_jit_stats(FILE *out, const ocriscv_machine_t *m) {
+    const ocriscv_jit_backend_t *act = ocriscv_jit_active_backend();
+    fprintf(out, "=== JIT Pipeline Telemetry (backend=%s, compiled_tbs=%d, jit_steps=%" PRIu64 ") ===\n",
+            (act != NULL && act->name != NULL) ? act->name : "none",
+            m != NULL ? ocriscv_jit_compiled_blocks(m, 0U) : 0,
+            m != NULL ? ocriscv_jit_exec_steps(m, 0U) : (uint64_t)0U);
+    size_t np = ocriscv_jit_opt_pass_count();
+    for (size_t i = 0U; i < np; ++i) {
+        const ocriscv_jit_opt_pass_t *p = ocriscv_jit_opt_pass_at(i);
+        uint64_t inv = 0ULL, hits = 0ULL;
+        ocriscv_jit_opt_pass_stats(i, &inv, &hits);
+        fprintf(out, "  pass  [%s] %-22s invocations=%-8" PRIu64 " hits=%" PRIu64 "\n",
+                ocriscv_jit_opt_pass_is_enabled(i) ? "on " : "off",
+                p->name, inv, hits);
+    }
+    size_t ni = ocriscv_jit_idiom_count();
+    for (size_t i = 0U; i < ni; ++i) {
+        const ocriscv_jit_idiom_t *id = ocriscv_jit_idiom_at(i);
+        fprintf(out, "  idiom [%s] %-22s matches=%" PRIu64 "\n",
+                ocriscv_jit_idiom_is_enabled(i) ? "on " : "off",
+                id->name, ocriscv_jit_idiom_matches(i));
+    }
+}
+
 static void cli_print_machines(FILE *out) {
     fprintf(out, "Available board topologies (%zu):\n", ocriscv_board_count());
     for (size_t i = 0U; i < ocriscv_board_count(); ++i) {
@@ -377,7 +455,20 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
         }
     }
     for (int i = 1; i < argc; ++i) {
-        const char *a = argv[i];
+        const char *raw_a = argv[i];
+        char opt_buf[64];
+        const char *a = raw_a;
+        const char *inline_v = NULL;
+        if (raw_a[0] == '-' && raw_a[1] == '-') {
+            const char *eq = strchr(raw_a, '=');
+            if (eq != NULL && (size_t)(eq - raw_a) < sizeof(opt_buf)) {
+                size_t kl = (size_t)(eq - raw_a);
+                memcpy(opt_buf, raw_a, kl);
+                opt_buf[kl] = '\0';
+                a = opt_buf;
+                inline_v = eq + 1;
+            }
+        }
         if (strcmp(a, "--raw") == 0) o->raw = true;
         else if (strcmp(a, "--no-jit") == 0) o->jit = false;
         else if (strcmp(a, "--trace") == 0) o->trace = true;
@@ -408,6 +499,10 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
         else if (strcmp(a, "--dma") == 0) o->dma_enabled = true;
         else if (strcmp(a, "--list-cpus") == 0) { cli_print_cpus(stdout); exit(0); }
         else if (strcmp(a, "--list-machines") == 0) { cli_print_machines(stdout); exit(0); }
+        else if (strcmp(a, "--jit-list-passes") == 0) { cli_print_jit_passes(stdout); exit(0); }
+        else if (strcmp(a, "--jit-list-idioms") == 0) { cli_print_jit_idioms(stdout); exit(0); }
+        else if (strcmp(a, "--jit-list-backends") == 0) { cli_print_jit_backends(stdout); exit(0); }
+        else if (strcmp(a, "--jit-stats") == 0) { o->jit_stats = true; }
         else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) { usage(stdout, argv[0]); exit(0); }
         else if (strcmp(a, "--base") == 0 || strcmp(a, "--entry") == 0 ||
                  strcmp(a, "--ram") == 0 || strcmp(a, "--max-steps") == 0 ||
@@ -425,9 +520,14 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
                  strcmp(a, "--virtio-pci-blk") == 0 || strcmp(a, "--audio-out") == 0 ||
                  strcmp(a, "--audio-in") == 0 || strcmp(a, "--snapshot-save") == 0 ||
                  strcmp(a, "--snapshot-load") == 0 || strcmp(a, "--disk-info") == 0 ||
-                 strcmp(a, "--iso-list") == 0 || strcmp(a, "--machine") == 0 || strcmp(a, "-M") == 0 || strcmp(a, "--cpu") == 0 || strcmp(a, "--sram") == 0 || strcmp(a, "--rom") == 0 || strcmp(a, "--plugin") == 0 || strcmp(a, "--plugin-dir") == 0 || strcmp(a, "--board-file") == 0 || strcmp(a, "--board-dtb") == 0) {
-            if (i + 1 >= argc) { fprintf(stderr, "ocriscv-cli: missing value for %s\n", a); return false; }
-            const char *v = argv[++i];
+                 strcmp(a, "--iso-list") == 0 || strcmp(a, "--machine") == 0 || strcmp(a, "-M") == 0 || strcmp(a, "--cpu") == 0 || strcmp(a, "--sram") == 0 || strcmp(a, "--rom") == 0 || strcmp(a, "--plugin") == 0 || strcmp(a, "--plugin-dir") == 0 || strcmp(a, "--board-file") == 0 || strcmp(a, "--board-dtb") == 0 || strcmp(a, "--jit-disable-pass") == 0 || strcmp(a, "--jit-enable-pass") == 0 || strcmp(a, "--jit-only-passes") == 0 || strcmp(a, "--jit-disable-idiom") == 0 || strcmp(a, "--jit-enable-idiom") == 0 || strcmp(a, "--jit-backend") == 0) {
+            const char *v = NULL;
+            if (inline_v != NULL) {
+                v = inline_v;
+            } else {
+                if (i + 1 >= argc) { fprintf(stderr, "ocriscv-cli: missing value for %s\n", a); return false; }
+                v = argv[++i];
+            }
             if (strcmp(a, "--base") == 0) { if (!parse_u64(v, &o->base)) return false; o->base_explicit = true; }
             else if (strcmp(a, "--entry") == 0) { if (!parse_u64(v, &o->entry)) return false; o->entry_explicit = true; }
             else if (strcmp(a, "--ram") == 0) { if (!parse_u64(v, &o->ram_size)) return false; o->ram_explicit = true; }
@@ -516,6 +616,40 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
                 }
             } else if (strcmp(a, "--plugin-dir") == 0) {
                 (void)ocriscv_plugin_load_dir(v);
+            } else if (strcmp(a, "--jit-disable-pass") == 0) {
+                if (!ocriscv_jit_opt_pass_set_enabled(v, false)) {
+                    fprintf(stderr, "ocriscv-cli: unknown JIT pass in '%s'\n", v);
+                    return false;
+                }
+            } else if (strcmp(a, "--jit-enable-pass") == 0) {
+                if (!ocriscv_jit_opt_pass_set_enabled(v, true)) {
+                    fprintf(stderr, "ocriscv-cli: unknown JIT pass in '%s'\n", v);
+                    return false;
+                }
+            } else if (strcmp(a, "--jit-only-passes") == 0) {
+                if (!ocriscv_jit_opt_pass_set_only_csv(v)) {
+                    fprintf(stderr, "ocriscv-cli: unknown JIT pass in '%s'\n", v);
+                    return false;
+                }
+            } else if (strcmp(a, "--jit-disable-idiom") == 0) {
+                if (!ocriscv_jit_idiom_set_enabled(v, false)) {
+                    fprintf(stderr, "ocriscv-cli: unknown JIT idiom in '%s'\n", v);
+                    return false;
+                }
+            } else if (strcmp(a, "--jit-enable-idiom") == 0) {
+                if (!ocriscv_jit_idiom_set_enabled(v, true)) {
+                    fprintf(stderr, "ocriscv-cli: unknown JIT idiom in '%s'\n", v);
+                    return false;
+                }
+            } else if (strcmp(a, "--jit-backend") == 0) {
+                if (strcmp(v, "help") == 0 || strcmp(v, "list") == 0) {
+                    cli_print_jit_backends(stdout);
+                    exit(0);
+                }
+                if (!ocriscv_select_jit_backend(v)) {
+                    fprintf(stderr, "ocriscv-cli: unknown or failed JIT backend '%s'\n", v);
+                    return false;
+                }
             } else if (strcmp(a, "--board-file") == 0) {
                 const char *bname = NULL;
                 if (!ocriscv_load_board_file(v, &bname) || bname == NULL) {
@@ -1668,6 +1802,9 @@ int main(int argc, char **argv) {
         (void)write_fb_ppm(opts.fb_out, fb);
     }
     fflush(stdout);
+    if (opts.jit_stats) {
+        cli_print_jit_stats(stderr, m);
+    }
     ocriscv_control_destroy(ctl);
     if (dma_dev) ocriscv_soc_dma_destroy(dma_dev);
     if (sb16_dev) ocriscv_sb16_destroy(sb16_dev);

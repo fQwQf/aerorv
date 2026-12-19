@@ -747,6 +747,8 @@ int64_t rv64_jit_sha256_loadswap(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_c
 int64_t rv64_jit_mem_loop(rv64_cpu_t *ctx, uint64_t budget, uint64_t meta);
 int64_t rv64_jit_byte_scan_loop(rv64_cpu_t *ctx, uint64_t budget, uint64_t meta);
 const uint8_t *rv64_aux_mem_resolve_exec_page(rv64_cpu_t *ctx, uint64_t pa_page_base, uint32_t *out_slot, uint32_t *out_page_4k);
+int rv64_jit_step_guest_insn(rv64_cpu_t *ctx, uint32_t insn, uint64_t pc, uint8_t len);
+uint8_t *rv64_jit_translate_ram(rv64_cpu_t *ctx, uint64_t guest_va, bool is_write, uint32_t *out_page_rem);
 
 #ifdef __cplusplus
 }

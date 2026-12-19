@@ -167,8 +167,16 @@ with open(sys.argv[1], "wb") as f:
     for w in prog:
         f.write(struct.pack("<I", w))
 PYBIN
-pout=$("$cli" --plugin "$tmp/cli_acme.so" --board-dtb "$tmp/jh7110.dtb" --raw "$tmp/plug_guest.bin")
+pout=$("$cli" --harts 1 --plugin "$tmp/cli_acme.so" --board-dtb "$tmp/jh7110.dtb" --raw "$tmp/plug_guest.bin")
 [ "$pout" = "P" ] || { echo "CLI --plugin + --board-dtb guest output mismatch: $pout" >&2; exit 1; }
 echo "CLI_ZERO_RECOMPILE_PLUGIN_DTB_OK"
+${CC:-gcc} -O2 -std=c11 -Wall -Wextra -shared -fPIC -Iinclude tests/sample_jit_ext_plugin.c -o "$tmp/cli_jit_ext.so"
+"$cli" --plugin "$tmp/cli_jit_ext.so" --jit-list-passes | grep -q "ext-fold-alu-imm"
+"$cli" --plugin "$tmp/cli_jit_ext.so" --jit-list-idioms | grep -q "ext-xor32-reduce-loop"
+"$cli" --plugin "$tmp/cli_jit_ext.so" --jit-list-backends | grep -q "mini-native-jit"
+jout=$("$cli" --harts=1 --jit-backend="$tmp/cli_jit_ext.so:mini-native-jit" --jit-stats --plugin "$tmp/cli_acme.so" --board-dtb "$tmp/jh7110.dtb" --raw "$tmp/plug_guest.bin" 2>"$tmp/jit_stats.txt")
+[ "$jout" = "P" ] || { echo "CLI --jit-backend mini-native-jit output mismatch: $jout" >&2; exit 1; }
+grep -q "backend=mini-native-jit" "$tmp/jit_stats.txt"
+echo "CLI_PLUGGABLE_JIT_BACKEND_OK"
 make -s -C examples/soc_plugin_template test clean OCRISCV_CLI="$(cd "$(dirname "$cli")" && pwd)/$(basename "$cli")"
 echo "CLI_SMOKE_TEST_OK"

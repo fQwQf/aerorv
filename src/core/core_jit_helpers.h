@@ -283,6 +283,108 @@ bool rv64_host_has_sha2(void) {
 
 #include "../jit/batch/jit_batch_exec.h"
 
+static uint8_t s_jit_plugin_zero_page[4096];
+
+uint8_t *rv64_jit_translate_ram(rv64_cpu_t *ctx, uint64_t guest_va, bool is_write, uint32_t *out_page_rem) {
+    if (out_page_rem != NULL) *out_page_rem = 0U;
+    if (ctx == NULL || ctx->machine == NULL) return NULL;
+    rv64_machine_t *m = ctx->machine;
+    if (ctx->privilege == RV_PRIV_M && (ctx->mstatus & RV_MSTATUS_MPRV) != 0ULL) return NULL;
+
+    uint64_t pa = guest_va;
+    if (needs_data_translation(ctx)) {
+        uint8_t *hp_unused = NULL;
+        uint64_t tc = 0ULL, tv = 0ULL;
+        if (!mmu_translate(ctx, guest_va, is_write ? RV_ACC_STORE : RV_ACC_LOAD,
+                           &pa, &hp_unused, &tc, &tv)) {
+            return NULL;
+        }
+    }
+    uint64_t pa_page_base = pa & ~0xFFFULL;
+    if (!ram_in_bounds(ctx, pa_page_base, 1ULL)) return NULL;
+    uint64_t ram_off = pa - m->ram_base;
+    if (is_write) {
+        uint32_t p4k = (uint32_t)(ram_off >> 12);
+        if (m->smc_code_page_4k != NULL && p4k < m->smc_code_page_4k_len &&
+            __atomic_load_n(&m->smc_code_page_4k[p4k], __ATOMIC_ACQUIRE) != 0U) {
+            return NULL;
+        }
+        uint8_t *page64 = ram_get_or_alloc_page_m(m, ctx, (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT));
+        if (page64 == NULL) return NULL;
+        if (out_page_rem != NULL) *out_page_rem = (uint32_t)(4096ULL - (guest_va & 0xFFFULL));
+        return page64 + (ram_off & RV_RAM_PAGE_MASK);
+    } else {
+        uint8_t *page64 = __atomic_load_n(&m->pages[(uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT)], __ATOMIC_ACQUIRE);
+        if (out_page_rem != NULL) *out_page_rem = (uint32_t)(4096ULL - (guest_va & 0xFFFULL));
+        if (page64 == NULL) return s_jit_plugin_zero_page + (guest_va & 0xFFFULL);
+        return page64 + (ram_off & RV_RAM_PAGE_MASK);
+    }
+}
+
+int rv64_jit_step_guest_insn(rv64_cpu_t *ctx, uint32_t insn, uint64_t pc, uint8_t len) {
+    if (ctx == NULL) return 0;
+    ctx->pc = pc;
+    uint64_t seq_next = pc + (uint64_t)len;
+    uint64_t next_pc = seq_next;
+    uint64_t trap_cause = 0ULL;
+    uint64_t trap_tval = 0ULL;
+    uint64_t smc_before = (ctx->jit != NULL) ? ctx->jit->smc_gen : 0ULL;
+    int st = execute_insn32(ctx, insn, (int)len, &next_pc, &trap_cause, &trap_tval);
+    if (RV_LIKELY(st == STEP_OK)) {
+        ctx->pc = next_pc;
+        uint32_t op = insn & 0x7FU;
+        if (op == 0x73U || op == 0x0FU) {
+            ctx->jit_flags_dirty = 1U;
+            if (op == 0x73U) ctx->jit_check_irq = 2U;
+            return -1;
+        }
+        if (ctx->jit != NULL && ctx->jit->smc_gen != smc_before) {
+            return -1;
+        }
+        if (next_pc != seq_next || op == 0x67U) {
+            return -1;
+        }
+        return 1;
+    }
+    if (st == STEP_TRAP) {
+        int tres = handle_trap(ctx, trap_cause, trap_tval);
+        if (tres == RV_EXIT_UNHANDLED_TRAP) {
+            ctx->jit_exit_code = RV_EXIT_UNHANDLED_TRAP;
+            return 0;
+        }
+        ctx->mcycle--;
+        ctx->minstret--;
+        ctx->jit_flags_dirty = 1U;
+        return -1;
+    }
+    if (st == STEP_WFI) {
+        ctx->pc = next_pc;
+        if ((rv64_mip_load_atomic(ctx) & ctx->mie) == 0ULL) {
+            ctx->jit_exit_code = RV_EXIT_WFI;
+        }
+        return -1;
+    }
+    if (st == STEP_ECALL) {
+        ctx->jit_exit_code = RV_EXIT_ECALL;
+        return 0;
+    }
+    if (st == STEP_SBI_ECALL) {
+        ctx->jit_exit_code = RV_EXIT_SBI_ECALL;
+        return 0;
+    }
+    if (st == STEP_MMIO_READ) {
+        ctx->jit_exit_code = RV_EXIT_MMIO_READ;
+        ctx->jit_vm_exit_steps++;
+        return 0;
+    }
+    if (st == STEP_MMIO_WRITE) {
+        ctx->jit_exit_code = RV_EXIT_MMIO_WRITE;
+        ctx->jit_vm_exit_steps++;
+        return 0;
+    }
+    return 0;
+}
+
 int64_t rv64_jit_helper_trap(rv64_cpu_t *ctx, uint64_t cause, uint64_t tval, uint64_t retired_before) {
     int tres = handle_trap(ctx, cause, tval);
     if (tres == RV_EXIT_UNHANDLED_TRAP) {

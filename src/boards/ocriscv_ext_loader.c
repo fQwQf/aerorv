@@ -11,6 +11,7 @@
 
 #include "ocriscv.h"
 #include "ocriscv_plugin.h"
+#include "ocriscv_jit.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -302,6 +303,7 @@ static bool builtin_probe_rtc(const ocriscv_driver_probe_ctx_t *ctx, void *user)
 static void ensure_builtin_drivers(void) {
     if (g_builtin_drivers_init) return;
     g_builtin_drivers_init = true;
+    rv64_jit_set_plugin_load_hook(ocriscv_plugin_load);
     (void)ocriscv_register_driver("ocriscv,soc-dma-v1", builtin_probe_soc_dma, NULL);
     (void)ocriscv_register_driver("ocriscv,soc-dma", builtin_probe_soc_dma, NULL);
     (void)ocriscv_register_driver("mmio-sram", builtin_probe_mem_region, NULL);
@@ -1276,6 +1278,11 @@ static const ocriscv_host_api_t k_host_api = {
     .fdt_prop_reg = ocriscv_fdt_prop_reg,
     .fdt_prop_plic_irq = ocriscv_fdt_prop_plic_irq,
     .fdt_prop_string = ocriscv_fdt_prop_string,
+    .register_jit_opt_pass = ocriscv_register_jit_opt_pass,
+    .register_jit_idiom = ocriscv_register_jit_idiom,
+    .register_jit_backend = ocriscv_register_jit_backend,
+    .jit_cpu_regs = ocriscv_jit_cpu_regs,
+    .jit_cpu_translate_ram = ocriscv_jit_cpu_translate_ram,
 };
 
 #define MAX_LOADED_PLUGINS 64U
@@ -1375,3 +1382,10 @@ size_t ocriscv_plugin_load_dir(const char *dir_path) {
 #endif
     return loaded;
 }
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((constructor))
+static void ocriscv_ext_register_jit_hook_ctor(void) {
+    rv64_jit_set_plugin_load_hook(ocriscv_plugin_load);
+}
+#endif

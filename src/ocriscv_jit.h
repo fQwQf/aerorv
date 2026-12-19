@@ -2,6 +2,7 @@
 #define OCRISCV_JIT_H
 
 #include "ocriscv_native.h"
+#include "ocriscv_plugin.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -21,7 +22,13 @@ extern "C" {
 #define RV_JIT_A64_X18_PIN 0
 #endif
 
-#if defined(__x86_64__) || defined(_M_X64) || RV_JIT_A64
+#if defined(__x86_64__) || defined(_M_X64)
+#define RV_JIT_X64 1
+#else
+#define RV_JIT_X64 0
+#endif
+
+#if RV_JIT_X64 || RV_JIT_A64 || defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
 #define RV_JIT_SUPPORTED 1
 #else
 #define RV_JIT_SUPPORTED 0
@@ -90,7 +97,7 @@ extern "C" {
 /* Loop SoftMMU site-cache invalid tag (bit 11 set: never equals va & (-4096 | (width - 1))) */
 #define RV_JIT_MEM_CACHE_INVALID_TAG 0x800ULL
 
-/* Maximum RV64 instructions translated per Translation Block (<= 127 for imm8 budget cmp) */
+/* Maximum RV64 instructions translated per built-in Translation Block */
 #if RV_JIT_A64
 #define RV_JIT_MAX_TB_INSNS  255U
 #else
@@ -115,7 +122,7 @@ typedef struct rv64_l1_entry {
  */
 typedef struct rv64_tb {
     uint64_t pa_pc;        /* Physical start PC (ram_base + offset) */
-    uint8_t *code;         /* Native x86_64 code entry pointer */
+    uint8_t *code;         /* Native code entry pointer */
     uint32_t flags;        /* Execution mode flags */
     uint32_t pa_page1;     /* Primary 4 KiB physical RAM page index */
     uint32_t pa_page2;     /* Second 4 KiB physical RAM page index for 0xFFE cross-page TB, else RV_JIT_NO_PAGE2 */
@@ -161,13 +168,11 @@ typedef int64_t (*rv64_jit_enter_fn)(rv64_cpu_t *ctx, int64_t budget, void *tb_e
 
 typedef struct rv64_jit_state {
     uint8_t *code_buf;
-#if RV_JIT_A64
     uint8_t *writable;
     uint32_t flush_lo[64];
     uint32_t flush_hi[64];
     uint32_t flush_cnt;
-    bool flush_pending;
-#endif
+    bool     flush_pending;
     uint32_t code_alloc_size;
     uint32_t code_cap;
     uint32_t code_used;
@@ -187,7 +192,20 @@ typedef struct rv64_jit_state {
     uint32_t slow_mem_exit_off;
     rv64_jit_enter_fn enter_fn;
 
-    /* Dedicated single-step 1-insn TB sub-cache (for 0 < budget < tb->insn_count) */
+    /* Pluggable host JIT backend binding (zero hot-path indirection in rv64_jit_run) */
+    ocriscv_jit_code_arena_t     arena;
+    const ocriscv_jit_backend_t *backend;
+    void                        *backend_priv;
+    bool                         backend_is_builtin;
+    uint64_t                     host_caps;
+    uint16_t                     max_tb_insns;
+    uint16_t                     retry_insns;
+    uint32_t                     max_tb_bytes;
+    bool                         supports_tier0;
+    bool                         allow_tail_self_loop;
+    uint8_t                      tier0_entry_patch_disp;
+
+    /* Dedicated partial-tail TB sub-cache (for 0 < budget < tb->insn_count) */
     uint32_t ss_code_base;
     uint32_t ss_code_used;
     uint8_t  force_tier1;
@@ -232,6 +250,9 @@ typedef struct rv64_jit_state {
     bool has_popcnt;
     bool has_lzcnt;
     bool has_tzcnt;
+
+    /* Per-hart L1-hot reusable Pass-1.5 Micro-IR plan buffer (zero 6.7 KB stack probing) */
+    ocriscv_jit_opt_plan_t scratch_plan;
 } rv64_jit_state_t;
 
 /* Lifecycle & management */
@@ -248,10 +269,16 @@ void rv64_jit_on_ram_resize(rv64_cpu_t *ctx);
 /* Execution & introspection */
 int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_live);
 bool rv64_jit_is_active(rv64_cpu_t *ctx);
-#if !RV_JIT_A64
+#if RV_JIT_X64
 bool rv64_jit_rel32_alignment_selftest(void);
 #endif
 int32_t rv64_jit_compiled_blocks(const rv64_cpu_t *ctx);
+
+/* Optional hook set by boards/ocriscv_ext_loader.c so `--jit-backend path/to/plugin.so`
+ * can transparently dlopen/LoadLibrary an external JIT backend plugin without
+ * adding <dlfcn.h> dependencies to freestanding `ocriscv_jit.c` builds. */
+typedef bool (*rv64_jit_plugin_load_hook_fn)(const char *path, const char *args);
+void rv64_jit_set_plugin_load_hook(rv64_jit_plugin_load_hook_fn hook);
 
 /* Inline targeted SMC check helpers for C RAM writers (4 KiB granularity — cross-hart bitmask aware!) */
 static inline void rv64_jit_smc_write_range_machine(rv64_machine_t *m, uint64_t ram_off, uint32_t len) {

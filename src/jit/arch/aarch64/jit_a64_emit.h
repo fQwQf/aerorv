@@ -1,106 +1,16 @@
-/* AAPCS64 emitter for Linux (memfd dual RW/RX aliases) and macOS
- * (single MAP_JIT mapping with per-thread pthread_jit_write_protect_np W^X). */
+/* AAPCS64 emitter delegating executable memory & cache maintenance to jit_os_mem.h */
 #include <unistd.h>
 #include <assert.h>
-#if defined(__APPLE__)
-#include <pthread.h>
-#include <sys/mman.h>
-#include <sys/sysctl.h>
-#include <libkern/OSCacheControl.h>
-#ifndef MAP_ANON
-#define MAP_ANON MAP_ANONYMOUS
-#endif
-#ifndef MAP_JIT
-#define MAP_JIT 0x800
-#endif
-#endif
 
 _Static_assert(RV_JIT_CODE_CAP <= (1u << 27), "A64 B range");
 static inline void a64_jit_write_protect(bool enable) {
-#if defined(__APPLE__) && defined(__aarch64__)
-    pthread_jit_write_protect_np(enable ? 1 : 0);
-#else
-    (void)enable;
-#endif
+    rv64_jit_os_write_protect(enable);
 }
-static void *a64_map(rv64_jit_state_t *jit, uint32_t size) {
-#if defined(__APPLE__)
-    void *mem = mmap(NULL, size, PROT_READ | PROT_WRITE | PROT_EXEC,
-                     MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-    if (mem == MAP_FAILED) return MAP_FAILED;
-    jit->writable = (uint8_t *)mem;
-    return mem;
-#else
-    int fd = memfd_create("ocriscv-jit", MFD_CLOEXEC);
-    if (fd < 0) return MAP_FAILED;
-    void *rx = MAP_FAILED;
-    if (ftruncate(fd, size) == 0) {
-        jit->writable = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (jit->writable != MAP_FAILED) {
-            rx = mmap(NULL, size, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
-            if (rx == MAP_FAILED) munmap(jit->writable, size);
-        }
-    }
-    close(fd);
-    return rx;
-#endif
+static inline void a64_publish(rv64_jit_state_t *jit, uint32_t from, uint32_t to) {
+    rv64_jit_os_publish_range(jit, from, to);
 }
-
-static void a64_flush_pending(rv64_jit_state_t *jit);
-static void a64_publish(rv64_jit_state_t *jit, uint32_t from, uint32_t to) {
-    /* Coalesce code publication and branch-patch ranges; flush once right
-     * before entering translated code. Keep a bounded interval list instead
-     * of one min/max span (bulk unlink can scatter 4-byte patches widely). */
-    if (from >= to) return;
-    for (uint32_t i = 0; i < jit->flush_cnt; ++i) {
-        if (from <= jit->flush_hi[i] + 256u && to + 256u >= jit->flush_lo[i]) {
-            if (from < jit->flush_lo[i]) jit->flush_lo[i] = from;
-            if (to > jit->flush_hi[i]) jit->flush_hi[i] = to;
-            jit->flush_pending = true;
-            return;
-        }
-    }
-    if (jit->flush_cnt >= 64u) a64_flush_pending(jit);
-    jit->flush_lo[jit->flush_cnt] = from;
-    jit->flush_hi[jit->flush_cnt] = to;
-    jit->flush_cnt++;
-    jit->flush_pending = true;
-}
-static void a64_flush_pending(rv64_jit_state_t *jit) {
-    if (!jit->flush_pending) return;
-    uint32_t cnt = jit->flush_cnt;
-    jit->flush_cnt = 0u;
-    jit->flush_pending = false;
-    if (cnt == 0u) return;
-#if defined(__APPLE__)
-    for (uint32_t i = 0; i < cnt; ++i) {
-        sys_icache_invalidate(jit->code_buf + jit->flush_lo[i],
-                              (size_t)(jit->flush_hi[i] - jit->flush_lo[i]));
-    }
-#else
-    uint64_t ctr = 0;
-    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-    uint32_t dline = 4u << ((uint32_t)(ctr >> 16) & 0xFu);
-    uint32_t iline = 4u << ((uint32_t)ctr & 0xFu);
-    if (dline < 16u || dline > 256u) dline = 64u;
-    if (iline < 16u || iline > 256u) iline = 64u;
-    for (uint32_t i = 0; i < cnt; ++i) {
-        uintptr_t wp = ((uintptr_t)jit->writable + jit->flush_lo[i]) &
-                       ~(uintptr_t)(dline - 1u);
-        uintptr_t we = (uintptr_t)jit->writable + jit->flush_hi[i];
-        for (; wp < we; wp += dline)
-            __asm__ volatile("dc cvau, %0" :: "r"(wp) : "memory");
-    }
-    __asm__ volatile("dsb ish" ::: "memory");
-    for (uint32_t i = 0; i < cnt; ++i) {
-        uintptr_t cp = ((uintptr_t)jit->code_buf + jit->flush_lo[i]) &
-                       ~(uintptr_t)(iline - 1u);
-        uintptr_t ce = (uintptr_t)jit->code_buf + jit->flush_hi[i];
-        for (; cp < ce; cp += iline)
-            __asm__ volatile("ic ivau, %0" :: "r"(cp) : "memory");
-    }
-    __asm__ volatile("dsb ish\n\tisb" ::: "memory");
-#endif
+static inline void a64_flush_pending(rv64_jit_state_t *jit) {
+    rv64_jit_os_flush_icache(jit);
 }
 
 #define A64_NOP 0xd503201fu
@@ -292,6 +202,8 @@ static void leave(a64_t *b) { jump(b, b->jit->exit_epilogue_off); }
 static void jit_detect_cpu_features(rv64_jit_state_t *jit) {
     jit->has_fma3 = true; /* fused multiply-add is baseline on arm64 */
     jit->has_sha2 = rv64_host_has_sha2();
+    jit->host_caps = OCRISCV_HOST_CAP_FMA3 | OCRISCV_HOST_CAP_SIMD128 |
+                     (jit->has_sha2 ? OCRISCV_HOST_CAP_SHA2 : 0ULL);
 }
 static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     a64_t code = {.jit = jit, .cap = jit->code_cap};

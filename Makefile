@@ -29,7 +29,7 @@ SRC := src/ocriscv_native.c src/ocriscv_jit.c $(PLATFORM_SRC) $(MEDIA_SRC)
 
 CORE_MOD_HDR := $(wildcard src/core/*.h)
 JNI_HDR := $(wildcard src/jni/*.h)
-JIT_MOD_HDR := $(wildcard src/jit/*.h src/jit/batch/*.h src/jit/arch/*/*.h)
+JIT_MOD_HDR := $(wildcard src/jit/*.h src/jit/passes/*.h src/jit/batch/*.h src/jit/arch/*/*.h)
 SUBSYS_HDR := $(wildcard src/bus/*.h src/boards/*.h src/devices/*/*.h src/backends/*.h)
 HDR := src/ocriscv_native.h src/ocriscv_jit.h include/ocriscv.h include/ocriscv_plugin.h $(CORE_MOD_HDR) $(JNI_HDR) $(JIT_MOD_HDR) $(SUBSYS_HDR)
 
@@ -163,6 +163,9 @@ test-core: core cli
 	$(CC_LINUX) -O2 -std=c11 -Wall -Wextra -shared -fPIC -Iinclude tests/sample_acme_plugin.c -o "$$tmp/acme_plugin.so"; \
 	$(CC_LINUX) $(CORE_CFLAGS) tests/zero_recompile_ext_test.c $(CORE_LIB) -lm -ldl -o "$$tmp/zero_recomp_test"; \
 	"$$tmp/zero_recomp_test" "$$tmp/acme_plugin.so"; \
+	$(CC_LINUX) -O2 -std=c11 -Wall -Wextra -shared -fPIC -Iinclude tests/sample_jit_ext_plugin.c -o "$$tmp/jit_ext_plugin.so"; \
+	$(CC_LINUX) $(CORE_CFLAGS) tests/pluggable_jit_test.c $(CORE_LIB) -lm -ldl -o "$$tmp/pluggable_jit_test"; \
+	"$$tmp/pluggable_jit_test" "$$tmp/jit_ext_plugin.so"; \
 	sh tests/run_core_cli_test.sh "$(CLI_BIN)"; \
 	echo "Core/CLI tests OK"
 

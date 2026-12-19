@@ -1592,6 +1592,8 @@ void ocriscv_set_privilege(ocriscv_machine_t *machine, uint32_t hart, int privil
 /* JIT control */
 void ocriscv_set_jit_enabled(ocriscv_machine_t *machine, bool enabled);
 bool ocriscv_is_jit_active(const ocriscv_machine_t *machine, uint32_t hart);
+int32_t ocriscv_jit_compiled_blocks(const ocriscv_machine_t *machine, uint32_t hart);
+uint64_t ocriscv_jit_exec_steps(const ocriscv_machine_t *machine, uint32_t hart);
 
 /* Execution and MMIO handoff */
 int ocriscv_run_slice(ocriscv_machine_t *machine, uint32_t hart, int32_t max_steps,
@@ -1845,6 +1847,330 @@ bool ocriscv_notify_machine_init(ocriscv_machine_t *machine, ocriscv_plic_t *pli
 bool ocriscv_plugin_load(const char *path, const char *plugin_args);
 size_t ocriscv_plugin_load_dir(const char *dir_path);
 size_t ocriscv_plugin_count(void);
+
+/* --- Pluggable JIT Optimization Passes, Loop Idioms & Dynamic Host Backends --- */
+#ifndef OCRISCV_JIT_EXT_TYPES_DEFINED
+#define OCRISCV_JIT_EXT_TYPES_DEFINED
+
+#define OCRISCV_JIT_IR_MAX_INSNS 256U
+
+/* Decoded instruction classification (`ocriscv_jit_insn_t::ikind`) */
+#define OCRISCV_IKIND_INLINE     0U
+#define OCRISCV_IKIND_FP_MID     1U
+#define OCRISCV_IKIND_SYS_HELPER 2U
+#define OCRISCV_IKIND_ILLEGAL    3U
+#define OCRISCV_IKIND_VEC_MID    4U
+
+/* Rewritable IR slot lifecycle state (`ocriscv_jit_opt_plan_t::state[i]`) */
+#define OCRISCV_JIT_IR_NORMAL       0U /* Unclaimed scalar instruction */
+#define OCRISCV_JIT_IR_DEAD_SKIP    1U /* Dead intermediate elided by a Super-Op */
+#define OCRISCV_JIT_IR_LIVE_TEMP    2U /* Live intermediate evaluated normally, locked from deletion */
+#define OCRISCV_JIT_IR_SUPEROP_HEAD 3U /* Fused Super-Op head carrying `plan->sop[i]` */
+
+/* Target-independent Super-Op opcodes (`ocriscv_jit_superop_t::kind`) */
+#define OCRISCV_JIT_SOP_NONE           0U
+#define OCRISCV_JIT_SOP_ROR            1U /* dst = ror{64,32}(src0, imm0); flags bit0 = is_w */
+#define OCRISCV_JIT_SOP_NOT_LOGIC      2U /* dst = src1 {^,|,&} ~src0; imm0 = f3 (4=XNOR,6=ORN,7=ANDN) */
+#define OCRISCV_JIT_SOP_SCALED_ADDR_UW 3U /* dst = src0(base) + (zext32(src1(idx)) << imm0(shift)) */
+#define OCRISCV_JIT_SOP_BITFIELD_EXT   4U /* dst = (src0 >> imm0) & ((1<<imm1)-1); flags bit0 = is_w */
+#define OCRISCV_JIT_SOP_WIDTH_EXT      5U /* dst = {s,z}ext(src0, imm0(width)); flags bit0 = is_arith */
+#define OCRISCV_JIT_SOP_INT_MADD       6U /* dst = src2(acc) + src0(a) * src1(b); flags bit0 = is_w */
+#define OCRISCV_JIT_SOP_ALU_IMM32      7U /* dst = src0 {+,^,|,&} simm32; imm0 = f3(0/4/6/7), flags bit0 = is_w */
+
+/* Single-pass Pass-1 TB trait bitmask (`tb_traits` / `req_tb_traits`) */
+#define OCRISCV_JIT_TRAIT_LAZY_S32   (1ULL << 0)
+#define OCRISCV_JIT_TRAIT_WORD_PROD  (1ULL << 1)
+#define OCRISCV_JIT_TRAIT_IMM_SHIFT1 (1ULL << 2)
+#define OCRISCV_JIT_TRAIT_IMM_SHIFT2 (1ULL << 3)
+#define OCRISCV_JIT_TRAIT_NOT_IMM    (1ULL << 4)
+#define OCRISCV_JIT_TRAIT_MUL        (1ULL << 5)
+#define OCRISCV_JIT_TRAIT_MULTI_LOAD (1ULL << 6)
+#define OCRISCV_JIT_TRAIT_ALU_IMM2   (1ULL << 7)
+#define OCRISCV_JIT_TRAIT_SELF_LOOP  (1ULL << 8)
+#define OCRISCV_JIT_TRAIT_LEN_GE_2   (1ULL << 9)
+#define OCRISCV_JIT_TRAIT_LEN_GE_3   (1ULL << 10)
+#define OCRISCV_JIT_TRAIT_CUSTOM_OP  (1ULL << 11)
+
+/* Target backend lowering capability bitmask (`caps->cap_mask` / `req_target_caps`) */
+#define OCRISCV_JIT_CAP_ROR          (1ULL << 0)
+#define OCRISCV_JIT_CAP_NOT_COMBINE  (1ULL << 1)
+#define OCRISCV_JIT_CAP_ADDR_ZEXT    (1ULL << 2)
+#define OCRISCV_JIT_CAP_BITFIELD_EXT (1ULL << 3)
+#define OCRISCV_JIT_CAP_WIDTH_EXT    (1ULL << 4)
+#define OCRISCV_JIT_CAP_INT_MADD     (1ULL << 5)
+#define OCRISCV_JIT_CAP_LOAD_BURST   (1ULL << 6)
+#define OCRISCV_JIT_CAP_ALU_IMM32    (1ULL << 7)
+
+/* Host CPU hardware capability flags (`arena->host_caps` / `idiom->req_host_caps`) */
+#define OCRISCV_HOST_CAP_BMI2        (1ULL << 0)
+#define OCRISCV_HOST_CAP_AVX         (1ULL << 1)
+#define OCRISCV_HOST_CAP_FMA3        (1ULL << 2)
+#define OCRISCV_HOST_CAP_SHA2        (1ULL << 3)
+#define OCRISCV_HOST_CAP_POPCNT      (1ULL << 4)
+#define OCRISCV_HOST_CAP_LZCNT       (1ULL << 5)
+#define OCRISCV_HOST_CAP_TZCNT       (1ULL << 6)
+#define OCRISCV_HOST_CAP_SIMD128     (1ULL << 7)
+
+typedef struct ocriscv_jit_insn {
+    uint64_t pc;
+    uint32_t insn;
+    uint16_t page_off;     /* offset within cur_va_page (0..0xFFE) */
+    uint16_t jal_link_off; /* offset within cur_va_page for inlined JAL link */
+    uint8_t  len;
+    uint8_t  opcode;
+    uint8_t  rd, rs1, rs2, rs3;
+    uint8_t  f3, f7;
+    uint8_t  ikind;
+    bool     is_inlined_jal;
+} ocriscv_jit_insn_t;
+
+typedef struct ocriscv_jit_superop {
+    uint8_t kind;
+    uint8_t dst;
+    uint8_t src0;
+    uint8_t src1;
+    uint8_t src2;
+    uint8_t imm0;
+    uint8_t imm1;
+    uint8_t flags;
+    int32_t simm32;
+} ocriscv_jit_superop_t;
+
+typedef struct ocriscv_jit_load_burst {
+    uint8_t  len;      /* >= 2 at burst head, 0 otherwise */
+    uint8_t  member;   /* 1 for non-head members covered by an earlier burst head */
+    uint8_t  base;     /* shared rs1 (1..31) */
+    int16_t  min_off;  /* minimum byte offset from base */
+    uint16_t span;     /* (max_last - min_off + 1), in 1..4096 */
+} ocriscv_jit_load_burst_t;
+
+typedef struct ocriscv_jit_target_caps {
+    uint64_t cap_mask;            /* OCRISCV_JIT_CAP_* bitmask */
+    uint64_t ext_zero_mask;       /* bit w (1..63): single-insn zero-extract of low w bits */
+    uint64_t ext_sign_mask;       /* bit w (1..63): single-insn sign-extract of low w bits */
+    uint8_t  not_combine_mask;    /* bit f3 (4=XNOR, 6=ORN, 7=ANDN) */
+    uint8_t  max_addr_zext_shift; /* max k for base + (zext32(idx) << k) */
+} ocriscv_jit_target_caps_t;
+
+typedef struct ocriscv_jit_opt_plan {
+    uint32_t                 s32_before[OCRISCV_JIT_IR_MAX_INSNS];
+    uint8_t                  omit_ext[OCRISCV_JIT_IR_MAX_INSNS];
+    uint8_t                  state[OCRISCV_JIT_IR_MAX_INSNS];
+    ocriscv_jit_superop_t    sop[OCRISCV_JIT_IR_MAX_INSNS];
+    ocriscv_jit_load_burst_t burst[OCRISCV_JIT_IR_MAX_INSNS];
+    uint32_t                 load_clobber_mask;
+    uint64_t                 tb_traits;
+    bool                     has_s32;
+    bool                     has_omit_ext;
+    bool                     has_state;
+    bool                     has_any_superop;
+    bool                     has_burst;
+} ocriscv_jit_opt_plan_t;
+
+typedef struct ocriscv_jit_opt_ctx {
+    const ocriscv_jit_insn_t        *insns;
+    uint32_t                         count;
+    uint64_t                         tb_traits;
+    const ocriscv_jit_target_caps_t *caps;
+    bool                             lazy_s32;
+    ocriscv_jit_opt_plan_t          *plan;
+} ocriscv_jit_opt_ctx_t;
+
+typedef uint32_t (*ocriscv_jit_opt_pass_fn)(ocriscv_jit_opt_ctx_t *ctx, void *user);
+
+typedef struct ocriscv_jit_opt_pass {
+    const char             *name;
+    const char             *description;
+    uint32_t                phase_order;     /* 100=dataflow, 200=ALU superops, 300=memory */
+    uint64_t                req_tb_traits;   /* OCRISCV_JIT_TRAIT_* fast bitmask filter */
+    uint64_t                req_target_caps; /* OCRISCV_JIT_CAP_* backend requirement */
+    ocriscv_jit_opt_pass_fn run;
+    void                   *user;
+} ocriscv_jit_opt_pass_t;
+
+/* Pluggable TB Loop / Macro-Idiom Native Accelerator */
+typedef bool (*ocriscv_jit_idiom_match_fn)(void *cpu_ctx,
+                                           const ocriscv_jit_insn_t *insns,
+                                           uint32_t count,
+                                           bool is_self_loop,
+                                           uint32_t tb_flags,
+                                           uint64_t start_pc,
+                                           void *user,
+                                           uint64_t *out_exit_pc,
+                                           uint64_t *out_meta);
+
+typedef int64_t (*ocriscv_jit_idiom_exec_fn)(void *cpu_ctx, uint64_t budget, uint64_t meta);
+
+typedef struct ocriscv_jit_idiom {
+    const char                *name;
+    const char                *description;
+    uint64_t                   req_host_caps;
+    bool                       loop_only;
+    bool                       forbid_smp;
+    bool                       is_4arg_pc;
+    ocriscv_jit_idiom_match_fn match;
+    ocriscv_jit_idiom_exec_fn  exec;
+    uintptr_t                  raw_fn_addr;
+    void                      *user;
+} ocriscv_jit_idiom_t;
+
+typedef struct ocriscv_jit_idiom_match {
+    uintptr_t fn_addr;
+    uint64_t  exit_pc;
+    uint64_t  meta;
+    bool      is_4arg_pc;
+} ocriscv_jit_idiom_match_t;
+
+/* Pass-1 Frontend summary passed uniformly to all static & dynamic JIT backends */
+typedef struct ocriscv_jit_tb_front {
+    const ocriscv_jit_insn_t *insns;
+    uint16_t                  count;
+    uint64_t                  start_pc;
+    uint64_t                  cur_pc;
+    uint64_t                  page_base_va;
+    uint32_t                  ram_page_4k;
+    uint32_t                  flags;
+    uint32_t                  load_clobber_mask;
+    uint64_t                  tb_traits;
+    uint64_t                  compile_vtype_hint;
+    bool                      tb_traits_valid;
+    bool                      ended_with_term;
+    bool                      is_cross_page_tb;
+    bool                      is_self_loop;
+    bool                      is_single_step;
+    bool                      tb_uses_fp_flags;
+    bool                      tb_writes_fp;
+    bool                      has_slow_before_first_fp_write;
+    uint16_t                 *gpr_score;
+    const bool               *gpr_written;
+    const uint16_t           *fpr_d_score;
+    const bool               *fpr_d_written;
+    const bool               *fpr_used_s;
+    void                     *hot_tb_ptr;
+} ocriscv_jit_tb_front_t;
+
+/* Dynamic Host JIT Backend Code Arena & Frozen Core ABI Descriptor */
+typedef struct ocriscv_jit_code_arena {
+    void    *jit_handle; /* opaque rv64_jit_state_t* passed to os_publish_code */
+    uint8_t *exec_base;  /* executable RX mapping base */
+    uint8_t *write_base; /* writable RW alias base (equals exec_base when single-mapped) */
+    uint32_t alloc_size;
+    uint32_t main_cap;
+    bool     is_smp;
+    uint64_t host_caps;
+} ocriscv_jit_code_arena_t;
+
+typedef int64_t (*ocriscv_jit_enter_fn)(void *cpu_ctx, int64_t budget, void *tb_exec_entry);
+
+typedef struct ocriscv_jit_core_abi {
+    uint32_t abi_version;
+    uint32_t sizeof_cpu;
+    uint32_t off_regs;
+    uint32_t off_fregs;
+    uint32_t off_vregs;
+    uint32_t off_pc;
+    uint32_t off_cur_va_page;
+    uint32_t off_privilege;
+    uint32_t off_mstatus;
+    uint32_t off_satp;
+    uint32_t off_async_exit_flags;
+    uint32_t off_softmmu_r_active;
+    uint32_t off_softmmu_w_fast;
+    uint32_t off_jit_l1_cache;
+    uint32_t off_jit_l1_tag;
+    uint32_t off_jit_icache;
+    uint32_t off_jit_exit_code;
+    uint32_t off_jit_need_interp;
+    uint32_t off_jit_last_patch_off;
+    uint32_t off_jit_last_patch_flags;
+    uint32_t off_jit_last_patch_pa_page;
+    uint32_t off_jit_last_patch_is_cross;
+
+    /* Core compiler services & C execution helpers callable by external JIT backends */
+    void (*run_opt_passes)(const ocriscv_jit_insn_t *insns, uint32_t count,
+                           const ocriscv_jit_target_caps_t *caps,
+                           bool lazy_s32, bool tier0,
+                           uint64_t precomputed_traits, uint32_t precomputed_clobber,
+                           bool traits_valid, ocriscv_jit_opt_plan_t *out_plan);
+    bool (*match_idiom)(void *cpu_ctx, const ocriscv_jit_insn_t *insns, uint32_t count,
+                        bool is_self_loop, uint32_t tb_flags, uint64_t start_pc,
+                        uint64_t host_caps, bool is_smp,
+                        ocriscv_jit_idiom_match_t *out_match);
+    void (*os_publish_code)(void *jit_handle, uint32_t from_off, uint32_t to_off);
+    int  (*step_guest_insn)(void *cpu_ctx, uint32_t insn, uint64_t pc, uint8_t len);
+} ocriscv_jit_core_abi_t;
+
+typedef struct ocriscv_jit_backend {
+    const char *name;
+    const char *host_arch;
+    const char *description;
+    uint16_t    max_tb_insns;
+    uint16_t    retry_insns;
+    uint32_t    max_tb_bytes;
+    bool        supports_tier0;
+    bool        allow_tail_self_loop;
+    uint8_t     tier0_entry_patch_disp;
+
+    bool (*init_hart)(const ocriscv_jit_code_arena_t *arena,
+                      const ocriscv_jit_core_abi_t *core_abi,
+                      void *backend_user,
+                      uint32_t *out_trampoline_end,
+                      ocriscv_jit_enter_fn *out_enter_fn,
+                      void **out_hart_priv);
+
+    void (*destroy_hart)(void *hart_priv, void *backend_user);
+
+    uint32_t (*compile_tb)(const ocriscv_jit_code_arena_t *arena,
+                           void *hart_priv,
+                           void *cpu_ctx,
+                           const ocriscv_jit_tb_front_t *front,
+                           uint32_t tb_start_off,
+                           uint32_t tb_buf_cap,
+                           bool is_tier0,
+                           void *backend_user);
+
+    void (*patch_chain)(const ocriscv_jit_code_arena_t *arena,
+                        void *hart_priv,
+                        uint32_t patch_off,
+                        uint32_t target_off,
+                        void *backend_user);
+
+    void (*patch_cross_l1_fallback)(const ocriscv_jit_code_arena_t *arena,
+                                    void *hart_priv,
+                                    uint32_t pending_patch_off,
+                                    void *backend_user);
+
+    void *backend_user;
+} ocriscv_jit_backend_t;
+
+#endif /* OCRISCV_JIT_EXT_TYPES_DEFINED */
+
+bool ocriscv_register_jit_opt_pass(const ocriscv_jit_opt_pass_t *pass);
+size_t ocriscv_jit_opt_pass_count(void);
+const ocriscv_jit_opt_pass_t *ocriscv_jit_opt_pass_at(size_t index);
+bool ocriscv_jit_opt_pass_is_enabled(size_t index);
+bool ocriscv_jit_opt_pass_set_enabled(const char *name, bool enabled);
+bool ocriscv_jit_opt_pass_set_only_csv(const char *csv_names);
+void ocriscv_jit_opt_pass_stats(size_t index, uint64_t *out_invocations, uint64_t *out_hits);
+void ocriscv_jit_opt_pass_reset_stats(void);
+
+bool ocriscv_register_jit_idiom(const ocriscv_jit_idiom_t *idiom);
+size_t ocriscv_jit_idiom_count(void);
+const ocriscv_jit_idiom_t *ocriscv_jit_idiom_at(size_t index);
+bool ocriscv_jit_idiom_is_enabled(size_t index);
+bool ocriscv_jit_idiom_set_enabled(const char *name, bool enabled);
+uint64_t ocriscv_jit_idiom_matches(size_t index);
+void ocriscv_jit_idiom_reset_stats(void);
+
+bool ocriscv_register_jit_backend(const ocriscv_jit_backend_t *backend);
+size_t ocriscv_jit_backend_count(void);
+const ocriscv_jit_backend_t *ocriscv_jit_backend_at(size_t index);
+const ocriscv_jit_backend_t *ocriscv_jit_active_backend(void);
+bool ocriscv_select_jit_backend(const char *name_or_plugin_path);
+
+uint64_t *ocriscv_jit_cpu_regs(void *cpu_ctx);
+uint8_t *ocriscv_jit_cpu_translate_ram(void *cpu_ctx, uint64_t guest_va,
+                                       bool is_write, uint32_t *out_page_rem);
 
 /* --- Pure-C VM snapshot export/import (OCRSNAP1 container, version 2) --- */
 typedef bool (*ocriscv_snapshot_save_fn)(void *user, uint8_t **out_data, size_t *out_len);

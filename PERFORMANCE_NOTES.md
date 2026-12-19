@@ -6,6 +6,38 @@ x86-64 changes are also verified under `qemu-x86_64`.
 
 ## Landed
 
+## Non-Intrusive Headless Linux Server VMM Profile (`-DOCRISCV_MINIMAL`, `0014`)
+
+Optional size-trimmed server VMM targets (`make minimal` & `make minimal-size`, `0014`):
+- **Zero Impact on Default Full Build**: `make all`, `make core`, `make cli`, `make test-core`,
+  `make test-jit`, and `make check-macos-hal` remain 100% unchanged (`ocriscv-cli` stripped =
+  `1,260,576` B / `1,231.0 KiB`, `libocriscv.so` stripped = `1,602,888` B / `1,565.3 KiB`).
+- **Clean Peripheral & Codec Pruning (`MINIMAL_PLATFORM_SRC` + `-DOCRISCV_MINIMAL`)**:
+  - Excludes 25 optional multimedia/GUI/PCI/audio/OC source & header files (`19,435` SLOC):
+    built-in H.264 & Opus codecs (`ocriscv_h264.c`, `ocriscv_opus.c`, `h264_neon.h`), OpenComputers
+    bridge/GUI (`devices/oc/*`), PCIe/USB/Bochs/AC97/HDA (`bus/ocriscv_pci.c`, `devices/pci/*`),
+    desktop VirtIO (`virtio_gpu`, `virtio_input`, `virtio_sound`, `virtio_scsi`), `framebuffer`,
+    `sb16`, `audio_channel`, and `optical_archive`; also replaces the 64 KiB `.rodata` zero page in
+    `snap_page_is_zero` under `OCRISCV_MINIMAL` with an alignment-safe 64-bit word scan.
+  - Preserves 100% of headless Linux Server VMM capabilities (`81` C/H files, `45,121` SLOC):
+    full `RV64IMAFDCV` + `Zba/Zbb/Zbs/Zicond/Zicbom/Zicboz` CPU + `Sv39/48/57` + hardware `Svadu`,
+    full Native Host JIT (`x86_64`/`AArch64` + 9 Pass-1.5 passes + 5 idioms + dynamic backend ABI),
+    full Two-Tier ratified RISC-V SBI v3.0, PLIC, CLINT, 16550A UART, Goldfish RTC, Syscon, `fw_cfg`,
+    Dual PFlash (EDK II UEFI), SoC DMA, `VirtIO-Block` (`raw`/`QCOW2`/`VHDX`/`VMDK`/`VDI`/`ISO9660`/`GPT`/`zlib`),
+    `VirtIO-Net` (user-mode TCP/IP stack), `VirtIO-Console`, FDT v17 builder/parser, `.board`/`.dtb`
+    auto-discovery, `.so`/`.dll` plugin SDK, and VM snapshot save/load.
+- **Measured x86-64 Binary Footprint & Linux 6.12.120 Benchmark Parity**:
+  - `make minimal` (`-O3`, contiguous core/JIT `.text` + `--gc-sections` on platform TUs):
+    `ocriscv-cli-minimal` = `962,648` B raw / `916,448` B stripped (`895.0 KiB` / `0.87 MiB`, `-27.3%`);
+    `libocriscv-minimal.so` = `987,400` B stripped (`964.3 KiB`, `-38.4%`); 4-round ABBA Linux 6.12
+    `ALL_BENCH` = `-1.15%` faster than Full (`3042.20 ms` vs `3077.51 ms`), clean `-j4` build `15.67 s`.
+  - `make minimal-size` (`-Os -ffunction-sections -fdata-sections -fno-unwind-tables` + `-Wl,--gc-sections`):
+    `ocriscv-cli-tiny` = `552,128` B raw / `498,672` B stripped (`487.0 KiB` / `0.48 MiB`, `-60.4%`,
+    **`30.6x` smaller** than `qemu-system-riscv64`'s `14,922.4 KiB`); `libocriscv-tiny.so` = `540,944` B
+    stripped (`528.3 KiB`, `-66.3%`); steady-state JIT compute on Linux 6.12 (`PY_1M`, `SHA256_50`,
+    `DISK_32M`, `C_INT_MEM`, `C_FP64`) matches `-O3` within `-3.1%..+0.0%` (`ALL_BENCH` `+3.09%`),
+    clean `-j4` build `10.65 s`.
+
 ## Modular Two-Tier Pure-C11 RISC-V SBI v3.0 Subsystem & Hardware Svadu Fast-Path (`0013`)
 
 Architecture & ratified RISC-V SBI v3.0 compliance (`0013`):

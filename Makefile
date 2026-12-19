@@ -178,3 +178,108 @@ test-jit:
 	@set -e; runner=$$(mktemp); trap 'rm -f "$$runner"' EXIT; \
 	$(CC_LINUX) $(CFLAGS_COMMON) -DOCRISCV_NO_JNI -DOCRISCV_H264_NO_JNI -DOCRISCV_OPUS_NO_JNI \
 		tests/jit_parity.c src/ocriscv_jit.c $(PLATFORM_SRC) -lm -ldl -pthread -o "$$runner"; "$$runner"
+
+# Optional Headless Linux Server VMM profile (-DOCRISCV_MINIMAL):
+# Strips H.264/Opus codecs, OpenComputers GUI/Bridge, PCI/USB/Audio/GPU/Framebuffer
+# while preserving full RV64GCV+Svadu CPU, Native Host JIT, Two-Tier Host-SBI v3.0,
+# PLIC/CLINT/UART/RTC/Syscon/fw_cfg/PFlash/DMA, VirtIO Block/Net/Console, FDT/DTB,
+# dynamic .so/.dll plugin SDK, and VM snapshots. Default targets remain untouched.
+MINIMAL_BUS_SRC := src/bus/ocriscv_platform.c src/bus/ocriscv_plic.c
+MINIMAL_VIRTIO_SRC := src/devices/virtio/ocriscv_virtio_block.c src/devices/virtio/ocriscv_virtio_console.c \
+	src/devices/virtio/ocriscv_virtio_net.c src/devices/virtio/ocriscv_multiport.c
+MINIMAL_SOC_DEV_SRC := src/devices/soc/ocriscv_uart.c src/devices/soc/ocriscv_basic_dev.c \
+	src/devices/soc/ocriscv_pflash.c src/devices/soc/ocriscv_soc_dma.c
+MINIMAL_BACKEND_SRC := src/backends/ocriscv_disk_images.c src/backends/ocriscv_storage_extra.c \
+	src/backends/ocriscv_iso_backend.c src/backends/ocriscv_gpt.c src/backends/ocriscv_zlib.c \
+	src/backends/ocriscv_net_stack.c src/backends/ocriscv_net_posix.c
+MINIMAL_PLATFORM_SRC := $(SBI_SRC) $(MINIMAL_BUS_SRC) $(BOARDS_SRC) $(MINIMAL_VIRTIO_SRC) \
+	$(MINIMAL_SOC_DEV_SRC) $(MINIMAL_BACKEND_SRC)
+
+MIN_DIR := $(CORE_DIR)/minimal
+MIN_LIB := $(CORE_DIR)/libocriscv-minimal.a
+MIN_SO  := $(CORE_DIR)/libocriscv-minimal.so
+MIN_CLI := $(CORE_DIR)/ocriscv-cli-minimal
+MIN_CORE_CFLAGS := -O3 -fomit-frame-pointer -fno-math-errno \
+	-std=c11 -Wall -Wextra -pthread -DOCRISCV_NO_JNI -DOCRISCV_MINIMAL -fPIC $(INC_DIRS)
+MIN_CFLAGS := $(MIN_CORE_CFLAGS) -ffunction-sections -fdata-sections
+MIN_LDFLAGS := -Wl,--gc-sections
+
+TINY_DIR := $(CORE_DIR)/tiny
+TINY_LIB := $(CORE_DIR)/libocriscv-tiny.a
+TINY_SO  := $(CORE_DIR)/libocriscv-tiny.so
+TINY_CLI := $(CORE_DIR)/ocriscv-cli-tiny
+TINY_CFLAGS := -Os -fomit-frame-pointer -fno-math-errno -ffunction-sections -fdata-sections \
+	-fno-unwind-tables -fno-asynchronous-unwind-tables \
+	-std=c11 -Wall -Wextra -pthread -DOCRISCV_NO_JNI -DOCRISCV_MINIMAL -fPIC $(INC_DIRS)
+TINY_LDFLAGS := -Wl,--gc-sections
+
+MIN_OBJS := $(MIN_DIR)/ocriscv_native.o $(MIN_DIR)/ocriscv_jit.o \
+	$(patsubst src/%.c,$(MIN_DIR)/%.o,$(MINIMAL_PLATFORM_SRC))
+TINY_OBJS := $(TINY_DIR)/ocriscv_native.o $(TINY_DIR)/ocriscv_jit.o \
+	$(patsubst src/%.c,$(TINY_DIR)/%.o,$(MINIMAL_PLATFORM_SRC))
+
+.PHONY: minimal minimal-size test-minimal
+minimal: $(MIN_LIB) $(MIN_SO) $(MIN_CLI)
+minimal-size: $(TINY_LIB) $(TINY_SO) $(TINY_CLI)
+
+$(MIN_DIR)/ocriscv_native.o: src/ocriscv_native.c src/ocriscv_native.h src/ocriscv_jit.h include/ocriscv.h $(CORE_MOD_HDR) $(JIT_MOD_HDR) $(SUBSYS_HDR)
+	@mkdir -p $(dir $@)
+	$(CC_LINUX) $(MIN_CORE_CFLAGS) -c $< -o $@
+
+$(MIN_DIR)/ocriscv_jit.o: src/ocriscv_jit.c src/ocriscv_jit.h src/ocriscv_native.h $(JIT_MOD_HDR)
+	@mkdir -p $(dir $@)
+	$(CC_LINUX) $(MIN_CORE_CFLAGS) $(if $(filter aarch64 arm64,$(HOST_ARCH)),-march=armv8-a,) -c $< -o $@
+
+$(MIN_DIR)/%.o: src/%.c include/ocriscv.h $(SUBSYS_HDR)
+	@mkdir -p $(dir $@)
+	$(CC_LINUX) $(MIN_CFLAGS) -c $< -o $@
+
+$(MIN_LIB): $(MIN_OBJS)
+	$(AR) rcs $@ $^
+
+$(MIN_SO): $(MIN_OBJS)
+	$(CC_LINUX) -shared -pthread $(MIN_LDFLAGS) -o $@ $^ -lm -ldl
+
+$(MIN_CLI): cli/ocriscv-cli.c $(MIN_LIB) include/ocriscv.h
+	@mkdir -p $(CORE_DIR)
+	$(CC_LINUX) $(MIN_CFLAGS) $< $(MIN_LIB) -pthread $(MIN_LDFLAGS) -lm -ldl -o $@
+
+$(TINY_DIR)/ocriscv_native.o: src/ocriscv_native.c src/ocriscv_native.h src/ocriscv_jit.h include/ocriscv.h $(CORE_MOD_HDR) $(JIT_MOD_HDR) $(SUBSYS_HDR)
+	@mkdir -p $(dir $@)
+	$(CC_LINUX) $(TINY_CFLAGS) -c $< -o $@
+
+$(TINY_DIR)/ocriscv_jit.o: src/ocriscv_jit.c src/ocriscv_jit.h src/ocriscv_native.h $(JIT_MOD_HDR)
+	@mkdir -p $(dir $@)
+	$(CC_LINUX) $(TINY_CFLAGS) $(if $(filter aarch64 arm64,$(HOST_ARCH)),-march=armv8-a,) -c $< -o $@
+
+$(TINY_DIR)/%.o: src/%.c include/ocriscv.h $(SUBSYS_HDR)
+	@mkdir -p $(dir $@)
+	$(CC_LINUX) $(TINY_CFLAGS) -c $< -o $@
+
+$(TINY_LIB): $(TINY_OBJS)
+	$(AR) rcs $@ $^
+
+$(TINY_SO): $(TINY_OBJS)
+	$(CC_LINUX) -shared -pthread $(TINY_LDFLAGS) -o $@ $^ -lm -ldl
+
+$(TINY_CLI): cli/ocriscv-cli.c $(TINY_LIB) include/ocriscv.h
+	@mkdir -p $(CORE_DIR)
+	$(CC_LINUX) $(TINY_CFLAGS) $< $(TINY_LIB) -pthread $(TINY_LDFLAGS) -lm -ldl -o $@
+
+test-minimal: minimal minimal-size
+	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	$(CC_LINUX) -O2 -std=c11 -Wall -Wextra -shared -fPIC -Iinclude tests/sample_acme_plugin.c -o "$$tmp/acme_plugin.so"; \
+	$(CC_LINUX) -O2 -std=c11 -Wall -Wextra -shared -fPIC -Iinclude tests/sample_jit_ext_plugin.c -o "$$tmp/jit_ext_plugin.so"; \
+	for pair in "$(MIN_LIB):$(MIN_CLI)" "$(TINY_LIB):$(TINY_CLI)"; do \
+		lib="$${pair%%:*}"; cli_bin="$${pair#*:}"; \
+		$(CC_LINUX) $(MIN_CFLAGS) tests/core_api_test.c "$$lib" $(MIN_LDFLAGS) -lm -ldl -o "$$tmp/core_test"; \
+		"$$tmp/core_test"; \
+		$(CC_LINUX) $(MIN_CFLAGS) tests/zero_recompile_ext_test.c "$$lib" $(MIN_LDFLAGS) -lm -ldl -o "$$tmp/zero_recomp_test"; \
+		"$$tmp/zero_recomp_test" "$$tmp/acme_plugin.so"; \
+		$(CC_LINUX) $(MIN_CFLAGS) tests/pluggable_jit_test.c "$$lib" $(MIN_LDFLAGS) -lm -ldl -o "$$tmp/pluggable_jit_test"; \
+		"$$tmp/pluggable_jit_test" "$$tmp/jit_ext_plugin.so"; \
+		$(CC_LINUX) $(MIN_CFLAGS) tests/sbi_v3_conformance_test.c "$$lib" $(MIN_LDFLAGS) -lm -ldl -o "$$tmp/sbi_v3_test"; \
+		"$$tmp/sbi_v3_test" "$$tmp/jit_ext_plugin.so"; \
+		OCRISCV_TEST_MINIMAL=1 sh tests/run_core_cli_test.sh "$$cli_bin"; \
+	done; \
+	echo "Minimal/Tiny Server VMM tests OK"

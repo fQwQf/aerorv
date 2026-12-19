@@ -52,8 +52,15 @@ set +e
 savrc=$?
 out=$("$cli" --snapshot-load "$tmp/snap.bin" --max-steps 10000 2>/dev/null)
 loadrc=$?
-out2=$("$cli" --raw --base 0x80000000 --pflash "$tmp/pf.bin" --rtc --fwcfg --virtio-console --virtio-net --virtio-gpu --virtio-input --virtio-sound --virtio-scsi --scsi-drive "$tmp/raw.img" --oc-bridge --gfx --pci --bochs-display --xhci --ac97 --hda --sb16 "$tmp/smoke.bin")
-allrc=$?
+if [ "${OCRISCV_TEST_MINIMAL:-0}" = "1" ]; then
+  out2=$("$cli" --raw --base 0x80000000 --pflash "$tmp/pf.bin" --rtc --fwcfg --virtio-console --virtio-net --drive "$tmp/raw.img" --dma "$tmp/smoke.bin")
+  allrc=$?
+  "$cli" --raw --virtio-gpu "$tmp/smoke.bin" >/dev/null 2>&1
+  if [ "$?" -ne 2 ]; then echo "Expected minimal build to reject --virtio-gpu" >&2; exit 1; fi
+else
+  out2=$("$cli" --raw --base 0x80000000 --pflash "$tmp/pf.bin" --rtc --fwcfg --virtio-console --virtio-net --virtio-gpu --virtio-input --virtio-sound --virtio-scsi --scsi-drive "$tmp/raw.img" --oc-bridge --gfx --pci --bochs-display --xhci --ac97 --hda --sb16 "$tmp/smoke.bin")
+  allrc=$?
+fi
 set -e
 [ "$savrc" -eq 7 ] && [ "$loadrc" -eq 7 ] && [ "$allrc" -eq 7 ] || { echo "CLI snapshot/device rc: $savrc/$loadrc/$allrc" >&2; exit 1; }
 printf '%s' "$out2" | grep -q '^CLI-OK$' || { echo "CLI all-device output mismatch: $out2" >&2; exit 1; }

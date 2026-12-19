@@ -119,6 +119,7 @@ static bool snapdev_clint_load(void *u, const uint8_t *data, size_t len) {
     if (r.fail) return false;
     return ocriscv_clint_dev_import_state((ocriscv_clint_dev_t *)u, &st);
 }
+#if !defined(OCRISCV_MINIMAL)
 static bool snapdev_bochs_save(void *u, uint8_t **out, size_t *len) {
     ocriscv_bochs_state_t st; memset(&st, 0, sizeof(st));
     ocriscv_bochs_display_get_state((ocriscv_bochs_display_t *)u, &st);
@@ -173,6 +174,7 @@ static bool snapdev_fb_load(void *u, const uint8_t *data, size_t len) {
     }
     return true;
 }
+#endif /* !OCRISCV_MINIMAL */
 bool ocriscv_snapshot_register_platform_devices(ocriscv_machine_t *m, ocriscv_plic_t *plic, ocriscv_uart_t *uart,
                                          ocriscv_clint_dev_t *clint, ocriscv_rtc_t *rtc,
                                          ocriscv_bochs_display_t *bochs, ocriscv_framebuffer_t *fb) {
@@ -182,8 +184,13 @@ bool ocriscv_snapshot_register_platform_devices(ocriscv_machine_t *m, ocriscv_pl
     if (uart) ok &= ocriscv_snapshot_register(m, "uart", uart, snapdev_uart_save, snapdev_uart_load);
     if (clint) ok &= ocriscv_snapshot_register(m, "clint", clint, snapdev_clint_save, snapdev_clint_load);
     if (rtc) ok &= ocriscv_snapshot_register(m, "rtc", rtc, snapdev_rtc_save, snapdev_rtc_load);
+#if !defined(OCRISCV_MINIMAL)
     if (bochs) ok &= ocriscv_snapshot_register(m, "bochs", bochs, snapdev_bochs_save, snapdev_bochs_load);
     if (fb) ok &= ocriscv_snapshot_register(m, "framebuffer", fb, snapdev_fb_save, snapdev_fb_load);
+#else
+    (void)bochs;
+    (void)fb;
+#endif
     return ok;
 }
 

@@ -813,6 +813,18 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
         fprintf(stderr, "ocriscv-cli: Linux boot requires --iso or --kernel\n");
         return false;
     }
+#if defined(OCRISCV_MINIMAL)
+    if (o->fb_enabled || o->fb_out != NULL || o->virtio_gpu || o->virtio_input ||
+        o->virtio_sound || o->virtio_scsi || o->scsi_count > 0 || o->virtio_oc ||
+        o->virtio_gfx || o->pci_enabled || o->pci_blk_count > 0 || o->bochs_display ||
+        o->xhci || o->ac97 || o->hda || o->sb16 ||
+        o->audio_out_path != NULL || o->audio_in_path != NULL) {
+        fprintf(stderr,
+                "ocriscv-cli: GUI/audio/PCI/OC peripheral option is disabled in this "
+                "headless server VMM build (-DOCRISCV_MINIMAL); use the full ocriscv-cli binary.\n");
+        return false;
+    }
+#endif
     return true;
 }
 
@@ -904,6 +916,7 @@ static void cli_uart_tx(void *user, uint8_t ch) {
     if (ch == '\n' || ch == '\r') fflush(stdout);
 }
 
+#if !defined(OCRISCV_MINIMAL)
 static bool write_fb_ppm(const char *path, ocriscv_framebuffer_t *fb) {
     if (path == NULL || fb == NULL) return true;
     int w = ocriscv_framebuffer_width(fb);
@@ -945,6 +958,7 @@ static size_t cli_audio_read(void *u, void *pcm, size_t bytes, uint32_t rate, ui
     return bytes;
 }
 static void cli_audio_active(void *u, bool pb, bool cap) { (void)u; (void)pb; (void)cap; }
+#endif /* !OCRISCV_MINIMAL */
 static void cli_console_tx(void *user, const uint8_t *data, size_t len) { (void)user; if (data && len) fwrite(data, 1, len, stdout); }
 static bool cli_path_ends(const char *path, const char *suffix) {
     if (!path || !suffix) return false;
@@ -1384,6 +1398,9 @@ int main(int argc, char **argv) {
     ocriscv_virtio_console_t *vcon = NULL;
     ocriscv_virtio_net_t *vnet = NULL;
     ocriscv_net_stack_t *net_stack = NULL;
+    ocriscv_bochs_display_t *bochs = NULL;
+    ocriscv_soc_dma_t *dma_dev = NULL;
+#if !defined(OCRISCV_MINIMAL)
     ocriscv_virtio_gpu_t *vgpu = NULL;
     ocriscv_virtio_input_t *vinput_kbd = NULL, *vinput_ptr = NULL;
     ocriscv_virtio_sound_t *vsnd = NULL;
@@ -1395,17 +1412,16 @@ int main(int argc, char **argv) {
     ocriscv_pci_bus_t *pci = NULL;
     ocriscv_virtio_pci_block_t *pci_blks[CLI_MAX_PCI_BLKS];
     ocriscv_block_backend_t *pci_backends[CLI_MAX_PCI_BLKS];
-    ocriscv_bochs_display_t *bochs = NULL;
     ocriscv_xhci_usb_t *xhci_dev = NULL;
     ocriscv_pci_ac97_t *ac97_dev = NULL;
     ocriscv_pci_hda_t *hda_dev = NULL;
     ocriscv_sb16_t *sb16_dev = NULL;
-    ocriscv_soc_dma_t *dma_dev = NULL;
-    memset(blocks, 0, sizeof(blocks));
-    memset(backends, 0, sizeof(backends));
     memset(scsi_backends, 0, sizeof(scsi_backends));
     memset(pci_blks, 0, sizeof(pci_blks));
     memset(pci_backends, 0, sizeof(pci_backends));
+#endif
+    memset(blocks, 0, sizeof(blocks));
+    memset(backends, 0, sizeof(backends));
     if (plic == NULL || uart == NULL || clint == NULL || syscon == NULL) {
         fprintf(stderr, "ocriscv-cli: failed to create platform devices\n");
         return 2;
@@ -1414,6 +1430,7 @@ int main(int argc, char **argv) {
     ocriscv_machine_add_device(m, ocriscv_uart_device(uart));
     ocriscv_machine_add_device(m, ocriscv_clint_dev_device(clint));
     ocriscv_machine_add_device(m, ocriscv_syscon_device(syscon));
+#if !defined(OCRISCV_MINIMAL)
     if (opts.fb_enabled) {
         fb = ocriscv_framebuffer_create(m, opts.fb_base, opts.fb_width, opts.fb_height, 0);
         if (fb == NULL) {
@@ -1422,6 +1439,7 @@ int main(int argc, char **argv) {
         }
         ocriscv_machine_add_device(m, ocriscv_framebuffer_device(fb));
     }
+#endif
     if (opts.with_rtc) {
         rtc = ocriscv_rtc_create(plic, OCRISCV_RTC_IRQ, NULL, NULL);
         if (rtc != NULL) ocriscv_machine_add_device(m, ocriscv_rtc_device(rtc));
@@ -1447,6 +1465,7 @@ int main(int argc, char **argv) {
         ocriscv_machine_add_device(m, ocriscv_virtio_block_device(blocks[i]));
     }
 
+#if !defined(OCRISCV_MINIMAL)
     cli_audio_state_t astate;
     memset(&astate, 0, sizeof(astate));
     if (opts.audio_out_path != NULL) {
@@ -1464,6 +1483,7 @@ int main(int argc, char **argv) {
     ahost.write_playback_le = cli_audio_write;
     ahost.read_capture_le = cli_audio_read;
     ahost.set_stream_active = cli_audio_active;
+#endif
 
     if (opts.pflash_path != NULL) {
         bool was_gz = false;
@@ -1520,6 +1540,7 @@ int main(int argc, char **argv) {
         if (vnet == NULL) { fprintf(stderr, "ocriscv-cli: failed to create virtio-net\n"); return 2; }
         ocriscv_machine_add_device(m, ocriscv_virtio_net_device(vnet));
     }
+#if !defined(OCRISCV_MINIMAL)
     if (opts.virtio_gpu) {
         uint32_t gw = opts.fb_width > 0 ? (uint32_t)opts.fb_width : 1024U;
         uint32_t gh = opts.fb_height > 0 ? (uint32_t)opts.fb_height : 768U;
@@ -1622,6 +1643,7 @@ int main(int argc, char **argv) {
         ocriscv_machine_add_device(m, ocriscv_sb16_device(sb16_dev));
         if (pci != NULL) (void)ocriscv_sb16_register_legacy_io(sb16_dev, pci);
     }
+#endif /* !OCRISCV_MINIMAL */
     if (opts.dma_enabled) {
         dma_dev = ocriscv_soc_dma_create(m, plic, OCRISCV_SOC_DMA_DEFAULT_IRQ, OCRISCV_SOC_DMA_BASE_ADDR);
         if (dma_dev == NULL) { fprintf(stderr, "ocriscv-cli: failed to create SoC DMA\n"); return 2; }
@@ -1823,15 +1845,18 @@ int main(int argc, char **argv) {
             exit_status = 2;
         }
     }
+#if !defined(OCRISCV_MINIMAL)
     if (opts.fb_out != NULL && fb != NULL) {
         (void)write_fb_ppm(opts.fb_out, fb);
     }
+#endif
     fflush(stdout);
     if (opts.jit_stats) {
         cli_print_jit_stats(stderr, m);
     }
     ocriscv_control_destroy(ctl);
     if (dma_dev) ocriscv_soc_dma_destroy(dma_dev);
+#if !defined(OCRISCV_MINIMAL)
     if (sb16_dev) ocriscv_sb16_destroy(sb16_dev);
     if (xhci_dev) ocriscv_xhci_usb_destroy(xhci_dev);
     if (bochs) ocriscv_bochs_display_destroy(bochs);
@@ -1851,15 +1876,18 @@ int main(int argc, char **argv) {
     if (vinput_kbd) ocriscv_virtio_input_destroy(vinput_kbd);
     if (vinput_ptr) ocriscv_virtio_input_destroy(vinput_ptr);
     if (vgpu) ocriscv_virtio_gpu_destroy(vgpu);
+#endif
     if (vnet) ocriscv_virtio_net_destroy(vnet);
     if (net_stack) ocriscv_net_stack_destroy(net_stack);
     if (vcon) ocriscv_virtio_console_destroy(vcon);
     if (pflash) ocriscv_pflash_destroy(pflash);
     if (pflash1) ocriscv_pflash_destroy(pflash1);
     if (pflash0) ocriscv_pflash_destroy(pflash0);
+#if !defined(OCRISCV_MINIMAL)
     if (astate.out) fclose(astate.out);
     free(astate.in_buf);
     if (fb) ocriscv_framebuffer_destroy(fb);
+#endif
     if (fwcfg) ocriscv_fwcfg_destroy(fwcfg);
     if (rtc) ocriscv_rtc_destroy(rtc);
     for (int i = 0; i < opts.drive_count; ++i) {

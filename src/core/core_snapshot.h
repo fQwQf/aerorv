@@ -380,8 +380,24 @@ static bool snap_fd_read_all(int fd, void *data, size_t len, uint64_t off) {
     return true;
 }
 static bool snap_page_is_zero(const uint8_t *p, uint32_t len) {
+#if defined(OCRISCV_MINIMAL)
+    uint32_t i = 0U;
+    if ((((uintptr_t)p) & 7U) == 0U) {
+        const uint64_t *w = (const uint64_t *)(const void *)p;
+        uint32_t n64 = len >> 3U;
+        for (uint32_t k = 0U; k < n64; ++k) {
+            if (w[k] != 0ULL) return false;
+        }
+        i = n64 << 3U;
+    }
+    for (; i < len; ++i) {
+        if (p[i] != 0U) return false;
+    }
+    return true;
+#else
     static const uint8_t zeros[RV_RAM_PAGE_SIZE];
     return memcmp(p, zeros, len) == 0;
+#endif
 }
 static bool snap_save_v3_file(ocriscv_machine_t *machine, const char *path) {
     if (machine == NULL || machine->m == NULL || path == NULL) return false;

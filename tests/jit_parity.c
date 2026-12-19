@@ -2284,6 +2284,234 @@ static bool test_custom_csr_write(ocriscv_machine_t *vm, uint32_t hart_id,
     return true;
 }
 
+
+static void check_commit9_bottleneck_optimizations(void) {
+    const uint64_t base = 0x80000000ULL;
+    rv64_machine_t *rm = create_machine(base, 4ULL << 20, 1U);
+    rv64_machine_t *jm = create_machine(base, 4ULL << 20, 1U);
+    assert(rm != NULL && jm != NULL);
+    rv64_cpu_t *ref = rm->harts[0], *jit = jm->harts[0];
+    assert(rv64_jit_is_active(jit));
+
+    /* (A) In-place 32-bit word (0x1B / 0x3B) GPR aliasing & bit-31-zero omit_ext parity:
+     *     Tests rd==rs1, rd==rs2, rd==rs1==rs2 on pinned & unpinned registers,
+     *     SRLIW shamt=0 (bit 31 = 1 -> MUST sign-extend!) vs shamt>=1 (bit 31 = 0 -> omit_ext)
+     *     consumed directly by 64-bit SLTU/SRLI/ADD, NEGW, MULW, RORIW, CLZW/CTZW/CPOPW. */
+    const uint32_t word_prog[] = {
+        t_enc_i(0x1b, 10, 0, 10, -17),                 /* addiw a0, a0, -17 (rd==rs1 pinned) */
+        t_enc_shift(true, 11, 5, 11, 0, false),        /* srliw a1, a1, 0  (bit31=1 -> sign-ext!) */
+        t_enc_shift(false, 12, 5, 11, 33, false),      /* srli  a2, a1, 33 (64-bit consumer of upper32!) */
+        t_enc_shift(true, 13, 5, 13, 1, false),        /* srliw a3, a3, 1  (bit31=0 -> omit_ext!) */
+        t_enc_shift(false, 14, 5, 13, 31, false),      /* srli  a4, a3, 31 (must be 0!) */
+        t_enc_shift(true, 15, 5, 15, 7, true),         /* sraiw a5, a5, 7  (rd==rs1) */
+        t_enc_shift(true,  8, 1,  8, 5, false),        /* slliw s0, s0, 5  (rd==rs1) */
+        enc_r(0x3b,  9, 0,  0,  9, 0x20),              /* negw  s1, s1     (subw s1, x0, s1: rd==rs2!) */
+        enc_r(0x3b, 10, 0, 11, 10, 0x20),              /* subw  a0, a1, a0 (rd==rs2!) */
+        enc_r(0x3b, 11, 0, 11, 11, 0x00),              /* addw  a1, a1, a1 (rd==rs1==rs2!) */
+        enc_r(0x3b, 12, 0, 13, 12, 0x01),              /* mulw  a2, a3, a2 (rd==rs2!) */
+        enc_r(0x3b, 13, 0, 13, 13, 0x01),              /* mulw  a3, a3, a3 (rd==rs1==rs2!) */
+        enc_r(0x3b, 14, 1, 15, 14, 0x00),              /* sllw  a4, a5, a4 (rd==rs2!) */
+        enc_r(0x3b, 15, 5,  8, 15, 0x20),              /* sraw  a5, s0, a5 (rd==rs2!) */
+        (0x30U << 25) | (13U << 20) | (8U << 15) | (5U << 12) | (8U << 7) | 0x1BU, /* roriw s0, s0, 13 */
+        (0x600U << 20) | (10U << 15) | (1U << 12) | (16U << 7) | 0x1BU,            /* clzw  a6, a0 */
+        (0x601U << 20) | (10U << 15) | (1U << 12) | (17U << 7) | 0x1BU,            /* ctzw  a7, a0 */
+        (0x602U << 20) | (10U << 15) | (1U << 12) | (18U << 7) | 0x1BU,            /* cpopw s2, a0 */
+        enc_r(0x33, 19, 3, 16, 11, 0x00),              /* sltu  s3, a6, a1 (64-bit consumer of clzw & addw) */
+    };
+    const unsigned wn = (unsigned)(sizeof(word_prog) / sizeof(word_prog[0]));
+    for (unsigned trial = 0; trial < 64; ++trial) {
+        for (unsigned g = 1; g < 32; ++g) {
+            uint64_t v = random64();
+            if ((g + trial) % 3U == 0U) v |= 0x80000000ULL;
+            if ((g + trial) % 5U == 0U) v |= 0xFFFFFFFF00000000ULL;
+            ref->regs[g] = jit->regs[g] = v;
+        }
+        ref->pc = jit->pc = base;
+        for (unsigned i = 0; i < wn; ++i) {
+            ram_write_u32_off(ref, i * 4U, word_prog[i]);
+            ram_write_u32_off(jit, i * 4U, word_prog[i]);
+        }
+        rv64_jit_flush(jit);
+        for (unsigned i = 0; i < wn; ++i) {
+            uint64_t npc = 0, tc = 0, tv = 0;
+            assert(execute_insn32(ref, word_prog[i], 4, &npc, &tc, &tv) == STEP_OK);
+            ref->pc = npc;
+        }
+        rv64_clint_live_t cl = { .jit_budget_base = (int64_t)wn };
+        assert(rv64_jit_run(jit, (int64_t)wn, &cl) == 0);
+        assert(ref->pc == jit->pc);
+        assert(memcmp(ref->regs, jit->regs, sizeof(ref->regs)) == 0);
+    }
+
+    /* (B) Hot-loop 1-branch SoftMMU load & store site cache across aligned, unaligned,
+     *     and cross-4K-page straddling addresses + LR.W/SC.W reservation invalidation
+     *     when a cached hot-loop store overwrites the reserved address! */
+    for (uint32_t off = 0x10000U; off < 0x18000U; off += 4U) {
+        uint32_t init_v = 0x13579BDFU ^ (off * 2654435761U);
+        ram_write_u32_off(ref, off, init_v);
+        ram_write_u32_off(jit, off, init_v);
+    }
+    const uint32_t lr_w_x20_x18 = (0x02U << 27) | (2U << 12) | (18U << 15) | (20U << 7) | 0x2FU;
+    const uint32_t sc_w_x21_x19_x18 = (0x03U << 27) | (19U << 20) | (18U << 15) | (2U << 12) | (21U << 7) | 0x2FU;
+    const uint32_t loop_prog[] = {
+        /* 0x00: take LR.W reservation on 0(x18) before entering the cached-store loop */
+        lr_w_x20_x18,
+        /* 0x04: hot self-loop reading unaligned/cross-page & storing 32-bit/64-bit across pages */
+        t_enc_i(0x03, 11, 2,  6,  0),                  /* lw  x11, 0(x6)  (straddles 4K boundary on odd steps!) */
+        t_enc_i(0x03, 12, 3,  7,  0),                  /* ld  x12, 0(x7)  (straddles 4K boundary!) */
+        t_enc_r(0x33, 11, 4, 11,  5, 0x00),            /* xor x11, x11, x5 */
+        t_enc_r(0x33, 12, 0, 12, 11, 0x00),            /* add x12, x12, x11 */
+        enc_s(0x23, 2,  8, 11,  0),                    /* sw  x11, 0(x8)  (cached loop store: hits x18 & crosses 4K!) */
+        enc_s(0x23, 3,  9, 12,  0),                    /* sd  x12, 0(x9)  (cached loop store: unaligned & crosses 4K!) */
+        t_enc_i(0x13,  6, 0,  6,  3),                  /* stride +3 (unaligned + page-crossing) */
+        t_enc_i(0x13,  7, 0,  7,  5),                  /* stride +5 (unaligned + page-crossing) */
+        t_enc_i(0x13,  8, 0,  8,  4),                  /* stride +4 (aligned -> hits cached fast store path, hits x18!) */
+        t_enc_i(0x13,  9, 0,  9,  7),                  /* stride +7 (alternates aligned/unaligned + crosses 4K!) */
+        t_enc_i(0x13,  5, 0,  5, -1),                  /* addi x5, x5, -1 */
+        enc_b(0x63, 1, 5, 0, (uint32_t)-44),           /* bne  x5, x0, 0x04 */
+        /* 0x34: attempt SC.W to 0(x18) — MUST fail (x21 == 1) because cached sw touched 0(x18)! */
+        sc_w_x21_x19_x18,
+        0x0000006FU,
+    };
+    const unsigned ln = (unsigned)(sizeof(loop_prog) / sizeof(loop_prog[0]));
+    for (unsigned i = 0; i < ln; ++i) {
+        ram_write_u32_off(ref, 0x200U + i * 4U, loop_prog[i]);
+        ram_write_u32_off(jit, 0x200U + i * 4U, loop_prog[i]);
+    }
+    rv64_jit_flush(jit);
+    for (unsigned g = 0; g < 32; ++g) ref->regs[g] = jit->regs[g] = 0ULL;
+    ref->privilege = jit->privilege = RV_PRIV_M;
+    ref->satp = jit->satp = 0ULL;
+    ref->res_valid = jit->res_valid = 0U;
+    ref->pc = jit->pc = base + 0x200ULL;
+    ref->regs[5]  = jit->regs[5]  = 80ULL;
+    ref->regs[6]  = jit->regs[6]  = base + 0x10FA1ULL;
+    ref->regs[7]  = jit->regs[7]  = base + 0x11F93ULL;
+    ref->regs[8]  = jit->regs[8]  = base + 0x13FC0ULL; /* crosses 0x14000 & hits x18 at +0x13FD0! */
+    ref->regs[9]  = jit->regs[9]  = base + 0x15FA0ULL; /* crosses 0x16000! */
+    ref->regs[18] = jit->regs[18] = base + 0x13FD0ULL;
+    ref->regs[19] = jit->regs[19] = 0xCAFEBABEULL;
+
+    const unsigned total_loop_steps = 1U + 80U * 12U + 1U;
+    for (unsigned s = 0; s < total_loop_steps; ++s) {
+        uint32_t insn = ram_read_u32_off(ref, (uint32_t)(ref->pc - base));
+        uint64_t npc = 0, tc = 0, tv = 0;
+        assert(execute_insn32(ref, insn, 4, &npc, &tc, &tv) == STEP_OK);
+        ref->pc = npc;
+    }
+    /* Execute JIT in slices to exercise both loop-entry and back-edge paths */
+    int64_t rem_steps = (int64_t)total_loop_steps;
+    const int64_t chunks[] = { 1, 37, 199, 500, 500 };
+    for (unsigned ci = 0; rem_steps > 0; ++ci) {
+        int64_t b = chunks[ci < 5U ? ci : 4U];
+        if (b > rem_steps) b = rem_steps;
+        rv64_clint_live_t cl = { .jit_budget_base = b };
+        assert(rv64_jit_run(jit, b, &cl) == 0);
+        rem_steps -= b;
+    }
+    assert(ref->pc == jit->pc);
+    assert(jit->regs[21] == 1ULL && ref->regs[21] == 1ULL); /* SC.W MUST fail after cached store hit! */
+    assert(memcmp(ref->regs, jit->regs, sizeof(ref->regs)) == 0);
+    for (uint32_t off = 0x13F00U; off < 0x16400U; off += 4U) {
+        assert(ram_read_u32_off(ref, off) == ram_read_u32_off(jit, off));
+    }
+
+    /* (C) L1-warm inline same-page chain patching + Sv39 VA-aliased cross-page jump
+     *     (chain_l1_cross_off) + selective per-ASID SFENCE.VMA L1 preservation! */
+    /* Map VA 0x40000000 AND alias VA 0x40002000 to the SAME physical code page ram+0x4000,
+     * and VA 0x40001000 to physical code page ram+0x5000 under Sv39 ASID 9. */
+    const uint64_t root_off = 0x300000ULL, l1_off = 0x301000ULL, l0_off = 0x302000ULL;
+    for (uint32_t off = 0x300000U; off < 0x303000U; off += 8U) {
+        ram_write_u64_off(jit, off, 0ULL);
+    }
+    ram_write_u64_off(jit, root_off + 1ULL * 8ULL, (((base + l1_off) >> 12) << 10) | 1ULL);
+    ram_write_u64_off(jit, l1_off + 0ULL * 8ULL,   (((base + l0_off) >> 12) << 10) | 1ULL);
+    /* VPN[0]=0 (0x40000000) -> base+0x4000 (R|X|V|A) */
+    ram_write_u64_off(jit, l0_off + 0ULL * 8ULL,   (((base + 0x4000ULL) >> 12) << 10) | 0x4BULL);
+    /* VPN[0]=1 (0x40001000) -> base+0x5000 (R|X|V|A) */
+    ram_write_u64_off(jit, l0_off + 1ULL * 8ULL,   (((base + 0x5000ULL) >> 12) << 10) | 0x4BULL);
+    /* VPN[0]=2 (0x40002000) -> ALSO base+0x4000 (VA alias -> forces RV_VA_PAGE_ALIASED / !can_cross!) */
+    ram_write_u64_off(jit, l0_off + 2ULL * 8ULL,   (((base + 0x4000ULL) >> 12) << 10) | 0x4BULL);
+
+    /* Code on base+0x4000:
+     *   +0x00: addi x10, x10, 1; jal x0, +0x20 (same-page jump to +0x20)
+     *   +0x20: addi x10, x10, 10; auipc x6, 1; jalr x0, x6, -32 -> jumps cross-page tocur_page + 0x1000!
+     *          Wait: use direct cross-page JAL +0xFE0 from +0x20 -> cur_page + 0x1000! */
+    ram_write_u32_off(jit, 0x4000U, t_enc_i(0x13, 10, 0, 10, 1));
+    ram_write_u32_off(jit, 0x4004U, 0x01c0006FU); /* jal x0, +28 -> +0x20 */
+    ram_write_u32_off(jit, 0x4020U, t_enc_i(0x13, 10, 0, 10, 10));
+    /* jal x0, +0xFDC from +0x24 -> cur_page + 0x1000: imm = 0xFDC */
+    {
+        uint32_t imm = 0xFDCU;
+        uint32_t jal_cross = (((imm >> 20) & 1U) << 31) |
+                             (((imm >> 1) & 0x3FFU) << 21) |
+                             (((imm >> 11) & 1U) << 20) |
+                             (((imm >> 12) & 0xFFU) << 12) | 0x6FU;
+        ram_write_u32_off(jit, 0x4024U, jal_cross);
+    }
+    /* Code on base+0x5000 (VA 0x40001000): addi x10, x10, 100; jal x0, 0 */
+    ram_write_u32_off(jit, 0x5000U, t_enc_i(0x13, 10, 0, 10, 100));
+    ram_write_u32_off(jit, 0x5004U, 0x0000006FU);
+    /* If alias 0x40002024 jumps +0xFDC, it lands at VA 0x40003000! Map VPN[0]=3 -> base+0x6000! */
+    ram_write_u64_off(jit, l0_off + 3ULL * 8ULL, (((base + 0x6000ULL) >> 12) << 10) | 0x4BULL);
+    ram_write_u32_off(jit, 0x6000U, t_enc_i(0x13, 10, 0, 10, 500));
+    ram_write_u32_off(jit, 0x6004U, 0x0000006FU);
+
+    rv64_jit_flush(jit);
+    rv64_tlb_flush_all(jit);
+    jit->privilege = RV_PRIV_S;
+    jit->mstatus = RV_DEFAULT_MSTATUS;
+    jit->satp = (8ULL << 60) | (9ULL << 44) | ((base + root_off) >> 12);
+
+    /* Pre-warm target +0x20 into L1 first so +0x00 -> +0x20 hits inline chain_exit_same_off! */
+    jit->regs[10] = 0ULL;
+    jit->pc = 0x40000020ULL;
+    {
+        rv64_clint_live_t cl = { .jit_budget_base = 2 };
+        assert(rv64_jit_run(jit, 2, &cl) == 0);
+        assert(jit->pc == 0x40001000ULL && jit->regs[10] == 10ULL);
+    }
+    /* Now execute from 0x40000000 (hits L1-warm +0x20 inline!) AND from alias 0x40002000:
+     * If cross-page chain were unsafely patched on physical page 0x4000, 0x40002024 would
+     * wrongly jump to 0x5000 (+100) instead of 0x6000 (+500)! With alias unlinking +
+     * chain_l1_cross_off, BOTH 0x40000000 (+111) and 0x40002000 (+511) must be 100% exact! */
+    for (int round = 0; round < 4; ++round) {
+        jit->regs[10] = 0ULL;
+        jit->pc = 0x40000000ULL;
+        rv64_clint_live_t cl1 = { .jit_budget_base = 5 };
+        assert(rv64_jit_run(jit, 5, &cl1) == 0);
+        assert(jit->regs[10] == 111ULL && jit->pc == 0x40001004ULL);
+
+        jit->regs[10] = 0ULL;
+        jit->pc = 0x40002000ULL;
+        rv64_clint_live_t cl2 = { .jit_budget_base = 5 };
+        assert(rv64_jit_run(jit, 5, &cl2) == 0);
+        assert(jit->regs[10] == 511ULL && jit->pc == 0x40003004ULL);
+    }
+    /* Verify flushing a DIFFERENT ASID (ASID 12) preserves ASID 9's va_gen! */
+    uint64_t gen_before = jit->jit->va_gen;
+    jit->regs[5] = 12ULL;
+    jit->jit_sfence_pending = (uint8_t)((5U << 2) | 1U);
+    {
+        jit->pc = 0x40001004ULL;
+        rv64_clint_live_t cl3 = { .jit_budget_base = 1 };
+        assert(rv64_jit_run(jit, 1, &cl3) == 0);
+    }
+    assert(jit->jit->va_gen == gen_before);
+    /* Verify data-page SFENCE.VMA at same 16 MiB modulo (0x41000000) ALSO preserves va_gen! */
+    jit->jit_sfence_va = 0x41000000ULL;
+    jit->jit_sfence_pending = 2U;
+    {
+        jit->pc = 0x40001004ULL;
+        rv64_clint_live_t cl4 = { .jit_budget_base = 1 };
+        assert(rv64_jit_run(jit, 1, &cl4) == 0);
+    }
+    assert(jit->jit->va_gen == gen_before);
+
+    destroy_machine(jm);
+    destroy_machine(rm);
+}
+
 static void check_isa_zicond_and_custom_parity(void) {
     const uint64_t base = 0x80000000ULL;
     ocriscv_machine_t *vm = ocriscv_create(base, 1ULL << 20, 2U);
@@ -2505,6 +2733,7 @@ int main(void) {
     check_tier_upgrade();
 #endif
     check_isa_zicond_and_custom_parity();
+    check_commit9_bottleneck_optimizations();
     printf("JIT directed fusion/SXTW/mem-widths + superpage prefill + SHA helpers OK\n");
     destroy_machine(m);
     return 0;

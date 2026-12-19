@@ -65,8 +65,8 @@ extern "C" {
 #define RV_JIT_L1_SIZE       32768U
 #define RV_JIT_L1_MASK       (RV_JIT_L1_SIZE - 1U)
 
-/* Compact VA code-page filter for selective SFENCE.VMA L1 preservation */
-#define RV_JIT_L1_FILTER_SIZE 4096U
+/* Exact 64-bit VPN code-page filter for selective SFENCE.VMA L1 preservation */
+#define RV_JIT_L1_FILTER_SIZE 8192U
 #define RV_JIT_L1_FILTER_MASK (RV_JIT_L1_FILTER_SIZE - 1U)
 
 /* Sentinel indicating a TB lies completely within a single 4 KiB physical page */
@@ -86,6 +86,9 @@ extern "C" {
 
 /* Sentinel indicating a physical page has been observed at >1 VA in the same SATP */
 #define RV_VA_PAGE_ALIASED          0xFFFFFFFFFFFFFFFEULL
+
+/* Loop SoftMMU site-cache invalid tag (bit 11 set: never equals va & (-4096 | (width - 1))) */
+#define RV_JIT_MEM_CACHE_INVALID_TAG 0x800ULL
 
 /* Maximum RV64 instructions translated per Translation Block (<= 127 for imm8 budget cmp) */
 #if RV_JIT_A64
@@ -177,6 +180,7 @@ typedef struct rv64_jit_state {
     uint32_t slow_exit_common_off;
     uint32_t chain_exit_same_off;
     uint32_t chain_exit_cross_off;
+    uint32_t chain_l1_cross_off;
     uint32_t l1_lookup_off;
     uint32_t ic_miss_off;
     uint32_t helper_call_off;
@@ -198,7 +202,7 @@ typedef struct rv64_jit_state {
     rv64_l1_entry_t *l1_cache;
     rv64_l1_entry_t *icache;
     uint32_t ic_used;
-    uint8_t l1_va_page_filter[RV_JIT_L1_FILTER_SIZE];
+    uint64_t l1_va_page_filter[RV_JIT_L1_FILTER_SIZE];
     uint32_t l1_super_cnt;
     uint64_t l1_super_base[RV_TLB_MAX_SUPER];
     uint64_t l1_super_mask[RV_TLB_MAX_SUPER];

@@ -109,7 +109,7 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
 #else
     /* SysV AMD64 ABI: rdi=ctx, rsi=budget, rdx=tb_entry
      * Callee-saved GPRs: rbx, rbp, r12..r15 (6 pushes = 48B)
-     * + ret addr (8B) + sub rsp, 24 = 80B (16-byte aligned).
+     * + ret addr (8B) + sub rsp, 120 = 176B (16-byte aligned, up to 6 loop cache slots).
      */
     emit_push(&b, X64_RBX);
     emit_push(&b, X64_RBP);
@@ -117,7 +117,7 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     emit_push(&b, X64_R13);
     emit_push(&b, X64_R14);
     emit_push(&b, X64_R15);
-    emit_alu_r64_imm(&b, ALU_EXT_SUB, X64_RSP, 88);
+    emit_alu_r64_imm(&b, ALU_EXT_SUB, X64_RSP, 120);
 
     emit_stmxcsr(&b, X64_RSP, 0);
     emit_mov_m32_imm32(&b, X64_RSP, 4, 0x00001F80U);
@@ -133,7 +133,7 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     jit->exit_epilogue_off = b.pos;
     emit_ldmxcsr(&b, X64_RSP, 0);
     emit_mov_r64_r64(&b, X64_RAX, X64_R12);
-    emit_alu_r64_imm(&b, ALU_EXT_ADD, X64_RSP, 88);
+    emit_alu_r64_imm(&b, ALU_EXT_ADD, X64_RSP, 120);
     emit_pop(&b, X64_R15);
     emit_pop(&b, X64_R14);
     emit_pop(&b, X64_R13);
@@ -216,22 +216,60 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
 
     /* Shared Same-Page Unpatched Chain Exit Trampoline (invoked via CALL!).
      * Input: [rsp] = code_buf + patch_off + 19, EAX = (flags << 12) | target_page_off, ECX = pa_page1
+     * Fast path: probes ctx->jit_l1_cache in assembly; if the target TB is already warm in L1
+     * and single-page ((insn_count & 0x8000) == 0), patches JMP rel32 at [R9 - 19] inline and
+     * jumps directly to l1->code with ZERO exit to C!
      */
     while ((b.pos & 15U) != 0U) {
         emit_u8(&b, 0x90U);
     }
     jit->chain_exit_same_off = b.pos;
-    emit_pop(&b, X64_RDX);
-    emit_mov_r64_imm64(&b, X64_R8, (uint64_t)(uintptr_t)(jit->code_buf + 19U));
-    emit_alu_r64_r64(&b, 0x2BU, X64_RDX, X64_R8); /* edx = exact patch_off */
+    emit_pop(&b, X64_R9);
+    emit_mov_r32_r32(&b, X64_R10, X64_RCX);
     emit_mov_r32_r32(&b, X64_R8, X64_RAX);
     emit_shift_r32_imm(&b, SH_EXT_SHR, X64_R8, 12U);
     emit_alu_r32_imm(&b, ALU_EXT_AND, X64_RAX, 0xFFF);
     emit_alu_r64_m64(&b, 0x03U, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+    emit_mov_r64_r64(&b, X64_RDX, X64_RAX);
+    emit_shift_r64_imm(&b, SH_EXT_SHR, X64_RDX, 1U);
+    emit_mov_r64_r64(&b, X64_RCX, X64_RAX);
+    emit_shift_r64_imm(&b, SH_EXT_SHR, X64_RCX, 15U);
+    emit_alu_r32_r32(&b, 0x33U, X64_RDX, X64_RCX);
+    emit_mov_r64_r64(&b, X64_RCX, X64_RAX);
+    emit_shift_r64_imm(&b, SH_EXT_SHR, X64_RCX, 29U);
+    emit_alu_r32_r32(&b, 0x33U, X64_RDX, X64_RCX);
+    emit_mov_r64_m64(&b, X64_RCX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_l1_tag));
+    emit_alu_r32_r32(&b, 0x33U, X64_RDX, X64_RCX);
+    emit_alu_r32_imm(&b, ALU_EXT_AND, X64_RDX, (int32_t)RV_JIT_L1_MASK);
+    emit_shift_r64_imm(&b, SH_EXT_SHL, X64_RDX, 5U);
+    emit_alu_r64_m64(&b, 0x03U, X64_RDX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_l1_cache));
+    emit_alu_r64_m64(&b, 0x3BU, X64_RCX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, tag));
+    uint32_t cs_m1 = emit_jcc_rel32_placeholder(&b, X64_CC_NE);
+    emit_alu_r64_m64(&b, 0x3BU, X64_RAX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, va_pc));
+    uint32_t cs_m2 = emit_jcc_rel32_placeholder(&b, X64_CC_NE);
+    emit_alu_r32_m32(&b, 0x3BU, X64_R8, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, flags));
+    uint32_t cs_m3 = emit_jcc_rel32_placeholder(&b, X64_CC_NE);
+    emit_movzx_r32_m16(&b, X64_RCX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, insn_count));
+    emit_test_r32_imm32(&b, X64_RCX, 0x8000U);
+    uint32_t cs_m4 = emit_jcc_rel32_placeholder(&b, X64_CC_NE);
+    emit_mov_r64_m64(&b, X64_RCX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, code));
+    emit_lea_disp(&b, X64_RAX, X64_RCX, 15);
+    emit_alu_r64_r64(&b, 0x2BU, X64_RAX, X64_R9);
+    emit_mov_m32_r32(&b, X64_R9, -19, X64_RAX);
+    emit_u8(&b, 0xFFU);
+    emit_modrm_reg(&b, 4, X64_RCX);
+    if (JIT_LIKELY(!b.overflow)) {
+        patch_rel32(b.buf, cs_m1, b.pos);
+        patch_rel32(b.buf, cs_m2, b.pos);
+        patch_rel32(b.buf, cs_m3, b.pos);
+        patch_rel32(b.buf, cs_m4, b.pos);
+    }
+    emit_mov_r64_imm64(&b, X64_RCX, (uint64_t)(uintptr_t)(jit->code_buf + 19U));
+    emit_alu_r64_r64(&b, 0x2BU, X64_R9, X64_RCX);
     emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
-    emit_mov_m32_r32(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_off), X64_RDX);
+    emit_mov_m32_r32(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_off), X64_R9);
     emit_mov_m32_r32(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_flags), X64_R8);
-    emit_mov_m32_r32(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_pa_page), X64_RCX);
+    emit_mov_m32_r32(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_pa_page), X64_R10);
     emit_mov_m8_imm8(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_is_cross), 0U);
     emit_jmp_to(&b, jit->exit_epilogue_off);
 
@@ -256,6 +294,21 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     emit_mov_m8_imm8(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_is_cross), 1U);
     emit_jmp_to(&b, jit->exit_epilogue_off);
 
+    /* Shared Alias-Safe Cross-Page L1 Trampoline (redirected from CALL chain_exit_cross_off
+     * whenever a cross-page source page is shared/aliased across VAs or SATPs so future
+     * executions dispatch via L1 in assembly with ZERO exits to rv64_jit_run!). */
+    while ((b.pos & 15U) != 0U) {
+        emit_u8(&b, 0x90U);
+    }
+    uint32_t chain_l1_jmp_patch = 0U;
+    jit->chain_l1_cross_off = b.pos;
+    emit_pop(&b, X64_RDX);
+    emit_mov_r32_r32(&b, X64_R8, X64_RAX);
+    emit_shift_r32_imm(&b, SH_EXT_SHR, X64_R8, 12U);
+    emit_alu_r32_imm(&b, ALU_EXT_AND, X64_RAX, 0xFFF);
+    emit_alu_r64_m64(&b, 0x03U, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+    chain_l1_jmp_patch = emit_jmp_rel32_placeholder(&b);
+
     /* Shared O(1) SATP-Tagged L1 Virtual-PC Jump Cache dispatcher (updates cur_va_page on hit!).
      * Hash: ((pc >> 1) ^ (pc >> 15) ^ (pc >> 29) ^ satp_id) & RV_JIT_L1_MASK (zero 32 KiB aliasing!)
      * Input: RAX = target_va (already aligned & ~1), R8D = expected tb_flags, RBX = ctx, R12 = budget
@@ -264,6 +317,9 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
         emit_u8(&b, 0x90U);
     }
     jit->l1_lookup_off = b.pos;
+    if (JIT_LIKELY(!b.overflow)) {
+        patch_rel32(b.buf, chain_l1_jmp_patch, jit->l1_lookup_off);
+    }
     emit_mov_r64_r64(&b, X64_RDX, X64_RAX);
     emit_shift_r64_imm(&b, SH_EXT_SHR, X64_RDX, 1U);
     emit_mov_r64_r64(&b, X64_RCX, X64_RAX);

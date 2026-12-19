@@ -276,7 +276,7 @@ static void bind(a64_t *b, uint32_t at) {
     *w |= ((b->pos - at) >> 2) << 5;
 }
 static void a64_cache_invalidate_all(a64_t *b) {
-    for (uint8_t k = 0; k < b->cache_n; ++k) imm(b, b->cache_tag[k], 1u);
+    for (uint8_t k = 0; k < b->cache_n; ++k) imm(b, b->cache_tag[k], RV_JIT_MEM_CACHE_INVALID_TAG);
 }
 static void call(a64_t *b, uintptr_t fn) {
     imm(b, 16, fn);

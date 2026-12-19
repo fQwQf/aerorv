@@ -235,6 +235,28 @@ static inline void emit_u8(jit_buf_t *b, uint8_t v) {
     }
 }
 
+static inline void emit_bytes2(jit_buf_t *b, uint8_t b0, uint8_t b1) {
+    if (JIT_LIKELY(b->pos + 2U <= b->cap)) {
+        uint16_t v = (uint16_t)b0 | ((uint16_t)b1 << 8);
+        memcpy(b->buf + b->pos, &v, 2U);
+        b->pos += 2U;
+    } else {
+        b->overflow = true;
+    }
+}
+
+static inline void emit_bytes3(jit_buf_t *b, uint8_t b0, uint8_t b1, uint8_t b2) {
+    if (JIT_LIKELY(b->pos + 3U <= b->cap)) {
+        uint8_t *p = b->buf + b->pos;
+        p[0] = b0;
+        p[1] = b1;
+        p[2] = b2;
+        b->pos += 3U;
+    } else {
+        b->overflow = true;
+    }
+}
+
 static inline void emit_u32(jit_buf_t *b, uint32_t v) {
     if (JIT_LIKELY(b->pos + 4U <= b->cap)) {
         memcpy(b->buf + b->pos, &v, 4U);
@@ -285,45 +307,33 @@ static inline void emit_modrm_reg(jit_buf_t *b, int reg, int rm) {
     emit_u8(b, (uint8_t)(0xC0U | ((reg & 7) << 3) | (rm & 7)));
 }
 
-static void emit_modrm_disp(jit_buf_t *b, int reg, int base, int32_t disp) {
+static inline void emit_modrm_disp(jit_buf_t *b, int reg, int base, int32_t disp) {
     uint8_t r3 = (uint8_t)(reg & 7);
     uint8_t b3 = (uint8_t)(base & 7);
-    uint8_t mod;
     if (disp == 0 && b3 != 5U) {
-        mod = 0x00U;
+        if (b3 == 4U) emit_bytes2(b, (uint8_t)((r3 << 3) | 4U), 0x24U);
+        else          emit_u8(b, (uint8_t)((r3 << 3) | b3));
     } else if (disp >= -128 && disp <= 127) {
-        mod = 0x40U;
+        if (b3 == 4U) emit_bytes3(b, (uint8_t)(0x40U | (r3 << 3) | 4U), 0x24U, (uint8_t)(int8_t)disp);
+        else          emit_bytes2(b, (uint8_t)(0x40U | (r3 << 3) | b3), (uint8_t)(int8_t)disp);
     } else {
-        mod = 0x80U;
-    }
-    emit_u8(b, (uint8_t)(mod | (r3 << 3) | b3));
-    if (b3 == 4U) {
-        emit_u8(b, 0x24U); /* SIB for RSP/R12 base with no index */
-    }
-    if (mod == 0x40U) {
-        emit_u8(b, (uint8_t)(int8_t)disp);
-    } else if (mod == 0x80U) {
+        if (b3 == 4U) emit_bytes2(b, (uint8_t)(0x80U | (r3 << 3) | 4U), 0x24U);
+        else          emit_u8(b, (uint8_t)(0x80U | (r3 << 3) | b3));
         emit_i32(b, disp);
     }
 }
 
-static void emit_modrm_sib_disp(jit_buf_t *b, int reg, int base, int idx, int scale, int32_t disp) {
+static inline void emit_modrm_sib_disp(jit_buf_t *b, int reg, int base, int idx, int scale, int32_t disp) {
     uint8_t r3 = (uint8_t)(reg & 7);
     uint8_t b3 = (uint8_t)(base & 7);
     uint8_t i3 = (uint8_t)(idx & 7);
-    uint8_t mod;
+    uint8_t sib = (uint8_t)(((scale & 3) << 6) | (i3 << 3) | b3);
     if (disp == 0 && b3 != 5U) {
-        mod = 0x00U;
+        emit_bytes2(b, (uint8_t)((r3 << 3) | 4U), sib);
     } else if (disp >= -128 && disp <= 127) {
-        mod = 0x40U;
+        emit_bytes3(b, (uint8_t)(0x40U | (r3 << 3) | 4U), sib, (uint8_t)(int8_t)disp);
     } else {
-        mod = 0x80U;
-    }
-    emit_u8(b, (uint8_t)(mod | (r3 << 3) | 4U));
-    emit_u8(b, (uint8_t)(((scale & 3) << 6) | (i3 << 3) | b3));
-    if (mod == 0x40U) {
-        emit_u8(b, (uint8_t)(int8_t)disp);
-    } else if (mod == 0x80U) {
+        emit_bytes2(b, (uint8_t)(0x80U | (r3 << 3) | 4U), sib);
         emit_i32(b, disp);
     }
 }
@@ -343,23 +353,20 @@ static void emit_ret(jit_buf_t *b) {
     emit_u8(b, 0xC3U);
 }
 
-static void emit_xor_r32_r32(jit_buf_t *b, int dst, int src) {
+static inline void emit_xor_r32_r32(jit_buf_t *b, int dst, int src) {
     emit_rex_opt(b, src, 0, dst);
-    emit_u8(b, 0x31U);
-    emit_modrm_reg(b, src, dst);
+    emit_bytes2(b, 0x31U, (uint8_t)(0xC0U | ((src & 7) << 3) | (dst & 7)));
 }
 
-static void emit_mov_r64_r64(jit_buf_t *b, int dst, int src) {
+static inline void emit_mov_r64_r64(jit_buf_t *b, int dst, int src) {
     if (dst == src) return;
-    emit_rex_w(b, dst, 0, src);
-    emit_u8(b, 0x8BU);
-    emit_modrm_reg(b, dst, src);
+    uint8_t rex = 0x48U | ((dst >= 8) ? 4U : 0U) | ((src >= 8) ? 1U : 0U);
+    emit_bytes3(b, rex, 0x8BU, (uint8_t)(0xC0U | ((dst & 7) << 3) | (src & 7)));
 }
 
-static void emit_mov_r32_r32(jit_buf_t *b, int dst, int src) {
+static inline void emit_mov_r32_r32(jit_buf_t *b, int dst, int src) {
     emit_rex_opt(b, dst, 0, src);
-    emit_u8(b, 0x8BU);
-    emit_modrm_reg(b, dst, src);
+    emit_bytes2(b, 0x8BU, (uint8_t)(0xC0U | ((dst & 7) << 3) | (src & 7)));
 }
 
 /* Note: does NOT touch EFLAGS (safe even when flags are live!) */
@@ -618,10 +625,9 @@ static void emit_bt_r64_imm8(jit_buf_t *b, int ext, int dst, uint8_t imm8) {
     emit_u8(b, imm8);
 }
 
-static void emit_movsxd_r64_r32(jit_buf_t *b, int dst, int src) {
-    emit_rex_w(b, dst, 0, src);
-    emit_u8(b, 0x63U);
-    emit_modrm_reg(b, dst, src);
+static inline void emit_movsxd_r64_r32(jit_buf_t *b, int dst, int src) {
+    uint8_t rex = 0x48U | ((dst >= 8) ? 4U : 0U) | ((src >= 8) ? 1U : 0U);
+    emit_bytes3(b, rex, 0x63U, (uint8_t)(0xC0U | ((dst & 7) << 3) | (src & 7)));
 }
 
 /* Indexed memory load: [base + idx*scale + disp] */
@@ -669,7 +675,29 @@ static void emit_load_gpr_sib(jit_buf_t *b, int width, bool is_signed,
     }
 }
 
-static void emit_lea_disp(jit_buf_t *b, int dst, int base, int32_t disp) {
+static inline void emit_store_gpr_sib(jit_buf_t *b, int width,
+                                      int src, int base, int idx, int32_t disp) {
+    if (width == 1) {
+        emit_rex_byte(b, src, idx, base, true, false);
+        emit_u8(b, 0x88U);
+        emit_modrm_sib_disp(b, src, base, idx, 0, disp);
+    } else if (width == 2) {
+        emit_u8(b, 0x66U);
+        emit_rex_opt(b, src, idx, base);
+        emit_u8(b, 0x89U);
+        emit_modrm_sib_disp(b, src, base, idx, 0, disp);
+    } else if (width == 4) {
+        emit_rex_opt(b, src, idx, base);
+        emit_u8(b, 0x89U);
+        emit_modrm_sib_disp(b, src, base, idx, 0, disp);
+    } else {
+        emit_rex_w(b, src, idx, base);
+        emit_u8(b, 0x89U);
+        emit_modrm_sib_disp(b, src, base, idx, 0, disp);
+    }
+}
+
+static inline void emit_lea_disp(jit_buf_t *b, int dst, int base, int32_t disp) {
     emit_rex_w(b, dst, 0, base);
     emit_u8(b, 0x8DU);
     emit_modrm_disp(b, dst, base, disp);
@@ -757,10 +785,14 @@ static void emit_alu_r32_m32(jit_buf_t *b, uint8_t opcode, int dst, int base, in
     emit_modrm_disp(b, dst, base, disp);
 }
 
-static void emit_not_r32(jit_buf_t *b, int dst) {
+static inline void emit_not_r32(jit_buf_t *b, int dst) {
     emit_rex_opt(b, 0, 0, dst);
-    emit_u8(b, 0xF7U);
-    emit_modrm_reg(b, 2, dst);
+    emit_bytes2(b, 0xF7U, (uint8_t)(0xC0U | (2U << 3) | (dst & 7)));
+}
+
+static inline void emit_neg_r32(jit_buf_t *b, int dst) {
+    emit_rex_opt(b, 0, 0, dst);
+    emit_bytes2(b, 0xF7U, (uint8_t)(0xC0U | (3U << 3) | (dst & 7)));
 }
 
 static void emit_not_r64(jit_buf_t *b, int dst) {

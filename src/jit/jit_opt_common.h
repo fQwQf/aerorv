@@ -264,7 +264,12 @@ static inline void jit_analyze_upper32(const jit_insn_t *insns, unsigned count,
             } else if (zext_h) {
                 if (rd) need_full &= ~(1U << rd);
             } else {
-                bool omit = (rd != 0U) && ((need_full & (1U << rd)) == 0U);
+                uint32_t imm12 = (in->insn >> 20) & 0xFFFU;
+                bool bit31_zero =
+                    (in->opcode == 0x1BU && in->f3 == 5U && in->f7 == 0x00U && in->rs2 != 0U) ||
+                    (in->opcode == 0x1BU && in->f3 == 1U &&
+                     (imm12 == 0x600U || imm12 == 0x601U || imm12 == 0x602U));
+                bool omit = (rd != 0U) && (bit31_zero || ((need_full & (1U << rd)) == 0U));
                 omit_ext[i] = (uint8_t)omit;
                 if (rd) need_full &= ~(1U << rd);
             }

@@ -6,6 +6,52 @@ x86-64 changes are also verified under `qemu-x86_64`.
 
 ## Landed
 
+## Subsystem Modularization, Hardware Extensibility & JIT Bottleneck Elimination
+
+Subsystem modularization & hardware extensibility (`0005..0008`):
+- Reorganized `native/src/` into layered subsystems (`core/` with 10 modular `core_*.h` units
+  reducing `ocriscv_native.c` from 10,497 to ~1,045 LOC, `jit/`, `bus/`, `boards/`,
+  `devices/{virtio,pci,soc,oc}/`, `backends/`, and `jni/`).
+- Replaced the global spinlocked platform list with a per-VM `O(log N)` interval-pruned MMIO bus
+  (`prefix_max_end` + LIFO overlay scanning), added `.emit_fdt`/`.save_state`/`.load_state` hooks
+  on `ocriscv_device_ops_t`, `ocriscv_host_region_t`, and the `ocriscv_soc_dma` peripheral.
+- Added runtime `ocriscv_isa_config_t` & 7 CPU profiles (`rv64gcv`, `max`, `sifive-u74`,
+  `thead-c906`, `thead-c910`, `rv64imac`, `mcu-m`) with zero-overhead Pass-1 JIT gating, `Zicond`
+  (`czero.eqz`/`czero.nez` in interpreter + x86-64/AArch64 JIT), generalized `Sv39`/`Sv48`/`Sv57`
+  page-table walking, `Sstc` `stimecmp`, T-Head vendor CSRs, custom `0x0B/0x2B/0x5B/0x7B` ops/CSRs,
+  4 SoftMMU/JIT-accelerated auxiliary physical memory slots (`SRAM` + XIP `BootROM`), and 5 board
+  descriptors (`virt`, `sifive-u`, `thead-soc`, `duo-hetero`, `minimal-mcu`).
+
+Targeted JIT & dispatcher bottleneck elimination (`0009`):
+- In-place 32-bit word (`0x1B`/`0x3B`) GPR codegen on x86-64 (`ADDIW`, `SLLIW`, `SRLIW`, `SRAIW`,
+  `RORIW`, `SEXT.W`, `ADDW`, `SUBW`, `NEGW`, `MULW`, BMI2 `SLLW`/`SRLW`/`SRAW`, and `rot`/`bf`
+  Super-Ops directly on pinned `R9D..R15D` without `EAX` round-trips), plus cross-ISA `MOVSXD`/`SXTW`
+  omission whenever bit 31 is provably zero (`SRLIW` with `shamt >= 1`, `CLZW`, `CTZW`, `CPOPW`).
+- Provably sound 1-branch aligned SoftMMU loop site check `(va & (-4096 | (width - 1))) == cached_tag`
+  with `RV_JIT_MEM_CACHE_INVALID_TAG = 0x800ULL` on both x86-64 (8 insns / 2 branches -> 3 insns /
+  1 branch, expanded to 6 loop slots) and AArch64 (single bitmask-immediate `and`), plus x86-64
+  hot-loop scalar store site caching (`SB`/`SH`/`SW`/`SD`/`FSW`/`FSD`) preserving exact `LR/SC`
+  reservation and SMC code-page guards via `softmmu_w_fast`.
+- Inline `ctx->jit_l1_cache` lookup & `JMP rel32` self-patching inside x86-64 `chain_exit_same_off`,
+  unified `O(1)` `l1_match` chain patching in `rv64_jit_run`, alias-safe `chain_l1_cross_off`
+  assembly trampoline redirect for `!can_cross` cross-page branches after `CSRW satp` switches,
+  exact 64-bit VPN (`uint64_t[8192]`) L1 page filter, and per-ASID `SFENCE.VMA x0, asid` L1
+  preservation via `satp_cache` retirement (keeping other ASIDs warm without bumping `va_gen`).
+- 6-round Latin-square A/B + QEMU medians (x86-64 Linux `6.12.120-0-lts` + Alpine 3.21 `ext4`,
+  `1940c06` baseline -> Commit 9 HEAD vs QEMU 7.2.22):
+  - `BOOT_SHELL`: 505.64 ms -> 528.42 ms (+4.51%, 3.88x QEMU [2052.76 ms])
+  - `SHA256_1`: 19.95 ms -> 18.12 ms (-9.18%, 2.56x QEMU [46.32 ms])
+  - `PY_20K`: 283.26 ms -> 294.60 ms (+4.00%, 1.82x QEMU [536.70 ms])
+  - `PY_1M`: 598.33 ms -> 517.15 ms (-13.57%, 3.11x QEMU [1608.05 ms])
+  - `SQLITE`: 175.76 ms -> 178.26 ms (+1.42%, 2.44x QEMU [435.70 ms])
+  - `SHA256_50`: 902.80 ms -> 727.09 ms (-19.46%, 2.69x QEMU [1955.49 ms])
+  - `DISK_32M`: 215.47 ms -> 200.19 ms (-7.09%, 5.54x QEMU [1109.99 ms])
+  - `APP_STD`: 2195.96 ms -> 1934.61 ms (-11.90%, 3.02x QEMU [5845.19 ms])
+  - `TOTAL_STD`: 2723.97 ms -> 2459.40 ms (-9.71%, 3.21x QEMU [7886.02 ms])
+  - `C_INT_MEM`: 254.94 ms -> 192.15 ms (-24.63%, 1.33x QEMU [255.92 ms])
+  - `C_FP64`: 345.69 ms -> 151.62 ms (-56.14%, 2.96x QEMU [449.18 ms])
+  - `ALL_BENCH`: 3312.24 ms -> 2796.43 ms (-15.57%, 3.07x QEMU [8571.47 ms])
+
 ## Modular JIT Refactoring & Cross-ISA Optimization Unification
 
 Architecture & software-engineering layout:

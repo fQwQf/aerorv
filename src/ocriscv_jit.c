@@ -386,18 +386,46 @@ void rv64_jit_record_superpage(rv64_cpu_t *ctx, uint64_t vpn, uint8_t level) {
     }
 }
 
+static inline void jit_l1_filter_record_vpn(rv64_jit_state_t *jit, uint64_t vpn) {
+    uint32_t bucket = (uint32_t)(vpn & RV_JIT_L1_FILTER_MASK);
+    uint64_t tag = (vpn << 1) | 1ULL;
+    uint64_t cur = jit->l1_va_page_filter[bucket];
+    if (cur == 0ULL) {
+        jit->l1_va_page_filter[bucket] = tag;
+    } else if (cur != tag) {
+        jit->l1_va_page_filter[bucket] = UINT64_MAX;
+    }
+}
+
+static void rv64_jit_invalidate_va_asid(rv64_cpu_t *ctx, uint64_t asid) {
+    if (ctx == NULL || ctx->jit == NULL) {
+        return;
+    }
+    rv64_jit_state_t *jit = ctx->jit;
+    for (uint32_t i = 0U; i < RV_JIT_SATP_CACHE_SIZE; i++) {
+        if (jit->satp_cache[i].used && ((jit->satp_cache[i].satp >> 44) & 0xFFFFULL) == asid) {
+            jit->satp_cache[i].used = 0U;
+        }
+    }
+    if (ctx->privilege != RV_PRIV_M && ((ctx->satp >> 44) & 0xFFFFULL) == asid) {
+        jit_unlink_cross_chains(jit);
+        jit_update_l1_tag(ctx);
+    }
+    ctx->jit_last_patch_off = 0U;
+}
+
 void rv64_jit_invalidate_va_page(rv64_cpu_t *ctx, uint64_t va) {
     if (ctx == NULL || ctx->jit == NULL) {
         return;
     }
     rv64_jit_state_t *jit = ctx->jit;
+    uint64_t vpn = va >> 12;
     uint32_t scnt = jit->l1_super_cnt;
     if (JIT_UNLIKELY(scnt != 0U)) {
         if (scnt > RV_TLB_MAX_SUPER) {
             rv64_jit_invalidate_va_cache(ctx);
             return;
         }
-        uint64_t vpn = va >> 12;
         for (uint32_t i = 0U; i < scnt; i++) {
             if ((vpn & jit->l1_super_mask[i]) == jit->l1_super_base[i]) {
                 rv64_jit_invalidate_va_cache(ctx);
@@ -406,8 +434,9 @@ void rv64_jit_invalidate_va_page(rv64_cpu_t *ctx, uint64_t va) {
         }
     }
     jit_unlink_cross_chains_va_page(jit, va & ~0xFFFULL);
-    uint32_t bucket = (uint32_t)((va >> 12) & RV_JIT_L1_FILTER_MASK);
-    if (jit->l1_va_page_filter[bucket] != 0U) {
+    uint64_t tag = (vpn << 1) | 1ULL;
+    uint64_t cur = jit->l1_va_page_filter[(uint32_t)(vpn & RV_JIT_L1_FILTER_MASK)];
+    if (cur == tag || cur == UINT64_MAX) {
         rv64_jit_invalidate_va_cache(ctx);
     }
 }
@@ -1581,12 +1610,7 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
              * of a forward conditional branch in this TB on both x86-64 and
              * AArch64. Taken exits are emitted out-of-line, eliminating TB
              * boundaries across hot fall-through guards and multi-exit loops. */
-            const uint16_t trace_cap =
-#if RV_JIT_A64
-                RV_JIT_A64_TRACE_MAX_INSNS;
-#else
-                24U;
-#endif
+            const uint16_t trace_cap = RV_JIT_TRACE_MAX_INSNS;
             bool trace_fallthrough =
                 !is_single_step &&
                 (ikind == IKIND_INLINE && in->opcode == 0x63U &&
@@ -2109,8 +2133,12 @@ static inline void jit_apply_sfence(rv64_cpu_t *ctx) {
     unsigned rs2 = pending >> 2;
     uint64_t asid = ctx->regs[rs2] & 0xffffU;
     if ((pending & 3U) == 1U) {
-        if (rs2) rv64_tlb_flush_asid(ctx, asid);
-        else rv64_tlb_flush_all(ctx);
+        if (rs2) {
+            rv64_tlb_flush_asid(ctx, asid);
+            rv64_jit_invalidate_va_asid(ctx, asid);
+            return;
+        }
+        rv64_tlb_flush_all(ctx);
     } else {
         uint64_t va = ctx->jit_sfence_va;
         bool all = rs2 ? rv64_tlb_flush_va_asid(ctx, va, asid) : rv64_tlb_flush_va(ctx, va);
@@ -2120,6 +2148,75 @@ static inline void jit_apply_sfence(rv64_cpu_t *ctx) {
         }
     }
     rv64_jit_invalidate_va_cache(ctx);
+}
+
+static void jit_try_patch_chain(rv64_cpu_t *ctx, rv64_jit_state_t *jit,
+                                uint32_t pending_patch_off, uint32_t pending_patch_flags,
+                                uint32_t pending_patch_pa_page, uint8_t pending_patch_is_cross,
+                                uint64_t pending_flush_gen, uint64_t pending_smc_gen,
+                                uint64_t target_pc, uint32_t flags,
+                                const uint8_t *target_code, uint32_t target_pa_page1,
+                                bool target_has_pa_page1, bool target_is_single_page) {
+    if (pending_patch_off == 0U ||
+        pending_flush_gen != jit->flush_gen ||
+        pending_smc_gen != jit->smc_gen ||
+        pending_patch_flags != flags) {
+        return;
+    }
+    if (pending_patch_is_cross == 0U) {
+        if (target_is_single_page && (!target_has_pa_page1 || target_pa_page1 == pending_patch_pa_page)) {
+            uint32_t target_off = (uint32_t)(target_code - jit->code_buf);
+            jit_set_chain(jit, pending_patch_off, target_off);
+        }
+        return;
+    }
+    bool fetch_sv39 = ((flags & 3U) != RV_PRIV_M) && ((flags & TB_FLAG_SV39) != 0U);
+    bool can_cross = target_is_single_page;
+    uint64_t src_vp = UINT64_MAX;
+    if (can_cross && fetch_sv39) {
+        if ((pending_patch_pa_page & RV_JIT_ROM_PAGE_FLAG) != 0U ||
+            pending_patch_pa_page >= jit->page_tb_head_len) {
+            can_cross = false;
+        } else {
+            int32_t src_head = jit->page_tb_head[pending_patch_pa_page];
+            if (src_head >= 0 &&
+                jit->tb_pool[src_head].sv39_va_tag == ctx->jit_l1_tag &&
+                jit->tb_pool[src_head].sv39_va_page != RV_VA_PAGE_ALIASED) {
+                src_vp = jit->tb_pool[src_head].sv39_va_page;
+            } else {
+                can_cross = false;
+            }
+        }
+    }
+    if (can_cross) {
+        if (JIT_UNLIKELY(jit->cross_chain_cnt >= jit->cross_chain_cap &&
+                         jit->cross_chain_cap < RV_JIT_MAX_CROSS_CHAINS_CAP)) {
+            uint32_t new_cap = jit->cross_chain_cap * 2U;
+            if (new_cap > RV_JIT_MAX_CROSS_CHAINS_CAP) {
+                new_cap = RV_JIT_MAX_CROSS_CHAINS_CAP;
+            }
+            rv64_cross_chain_t *grown = (rv64_cross_chain_t *)realloc(
+                jit->cross_chains, (size_t)new_cap * sizeof(rv64_cross_chain_t));
+            if (grown != NULL) {
+                jit->cross_chains = grown;
+                jit->cross_chain_cap = new_cap;
+            }
+        }
+        if (jit->cross_chain_cnt < jit->cross_chain_cap) {
+            uint32_t target_off = (uint32_t)(target_code - jit->code_buf);
+            jit_set_chain(jit, pending_patch_off, target_off);
+            jit->cross_chains[jit->cross_chain_cnt].patch_off = pending_patch_off;
+            jit->cross_chains[jit->cross_chain_cnt].source_va_page = src_vp;
+            jit->cross_chains[jit->cross_chain_cnt].target_va_page = target_pc & ~0xFFFULL;
+            jit->cross_chain_cnt++;
+            return;
+        }
+    }
+#if !RV_JIT_A64
+    if (jit->chain_l1_cross_off != 0U) {
+        jit_set_chain(jit, pending_patch_off + 15U, jit->chain_l1_cross_off);
+    }
+#endif
 }
 
 /* ============================================================================
@@ -2230,32 +2327,24 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_l
         uint8_t *entry_code = NULL;
         uint16_t entry_insns = 0U;
 
-#if RV_JIT_A64
-        bool l1_match = l1->tag == ctx->jit_l1_tag && l1->va_pc == pc && l1->flags == flags;
+        bool l1_match = (l1->tag == ctx->jit_l1_tag && l1->va_pc == pc && l1->flags == flags);
         if (JIT_LIKELY(pending_patch_off == 0U && l1_match)) {
             entry_code = l1->code;
             entry_insns = (uint16_t)(l1->insn_count & 0x7FFFU);
-        } else if (pending_patch_off != 0U && l1_match &&
-                   pending_patch_flags == flags && pending_patch_is_cross == 0U &&
-                   pending_flush_gen == jit->flush_gen && pending_smc_gen == jit->smc_gen &&
-                   (l1->insn_count & 0x8000U) == 0U) {
-            /* Same-page direct branch target is already in the L1 VA cache: patch
-             * directly without re-walking fetch translation or the physical TB table.
-             * A same-page target shares the source physical page, and bit 15 of
-             * insn_count already guarantees the target is not a cross-page TB. */
-            uint32_t target_off = (uint32_t)(l1->code - jit->code_buf);
-            jit_set_chain(jit, pending_patch_off, target_off);
+        } else if (pending_patch_off != 0U && l1_match) {
+            /* Direct branch target (same-page OR cross-page after SATP switch) is already
+             * in the SATP-tagged L1 VA cache: patch/redirect in O(1) without re-walking
+             * fetch translation or the physical TB hash table! */
+            jit_try_patch_chain(ctx, jit,
+                                pending_patch_off, pending_patch_flags,
+                                pending_patch_pa_page, pending_patch_is_cross,
+                                pending_flush_gen, pending_smc_gen,
+                                pc, flags, l1->code, 0U, false,
+                                (l1->insn_count & 0x8000U) == 0U);
             pending_patch_off = 0U;
             entry_code = l1->code;
             entry_insns = (uint16_t)(l1->insn_count & 0x7FFFU);
         } else {
-#else
-        if (JIT_LIKELY(pending_patch_off == 0U &&
-                       l1->tag == ctx->jit_l1_tag && l1->va_pc == pc && l1->flags == flags)) {
-            entry_code = l1->code;
-            entry_insns = l1->insn_count;
-        } else {
-#endif
             /* Resolve physical PC & probe VA-Independent Physical-PC TB cache! */
             uint64_t pa_pc = 0ULL;
             const uint8_t *host_page = NULL;
@@ -2334,71 +2423,21 @@ int64_t rv64_jit_run(rv64_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint_l
             l1->code = tb->code;
             l1->tag = ctx->jit_l1_tag;
             l1->flags = flags;
-#if RV_JIT_A64
             l1->insn_count = (uint16_t)(tb->insn_count |
                 ((tb->pa_page2 != RV_JIT_NO_PAGE2) ? 0x8000U : 0U));
-#else
-            l1->insn_count = tb->insn_count;
-#endif
-            jit->l1_va_page_filter[(uint32_t)((pc >> 12) & RV_JIT_L1_FILTER_MASK)] = 1U;
+            jit_l1_filter_record_vpn(jit, pc >> 12);
             if (JIT_UNLIKELY(tb->pa_page2 != RV_JIT_NO_PAGE2)) {
-                jit->l1_va_page_filter[(uint32_t)(((pc + 0x1000ULL) >> 12) & RV_JIT_L1_FILTER_MASK)] = 1U;
+                jit_l1_filter_record_vpn(jit, (pc >> 12) + 1ULL);
             }
 
             /* Apply direct TB-to-TB chaining (same-page & unlinkable Bare + Sv39 cross-page!) */
             if (pending_patch_off != 0U) {
-                if (pending_flush_gen == jit->flush_gen &&
-                    pending_smc_gen == jit->smc_gen &&
-                    pending_patch_flags == flags &&
-                    tb->pa_page2 == RV_JIT_NO_PAGE2) {
-                    if (pending_patch_is_cross == 0U) {
-                        if (tb->pa_page1 == pending_patch_pa_page) {
-                            uint32_t target_off = (uint32_t)(tb->code - jit->code_buf);
-                            jit_set_chain(jit, pending_patch_off, target_off);
-                        }
-                    } else {
-                        bool can_cross = true;
-                        uint64_t src_vp = UINT64_MAX;
-                        if (fetch_sv39) {
-                            if ((pending_patch_pa_page & RV_JIT_ROM_PAGE_FLAG) != 0U ||
-                                pending_patch_pa_page >= jit->page_tb_head_len) {
-                                can_cross = false;
-                            } else {
-                                int32_t src_head = jit->page_tb_head[pending_patch_pa_page];
-                                if (src_head >= 0 &&
-                                    jit->tb_pool[src_head].sv39_va_tag == ctx->jit_l1_tag &&
-                                    jit->tb_pool[src_head].sv39_va_page != RV_VA_PAGE_ALIASED) {
-                                    src_vp = jit->tb_pool[src_head].sv39_va_page;
-                                } else {
-                                    can_cross = false;
-                                }
-                            }
-                        }
-                        if (can_cross) {
-                            if (JIT_UNLIKELY(jit->cross_chain_cnt >= jit->cross_chain_cap &&
-                                             jit->cross_chain_cap < RV_JIT_MAX_CROSS_CHAINS_CAP)) {
-                                uint32_t new_cap = jit->cross_chain_cap * 2U;
-                                if (new_cap > RV_JIT_MAX_CROSS_CHAINS_CAP) {
-                                    new_cap = RV_JIT_MAX_CROSS_CHAINS_CAP;
-                                }
-                                rv64_cross_chain_t *grown = (rv64_cross_chain_t *)realloc(
-                                    jit->cross_chains, (size_t)new_cap * sizeof(rv64_cross_chain_t));
-                                if (grown != NULL) {
-                                    jit->cross_chains = grown;
-                                    jit->cross_chain_cap = new_cap;
-                                }
-                            }
-                            if (jit->cross_chain_cnt < jit->cross_chain_cap) {
-                                uint32_t target_off = (uint32_t)(tb->code - jit->code_buf);
-                                jit_set_chain(jit, pending_patch_off, target_off);
-                                jit->cross_chains[jit->cross_chain_cnt].patch_off = pending_patch_off;
-                                jit->cross_chains[jit->cross_chain_cnt].source_va_page = src_vp;
-                                jit->cross_chains[jit->cross_chain_cnt].target_va_page = pc & ~0xFFFULL;
-                                jit->cross_chain_cnt++;
-                            }
-                        }
-                    }
-                }
+                jit_try_patch_chain(ctx, jit,
+                                    pending_patch_off, pending_patch_flags,
+                                    pending_patch_pa_page, pending_patch_is_cross,
+                                    pending_flush_gen, pending_smc_gen,
+                                    pc, flags, tb->code, tb->pa_page1, true,
+                                    tb->pa_page2 == RV_JIT_NO_PAGE2);
                 pending_patch_off = 0U;
             }
 

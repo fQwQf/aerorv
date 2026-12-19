@@ -350,12 +350,13 @@ static int translate_mem(a64_t *b, const jit_insn_t *in, unsigned i, bool store,
         }
         uint8_t cache_tag = b->cache_tag[cache_slot];
         uint8_t cache_add = b->cache_add[cache_slot];
-        if (width == 1) {
-            rr(b, 0x9274cc00, 2, va);
-        } else {
-            addi(b, 2, va, width-1);
-            rr(b, 0x9274cc00, 2, 2);
-        }
+        /* 1-insn aligned page check: (va & (-4096 | (width - 1))) == cache_tag.
+         * Bit 11 is 0 for all 64-bit VAs (never matches 0x800), and matching a
+         * 4 KiB-aligned page P proves both same-page start and natural alignment. */
+        uint32_t mask_op = (width == 1u) ? 0x9274cc00u :
+                           (width == 2u) ? 0x9274d000u :
+                           (width == 4u) ? 0x9274d400u : 0x9274d800u;
+        rr(b, mask_op, 2, va);
         cmp(b, cache_tag, 2);
         uint32_t miss_br = label(b, NE);
         mov(b, 0, cache_add);
@@ -787,7 +788,7 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx, const jit_in
             for (unsigned s = 0U; s < slots; ++s) {
                 b->cache_tag[s] = chosen[2U * s];
                 b->cache_add[s] = chosen[2U * s + 1U];
-                imm(b, b->cache_tag[s], 1u);
+                imm(b, b->cache_tag[s], RV_JIT_MEM_CACHE_INVALID_TAG);
             }
         }
     }
@@ -1246,6 +1247,13 @@ done:
         a64_cache_job_t *cj = &b->cache_jobs[cj_i];
         uint32_t stub = b->pos;
         a64_patch_branch19(jit, cj->miss_branch_off, stub);
+        unsigned cwidth = 1u << ((cj->insn >> 12) & 3u);
+        if (cwidth == 1u) {
+            rr(b, 0x9274cc00u, 2, cj->va_reg);
+        } else {
+            addi(b, 2, cj->va_reg, (int)cwidth - 1);
+            rr(b, 0x9274cc00u, 2, 2);
+        }
         rr(b, 0xd34c5c00, 4, cj->va_reg);
         ld(b, 3, CPU_OFF(softmmu_r_active));
         rrr(b, 0x8b001000, 3, 3, 4);
@@ -1304,15 +1312,8 @@ done:
         a64_patch_branch19(jit, ok_br, b->pos);
         rrr(b, 0xcb000000, 0, 0, 1); /* addend = host_ptr - va */
         if (j->fix_tag) {
-            /* The C refill helper clobbers x2; restore the expected page tag
-             * for the cache update at resume_off (x1 still holds VA). */
-            unsigned width = 1u << ((j->insn >> 12) & 3u);
-            if (width == 1u) {
-                rr(b, 0x9274cc00, 2, 1);
-            } else {
-                addi(b, 2, 1, (int)width - 1);
-                rr(b, 0x9274cc00, 2, 2);
-            }
+            /* rv64_softmmu_fill_r succeeded, so (va & -4096) == expected_tag. */
+            rr(b, 0x9274cc00u, 2, 1);
         }
         uint32_t back = b->pos;
         word(b, 0x14000000u | (((j->resume_off - back) >> 2) & 0x03ffffffu));

@@ -147,4 +147,28 @@ for base in ".." "."; do
     break
   fi
 done
+
+# Zero-recompile CLI test: external .board auto-discovery + standalone .so plugin + --board-dtb
+"$cli" --list-machines | grep -q 'starfive-jh7110' || { echo "CLI external .board auto-discovery missing" >&2; exit 1; }
+"$cli" -M starfive-jh7110 --dtb "$tmp/jh7110.dtb"
+cc -O2 -std=c11 -shared -fPIC -Iinclude tests/sample_acme_plugin.c -o "$tmp/cli_acme.so"
+"$cli" --plugin "$tmp/cli_acme.so:seed=0x77889900" --list-cpus | grep -q 'acme-x1' || { echo "CLI plugin --list-cpus missing acme-x1" >&2; exit 1; }
+# Boot a tiny RV64 flat binary using `--board-dtb "$tmp/jh7110.dtb"` + `--plugin` that prints 'P' over UART and exits 0 via ECALL
+python3 - "$tmp/plug_guest.bin" << 'PYBIN'
+import struct, sys
+prog = [
+    0x100002b7, # lui  x5, 0x10000 (UART 0x10000000)
+    0x05000313, # addi x6, x0, 80 ('P')
+    0x00628023, # sb   x6, 0(x5)
+    0x00000513, # addi a0, x0, 0
+    0x00000073, # ecall
+]
+with open(sys.argv[1], "wb") as f:
+    for w in prog:
+        f.write(struct.pack("<I", w))
+PYBIN
+pout=$("$cli" --plugin "$tmp/cli_acme.so" --board-dtb "$tmp/jh7110.dtb" --raw "$tmp/plug_guest.bin")
+[ "$pout" = "P" ] || { echo "CLI --plugin + --board-dtb guest output mismatch: $pout" >&2; exit 1; }
+echo "CLI_ZERO_RECOMPILE_PLUGIN_DTB_OK"
+make -s -C examples/soc_plugin_template test clean OCRISCV_CLI="$(cd "$(dirname "$cli")" && pwd)/$(basename "$cli")"
 echo "CLI_SMOKE_TEST_OK"

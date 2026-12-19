@@ -6,7 +6,8 @@ INC_DIRS := -Iinclude -Isrc -Isrc/core -Isrc/bus -Isrc/boards \
 
 BUS_SRC := src/bus/ocriscv_platform.c src/bus/ocriscv_plic.c src/bus/ocriscv_pci.c
 BOARDS_SRC := src/boards/ocriscv_fdt.c src/boards/ocriscv_boot.c src/boards/ocriscv_uefi.c \
-	src/boards/ocriscv_control.c src/boards/ocriscv_snapshot_devices.c src/boards/ocriscv_board.c
+	src/boards/ocriscv_control.c src/boards/ocriscv_snapshot_devices.c src/boards/ocriscv_board.c \
+	src/boards/ocriscv_ext_loader.c
 VIRTIO_SRC := src/devices/virtio/ocriscv_virtio_block.c src/devices/virtio/ocriscv_virtio_console.c \
 	src/devices/virtio/ocriscv_virtio_net.c src/devices/virtio/ocriscv_virtio_input.c \
 	src/devices/virtio/ocriscv_virtio_gpu.c src/devices/virtio/ocriscv_virtio_sound.c \
@@ -30,7 +31,7 @@ CORE_MOD_HDR := $(wildcard src/core/*.h)
 JNI_HDR := $(wildcard src/jni/*.h)
 JIT_MOD_HDR := $(wildcard src/jit/*.h src/jit/batch/*.h src/jit/arch/*/*.h)
 SUBSYS_HDR := $(wildcard src/bus/*.h src/boards/*.h src/devices/*/*.h src/backends/*.h)
-HDR := src/ocriscv_native.h src/ocriscv_jit.h include/ocriscv.h $(CORE_MOD_HDR) $(JNI_HDR) $(JIT_MOD_HDR) $(SUBSYS_HDR)
+HDR := src/ocriscv_native.h src/ocriscv_jit.h include/ocriscv.h include/ocriscv_plugin.h $(CORE_MOD_HDR) $(JNI_HDR) $(JIT_MOD_HDR) $(SUBSYS_HDR)
 
 LINUX_OUT := ../src/main/resources/assets/ocriscv/natives/linux-x86_64/libocriscv_native.so
 ARM_OUT   := ../src/main/resources/assets/ocriscv/natives/linux-aarch64/libocriscv_native.so
@@ -57,14 +58,14 @@ $(ARM_OUT): src/backends/h264_neon.h $(SRC) $(HDR) Makefile
 	@mkdir -p $(dir $@)
 	$(CC_AARCH64) $(CFLAGS_COMMON) -pthread -march=armv8-a -fPIC -shared -Wl,-z,defs \
 		-I"$(JAVA_HOME_LINUX)/include" -I"$(JAVA_HOME_LINUX)/include/linux" \
-		$(SRC) -lm -o $@
+		$(SRC) -lm -ldl -o $@
 
 $(LINUX_OUT): $(SRC) $(HDR)
 	@mkdir -p $(dir $(LINUX_OUT))
 	$(CC_LINUX) $(CFLAGS_COMMON) -pthread -march=x86-64 -fPIC -shared \
 		-I"$(JAVA_HOME_LINUX)/include" \
 		-I"$(JAVA_HOME_LINUX)/include/linux" \
-		$(SRC) -lm -o $(LINUX_OUT)
+		$(SRC) -lm -ldl -o $(LINUX_OUT)
 
 windows: $(WIN_OUT)
 
@@ -145,20 +146,23 @@ $(CORE_LIB): $(CORE_OBJS)
 	$(AR) rcs $@ $^
 
 $(CORE_SO): $(CORE_OBJS)
-	$(CC_LINUX) -shared -pthread -o $@ $^ -lm
+	$(CC_LINUX) -shared -pthread -o $@ $^ -lm -ldl
 
 $(CLI_BIN): cli/ocriscv-cli.c $(CORE_LIB) include/ocriscv.h
 	@mkdir -p $(CORE_DIR)
-	$(CC_LINUX) $(CORE_CFLAGS) $< $(CORE_LIB) -pthread -lm -o $@
+	$(CC_LINUX) $(CORE_CFLAGS) $< $(CORE_LIB) -pthread -lm -ldl -o $@
 
 test-core: core cli
 	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
-	$(CC_LINUX) $(CORE_CFLAGS) tests/core_api_test.c $(CORE_LIB) -lm -o "$$tmp/core_test"; \
+	$(CC_LINUX) $(CORE_CFLAGS) tests/core_api_test.c $(CORE_LIB) -lm -ldl -o "$$tmp/core_test"; \
 	"$$tmp/core_test"; \
-	$(CC_LINUX) $(CORE_CFLAGS) tests/platform_test.c $(CORE_LIB) -lm -o "$$tmp/platform_test"; \
+	$(CC_LINUX) $(CORE_CFLAGS) tests/platform_test.c $(CORE_LIB) -lm -ldl -o "$$tmp/platform_test"; \
 	"$$tmp/platform_test"; \
-	$(CC_LINUX) $(CORE_CFLAGS) tests/hw_extensibility_test.c $(CORE_LIB) -lm -o "$$tmp/hw_ext_test"; \
+	$(CC_LINUX) $(CORE_CFLAGS) tests/hw_extensibility_test.c $(CORE_LIB) -lm -ldl -o "$$tmp/hw_ext_test"; \
 	"$$tmp/hw_ext_test"; \
+	$(CC_LINUX) -O2 -std=c11 -Wall -Wextra -shared -fPIC -Iinclude tests/sample_acme_plugin.c -o "$$tmp/acme_plugin.so"; \
+	$(CC_LINUX) $(CORE_CFLAGS) tests/zero_recompile_ext_test.c $(CORE_LIB) -lm -ldl -o "$$tmp/zero_recomp_test"; \
+	"$$tmp/zero_recomp_test" "$$tmp/acme_plugin.so"; \
 	sh tests/run_core_cli_test.sh "$(CLI_BIN)"; \
 	echo "Core/CLI tests OK"
 
@@ -167,4 +171,4 @@ test-core: core cli
 test-jit:
 	@set -e; runner=$$(mktemp); trap 'rm -f "$$runner"' EXIT; \
 	$(CC_LINUX) $(CFLAGS_COMMON) -DOCRISCV_NO_JNI -DOCRISCV_H264_NO_JNI -DOCRISCV_OPUS_NO_JNI \
-		tests/jit_parity.c src/ocriscv_jit.c $(PLATFORM_SRC) -lm -pthread -o "$$runner"; "$$runner"
+		tests/jit_parity.c src/ocriscv_jit.c $(PLATFORM_SRC) -lm -ldl -pthread -o "$$runner"; "$$runner"

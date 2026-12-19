@@ -110,6 +110,11 @@ typedef struct {
     bool harts_explicit;
     bool uart_explicit;
     const char *machine_name;
+    const char *board_dtb_path;
+    uint8_t *board_dtb_blob;
+    size_t board_dtb_len;
+    bool has_dtb_board;
+    ocriscv_dtb_board_info_t dtb_board;
     const char *cpu_profile;
     int aux_mem_count;
     uint64_t aux_mem_base[CLI_MAX_AUX_MEM];
@@ -128,10 +133,14 @@ static void usage(FILE *out, const char *prog) {
         "  --ram SIZE        guest sparse RAM size in bytes (default 64 MiB; Linux 256 MiB)\n"
         "  --max-steps N     maximum retired steps (default 100M; Linux 2G)\n"
         "  --uart ADDR       UART16550 base address, 0 to disable (default 0x10000000)\n"
-        "  -M, --machine M   board topology preset (virt, sifive-u, thead-soc, duo-hetero, minimal-mcu; 'help')\n"
-        "  --list-machines   list available declarative board presets and exit\n"
+        "  -M, --machine M   board preset, external .board file, or .dtb file (use 'help' to list)\n"
+        "  --board-file PATH load external declarative .board manifest file\n"
+        "  --board-dtb PATH  instantiate machine topology, CPUs, memory & devices directly from FDT .dtb\n"
+        "  --plugin SO[:ARG] load external dynamic shared-library plugin (.so/.dylib/.dll)\n"
+        "  --plugin-dir DIR  load all dynamic shared-library plugins from directory\n"
+        "  --list-machines   list built-in + external/plugin board topologies and exit\n"
         "  --cpu PROF|ISA    CPU core profile or ISA string (e.g. max, sifive-u74, thead-c910, rv64imac; 'help')\n"
-        "  --list-cpus       list available CPU core profiles and exit\n"
+        "  --list-cpus       list built-in + plugin CPU core profiles and exit\n"
         "  --sram BASE:SIZE  attach auxiliary 4K-aligned SRAM region (up to 4)\n"
         "  --rom BASE:SIZE   attach auxiliary 4K-aligned read-only BootROM region\n"
         "  --dma             attach SoC scatter/CRC32 DMA engine (0x10014000, IRQ 22)\n"
@@ -345,6 +354,28 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
     o->virtio_blk_count = -1;
     o->clint_ticks = 256;
     o->fb_base = OCRISCV_FB_BASE_ADDR;
+    {
+        const char *env_plug = getenv("OCRISCV_PLUGIN_PATH");
+        if (env_plug != NULL && env_plug[0] != '\0') {
+            char *pdup = strdup(env_plug);
+            if (pdup != NULL) {
+#if defined(_WIN32)
+                const char psep = ';';
+#else
+                const char psep = ':';
+#endif
+                char * cur = pdup;
+                while (*cur != '\0') {
+                    char *nxt = strchr(cur, psep);
+                    if (nxt != NULL) *nxt = '\0';
+                    if (*cur != '\0') (void)ocriscv_plugin_load_dir(cur);
+                    if (nxt == NULL) break;
+                    cur = nxt + 1;
+                }
+                free(pdup);
+            }
+        }
+    }
     for (int i = 1; i < argc; ++i) {
         const char *a = argv[i];
         if (strcmp(a, "--raw") == 0) o->raw = true;
@@ -394,7 +425,7 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
                  strcmp(a, "--virtio-pci-blk") == 0 || strcmp(a, "--audio-out") == 0 ||
                  strcmp(a, "--audio-in") == 0 || strcmp(a, "--snapshot-save") == 0 ||
                  strcmp(a, "--snapshot-load") == 0 || strcmp(a, "--disk-info") == 0 ||
-                 strcmp(a, "--iso-list") == 0 || strcmp(a, "--machine") == 0 || strcmp(a, "-M") == 0 || strcmp(a, "--cpu") == 0 || strcmp(a, "--sram") == 0 || strcmp(a, "--rom") == 0) {
+                 strcmp(a, "--iso-list") == 0 || strcmp(a, "--machine") == 0 || strcmp(a, "-M") == 0 || strcmp(a, "--cpu") == 0 || strcmp(a, "--sram") == 0 || strcmp(a, "--rom") == 0 || strcmp(a, "--plugin") == 0 || strcmp(a, "--plugin-dir") == 0 || strcmp(a, "--board-file") == 0 || strcmp(a, "--board-dtb") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "ocriscv-cli: missing value for %s\n", a); return false; }
             const char *v = argv[++i];
             if (strcmp(a, "--base") == 0) { if (!parse_u64(v, &o->base)) return false; o->base_explicit = true; }
@@ -464,9 +495,44 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
             } else if (strcmp(a, "--fb-base") == 0) {
                 if (!parse_u64(v, &o->fb_base)) return false;
             } else if (strcmp(a, "--fb-out") == 0) o->fb_out = v;
-            else if (strcmp(a, "--machine") == 0 || strcmp(a, "-M") == 0) {
+            else if (strcmp(a, "--plugin") == 0) {
+                /* Split optional PATH:ARGS (on Win32, skip drive letter C:\) */
+                const char *colon = strchr((v[0] != '\0' && v[1] == ':') ? (v + 2) : v, ':');
+                bool pok = false;
+                if (colon != NULL) {
+                    size_t pl = (size_t)(colon - v);
+                    char *pp = (char *)malloc(pl + 1U);
+                    if (pp == NULL) return false;
+                    memcpy(pp, v, pl);
+                    pp[pl] = '\0';
+                    pok = ocriscv_plugin_load(pp, colon + 1);
+                    free(pp);
+                } else {
+                    pok = ocriscv_plugin_load(v, "");
+                }
+                if (!pok) {
+                    fprintf(stderr, "ocriscv-cli: failed to load plugin '%s'\n", v);
+                    return false;
+                }
+            } else if (strcmp(a, "--plugin-dir") == 0) {
+                (void)ocriscv_plugin_load_dir(v);
+            } else if (strcmp(a, "--board-file") == 0) {
+                const char *bname = NULL;
+                if (!ocriscv_load_board_file(v, &bname) || bname == NULL) {
+                    fprintf(stderr, "ocriscv-cli: failed to load board manifest '%s'\n", v);
+                    return false;
+                }
+                if (o->machine_name == NULL) o->machine_name = bname;
+            } else if (strcmp(a, "--board-dtb") == 0) {
+                o->board_dtb_path = v;
+            } else if (strcmp(a, "--machine") == 0 || strcmp(a, "-M") == 0) {
                 if (strcmp(v, "help") == 0 || strcmp(v, "?") == 0) { cli_print_machines(stdout); exit(0); }
-                o->machine_name = v;
+                size_t vl = strlen(v);
+                if (vl >= 4U && strcasecmp(v + vl - 4U, ".dtb") == 0) {
+                    o->board_dtb_path = v;
+                } else {
+                    o->machine_name = v;
+                }
             } else if (strcmp(a, "--cpu") == 0) {
                 if (strcmp(v, "help") == 0 || strcmp(v, "?") == 0) { cli_print_cpus(stdout); exit(0); }
                 o->cpu_profile = v;
@@ -495,7 +561,28 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
             return false;
         }
     }
-    if (o->machine_name != NULL) {
+    if (o->board_dtb_path != NULL) {
+        o->board_dtb_blob = read_file(o->board_dtb_path, &o->board_dtb_len);
+        if (o->board_dtb_blob == NULL ||
+            !ocriscv_fdt_inspect_dtb(o->board_dtb_blob, o->board_dtb_len, &o->dtb_board)) {
+            fprintf(stderr, "ocriscv-cli: failed to inspect FDT board '%s'\n", o->board_dtb_path);
+            return false;
+        }
+        o->has_dtb_board = true;
+        if (!o->base_explicit) o->base = o->dtb_board.ram_base;
+        if (!o->ram_explicit) o->ram_size = o->dtb_board.ram_size;
+        if (!o->harts_explicit) o->num_harts = o->dtb_board.num_harts;
+        if (!o->uart_explicit && o->dtb_board.uart_base != 0ULL) o->uart_base = o->dtb_board.uart_base;
+        if (o->bootargs == NULL && o->dtb_board.bootargs[0] != '\0') o->bootargs = o->dtb_board.bootargs;
+        if (!o->entry_explicit && o->dtb_board.reset_vector != o->dtb_board.ram_base &&
+            !o->linux_mode && !o->edk2_mode) {
+            o->entry = o->dtb_board.reset_vector;
+        }
+        if ((o->dtb_board.features & OCRISCV_BOARD_FEAT_RTC) != 0U) o->with_rtc = true;
+        if ((o->dtb_board.features & OCRISCV_BOARD_FEAT_FWCFG) != 0U) o->with_fwcfg = true;
+        if ((o->dtb_board.features & OCRISCV_BOARD_FEAT_DMA) != 0U) o->dma_enabled = true;
+        if ((o->dtb_board.features & OCRISCV_BOARD_FEAT_PCI) != 0U) o->pci_enabled = true;
+    } else if (o->machine_name != NULL) {
         const ocriscv_board_desc_t *bd = ocriscv_board_find(o->machine_name);
         if (bd == NULL) {
             fprintf(stderr, "ocriscv-cli: unknown board '%s' (use --list-machines)\n", o->machine_name);
@@ -601,15 +688,31 @@ static bool write_dtb_file(const cli_opts_t *opts) {
     }
     size_t len = 0U;
     uint8_t *blob = NULL;
-    if (opts->machine_name != NULL || opts->cpu_profile != NULL || opts->dma_enabled || opts->aux_mem_count > 0) {
+    if (opts->has_dtb_board || opts->machine_name != NULL || opts->cpu_profile != NULL ||
+        opts->dma_enabled || opts->aux_mem_count > 0 || ocriscv_plugin_count() > 0U) {
         ocriscv_machine_t *tm = ocriscv_create(opts->base, 4ULL * 1024ULL * 1024ULL, opts->num_harts);
         ocriscv_soc_dma_t *tdma = NULL;
         if (tm != NULL) {
-            const ocriscv_board_desc_t *bd = ocriscv_board_find(opts->machine_name ? opts->machine_name : "virt");
-            if (bd == NULL || !ocriscv_board_apply_machine(bd, tm, opts->cpu_profile)) {
-                fprintf(stderr, "ocriscv-cli: invalid --machine/--cpu configuration for --dtb\n");
-                ocriscv_destroy(tm);
-                return false;
+            const ocriscv_board_desc_t *bd = NULL;
+            if (opts->has_dtb_board) {
+                if (!ocriscv_machine_apply_dtb_topology(tm, &opts->dtb_board, opts->cpu_profile)) {
+                    fprintf(stderr, "ocriscv-cli: invalid --board-dtb/--cpu configuration for --dtb\n");
+                    ocriscv_destroy(tm);
+                    return false;
+                }
+            } else {
+                bd = ocriscv_board_find(opts->machine_name ? opts->machine_name : "virt");
+                if (bd == NULL || !ocriscv_board_apply_machine(bd, tm, opts->cpu_profile)) {
+                    fprintf(stderr, "ocriscv-cli: invalid --machine/--cpu configuration for --dtb\n");
+                    ocriscv_destroy(tm);
+                    return false;
+                }
+            }
+            (void)ocriscv_notify_machine_init(tm, NULL);
+            if (opts->has_dtb_board) {
+                (void)ocriscv_machine_apply_dtb_devices(tm, NULL, opts->board_dtb_blob, opts->board_dtb_len, NULL);
+            } else if (bd != NULL) {
+                (void)ocriscv_board_apply_devices(bd, tm, NULL);
             }
             for (int i = 0; i < opts->aux_mem_count; ++i) {
                 if (!ocriscv_machine_add_memory_region(tm, opts->aux_mem_base[i], opts->aux_mem_size[i],
@@ -1032,8 +1135,11 @@ int main(int argc, char **argv) {
             }
         } else {
             const ocriscv_board_desc_t *rbd = opts.machine_name ? ocriscv_board_find(opts.machine_name) : NULL;
-            uint64_t raw_load = (!opts.base_explicit && rbd != NULL && rbd->reset_vector != rbd->ram_base)
-                                ? rbd->reset_vector : opts.base;
+            uint64_t rst_vec = opts.has_dtb_board ? opts.dtb_board.reset_vector
+                                                  : (rbd != NULL ? rbd->reset_vector : opts.base);
+            uint64_t rbase_vec = opts.has_dtb_board ? opts.dtb_board.ram_base
+                                                    : (rbd != NULL ? rbd->ram_base : opts.base);
+            uint64_t raw_load = (!opts.base_explicit && rst_vec != rbase_vec) ? rst_vec : opts.base;
             if (!opts.entry_explicit) opts.entry = raw_load;
             if (raw_load == opts.base && opts.ram_size < file_len) {
                 uint64_t needed = ((uint64_t)file_len + 0xFFFULL) & ~0xFFFULL;
@@ -1052,7 +1158,20 @@ int main(int argc, char **argv) {
     }
     ocriscv_set_jit_enabled(m, opts.jit);
     const ocriscv_board_desc_t *active_board = ocriscv_board_find(opts.machine_name ? opts.machine_name : "virt");
-    if (active_board == NULL || !ocriscv_board_apply_machine(active_board, m, opts.cpu_profile)) {
+    uint32_t board_features = active_board ? active_board->features : (OCRISCV_BOARD_FEAT_PLIC | OCRISCV_BOARD_FEAT_CLINT | OCRISCV_BOARD_FEAT_UART | OCRISCV_BOARD_FEAT_SYSCON);
+    uint64_t board_reset_vec = active_board ? active_board->reset_vector : opts.base;
+    uint64_t board_ram_base = active_board ? active_board->ram_base : opts.base;
+    if (opts.has_dtb_board) {
+        board_features = opts.dtb_board.features;
+        board_reset_vec = opts.dtb_board.reset_vector;
+        board_ram_base = opts.dtb_board.ram_base;
+        if (!ocriscv_machine_apply_dtb_topology(m, &opts.dtb_board, opts.cpu_profile)) {
+            fprintf(stderr, "ocriscv-cli: failed to apply FDT board/CPU configuration\n");
+            free(file); free(kernel); free(initrd);
+            ocriscv_destroy(m);
+            return 2;
+        }
+    } else if (active_board == NULL || !ocriscv_board_apply_machine(active_board, m, opts.cpu_profile)) {
         fprintf(stderr, "ocriscv-cli: failed to apply board/CPU configuration\n");
         free(file); free(kernel); free(initrd);
         ocriscv_destroy(m);
@@ -1088,7 +1207,7 @@ int main(int argc, char **argv) {
                     }
                 }
             }
-        } else if (file_len > 0U && !ocriscv_ram_write(m, (!opts.base_explicit && active_board->reset_vector != active_board->ram_base) ? active_board->reset_vector : opts.base, file, file_len)) {
+        } else if (file_len > 0U && !ocriscv_ram_write(m, (!opts.base_explicit && board_reset_vec != board_ram_base) ? board_reset_vec : opts.base, file, file_len)) {
             fprintf(stderr, "ocriscv-cli: binary does not fit in guest RAM\n");
             load_ok = false;
         }
@@ -1355,6 +1474,21 @@ int main(int argc, char **argv) {
         if (dma_dev == NULL) { fprintf(stderr, "ocriscv-cli: failed to create SoC DMA\n"); return 2; }
         ocriscv_machine_add_device(m, ocriscv_soc_dma_device(dma_dev));
     }
+    if (!ocriscv_notify_machine_init(m, plic)) {
+        fprintf(stderr, "ocriscv-cli: plugin machine initialization failed\n");
+        return 2;
+    }
+    if (opts.has_dtb_board) {
+        if (!ocriscv_machine_apply_dtb_devices(m, plic, opts.board_dtb_blob, opts.board_dtb_len, NULL)) {
+            fprintf(stderr, "ocriscv-cli: failed to instantiate devices from FDT board\n");
+            return 2;
+        }
+    } else if (active_board != NULL) {
+        if (!ocriscv_board_apply_devices(active_board, m, plic)) {
+            fprintf(stderr, "ocriscv-cli: failed to instantiate board manifest devices\n");
+            return 2;
+        }
+    }
     (void)ocriscv_snapshot_register_platform_devices(m, plic, uart, clint, rtc, bochs, fb);
     ocriscv_clint_t *clint_params = ocriscv_clint_dev_hart_params(clint, 0);
 
@@ -1366,7 +1500,7 @@ int main(int argc, char **argv) {
     copts.max_steps = opts.max_steps;
     copts.chunk_steps = OCRISCV_CONTROL_DEFAULT_CHUNK;
     copts.enable_uart = false;
-    copts.enable_plic = (active_board->features & OCRISCV_BOARD_FEAT_PLIC) != 0U;
+    copts.enable_plic = (board_features & OCRISCV_BOARD_FEAT_PLIC) != 0U;
     copts.external_clint = clint_params;
     copts.external_clint_dev = clint;
     copts.external_uart = uart;

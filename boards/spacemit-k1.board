@@ -1,0 +1,12 @@
+# SpacemiT Key Stone K1 class RV64GCV + Zicond + Zicboz + Sstc AI SoC
+# Discovered dynamically at runtime — zero C code modification required.
+name = spacemit-k1
+description = SpacemiT K1 dual-core RV64GCV + Zicond/Zicboz/Sstc SoC (256 KiB TCM SRAM + PCIe + SoC DMA)
+harts = 2
+cpu = max
+ram_base = 0x80000000
+ram_size = 256M
+reset_vector = 0x80000000
+uart_base = 0x10000000
+features = plic,clint,uart,syscon,rtc,pci,dma
+sram = tcm-sram@0x08000000:256K

@@ -27,6 +27,12 @@ typedef struct ocriscv_mmio_entry {
     ocriscv_device_t *dev;
 } ocriscv_mmio_entry_t;
 
+typedef struct ocriscv_owned_dev_entry {
+    const ocriscv_device_t *dev;
+    void (*destroy_fn)(void *owner);
+    void *owner;
+} ocriscv_owned_dev_entry_t;
+
 typedef struct ocriscv_platform_bus {
     volatile int lock;
     uint64_t next_seq;
@@ -37,6 +43,9 @@ typedef struct ocriscv_platform_bus {
     ocriscv_mmio_entry_t *mmio_map;
     size_t map_cap;
     bool map_dirty;
+    ocriscv_owned_dev_entry_t *owned;
+    size_t owned_count;
+    size_t owned_cap;
 } ocriscv_platform_bus_t;
 
 static inline void bus_lock(ocriscv_platform_bus_t *b) {
@@ -67,6 +76,12 @@ void ocriscv_platform_machine_cleanup(ocriscv_machine_t *machine) {
     ocriscv_platform_bus_t *b = (ocriscv_platform_bus_t *)ocriscv_machine_get_platform_bus(machine);
     if (b == NULL) return;
     ocriscv_machine_set_platform_bus(machine, NULL);
+    for (size_t i = b->owned_count; i > 0U; --i) {
+        if (b->owned[i - 1U].destroy_fn != NULL) {
+            b->owned[i - 1U].destroy_fn(b->owned[i - 1U].owner);
+        }
+    }
+    free(b->owned);
     free(b->devices);
     free(b->device_seqs);
     free(b->mmio_map);
@@ -226,6 +241,40 @@ bool ocriscv_machine_add_device(ocriscv_machine_t *machine, ocriscv_device_t *de
         (void)ocriscv_snapshot_register(machine, key, device->ctx,
                                         device->ops->save_state, device->ops->load_state);
     }
+    return true;
+}
+
+bool ocriscv_machine_add_owned_device(ocriscv_machine_t *machine, ocriscv_device_t *device,
+                                      void (*destroy_fn)(void *owner), void *owner) {
+    if (!ocriscv_machine_add_device(machine, device)) return false;
+    if (destroy_fn == NULL) return true;
+    ocriscv_platform_bus_t *b = platform_bus_get(machine, false);
+    if (b == NULL) return false;
+    bus_lock(b);
+    for (size_t i = 0U; i < b->owned_count; ++i) {
+        if (b->owned[i].dev == device) {
+            b->owned[i].destroy_fn = destroy_fn;
+            b->owned[i].owner = owner;
+            bus_unlock(b);
+            return true;
+        }
+    }
+    if (b->owned_count == b->owned_cap) {
+        size_t nc = (b->owned_cap == 0U) ? 8U : b->owned_cap * 2U;
+        ocriscv_owned_dev_entry_t *no = (ocriscv_owned_dev_entry_t *)realloc(b->owned, nc * sizeof(*no));
+        if (no == NULL) {
+            bus_unlock(b);
+            (void)ocriscv_machine_remove_device(machine, device);
+            return false;
+        }
+        b->owned = no;
+        b->owned_cap = nc;
+    }
+    b->owned[b->owned_count].dev = device;
+    b->owned[b->owned_count].destroy_fn = destroy_fn;
+    b->owned[b->owned_count].owner = owner;
+    b->owned_count++;
+    bus_unlock(b);
     return true;
 }
 

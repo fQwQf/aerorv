@@ -1,0 +1,16 @@
+# StarFive JH7110 (VisionFive 2 class) heterogeneous quad-core SoC
+# Discovered dynamically at runtime — zero C code modification required.
+name = starfive-jh7110
+description = StarFive JH7110 heterogeneous 4-core SoC (Hart 0: S7 RV64IMAC monitor + Harts 1..3: U74 RV64GCB + 128 KiB L2-LIM SRAM)
+harts = 4
+cpu = sifive-u74
+hart0.cpu = rv64imac,+zba,+zbb
+hart1.cpu = sifive-u74
+hart2.cpu = sifive-u74
+hart3.cpu = sifive-u74
+ram_base = 0x80000000
+ram_size = 256M
+reset_vector = 0x80000000
+uart_base = 0x10000000
+features = plic,clint,uart,syscon,rtc,dma
+sram = l2-lim@0x08000000:128K

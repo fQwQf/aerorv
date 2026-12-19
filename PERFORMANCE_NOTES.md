@@ -6,6 +6,46 @@ x86-64 changes are also verified under `qemu-x86_64`.
 
 ## Landed
 
+## Zero-Recompile Open-Closed Extensibility (`0010`)
+
+Architecture & runtime extension surfaces (`0010`):
+- Single-header ABI-versioned (`OCRISCV_PLUGIN_ABI_VERSION = 1`) dynamic plugin SDK
+  (`native/include/ocriscv_plugin.h`) loaded via `dlopen`/`dlsym` on POSIX and
+  `LoadLibraryA`/`GetProcAddress` on Win32 (`ocriscv_plugin_load`, `ocriscv_plugin_load_dir`,
+  CLI `--plugin PATH[:ARGS]`, `--plugin-dir DIR`, and `OCRISCV_PLUGIN_PATH`). Plugins compile as
+  standalone C11 shared libraries with zero link dependency on `libocriscv` and interact strictly
+  through the `const ocriscv_host_api_t *host` vtable (registering `compatible` device driver
+  factories, board presets, CPU ISA profiles, machine-init hooks, custom `0x0B/0x2B/0x5B/0x7B`
+  instruction handlers, custom CSR handlers, owned MMIO peripherals, auxiliary physical memory
+  regions, DMA physical memory accesses, PLIC IRQ levels, and FDT node property readers/writers).
+- Runtime dynamic registries (`ocriscv_register_cpu_profile`, `ocriscv_register_board`,
+  `ocriscv_register_driver`, `ocriscv_register_machine_init`) plus declarative `.board` manifest
+  files (`ocriscv_load_board_manifest`, `ocriscv_load_board_file`, `ocriscv_load_board_dir`,
+  external presets `native/boards/starfive-jh7110.board` and `native/boards/spacemit-k1.board`,
+  direct `-M path/to/custom.board`, and lazy `OCRISCV_BOARD_PATH` / `boards/` auto-discovery that
+  adds zero filesystem syscalls on built-in `-M virt` lookups).
+- Bounds-checked FDT v17 `.dtb` reverse machine builder (`ocriscv_fdt_inspect_dtb`,
+  `ocriscv_machine_apply_dtb_topology`, `ocriscv_machine_apply_dtb_devices`,
+  `ocriscv_create_from_dtb`, CLI `--board-dtb PATH` and `-M foo.dtb`): parses hierarchical parent
+  `#address-cells`/`#size-cells`, `/cpus/cpu@*` (`riscv,isa` with unknown vendor/hint token
+  tolerance, `riscv,isa-extensions`, `mmu-type`), `/memory@*`, `mmio-sram`, `mtd-rom`, `/chosen`
+  `bootargs`, `interrupts`/`interrupts-extended`, and NUL-separated `compatible` stringlists to
+  instantiate multi-hart heterogeneous cores, RAM/SRAM/BootROM regions, and built-in or
+  plugin-supplied `/soc` peripherals directly from a compiled Linux `.dtb` without recompiling.
+- Zero hot-path performance tax verification (`ocriscv_jit.c`, `native/src/jit/**`,
+  `core_softmmu.h`, `core_mmu.h`, `execute_insn32`, and `bus_find_device_locked` untouched):
+  - 6-round ABBA head-to-head medians (`Commit 9 [555ec3c]` -> `Commit 10 [Zero-Recompile OCP]`):
+    `SHA256_1` 18.42 ms -> 18.46 ms (+0.19%), `PY_1M` 552.25 ms -> 555.46 ms (+0.58%),
+    `SQLITE` 195.02 ms -> 192.35 ms (-1.37%), `SHA256_50` 767.44 ms -> 771.43 ms (+0.52%),
+    `DISK_32M` 213.31 ms -> 213.24 ms (-0.03%), `C_INT_MEM` 207.27 ms -> 206.59 ms (-0.33%),
+    `C_FP64` 153.50 ms -> 153.66 ms (+0.10%), `BOOT_SHELL` 571.65 ms -> 576.74 ms (+0.89%),
+    `ALL_BENCH` 2976.75 ms -> 3028.21 ms (+1.73%, neutral within host run-to-run variance).
+  - 6-round 3-way Latin-square A/B + QEMU medians (`1940c06` baseline -> `Commit 10` vs
+    `QEMU 7.2.22`): `SHA256_1` 21.89 ms -> 20.02 ms (-8.53%, 2.47x QEMU), `PY_1M` 642.08 ms ->
+    571.81 ms (-10.94%, 3.08x QEMU), `SHA256_50` 944.18 ms -> 790.97 ms (-16.23%, 2.80x QEMU),
+    `C_INT_MEM` 262.58 ms -> 212.11 ms (-19.22%, 1.28x QEMU), `C_FP64` 356.05 ms -> 156.28 ms
+    (-56.11%, 3.02x QEMU), `ALL_BENCH` 3520.73 ms -> 3126.30 ms (-11.20%, 2.98x QEMU).
+
 ## Subsystem Modularization, Hardware Extensibility & JIT Bottleneck Elimination
 
 Subsystem modularization & hardware extensibility (`0005..0008`):

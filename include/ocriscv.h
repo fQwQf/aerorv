@@ -159,6 +159,8 @@ void ocriscv_plic_import_state(ocriscv_plic_t *plic, const uint32_t priorities[6
  * bindings share one authoritative implementation.
  * ========================================================================== */
 typedef struct ocriscv_machine ocriscv_machine_t;
+#ifndef OCRISCV_DEVICE_TYPES_DEFINED
+#define OCRISCV_DEVICE_TYPES_DEFINED
 typedef struct ocriscv_device ocriscv_device_t;
 
 typedef struct ocriscv_device_ops {
@@ -179,8 +181,11 @@ struct ocriscv_device {
     uint64_t size;
     const char *name;
 };
+#endif /* OCRISCV_DEVICE_TYPES_DEFINED */
 
 bool ocriscv_machine_add_device(ocriscv_machine_t *machine, ocriscv_device_t *device);
+bool ocriscv_machine_add_owned_device(ocriscv_machine_t *machine, ocriscv_device_t *device,
+                                      void (*destroy_fn)(void *owner), void *owner);
 bool ocriscv_machine_remove_device(ocriscv_machine_t *machine, const ocriscv_device_t *device);
 void ocriscv_machine_reset_devices(ocriscv_machine_t *machine);
 void ocriscv_machine_tick_devices(ocriscv_machine_t *machine, uint64_t now_ns);
@@ -1688,6 +1693,7 @@ typedef bool (*ocriscv_custom_csr_write_fn)(ocriscv_machine_t *machine, uint32_t
 size_t ocriscv_cpu_profile_count(void);
 const ocriscv_cpu_profile_t *ocriscv_cpu_profile_at(size_t index);
 const ocriscv_cpu_profile_t *ocriscv_find_cpu_profile(const char *name);
+bool ocriscv_register_cpu_profile(const ocriscv_cpu_profile_t *profile);
 bool ocriscv_parse_isa_string(const char *isa_str, ocriscv_isa_config_t *io_cfg);
 size_t ocriscv_format_isa_string(const ocriscv_isa_config_t *cfg, char *buf, size_t cap);
 const char *ocriscv_format_mmu_type(uint32_t mmu_modes);
@@ -1718,6 +1724,8 @@ bool ocriscv_machine_memory_region_at(const ocriscv_machine_t *machine, size_t i
                                       bool *out_read_only, const char **out_name);
 
 /* --- Declarative Board Topologies (--machine presets) --- */
+#ifndef OCRISCV_BOARD_TYPES_DEFINED
+#define OCRISCV_BOARD_TYPES_DEFINED
 #define OCRISCV_BOARD_MAX_MEM_REGIONS   4U
 #define OCRISCV_BOARD_MAX_HART_PROFILES 8U
 
@@ -1751,13 +1759,92 @@ typedef struct ocriscv_board_desc {
     uint32_t aux_mem_count;
     ocriscv_mem_region_desc_t aux_mem[OCRISCV_BOARD_MAX_MEM_REGIONS];
 } ocriscv_board_desc_t;
+#endif /* OCRISCV_BOARD_TYPES_DEFINED */
 
 size_t ocriscv_board_count(void);
 const ocriscv_board_desc_t *ocriscv_board_at(size_t index);
 const ocriscv_board_desc_t *ocriscv_board_find(const char *name);
+bool ocriscv_register_board(const ocriscv_board_desc_t *board);
 bool ocriscv_board_apply_machine(const ocriscv_board_desc_t *board,
                                  ocriscv_machine_t *machine,
                                  const char *cpu_override);
+bool ocriscv_board_apply_devices(const ocriscv_board_desc_t *board,
+                                 ocriscv_machine_t *machine,
+                                 ocriscv_plic_t *plic);
+
+/* --- Zero-Recompile Extensibility: `compatible` Drivers, `.board` Manifests, Reverse `.dtb` & Plugins --- */
+#ifndef OCRISCV_EXT_PROBE_TYPES_DEFINED
+#define OCRISCV_EXT_PROBE_TYPES_DEFINED
+typedef struct ocriscv_fdt_prop_view {
+    const char *name;
+    const uint8_t *data;
+    size_t len;
+} ocriscv_fdt_prop_view_t;
+
+typedef struct ocriscv_driver_probe_ctx {
+    ocriscv_machine_t *machine;
+    ocriscv_plic_t *plic;
+    const char *node_name;
+    const char *compatible;
+    uint64_t reg_base;
+    uint64_t reg_size;
+    int irq;
+    const char *args;
+    const ocriscv_fdt_prop_view_t *props;
+    size_t prop_count;
+} ocriscv_driver_probe_ctx_t;
+
+typedef bool (*ocriscv_driver_probe_fn)(const ocriscv_driver_probe_ctx_t *ctx, void *driver_user);
+typedef bool (*ocriscv_machine_init_fn)(ocriscv_machine_t *machine, ocriscv_plic_t *plic, void *user);
+#endif /* OCRISCV_EXT_PROBE_TYPES_DEFINED */
+
+bool ocriscv_register_driver(const char *compatible, ocriscv_driver_probe_fn probe, void *driver_user);
+bool ocriscv_probe_compatible_device(const ocriscv_driver_probe_ctx_t *ctx);
+bool ocriscv_probe_device_spec_string(ocriscv_machine_t *machine, ocriscv_plic_t *plic, const char *spec);
+size_t ocriscv_driver_count(void);
+const char *ocriscv_driver_compatible_at(size_t index);
+
+bool ocriscv_fdt_prop_find(const ocriscv_driver_probe_ctx_t *ctx, const char *name,
+                           const uint8_t **out_data, size_t *out_len);
+bool ocriscv_fdt_prop_read_u32(const ocriscv_driver_probe_ctx_t *ctx, const char *name, uint32_t *out_val);
+bool ocriscv_fdt_prop_read_u64(const ocriscv_driver_probe_ctx_t *ctx, const char *name, uint64_t *out_val);
+const char *ocriscv_fdt_prop_read_string(const ocriscv_driver_probe_ctx_t *ctx, const char *name);
+
+bool ocriscv_load_board_manifest(const char *manifest_text, const char **out_board_name);
+bool ocriscv_load_board_file(const char *path, const char **out_board_name);
+size_t ocriscv_load_board_dir(const char *dir_path);
+void ocriscv_discover_default_boards(void);
+
+typedef struct ocriscv_dtb_board_info {
+    char model[128];
+    char bootargs[512];
+    uint64_t ram_base;
+    uint64_t ram_size;
+    uint64_t reset_vector;
+    uint64_t uart_base;
+    uint32_t num_harts;
+    uint32_t features;
+    char hart_isa[OCRISCV_BOARD_MAX_HART_PROFILES][128];
+    uint32_t aux_mem_count;
+    char aux_mem_names[OCRISCV_BOARD_MAX_MEM_REGIONS][64];
+    ocriscv_mem_region_desc_t aux_mem[OCRISCV_BOARD_MAX_MEM_REGIONS];
+} ocriscv_dtb_board_info_t;
+
+bool ocriscv_fdt_inspect_dtb(const void *dtb, size_t dtb_len, ocriscv_dtb_board_info_t *out_info);
+bool ocriscv_machine_apply_dtb_topology(ocriscv_machine_t *machine,
+                                        const ocriscv_dtb_board_info_t *info,
+                                        const char *cpu_override);
+bool ocriscv_machine_apply_dtb_devices(ocriscv_machine_t *machine, ocriscv_plic_t *plic,
+                                       const void *dtb, size_t dtb_len, size_t *out_probed_count);
+ocriscv_machine_t *ocriscv_create_from_dtb(const void *dtb, size_t dtb_len,
+                                           ocriscv_plic_t **out_plic,
+                                           const char *cpu_override);
+
+bool ocriscv_register_machine_init(ocriscv_machine_init_fn fn, void *user);
+bool ocriscv_notify_machine_init(ocriscv_machine_t *machine, ocriscv_plic_t *plic);
+bool ocriscv_plugin_load(const char *path, const char *plugin_args);
+size_t ocriscv_plugin_load_dir(const char *dir_path);
+size_t ocriscv_plugin_count(void);
 
 /* --- Pure-C VM snapshot export/import (OCRSNAP1 container, version 2) --- */
 typedef bool (*ocriscv_snapshot_save_fn)(void *user, uint8_t **out_data, size_t *out_len);

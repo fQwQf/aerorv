@@ -1,0 +1,15 @@
+# Declarative Board Manifest for the Vendor SoC Plugin Template
+# Usage:
+#   ocriscv-cli --plugin ./build/vendor_soc_plugin.so -M ./boards/vendor-demo.board ...
+
+name = vendor-demo
+description = Vendor Demo RV64GCV SoC (128 KiB TCM SRAM + IEEE CRC32/Timer Engine)
+harts = 1
+cpu = vendor-rv64-core
+ram_base = 0x80000000
+ram_size = 64M
+reset_vector = 0x80000000
+uart_base = 0x10000000
+features = plic,clint,uart,syscon
+sram = tcm-sram@0x08000000:128K
+device = vendor,crc-timer-v1@0x10030000:0x1000:irq=28:seed=0xFFFFFFFF

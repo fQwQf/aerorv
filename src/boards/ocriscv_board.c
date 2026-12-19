@@ -1,12 +1,13 @@
 /*
- * Declarative Board Topology Registry for OC-RISC-V.
+ * Dynamic & Declarative Board Topology Registry for OC-RISC-V.
  *
- * Decouples board-level physical memory maps, per-hart CPU core profiles
- * (including asymmetric/heterogeneous SMP), reset vectors, and default SoC
- * peripherals from hardcoded CLI / launcher glue.
+ * Built-in entries serve only as zero-filesystem fallback defaults; external
+ * `.board` manifests, `--board-dtb` device trees, and `.so`/`.dll` plugins can
+ * register or override any board at runtime without recompiling libocriscv.
  */
 #include "ocriscv.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 static int board_ascii_tolower(int c) {
@@ -25,7 +26,21 @@ static bool board_streq_ci(const char *a, const char *b) {
     return *a == '\0' && *b == '\0';
 }
 
-static const ocriscv_board_desc_t k_ocriscv_boards[] = {
+static bool board_ends_with_ci(const char *s, const char *suf) {
+    if (s == NULL || suf == NULL) return false;
+    size_t sl = strlen(s), fl = strlen(suf);
+    return sl >= fl && board_streq_ci(s + sl - fl, suf);
+}
+
+static char *board_strdup(const char *s) {
+    if (s == NULL) return NULL;
+    size_t n = strlen(s) + 1U;
+    char *p = (char *)malloc(n);
+    if (p != NULL) memcpy(p, s, n);
+    return p;
+}
+
+static const ocriscv_board_desc_t k_ocriscv_builtin_boards[] = {
     {
         .name = "virt",
         .description = "QEMU-virt compatible RV64GCV platform (PLIC, CLINT, 16550A UART, Syscon, VirtIO/PCIe)",
@@ -114,26 +129,148 @@ static const ocriscv_board_desc_t k_ocriscv_boards[] = {
     },
 };
 
+#define MAX_DYNAMIC_BOARDS 64U
+#define MAX_BOARD_DEV_SPECS 32U
+
+typedef struct {
+    ocriscv_board_desc_t desc;
+    char *owned_name;
+    char *owned_desc;
+    char *owned_default_cpu;
+    char *owned_hart_cpus[OCRISCV_BOARD_MAX_HART_PROFILES];
+    char *owned_aux_names[OCRISCV_BOARD_MAX_MEM_REGIONS];
+    char *dev_specs[MAX_BOARD_DEV_SPECS];
+    size_t dev_spec_count;
+} dyn_board_slot_t;
+
+static dyn_board_slot_t g_dyn_boards[MAX_DYNAMIC_BOARDS];
+static size_t g_dyn_board_count = 0U;
+
+static void free_dyn_slot_strings(dyn_board_slot_t *s) {
+    free(s->owned_name);
+    free(s->owned_desc);
+    free(s->owned_default_cpu);
+    for (uint32_t i = 0U; i < OCRISCV_BOARD_MAX_HART_PROFILES; ++i) free(s->owned_hart_cpus[i]);
+    for (uint32_t i = 0U; i < OCRISCV_BOARD_MAX_MEM_REGIONS; ++i) free(s->owned_aux_names[i]);
+    for (size_t i = 0U; i < s->dev_spec_count; ++i) free(s->dev_specs[i]);
+    memset(s, 0, sizeof(*s));
+}
+
+bool ocriscv_register_board(const ocriscv_board_desc_t *board) {
+    if (board == NULL || board->name == NULL || board->name[0] == '\0') return false;
+    size_t slot_idx = g_dyn_board_count;
+    for (size_t i = 0U; i < g_dyn_board_count; ++i) {
+        if (board_streq_ci(g_dyn_boards[i].desc.name, board->name)) {
+            slot_idx = i;
+            break;
+        }
+    }
+    if (slot_idx >= MAX_DYNAMIC_BOARDS) return false;
+
+    dyn_board_slot_t *s = &g_dyn_boards[slot_idx];
+    if (slot_idx < g_dyn_board_count) {
+        free_dyn_slot_strings(s);
+    }
+    s->desc = *board;
+    s->owned_name = board_strdup(board->name);
+    s->owned_desc = board_strdup(board->description ? board->description : "Custom RISC-V board");
+    s->owned_default_cpu = board_strdup(board->default_cpu_profile ? board->default_cpu_profile : "rv64gcv");
+    s->desc.name = s->owned_name;
+    s->desc.description = s->owned_desc;
+    s->desc.default_cpu_profile = s->owned_default_cpu;
+
+    for (uint32_t h = 0U; h < OCRISCV_BOARD_MAX_HART_PROFILES; ++h) {
+        s->owned_hart_cpus[h] = board->hart_cpu_profiles[h] ? board_strdup(board->hart_cpu_profiles[h]) : NULL;
+        s->desc.hart_cpu_profiles[h] = s->owned_hart_cpus[h];
+    }
+    uint32_t am = board->aux_mem_count;
+    if (am > OCRISCV_BOARD_MAX_MEM_REGIONS) am = OCRISCV_BOARD_MAX_MEM_REGIONS;
+    s->desc.aux_mem_count = am;
+    for (uint32_t m = 0U; m < am; ++m) {
+        s->owned_aux_names[m] = board_strdup(board->aux_mem[m].name ? board->aux_mem[m].name : "aux-mem");
+        s->desc.aux_mem[m].name = s->owned_aux_names[m];
+    }
+    if (s->desc.default_harts == 0U) s->desc.default_harts = 1U;
+    if (s->desc.default_ram_size == 0ULL) s->desc.default_ram_size = 64ULL * 1024ULL * 1024ULL;
+    if (slot_idx == g_dyn_board_count) {
+        g_dyn_board_count++;
+    }
+    return true;
+}
+
+void ocriscv_board_clear_device_specs_internal(const char *board_name) {
+    for (size_t i = 0U; i < g_dyn_board_count; ++i) {
+        if (board_streq_ci(g_dyn_boards[i].desc.name, board_name)) {
+            for (size_t j = 0U; j < g_dyn_boards[i].dev_spec_count; ++j) {
+                free(g_dyn_boards[i].dev_specs[j]);
+                g_dyn_boards[i].dev_specs[j] = NULL;
+            }
+            g_dyn_boards[i].dev_spec_count = 0U;
+            return;
+        }
+    }
+}
+
+bool ocriscv_board_add_device_spec_internal(const char *board_name, const char *spec) {
+    if (board_name == NULL || spec == NULL || spec[0] == '\0') return false;
+    for (size_t i = 0U; i < g_dyn_board_count; ++i) {
+        if (board_streq_ci(g_dyn_boards[i].desc.name, board_name)) {
+            if (g_dyn_boards[i].dev_spec_count >= MAX_BOARD_DEV_SPECS) return false;
+            char *dup = board_strdup(spec);
+            if (dup == NULL) return false;
+            g_dyn_boards[i].dev_specs[g_dyn_boards[i].dev_spec_count++] = dup;
+            return true;
+        }
+    }
+    return false;
+}
+
 size_t ocriscv_board_count(void) {
-    return sizeof(k_ocriscv_boards) / sizeof(k_ocriscv_boards[0]);
+    ocriscv_discover_default_boards();
+    return (sizeof(k_ocriscv_builtin_boards) / sizeof(k_ocriscv_builtin_boards[0])) + g_dyn_board_count;
 }
 
 const ocriscv_board_desc_t *ocriscv_board_at(size_t index) {
-    if (index >= ocriscv_board_count()) return NULL;
-    return &k_ocriscv_boards[index];
+    ocriscv_discover_default_boards();
+    const size_t bn = sizeof(k_ocriscv_builtin_boards) / sizeof(k_ocriscv_builtin_boards[0]);
+    if (index < bn) return &k_ocriscv_builtin_boards[index];
+    size_t di = index - bn;
+    return (di < g_dyn_board_count) ? &g_dyn_boards[di].desc : NULL;
+}
+
+static const ocriscv_board_desc_t *board_lookup_loaded(const char *name) {
+    /* Dynamic/external boards take priority so users can override built-in presets without recompiling */
+    for (size_t i = g_dyn_board_count; i > 0U; --i) {
+        if (board_streq_ci(g_dyn_boards[i - 1U].desc.name, name)) {
+            return &g_dyn_boards[i - 1U].desc;
+        }
+    }
+    if (board_streq_ci(name, "default") || board_streq_ci(name, "qemu-virt")) {
+        return &k_ocriscv_builtin_boards[0];
+    }
+    const size_t bn = sizeof(k_ocriscv_builtin_boards) / sizeof(k_ocriscv_builtin_boards[0]);
+    for (size_t i = 0U; i < bn; ++i) {
+        if (board_streq_ci(k_ocriscv_builtin_boards[i].name, name)) {
+            return &k_ocriscv_builtin_boards[i];
+        }
+    }
+    return NULL;
 }
 
 const ocriscv_board_desc_t *ocriscv_board_find(const char *name) {
     if (name == NULL || name[0] == '\0') return NULL;
-    if (board_streq_ci(name, "default") || board_streq_ci(name, "qemu-virt")) {
-        return &k_ocriscv_boards[0];
-    }
-    for (size_t i = 0U; i < ocriscv_board_count(); ++i) {
-        if (board_streq_ci(k_ocriscv_boards[i].name, name)) {
-            return &k_ocriscv_boards[i];
+    /* Direct `.board` file path passed to -M / ocriscv_board_find: load on demand! */
+    if (board_ends_with_ci(name, ".board") || strchr(name, '/') != NULL || strchr(name, '\\') != NULL) {
+        const char *loaded_name = NULL;
+        if (ocriscv_load_board_file(name, &loaded_name) && loaded_name != NULL) {
+            return board_lookup_loaded(loaded_name);
         }
     }
-    return NULL;
+    const ocriscv_board_desc_t *found = board_lookup_loaded(name);
+    if (found != NULL) return found;
+    /* Lazy auto-discovery of external `boards/<name>.board` manifests (zero syscalls when `-M virt` hits!) */
+    ocriscv_discover_default_boards();
+    return board_lookup_loaded(name);
 }
 
 bool ocriscv_board_apply_machine(const ocriscv_board_desc_t *board,
@@ -164,6 +301,23 @@ bool ocriscv_board_apply_machine(const ocriscv_board_desc_t *board,
         const ocriscv_mem_region_desc_t *r = &board->aux_mem[i];
         if (!ocriscv_machine_add_memory_region(machine, r->base, r->size, r->read_only, r->name)) {
             return false;
+        }
+    }
+    return true;
+}
+
+bool ocriscv_board_apply_devices(const ocriscv_board_desc_t *board,
+                                 ocriscv_machine_t *machine,
+                                 ocriscv_plic_t *plic) {
+    if (board == NULL || machine == NULL) return false;
+    for (size_t i = 0U; i < g_dyn_board_count; ++i) {
+        if (board_streq_ci(g_dyn_boards[i].desc.name, board->name)) {
+            for (size_t j = 0U; j < g_dyn_boards[i].dev_spec_count; ++j) {
+                if (!ocriscv_probe_device_spec_string(machine, plic, g_dyn_boards[i].dev_specs[j])) {
+                    return false;
+                }
+            }
+            break;
         }
     }
     return true;

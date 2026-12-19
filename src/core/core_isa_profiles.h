@@ -179,13 +179,64 @@ static uint64_t rv64_compute_misa(const ocriscv_isa_config_t *cfg) {
     return m;
 }
 
+#define OCRISCV_MAX_DYN_CPU_PROFILES 32U
+static ocriscv_cpu_profile_t g_dyn_cpu_profiles[OCRISCV_MAX_DYN_CPU_PROFILES];
+static char g_dyn_cpu_names[OCRISCV_MAX_DYN_CPU_PROFILES][64];
+static char g_dyn_cpu_descs[OCRISCV_MAX_DYN_CPU_PROFILES][192];
+static size_t g_dyn_cpu_count = 0U;
+static volatile int g_dyn_cpu_lock = 0;
+
+static void isa_copy_trunc(char *dst, size_t cap, const char *src) {
+    if (cap == 0U) return;
+    size_t i = 0U;
+    if (src != NULL) {
+        while (src[i] != '\0' && i + 1U < cap) {
+            dst[i] = src[i];
+            i++;
+        }
+    }
+    dst[i] = '\0';
+}
+
+bool ocriscv_register_cpu_profile(const ocriscv_cpu_profile_t *profile) {
+    if (profile == NULL || profile->name == NULL || profile->name[0] == '\0') return false;
+    while (__atomic_exchange_n(&g_dyn_cpu_lock, 1, __ATOMIC_ACQUIRE) != 0) {}
+    ocriscv_isa_config_t norm = profile->isa;
+    rv64_normalize_isa_config(&norm);
+    for (size_t i = 0U; i < g_dyn_cpu_count; ++i) {
+        if (isa_streq_nocase(g_dyn_cpu_profiles[i].name, profile->name)) {
+            isa_copy_trunc(g_dyn_cpu_descs[i], sizeof(g_dyn_cpu_descs[i]),
+                           profile->description ? profile->description : "Plugin CPU profile");
+            g_dyn_cpu_profiles[i].isa = norm;
+            __atomic_store_n(&g_dyn_cpu_lock, 0, __ATOMIC_RELEASE);
+            return true;
+        }
+    }
+    if (g_dyn_cpu_count >= OCRISCV_MAX_DYN_CPU_PROFILES) {
+        __atomic_store_n(&g_dyn_cpu_lock, 0, __ATOMIC_RELEASE);
+        return false;
+    }
+    size_t idx = g_dyn_cpu_count;
+    isa_copy_trunc(g_dyn_cpu_names[idx], sizeof(g_dyn_cpu_names[idx]), profile->name);
+    isa_copy_trunc(g_dyn_cpu_descs[idx], sizeof(g_dyn_cpu_descs[idx]),
+                   profile->description ? profile->description : "Plugin CPU profile");
+    g_dyn_cpu_profiles[idx].name = g_dyn_cpu_names[idx];
+    g_dyn_cpu_profiles[idx].description = g_dyn_cpu_descs[idx];
+    g_dyn_cpu_profiles[idx].isa = norm;
+    g_dyn_cpu_count = idx + 1U;
+    __atomic_store_n(&g_dyn_cpu_lock, 0, __ATOMIC_RELEASE);
+    return true;
+}
+
 size_t ocriscv_cpu_profile_count(void) {
-    return sizeof(k_ocriscv_cpu_profiles) / sizeof(k_ocriscv_cpu_profiles[0]);
+    return (sizeof(k_ocriscv_cpu_profiles) / sizeof(k_ocriscv_cpu_profiles[0])) + g_dyn_cpu_count;
 }
 
 const ocriscv_cpu_profile_t *ocriscv_cpu_profile_at(size_t index) {
-    size_t n = ocriscv_cpu_profile_count();
-    return (index < n) ? &k_ocriscv_cpu_profiles[index] : NULL;
+    const size_t bn = sizeof(k_ocriscv_cpu_profiles) / sizeof(k_ocriscv_cpu_profiles[0]);
+    if (index < bn) return &k_ocriscv_cpu_profiles[index];
+    size_t di = index - bn;
+    return (di < g_dyn_cpu_count) ? &g_dyn_cpu_profiles[di] : NULL;
 }
 
 const ocriscv_cpu_profile_t *ocriscv_find_cpu_profile(const char *name) {
@@ -193,8 +244,14 @@ const ocriscv_cpu_profile_t *ocriscv_find_cpu_profile(const char *name) {
     if (isa_streq_nocase(name, "default") || isa_streq_nocase(name, "generic")) {
         return &k_ocriscv_cpu_profiles[0];
     }
-    size_t n = ocriscv_cpu_profile_count();
-    for (size_t i = 0U; i < n; ++i) {
+    /* Dynamic/plugin profiles take precedence so external plugins can override built-ins */
+    for (size_t i = g_dyn_cpu_count; i > 0U; --i) {
+        if (isa_streq_nocase(name, g_dyn_cpu_profiles[i - 1U].name)) {
+            return &g_dyn_cpu_profiles[i - 1U];
+        }
+    }
+    const size_t bn = sizeof(k_ocriscv_cpu_profiles) / sizeof(k_ocriscv_cpu_profiles[0]);
+    for (size_t i = 0U; i < bn; ++i) {
         if (isa_streq_nocase(name, k_ocriscv_cpu_profiles[i].name)) {
             return &k_ocriscv_cpu_profiles[i];
         }
@@ -223,6 +280,11 @@ static bool isa_apply_token(ocriscv_isa_config_t *cfg, const char *tok, size_t l
     else if (isa_tok_eq(tok, len, "sstc")) flag = OCRISCV_EXT_SSTC;
     else if (isa_tok_eq(tok, len, "svinval")) flag = OCRISCV_EXT_SVINVAL;
     else if (isa_tok_eq(tok, len, "xthead")) flag = OCRISCV_EXT_XTHEAD;
+    else if (isa_tok_eq(tok, len, "zihintpause") || isa_tok_eq(tok, len, "zihintntl")) return true;
+    else if (isa_tok_eq(tok, len, "zicntr") || isa_tok_eq(tok, len, "zihpm")) {
+        if (enable) cfg->ext_mask |= OCRISCV_EXT_ZICSR;
+        return true;
+    }
     else if (isa_tok_eq(tok, len, "sv39")) mmu = OCRISCV_MMU_SV39;
     else if (isa_tok_eq(tok, len, "sv48")) mmu = OCRISCV_MMU_SV48 | OCRISCV_MMU_SV39;
     else if (isa_tok_eq(tok, len, "sv57")) mmu = OCRISCV_MMU_SV57 | OCRISCV_MMU_SV48 | OCRISCV_MMU_SV39;

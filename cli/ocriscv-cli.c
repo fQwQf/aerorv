@@ -36,6 +36,8 @@
 #define CLI_MAX_SCSI_DRIVES 4
 #define CLI_MAX_PCI_BLKS 4
 #define CLI_MAX_AUX_MEM 4
+#define CLI_MAX_FS_SHARES 4
+#define CLI_MAX_HOSTFWD 16
 
 typedef struct {
     uint64_t base;
@@ -124,6 +126,23 @@ typedef struct {
     uint64_t aux_mem_base[CLI_MAX_AUX_MEM];
     uint64_t aux_mem_size[CLI_MAX_AUX_MEM];
     bool aux_mem_ro[CLI_MAX_AUX_MEM];
+    int hostfwd_count;
+    const char *hostfwd_specs[CLI_MAX_HOSTFWD];
+    const char *net_tap_ifname;
+    int vfs_count;
+    char *vfs_dirs[CLI_MAX_FS_SHARES];
+    char *vfs_tags[CLI_MAX_FS_SHARES];
+    bool vfs_ro[CLI_MAX_FS_SHARES];
+    int p9_count;
+    char *p9_dirs[CLI_MAX_FS_SHARES];
+    char *p9_tags[CLI_MAX_FS_SHARES];
+    bool p9_ro[CLI_MAX_FS_SHARES];
+    bool gdb_enabled;
+    char gdb_host[64];
+    uint16_t gdb_port;
+    bool gdb_freeze;
+    const char *vnc_spec;
+    bool sdl_display;
 } cli_opts_t;
 
 static void usage(FILE *out, const char *prog) {
@@ -192,6 +211,14 @@ static void usage(FILE *out, const char *prog) {
         "  --iso PATH        with --edk2, attach ISO as a read-only boot drive\n"
         "  --virtio-console  attach VirtIO multiport console (0x1000B000, IRQ 12)\n"
         "  --virtio-net      attach VirtIO net (0x10009000, IRQ 9)\n"
+        "  --hostfwd SPEC    inbound TCP/UDP port forward (e.g. tcp::2222-:22 or 2222:22)\n"
+        "  --net-tap IFNAME  attach Linux /dev/net/tun L2 TAP interface to VirtIO net\n"
+        "  --virtio-fs D[:T] share host directory via in-process VirtIO-FS (mount -t virtiofs T /mnt)\n"
+        "  --9p DIR[:TAG]    share host directory via VirtIO-9P 9P2000.L (append ,ro for read-only)\n"
+        "  -s, --gdb [H:]P   start GDB RSP server (default :1234 for -s)\n"
+        "  -S, --freeze      freeze CPU at startup waiting for GDB continue\n"
+        "  --vnc [H]:DISP    start built-in RFB 3.8 / VNC display+input server (e.g. :0 -> 5900)\n"
+        "  --display sdl     open native SDL2 desktop window + keyboard/mouse + 48 kHz audio\n"
         "  --virtio-gpu      attach VirtIO GPU (0x1000C000, IRQ 13)\n"
         "  --virtio-input    attach VirtIO keyboard + tablet (IRQ 11/18)\n"
         "  --virtio-sound    attach VirtIO sound (0x10012000, IRQ 20)\n"
@@ -435,6 +462,55 @@ static bool cli_parse_mem_pair(const char *spec, uint64_t *out_base, uint64_t *o
     return parse_u64(lhs, out_base) && parse_u64(sep + 1, out_size);
 }
 
+static bool cli_parse_share_spec(const char *spec, const char *def_tag_prefix, int idx,
+                                  char **out_dir, char **out_tag, bool *out_ro) {
+    if (!spec || !*spec) return false;
+    char *dup = strdup(spec);
+    if (!dup) return false;
+    bool ro = false;
+    size_t dl = strlen(dup);
+    if (dl > 3U && (strcmp(dup + dl - 3U, ",ro") == 0 || strcmp(dup + dl - 3U, ":ro") == 0)) {
+        dup[dl - 3U] = '\0';
+        ro = true;
+    }
+    char *colon = strchr((dup[0] != '\0' && dup[1] == ':') ? (dup + 2) : dup, ':');
+    char tag_buf[64];
+    if (colon != NULL) {
+        *colon = '\0';
+        snprintf(tag_buf, sizeof(tag_buf), "%s", colon + 1);
+    } else if (idx == 0) {
+        snprintf(tag_buf, sizeof(tag_buf), "%s", def_tag_prefix);
+    } else {
+        snprintf(tag_buf, sizeof(tag_buf), "%s%d", def_tag_prefix, idx);
+    }
+    if (dup[0] == '\0' || tag_buf[0] == '\0') { free(dup); return false; }
+    *out_dir = dup;
+    *out_tag = strdup(tag_buf);
+    if (!*out_tag) { free(dup); *out_dir = NULL; return false; }
+    *out_ro = ro;
+    return true;
+}
+
+static bool cli_parse_gdb_spec(const char *spec, char *out_host, size_t host_cap, uint16_t *out_port) {
+    if (!spec || !*spec) return false;
+    snprintf(out_host, host_cap, "127.0.0.1");
+    const char *colon = strrchr(spec, ':');
+    const char *pstr = spec;
+    if (colon != NULL) {
+        size_t hl = (size_t)(colon - spec);
+        if (hl > 0U) {
+            if (hl >= host_cap) return false;
+            memcpy(out_host, spec, hl);
+            out_host[hl] = '\0';
+        }
+        pstr = colon + 1;
+    }
+    uint64_t pv = 0ULL;
+    if (!parse_u64(pstr, &pv) || pv > 65535ULL) return false;
+    *out_port = (uint16_t)pv;
+    return true;
+}
+
 static bool parse_args(int argc, char **argv, cli_opts_t *o) {
     memset(o, 0, sizeof(*o));
     o->base = CLI_DEFAULT_BASE;
@@ -518,6 +594,8 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
         else if (strcmp(a, "--jit-list-backends") == 0) { cli_print_jit_backends(stdout); exit(0); }
         else if (strcmp(a, "--jit-stats") == 0) { o->jit_stats = true; }
         else if (strcmp(a, "--supervisor") == 0) { o->supervisor_mode = true; }
+        else if (strcmp(a, "-s") == 0) { o->gdb_enabled = true; snprintf(o->gdb_host, sizeof(o->gdb_host), "127.0.0.1"); o->gdb_port = 1234U; }
+        else if (strcmp(a, "-S") == 0 || strcmp(a, "--freeze") == 0) { o->gdb_freeze = true; }
         else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) { usage(stdout, argv[0]); exit(0); }
         else if (strcmp(a, "--base") == 0 || strcmp(a, "--entry") == 0 ||
                  strcmp(a, "--ram") == 0 || strcmp(a, "--max-steps") == 0 ||
@@ -535,7 +613,10 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
                  strcmp(a, "--virtio-pci-blk") == 0 || strcmp(a, "--audio-out") == 0 ||
                  strcmp(a, "--audio-in") == 0 || strcmp(a, "--snapshot-save") == 0 ||
                  strcmp(a, "--snapshot-load") == 0 || strcmp(a, "--disk-info") == 0 ||
-                 strcmp(a, "--iso-list") == 0 || strcmp(a, "--machine") == 0 || strcmp(a, "-M") == 0 || strcmp(a, "--cpu") == 0 || strcmp(a, "--sram") == 0 || strcmp(a, "--rom") == 0 || strcmp(a, "--plugin") == 0 || strcmp(a, "--plugin-dir") == 0 || strcmp(a, "--board-file") == 0 || strcmp(a, "--board-dtb") == 0 || strcmp(a, "--jit-disable-pass") == 0 || strcmp(a, "--jit-enable-pass") == 0 || strcmp(a, "--jit-only-passes") == 0 || strcmp(a, "--jit-disable-idiom") == 0 || strcmp(a, "--jit-enable-idiom") == 0 || strcmp(a, "--jit-backend") == 0 || strcmp(a, "--sbi-impl-id") == 0) {
+                 strcmp(a, "--iso-list") == 0 || strcmp(a, "--machine") == 0 || strcmp(a, "-M") == 0 || strcmp(a, "--cpu") == 0 || strcmp(a, "--sram") == 0 || strcmp(a, "--rom") == 0 || strcmp(a, "--plugin") == 0 || strcmp(a, "--plugin-dir") == 0 || strcmp(a, "--board-file") == 0 || strcmp(a, "--board-dtb") == 0 || strcmp(a, "--jit-disable-pass") == 0 || strcmp(a, "--jit-enable-pass") == 0 || strcmp(a, "--jit-only-passes") == 0 || strcmp(a, "--jit-disable-idiom") == 0 || strcmp(a, "--jit-enable-idiom") == 0 || strcmp(a, "--jit-backend") == 0 || strcmp(a, "--sbi-impl-id") == 0 || strcmp(a, "--hostfwd") == 0 || strcmp(a, "--net-fwd") == 0 ||
+                 strcmp(a, "--net-tap") == 0 || strcmp(a, "--virtio-fs") == 0 || strcmp(a, "--share") == 0 ||
+                 strcmp(a, "--9p") == 0 || strcmp(a, "--fsdev") == 0 || strcmp(a, "--gdb") == 0 ||
+                 strcmp(a, "--vnc") == 0 || strcmp(a, "--display") == 0) {
             const char *v = NULL;
             if (inline_v != NULL) {
                 v = inline_v;
@@ -702,6 +783,41 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
                 o->aux_mem_size[o->aux_mem_count] = ms;
                 o->aux_mem_ro[o->aux_mem_count] = (strcmp(a, "--rom") == 0);
                 o->aux_mem_count++;
+            } else if (strcmp(a, "--hostfwd") == 0 || strcmp(a, "--net-fwd") == 0) {
+                if (o->hostfwd_count >= CLI_MAX_HOSTFWD) { fprintf(stderr, "ocriscv-cli: too many --hostfwd\n"); return false; }
+                o->hostfwd_specs[o->hostfwd_count++] = v;
+                o->virtio_net = true;
+            } else if (strcmp(a, "--net-tap") == 0) {
+                o->net_tap_ifname = v;
+                o->virtio_net = true;
+            } else if (strcmp(a, "--virtio-fs") == 0 || strcmp(a, "--share") == 0) {
+                if (o->vfs_count >= CLI_MAX_FS_SHARES) { fprintf(stderr, "ocriscv-cli: too many --virtio-fs\n"); return false; }
+                if (!cli_parse_share_spec(v, "hostshare", o->vfs_count,
+                                          &o->vfs_dirs[o->vfs_count], &o->vfs_tags[o->vfs_count], &o->vfs_ro[o->vfs_count])) {
+                    fprintf(stderr, "ocriscv-cli: invalid --virtio-fs '%s' (expected DIR[:TAG][,ro])\n", v);
+                    return false;
+                }
+                o->vfs_count++;
+            } else if (strcmp(a, "--9p") == 0 || strcmp(a, "--fsdev") == 0) {
+                if (o->p9_count >= CLI_MAX_FS_SHARES) { fprintf(stderr, "ocriscv-cli: too many --9p\n"); return false; }
+                if (!cli_parse_share_spec(v, "host9p", o->p9_count,
+                                          &o->p9_dirs[o->p9_count], &o->p9_tags[o->p9_count], &o->p9_ro[o->p9_count])) {
+                    fprintf(stderr, "ocriscv-cli: invalid --9p '%s' (expected DIR[:TAG][,ro])\n", v);
+                    return false;
+                }
+                o->p9_count++;
+            } else if (strcmp(a, "--gdb") == 0) {
+                if (!cli_parse_gdb_spec(v, o->gdb_host, sizeof(o->gdb_host), &o->gdb_port)) {
+                    fprintf(stderr, "ocriscv-cli: invalid --gdb '%s' (expected [HOST:]PORT)\n", v);
+                    return false;
+                }
+                o->gdb_enabled = true;
+            } else if (strcmp(a, "--vnc") == 0) {
+                o->vnc_spec = v;
+            } else if (strcmp(a, "--display") == 0) {
+                if (strcmp(v, "sdl") == 0 || strcmp(v, "sdl2") == 0) o->sdl_display = true;
+                else if (strcmp(v, "none") == 0 || strcmp(v, "headless") == 0) o->sdl_display = false;
+                else { fprintf(stderr, "ocriscv-cli: unknown --display '%s' (expected sdl or none)\n", v); return false; }
             }
         } else if (a[0] == '-' && a[1] != '\0') {
             fprintf(stderr, "ocriscv-cli: unknown option %s\n", a);
@@ -813,11 +929,29 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
         fprintf(stderr, "ocriscv-cli: Linux boot requires --iso or --kernel\n");
         return false;
     }
+#if !defined(OCRISCV_MINIMAL)
+    if (o->vnc_spec != NULL || o->sdl_display) {
+        if (!o->fb_enabled && !o->virtio_gpu) {
+            o->fb_enabled = true;
+            o->fb_width = 1024;
+            o->fb_height = 768;
+            o->virtio_gpu = true;
+        }
+        o->virtio_input = true;
+        if (o->sdl_display) o->virtio_sound = true;
+        if (!o->wfi_wait_set && (o->linux_mode || o->edk2_mode)) o->wfi_wait = true;
+        if (!o->wallclock_set && !o->clint_ticks_explicit && (o->linux_mode || o->edk2_mode)) o->wallclock = true;
+    }
+#endif
+    if ((o->hostfwd_count > 0 || o->net_tap_ifname != NULL) && (o->linux_mode || o->edk2_mode)) {
+        if (!o->wfi_wait_set) o->wfi_wait = true;
+        if (!o->wallclock_set && !o->clint_ticks_explicit) o->wallclock = true;
+    }
 #if defined(OCRISCV_MINIMAL)
     if (o->fb_enabled || o->fb_out != NULL || o->virtio_gpu || o->virtio_input ||
         o->virtio_sound || o->virtio_scsi || o->scsi_count > 0 || o->virtio_oc ||
         o->virtio_gfx || o->pci_enabled || o->pci_blk_count > 0 || o->bochs_display ||
-        o->xhci || o->ac97 || o->hda || o->sb16 ||
+        o->xhci || o->ac97 || o->hda || o->sb16 || o->vnc_spec != NULL || o->sdl_display ||
         o->audio_out_path != NULL || o->audio_in_path != NULL) {
         fprintf(stderr,
                 "ocriscv-cli: GUI/audio/PCI/OC peripheral option is disabled in this "
@@ -836,6 +970,25 @@ static void print_regs(const ocriscv_machine_t *m) {
     fprintf(stderr, "pc =%016" PRIx64 "\n", ocriscv_get_pc(m, 0));
 }
 
+static uint32_t cli_effective_fdt_flags(const cli_opts_t *o) {
+    uint32_t f = o->fdt_flags;
+    if (o->pci_enabled) f |= OCRISCV_FDT_PCI_ECAM;
+    if (o->virtio_net) f |= OCRISCV_FDT_VIRTIO_NET;
+    if (o->virtio_console) f |= OCRISCV_FDT_VIRTIO_CONSOLE;
+    if (o->virtio_gpu) f |= OCRISCV_FDT_VIRTIO_GPU;
+    if (o->virtio_input) f |= OCRISCV_FDT_VIRTIO_INPUT;
+    if (o->virtio_sound) f |= OCRISCV_FDT_VIRTIO_SOUND;
+    if (o->virtio_scsi || o->scsi_count > 0) f |= OCRISCV_FDT_VIRTIO_SCSI;
+    if (o->virtio_oc) f |= OCRISCV_FDT_OC_BRIDGE;
+    if (o->virtio_gfx) f |= OCRISCV_FDT_GFX_ACCEL;
+    if (o->sb16) f |= OCRISCV_FDT_ISA_SB16;
+    if (o->with_rtc) f |= OCRISCV_FDT_GOLDFISH_RTC;
+    if (o->with_fwcfg) f |= OCRISCV_FDT_FW_CFG;
+    if (o->pflash_path != NULL) f |= OCRISCV_FDT_PFLASH;
+    if (o->edk2_mode) f |= OCRISCV_FDT_EDK2;
+    return f;
+}
+
 static bool write_dtb_file(const cli_opts_t *opts) {
     ocriscv_fdt_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -843,7 +996,7 @@ static bool write_dtb_file(const cli_opts_t *opts) {
     cfg.ram_size = opts->ram_size;
     cfg.bootargs = opts->bootargs;
     cfg.virtio_blk_count = opts->virtio_blk_count >= 0 ? opts->virtio_blk_count : opts->drive_count;
-    cfg.flags = opts->fdt_flags;
+    cfg.flags = cli_effective_fdt_flags(opts);
     cfg.num_harts = opts->num_harts;
     if (opts->fb_enabled) {
         cfg.framebuffer_base = opts->fb_base;
@@ -853,7 +1006,8 @@ static bool write_dtb_file(const cli_opts_t *opts) {
     size_t len = 0U;
     uint8_t *blob = NULL;
     if (opts->has_dtb_board || opts->machine_name != NULL || opts->cpu_profile != NULL ||
-        opts->dma_enabled || opts->aux_mem_count > 0 || ocriscv_plugin_count() > 0U) {
+        opts->dma_enabled || opts->vfs_count > 0 || opts->p9_count > 0 ||
+        opts->aux_mem_count > 0 || ocriscv_plugin_count() > 0U) {
         ocriscv_machine_t *tm = ocriscv_create(opts->base, 4ULL * 1024ULL * 1024ULL, opts->num_harts);
         ocriscv_soc_dma_t *tdma = NULL;
         if (tm != NULL) {
@@ -886,11 +1040,27 @@ static bool write_dtb_file(const cli_opts_t *opts) {
                     return false;
                 }
             }
+            ocriscv_virtio_fs_t *tvfs[CLI_MAX_FS_SHARES] = {0};
+            ocriscv_virtio_9p_t *tp9[CLI_MAX_FS_SHARES] = {0};
             if (opts->dma_enabled) {
                 tdma = ocriscv_soc_dma_create(tm, NULL, OCRISCV_SOC_DMA_DEFAULT_IRQ, OCRISCV_SOC_DMA_BASE_ADDR);
                 if (tdma != NULL) ocriscv_machine_add_device(tm, ocriscv_soc_dma_device(tdma));
             }
+            for (int i = 0; i < opts->vfs_count; ++i) {
+                tvfs[i] = ocriscv_virtio_fs_create(tm, NULL, OCRISCV_VIRTIO_FS_BASE_IRQ + i,
+                    OCRISCV_VIRTIO_FS_BASE_ADDR + (uint64_t)i * OCRISCV_VIRTIO_FS_STRIDE,
+                    opts->vfs_dirs[i], opts->vfs_tags[i], opts->vfs_ro[i]);
+                if (tvfs[i] != NULL) ocriscv_machine_add_device(tm, ocriscv_virtio_fs_device(tvfs[i]));
+            }
+            for (int i = 0; i < opts->p9_count; ++i) {
+                tp9[i] = ocriscv_virtio_9p_create(tm, NULL, OCRISCV_VIRTIO_9P_BASE_IRQ + i,
+                    OCRISCV_VIRTIO_9P_BASE_ADDR + (uint64_t)i * OCRISCV_VIRTIO_9P_STRIDE,
+                    opts->p9_dirs[i], opts->p9_tags[i], opts->p9_ro[i]);
+                if (tp9[i] != NULL) ocriscv_machine_add_device(tm, ocriscv_virtio_9p_device(tp9[i]));
+            }
             blob = ocriscv_fdt_build_for_machine(tm, &cfg, &len);
+            for (int i = 0; i < opts->p9_count; ++i) if (tp9[i]) ocriscv_virtio_9p_destroy(tp9[i]);
+            for (int i = 0; i < opts->vfs_count; ++i) if (tvfs[i]) ocriscv_virtio_fs_destroy(tvfs[i]);
             if (tdma != NULL) ocriscv_soc_dma_destroy(tdma);
             ocriscv_destroy(tm);
         }
@@ -940,11 +1110,13 @@ typedef struct cli_audio_state {
     FILE *out;
     uint8_t *in_buf;
     size_t in_len, in_pos;
+    ocriscv_sdl_frontend_t *sdl;
 } cli_audio_state_t;
 static bool cli_audio_closed(void *u) { (void)u; return false; }
 static bool cli_audio_write(void *u, const void *pcm, size_t bytes, uint32_t rate, uint32_t ch) {
     cli_audio_state_t *a = (cli_audio_state_t *)u; (void)rate; (void)ch;
     if (a->out && bytes > 0) fwrite(pcm, 1, bytes, a->out);
+    if (a->sdl && bytes > 0) (void)ocriscv_sdl_frontend_write_audio(a->sdl, pcm, bytes);
     return true;
 }
 static size_t cli_audio_read(void *u, void *pcm, size_t bytes, uint32_t rate, uint32_t ch) {
@@ -1225,6 +1397,23 @@ static void cli_console_io_stop(cli_console_io_t *io) {
 }
 #endif
 
+typedef struct cli_host_poll_ctx {
+#if !defined(OCRISCV_MINIMAL)
+    ocriscv_vnc_server_t *vnc;
+    ocriscv_sdl_frontend_t *sdl;
+#endif
+    int dummy;
+} cli_host_poll_ctx_t;
+
+static void cli_host_poll_cb(void *user) {
+    cli_host_poll_ctx_t *hp = (cli_host_poll_ctx_t *)user;
+    if (!hp) return;
+#if !defined(OCRISCV_MINIMAL)
+    if (hp->vnc) ocriscv_vnc_server_poll(hp->vnc);
+    if (hp->sdl) ocriscv_sdl_frontend_poll(hp->sdl);
+#endif
+}
+
 int main(int argc, char **argv) {
     cli_opts_t opts;
     if (!parse_args(argc, argv, &opts)) { usage(stderr, argv[0]); return 2; }
@@ -1398,6 +1587,10 @@ int main(int argc, char **argv) {
     ocriscv_virtio_console_t *vcon = NULL;
     ocriscv_virtio_net_t *vnet = NULL;
     ocriscv_net_stack_t *net_stack = NULL;
+    ocriscv_net_backend_t *tap_backend = NULL;
+    ocriscv_virtio_fs_t *vfs_devs[CLI_MAX_FS_SHARES] = {0};
+    ocriscv_virtio_9p_t *p9_devs[CLI_MAX_FS_SHARES] = {0};
+    ocriscv_gdb_t *gdb_srv = NULL;
     ocriscv_bochs_display_t *bochs = NULL;
     ocriscv_soc_dma_t *dma_dev = NULL;
 #if !defined(OCRISCV_MINIMAL)
@@ -1531,14 +1724,53 @@ int main(int argc, char **argv) {
     }
     if (opts.virtio_net) {
         static const uint8_t mac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
-        net_stack = ocriscv_net_stack_create(NULL, NULL);
-        if (net_stack == NULL) { fprintf(stderr, "ocriscv-cli: failed to create user-mode network stack\n"); return 2; }
-        ocriscv_net_stack_config(net_stack, 0x0A00020FU, 0x0A000202U, 0xFFFFFF00U, 0x0A000202U);
-        (void)ocriscv_net_stack_attach_host_network(net_stack);
-        vnet = ocriscv_virtio_net_create(m, plic, OCRISCV_VIRTIO_NET_IRQ, OCRISCV_VIRTIO_NET_BASE_ADDR,
-                                         ocriscv_net_stack_backend(net_stack), mac);
+        ocriscv_net_backend_t *nbe = NULL;
+        if (opts.net_tap_ifname != NULL) {
+            char bound_if[32] = {0};
+            tap_backend = ocriscv_net_tap_create(opts.net_tap_ifname, bound_if, sizeof(bound_if));
+            if (tap_backend == NULL) {
+                fprintf(stderr, "ocriscv-cli: failed to open Linux TAP interface '%s' (/dev/net/tun)\n", opts.net_tap_ifname);
+                return 2;
+            }
+            nbe = tap_backend;
+        } else {
+            net_stack = ocriscv_net_stack_create(NULL, NULL);
+            if (net_stack == NULL) { fprintf(stderr, "ocriscv-cli: failed to create user-mode network stack\n"); return 2; }
+            ocriscv_net_stack_config(net_stack, 0x0A00020FU, 0x0A000202U, 0xFFFFFF00U, 0x0A000202U);
+            ocriscv_net_stack_set_macs(net_stack, mac, NULL);
+            (void)ocriscv_net_stack_attach_host_network(net_stack);
+            for (int i = 0; i < opts.hostfwd_count; ++i) {
+                uint16_t bport = 0U;
+                if (!ocriscv_net_stack_parse_hostfwd(net_stack, opts.hostfwd_specs[i], &bport)) {
+                    fprintf(stderr, "ocriscv-cli: failed to bind --hostfwd '%s'\n", opts.hostfwd_specs[i]);
+                    return 2;
+                }
+            }
+            nbe = ocriscv_net_stack_backend(net_stack);
+        }
+        vnet = ocriscv_virtio_net_create(m, plic, OCRISCV_VIRTIO_NET_IRQ, OCRISCV_VIRTIO_NET_BASE_ADDR, nbe, mac);
         if (vnet == NULL) { fprintf(stderr, "ocriscv-cli: failed to create virtio-net\n"); return 2; }
         ocriscv_machine_add_device(m, ocriscv_virtio_net_device(vnet));
+    }
+    for (int i = 0; i < opts.vfs_count; ++i) {
+        vfs_devs[i] = ocriscv_virtio_fs_create(m, plic, OCRISCV_VIRTIO_FS_BASE_IRQ + i,
+            OCRISCV_VIRTIO_FS_BASE_ADDR + (uint64_t)i * OCRISCV_VIRTIO_FS_STRIDE,
+            opts.vfs_dirs[i], opts.vfs_tags[i], opts.vfs_ro[i]);
+        if (vfs_devs[i] == NULL) {
+            fprintf(stderr, "ocriscv-cli: failed to share VirtIO-FS directory '%s'\n", opts.vfs_dirs[i]);
+            return 2;
+        }
+        ocriscv_machine_add_device(m, ocriscv_virtio_fs_device(vfs_devs[i]));
+    }
+    for (int i = 0; i < opts.p9_count; ++i) {
+        p9_devs[i] = ocriscv_virtio_9p_create(m, plic, OCRISCV_VIRTIO_9P_BASE_IRQ + i,
+            OCRISCV_VIRTIO_9P_BASE_ADDR + (uint64_t)i * OCRISCV_VIRTIO_9P_STRIDE,
+            opts.p9_dirs[i], opts.p9_tags[i], opts.p9_ro[i]);
+        if (p9_devs[i] == NULL) {
+            fprintf(stderr, "ocriscv-cli: failed to share VirtIO-9P directory '%s'\n", opts.p9_dirs[i]);
+            return 2;
+        }
+        ocriscv_machine_add_device(m, ocriscv_virtio_9p_device(p9_devs[i]));
     }
 #if !defined(OCRISCV_MINIMAL)
     if (opts.virtio_gpu) {
@@ -1741,7 +1973,7 @@ int main(int argc, char **argv) {
         bcfg.initrd_len = initrd_len;
         bcfg.bootargs = opts.bootargs != NULL ? opts.bootargs : "console=ttyS0,115200";
         bcfg.virtio_blk_count = opts.virtio_blk_count >= 0 ? opts.virtio_blk_count : opts.drive_count;
-        bcfg.fdt_flags = opts.fdt_flags;
+        bcfg.fdt_flags = cli_effective_fdt_flags(&opts);
         bcfg.framebuffer_base = opts.fb_enabled ? opts.fb_base : 0ULL;
         bcfg.framebuffer_width = opts.fb_enabled ? (uint32_t)opts.fb_width : 0U;
         bcfg.framebuffer_height = opts.fb_enabled ? (uint32_t)opts.fb_height : 0U;
@@ -1808,6 +2040,54 @@ int main(int argc, char **argv) {
     }
     free(kernel); free(initrd);
 
+    cli_host_poll_ctx_t host_poll_ctx;
+    memset(&host_poll_ctx, 0, sizeof(host_poll_ctx));
+    bool need_host_poll = false;
+#if !defined(OCRISCV_MINIMAL)
+    if (opts.vnc_spec != NULL) {
+        char vhost[64];
+        uint16_t vport = 5900U;
+        if (!ocriscv_vnc_parse_spec(opts.vnc_spec, vhost, sizeof(vhost), &vport)) {
+            fprintf(stderr, "ocriscv-cli: invalid --vnc '%s'\n", opts.vnc_spec);
+            return 2;
+        }
+        host_poll_ctx.vnc = ocriscv_vnc_server_create(vhost, vport, fb, vgpu, vinput_kbd, vinput_ptr);
+        if (host_poll_ctx.vnc == NULL) {
+            fprintf(stderr, "ocriscv-cli: failed to bind VNC server on %s:%u\n", vhost, (unsigned)vport);
+            return 2;
+        }
+        fprintf(stderr, "ocriscv-cli: VNC server listening on %s:%u\n",
+                vhost, (unsigned)ocriscv_vnc_server_port(host_poll_ctx.vnc));
+        need_host_poll = true;
+    }
+    if (opts.sdl_display) {
+        host_poll_ctx.sdl = ocriscv_sdl_frontend_create(ctl, fb, vgpu, vinput_kbd, vinput_ptr, "OC-RISC-V VM");
+        if (host_poll_ctx.sdl == NULL) {
+            fprintf(stderr, "ocriscv-cli: failed to open SDL2 frontend (is libSDL2-2.0.so.0 installed and DISPLAY set?)\n");
+            return 2;
+        }
+        astate.sdl = host_poll_ctx.sdl;
+        need_host_poll = true;
+    }
+#endif
+    if (opts.hostfwd_count > 0 || opts.net_tap_ifname != NULL) {
+        need_host_poll = true;
+    }
+    if (need_host_poll) {
+        ocriscv_control_set_host_poll(ctl, cli_host_poll_cb, &host_poll_ctx);
+    }
+    if (opts.gdb_enabled) {
+        gdb_srv = ocriscv_gdb_create(m, ctl, opts.gdb_host, opts.gdb_port, opts.gdb_freeze);
+        if (gdb_srv == NULL) {
+            fprintf(stderr, "ocriscv-cli: failed to bind GDB server on %s:%u\n", opts.gdb_host, (unsigned)opts.gdb_port);
+            return 2;
+        }
+        ocriscv_control_set_gdb(ctl, gdb_srv);
+        fprintf(stderr, "ocriscv-cli: GDB RSP stub listening on %s:%u%s\n",
+                opts.gdb_host, (unsigned)ocriscv_gdb_port(gdb_srv),
+                opts.gdb_freeze ? " (CPU frozen, waiting for GDB)" : "");
+    }
+
     ocriscv_control_result_t result;
     int exit_status = ocriscv_control_run(ctl, &result);
 #if !defined(_WIN32)
@@ -1854,7 +2134,21 @@ int main(int argc, char **argv) {
     if (opts.jit_stats) {
         cli_print_jit_stats(stderr, m);
     }
+    if (gdb_srv) ocriscv_gdb_destroy(gdb_srv);
+#if !defined(OCRISCV_MINIMAL)
+    astate.sdl = NULL;
+    if (host_poll_ctx.sdl) ocriscv_sdl_frontend_destroy(host_poll_ctx.sdl);
+    if (host_poll_ctx.vnc) ocriscv_vnc_server_destroy(host_poll_ctx.vnc);
+#endif
     ocriscv_control_destroy(ctl);
+    for (int i = 0; i < opts.p9_count; ++i) {
+        if (p9_devs[i]) ocriscv_virtio_9p_destroy(p9_devs[i]);
+        free(opts.p9_dirs[i]); free(opts.p9_tags[i]);
+    }
+    for (int i = 0; i < opts.vfs_count; ++i) {
+        if (vfs_devs[i]) ocriscv_virtio_fs_destroy(vfs_devs[i]);
+        free(opts.vfs_dirs[i]); free(opts.vfs_tags[i]);
+    }
     if (dma_dev) ocriscv_soc_dma_destroy(dma_dev);
 #if !defined(OCRISCV_MINIMAL)
     if (sb16_dev) ocriscv_sb16_destroy(sb16_dev);
@@ -1878,6 +2172,7 @@ int main(int argc, char **argv) {
     if (vgpu) ocriscv_virtio_gpu_destroy(vgpu);
 #endif
     if (vnet) ocriscv_virtio_net_destroy(vnet);
+    if (tap_backend) ocriscv_net_tap_destroy(tap_backend);
     if (net_stack) ocriscv_net_stack_destroy(net_stack);
     if (vcon) ocriscv_virtio_console_destroy(vcon);
     if (pflash) ocriscv_pflash_destroy(pflash);

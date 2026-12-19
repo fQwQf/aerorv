@@ -97,6 +97,7 @@ static void vnet_flush_rx(ocriscv_virtio_net_t *n) {
     uint32_t maxit = rx->num ? rx->num : 1U;
     for (uint32_t it = 0; it < maxit; ++it) {
         if (!n->backend->has_rx(n->backend->user)) break;
+        if (rx->last_avail_idx == ovq_rd16(n->machine, rx->avail_addr + 2ULL)) break;
         uint8_t frame[65536];
         size_t flen = n->backend->poll_rx ? n->backend->poll_rx(n->backend->user, frame, sizeof(frame)) : 0U;
         if (flen == 0U) break;

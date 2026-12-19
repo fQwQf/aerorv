@@ -1,11 +1,11 @@
 /* Pure-C user-mode network core: Ethernet/ARP/IPv4/ICMP echo/DHCP/DNS proxy and
- * UDP/TCP host-forwarding hooks, usable as a VirtIO-net backend or standalone. */
+ * bidirectional UDP/TCP host-forwarding hooks, usable as a VirtIO-net backend or standalone. */
 #include "ocriscv_platform_internal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define NS_QUEUE_FRAMES 32
+#define NS_QUEUE_FRAMES 128
 #define NS_MAX_FRAME 1600
 #define NS_ARP_CACHE 32
 #define NS_MAX_DNS_NAME 255
@@ -17,7 +17,9 @@
 typedef struct ns_arp_entry { bool valid; uint32_t ip; uint8_t mac[6]; uint64_t stamp; } ns_arp_entry_t;
 struct ocriscv_net_stack {
     ocriscv_net_host_t host;
-    uint8_t mac[6], gateway_mac[6];
+    void (*host_destroy)(void *user);
+    uint8_t mac[6], gateway_mac[6], guest_mac[6];
+    bool has_guest_mac;
     uint32_t guest_ip, gateway_ip, subnet_mask, dns_ip;
     uint32_t ip_id;
     uint64_t ticks;
@@ -67,9 +69,12 @@ static void ns_arp_put(ocriscv_net_stack_t *s, uint32_t ip, const uint8_t mac[6]
     s->arp[slot].valid = true; s->arp[slot].ip = ip; s->arp[slot].stamp = ++s->ticks;
     memcpy(s->arp[slot].mac, mac, 6);
 }
-static bool ns_arp_get(ocriscv_net_stack_t *s, uint32_t ip, uint8_t out[6]) {
+static bool ns_arp_get(const ocriscv_net_stack_t *s, uint32_t ip, uint8_t out[6]) {
     if (ip == s->gateway_ip) { memcpy(out, s->gateway_mac, 6); return true; }
-    for (int i = 0; i < NS_ARP_CACHE; ++i) if (s->arp[i].valid && s->arp[i].ip == ip) { memcpy(out, s->arp[i].mac, 6); return true; }
+    for (int i = 0; i < NS_ARP_CACHE; ++i) {
+        if (s->arp[i].valid && s->arp[i].ip == ip) { memcpy(out, s->arp[i].mac, 6); return true; }
+    }
+    if (ip == s->guest_ip && s->has_guest_mac) { memcpy(out, s->guest_mac, 6); return true; }
     return false;
 }
 static bool ns_build_eth_ip(ocriscv_net_stack_t *s, uint32_t src_ip, uint32_t dst_ip, uint8_t proto, const uint8_t *payload, size_t plen,
@@ -132,7 +137,7 @@ static bool ns_handle_arp(ocriscv_net_stack_t *s, const uint8_t *f, size_t len) 
     uint32_t spa = ns_rd32(a + 14), tpa = ns_rd32(a + 24);
     ns_arp_put(s, spa, a + 8);
     s->arp_rx++;
-    if (op == 1 && (tpa == s->gateway_ip || tpa == s->guest_ip)) {
+    if (op == 1 && (tpa == s->gateway_ip || tpa == s->dns_ip)) {
         uint8_t out[42]; memset(out, 0, sizeof(out));
         ns_mac_copy(out, a + 8); ns_mac_copy(out + 6, s->mac); out[12]=0x08; out[13]=0x06;
         uint8_t *r = out + 14; ns_wr16(r, 1); ns_wr16(r + 2, 0x0800); r[4]=6; r[5]=4; ns_wr16(r + 6, 2);
@@ -198,6 +203,7 @@ static bool ns_handle_dhcp(ocriscv_net_stack_t *s, const uint8_t *udp, size_t ul
     }
     if (mtype != 1 && mtype != 3 && mtype != 7 && mtype != 8) return true;
     s->dhcp_rx++;
+    ns_arp_put(s, s->guest_ip, p + 28);
     uint8_t reply[512]; size_t rlen = 0;
     uint8_t rtype = (mtype == 1) ? 2 : (mtype == 3 ? 5 : (mtype == 7 ? 7 : 6));
     if (!ns_dhcp_build_server_reply(s, p, plen, rtype, reply, sizeof(reply), &rlen)) return false;
@@ -241,7 +247,7 @@ static bool ns_handle_dns(ocriscv_net_stack_t *s, uint32_t src_ip, uint16_t src_
     const uint8_t *qtail = dns + 12 + qn; uint16_t qtype = ns_rd16(qtail), qclass = ns_rd16(qtail + 2);
     uint8_t resp[512]; memset(resp, 0, sizeof(resp));
     ns_wr16(resp, id); ns_wr16(resp + 2, 0x8180U | (flags & 0x0100U)); ns_wr16(resp + 4, 1);
-    size_t qsec = 12 + qn + 4; memcpy(resp + 12, dns + 12, qsec);
+    size_t qsec = qn + 4; memcpy(resp + 12, dns + 12, qsec);
     size_t pos = 12 + qsec; uint16_t an = 0;
     if ((qtype == 1 || qtype == 255) && qclass == 1 && s->host.resolve_ipv4) {
         uint32_t ip = 0;
@@ -265,8 +271,8 @@ static bool ns_handle_udp(ocriscv_net_stack_t *s, uint32_t src_ip, uint32_t dst_
     if (ns_rd16(u + 6) != 0 && ns_l4_csum(src_ip, dst_ip, 17, u, ulen) != 0) return false;
     const uint8_t *payload = u + NS_UDP_HDR; size_t plen = ulen - NS_UDP_HDR;
     s->udp_rx++;
-    if ((sport == 68 && dport == 67) || (sport == 68 && dport == 67)) return ns_handle_dhcp(s, u, ulen);
-    if (dport == 53) return ns_handle_dns(s, src_ip, sport, dst_ip, dport, payload, plen);
+    if (sport == 68 && dport == 67) return ns_handle_dhcp(s, u, ulen);
+    if (dport == 53 && (dst_ip == s->dns_ip || dst_ip == s->gateway_ip)) return ns_handle_dns(s, src_ip, sport, dst_ip, dport, payload, plen);
     if (s->host.udp_send) {
         s->host.udp_send(s->host.user, src_ip, sport, dst_ip, dport, payload, plen);
         return true;
@@ -297,7 +303,7 @@ static bool ns_handle_ipv4(ocriscv_net_stack_t *s, const uint8_t *f, size_t len)
     if (ns_rd16(ip + 6) & 0x1FFFU) return true; /* fragments ignored in compact core */
     uint8_t proto = ip[9];
     uint32_t src = ns_rd32(ip + 12), dst = ns_rd32(ip + 16);
-    ns_arp_put(s, src, f + 6);
+    if (src != 0U) ns_arp_put(s, src, f + 6);
     const uint8_t *l4 = ip + ihl; size_t l4len = total - ihl;
     if (proto == 1) return ns_handle_icmp(s, src, dst, l4, l4len);
     if (proto == 17) return ns_handle_udp(s, src, dst, l4, l4len);
@@ -326,20 +332,59 @@ ocriscv_net_stack_t *ocriscv_net_stack_create(ocriscv_net_host_t *host, const ui
     static const uint8_t defmac[6] = {0x52,0x54,0x00,0x12,0x34,0x56};
     static const uint8_t defgw[6] = {0x52,0x54,0x00,0x12,0x35,0x02};
     if (mac) memcpy(s->mac, mac, 6); else memcpy(s->mac, defgw, 6);
-    memcpy(s->gateway_mac, defgw, 6); (void)defmac;
+    memcpy(s->gateway_mac, defgw, 6);
+    memcpy(s->guest_mac, defmac, 6);
+    s->has_guest_mac = true;
     s->guest_ip = 0x0A00020FU; s->gateway_ip = 0x0A000202U; s->subnet_mask = 0xFFFFFF00U; s->dns_ip = s->gateway_ip;
     ns_backend_get(s);
     return s;
 }
-void ocriscv_net_stack_destroy(ocriscv_net_stack_t *s) { free(s); }
-void ocriscv_net_stack_set_host(ocriscv_net_stack_t *s, ocriscv_net_host_t *host) { if (s) { if (host) s->host = *host; else memset(&s->host, 0, sizeof(s->host)); } }
+void ocriscv_net_stack_destroy(ocriscv_net_stack_t *s) {
+    if (!s) return;
+    if (s->host_destroy && s->host.user) {
+        s->host_destroy(s->host.user);
+        s->host.user = NULL;
+    }
+    free(s);
+}
+void ocriscv_net_stack_set_host(ocriscv_net_stack_t *s, ocriscv_net_host_t *host) {
+    if (!s) return;
+    if (s->host_destroy && s->host.user && (!host || host->user != s->host.user)) {
+        s->host_destroy(s->host.user);
+        s->host_destroy = NULL;
+    }
+    if (host) s->host = *host;
+    else memset(&s->host, 0, sizeof(s->host));
+}
+void ocriscv_net_stack_set_host_destroy_internal(ocriscv_net_stack_t *s, void (*fn)(void *user)) {
+    if (s) s->host_destroy = fn;
+}
+void *ocriscv_net_stack_get_host_user_internal(const ocriscv_net_stack_t *s) {
+    return s ? s->host.user : NULL;
+}
+uint32_t ocriscv_net_stack_get_guest_ip(const ocriscv_net_stack_t *s) { return s ? s->guest_ip : 0U; }
+uint32_t ocriscv_net_stack_get_gateway_ip(const ocriscv_net_stack_t *s) { return s ? s->gateway_ip : 0U; }
+size_t ocriscv_net_stack_free_frames(const ocriscv_net_stack_t *s) {
+    if (!s || s->qcount >= NS_QUEUE_FRAMES) return 0U;
+    return (size_t)(NS_QUEUE_FRAMES - s->qcount);
+}
+bool ocriscv_net_stack_send_arp_request(ocriscv_net_stack_t *s, uint32_t target_ip) {
+    if (!s) return false;
+    uint8_t out[42]; memset(out, 0, sizeof(out));
+    ns_mac_bcast(out); ns_mac_copy(out + 6, s->mac); out[12] = 0x08; out[13] = 0x06;
+    uint8_t *r = out + 14; ns_wr16(r, 1); ns_wr16(r + 2, 0x0800); r[4] = 6; r[5] = 4; ns_wr16(r + 6, 1);
+    ns_mac_copy(r + 8, s->mac); ns_wr32(r + 14, s->gateway_ip);
+    memset(r + 18, 0, 6); ns_wr32(r + 24, target_ip);
+    s->arp_tx++;
+    return ns_enqueue(s, out, sizeof(out));
+}
 void ocriscv_net_stack_config(ocriscv_net_stack_t *s, uint32_t guest_ip, uint32_t gateway_ip, uint32_t mask, uint32_t dns_ip) {
     if (!s) return;
     s->guest_ip = guest_ip; s->gateway_ip = gateway_ip; s->subnet_mask = mask; s->dns_ip = dns_ip ? dns_ip : gateway_ip;
 }
 void ocriscv_net_stack_set_macs(ocriscv_net_stack_t *s, const uint8_t guest_mac[6], const uint8_t gateway_mac[6]) {
     if (!s) return;
-    (void)guest_mac;
+    if (guest_mac) { memcpy(s->guest_mac, guest_mac, 6); s->has_guest_mac = true; }
     if (gateway_mac) { memcpy(s->mac, gateway_mac, 6); memcpy(s->gateway_mac, gateway_mac, 6); }
 }
 void ocriscv_net_stack_get_mac(const ocriscv_net_stack_t *s, uint8_t out[6]) { if (s && out) memcpy(out, s->mac, 6); }

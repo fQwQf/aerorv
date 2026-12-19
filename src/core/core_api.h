@@ -745,6 +745,150 @@ uint64_t ocriscv_read_csr_debug(const ocriscv_machine_t *machine, uint32_t hart,
     return 0ULL;
 }
 
+bool ocriscv_write_csr_debug(ocriscv_machine_t *machine, uint32_t hart, uint32_t csr, uint64_t value) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx == NULL) return false;
+    uint64_t tc = 0ULL, tv = 0ULL;
+    uint32_t c = csr & 0xFFFU;
+    if (!csr_write(ctx, (int)c, value, RV_PRIV_M, &tc, &tv)) return false;
+    if (c == RV_CSR_SATP) {
+        rv64_softmmu_on_satp_change(ctx);
+        rv64_jit_on_satp_change(ctx);
+    }
+    return true;
+}
+
+uint64_t ocriscv_get_freg(const ocriscv_machine_t *machine, uint32_t hart, uint32_t index) {
+    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+    return (ctx != NULL && index < 32U) ? ctx->fregs[index] : 0ULL;
+}
+
+void ocriscv_set_freg(ocriscv_machine_t *machine, uint32_t hart, uint32_t index, uint64_t value) {
+    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    if (ctx != NULL && index < 32U) ctx->fregs[index] = value;
+}
+
+int ocriscv_get_privilege(const ocriscv_machine_t *machine, uint32_t hart) {
+    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+    return (ctx != NULL) ? (int)ctx->privilege : RV_PRIV_M;
+}
+
+bool ocriscv_debug_translate_va(const ocriscv_machine_t *machine, uint32_t hart,
+                                uint64_t va, uint64_t *out_pa) {
+    if (out_pa) *out_pa = 0ULL;
+    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+    if (ctx == NULL || out_pa == NULL) return false;
+    int eff_priv = ctx->privilege;
+    if (eff_priv == RV_PRIV_M && (ctx->mstatus & RV_MSTATUS_MPRV) != 0ULL) {
+        eff_priv = (int)((ctx->mstatus & RV_MSTATUS_MPP_MASK) >> RV_MSTATUS_MPP_SHIFT);
+    }
+    uint32_t mode = (uint32_t)((ctx->satp >> 60) & 0xFULL);
+    if (eff_priv == RV_PRIV_M || !rv64_satp_mode_is_paged(mode)) {
+        *out_pa = va;
+        return true;
+    }
+    int va_bits = 39 + (int)(mode - RV_SATP_MODE_SV39) * 9;
+    int shift = 64 - va_bits;
+    uint64_t canon = (uint64_t)(((int64_t)(va << shift)) >> shift);
+    if (canon != va) return false;
+    int top_level = 2 + (int)(mode - RV_SATP_MODE_SV39);
+    uint64_t table_base = (ctx->satp & RV_PPN_MASK) << 12;
+    uint64_t vpn = va >> 12;
+    for (int level = top_level; level >= 0; --level) {
+        uint64_t vpn_part = (va >> (12 + level * 9)) & 0x1FFULL;
+        uint64_t pte_addr = table_base + (vpn_part << 3);
+        uint8_t pte_bytes[8];
+        if (!ocriscv_ram_read(machine, pte_addr, pte_bytes, 8U)) return false;
+        uint64_t pte = read_le64(pte_bytes);
+        if ((pte & RV_PTE_RESERVED_MASK) != 0ULL) return false;
+        if ((pte & RV_PTE_V) == 0ULL || ((pte & RV_PTE_R) == 0ULL && (pte & RV_PTE_W) != 0ULL))
+            return false;
+        bool is_leaf = (pte & (RV_PTE_R | RV_PTE_X)) != 0ULL;
+        if (!is_leaf) {
+            if (level == 0) return false;
+            table_base = ((pte >> 10) & RV_PPN_MASK) << 12;
+            continue;
+        }
+        uint64_t ppn = (pte >> 10) & RV_PPN_MASK;
+        uint64_t resolved_ppn = ppn;
+        if (level > 0) {
+            uint64_t low_mask = (1ULL << (level * 9)) - 1ULL;
+            if ((ppn & low_mask) != 0ULL) return false;
+            resolved_ppn = (ppn & ~low_mask) | (vpn & low_mask);
+        }
+        *out_pa = (resolved_ppn << 12) | (va & 0xFFFULL);
+        return true;
+    }
+    return false;
+}
+
+static bool debug_phys_read_one(const ocriscv_machine_t *machine, uint64_t pa, uint8_t *out) {
+    if (ocriscv_ram_read(machine, pa, out, 1U)) return true;
+    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, 0U);
+    if (ctx != NULL) {
+        uint64_t pf_val = 0ULL;
+        if (pflash_read_phys((rv64_cpu_t *)ctx, pa, 1, &pf_val)) {
+            *out = (uint8_t)pf_val;
+            return true;
+        }
+        uint64_t voff = 0ULL;
+        if (vram_resolve_offset((rv64_cpu_t *)ctx, pa, 1ULL, &voff)) {
+            *out = (uint8_t)vram_read((rv64_cpu_t *)ctx, voff, 1);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ocriscv_debug_mem_read(const ocriscv_machine_t *machine, uint32_t hart,
+                            uint64_t addr, void *dst, size_t len) {
+    if (machine == NULL || (len > 0U && dst == NULL)) return false;
+    uint8_t *out = (uint8_t *)dst;
+    size_t pos = 0U;
+    while (pos < len) {
+        uint64_t cur_va = addr + (uint64_t)pos;
+        uint64_t pa = 0ULL;
+        if (!ocriscv_debug_translate_va(machine, hart, cur_va, &pa)) return false;
+        size_t page_rem = (size_t)(4096ULL - (cur_va & 0xFFFULL));
+        size_t chunk = (len - pos) < page_rem ? (len - pos) : page_rem;
+        if (!ocriscv_ram_read(machine, pa, out + pos, chunk)) {
+            for (size_t i = 0U; i < chunk; ++i) {
+                if (!debug_phys_read_one(machine, pa + (uint64_t)i, &out[pos + i])) return false;
+            }
+        }
+        pos += chunk;
+    }
+    return true;
+}
+
+bool ocriscv_debug_mem_write(ocriscv_machine_t *machine, uint32_t hart,
+                             uint64_t addr, const void *src, size_t len) {
+    if (machine == NULL || machine->m == NULL || (len > 0U && src == NULL)) return false;
+    const uint8_t *in = (const uint8_t *)src;
+    size_t pos = 0U;
+    while (pos < len) {
+        uint64_t cur_va = addr + (uint64_t)pos;
+        uint64_t pa = 0ULL;
+        if (!ocriscv_debug_translate_va(machine, hart, cur_va, &pa)) return false;
+        size_t page_rem = (size_t)(4096ULL - (cur_va & 0xFFFULL));
+        size_t chunk = (len - pos) < page_rem ? (len - pos) : page_rem;
+        if (!ocriscv_ram_write(machine, pa, in + pos, chunk)) {
+            bool patched = false;
+            for (int s = 0; s < (int)RV_MAX_PFLASH_SLOTS; ++s) {
+                rv64_pflash_slot_t *pf = &machine->m->pflash[s];
+                if (pf->size > 0ULL && pa >= pf->base && chunk <= pf->size && (pa - pf->base) <= pf->size - chunk) {
+                    ocriscv_machine_pflash_patch(machine, s, pa - pf->base, in + pos, chunk);
+                    patched = true;
+                    break;
+                }
+            }
+            if (!patched) return false;
+        }
+        pos += chunk;
+    }
+    return true;
+}
+
 
 static bool aux_mem_snapshot_save(void *user, uint8_t **out_data, size_t *out_len) {
     if (out_data) *out_data = NULL;

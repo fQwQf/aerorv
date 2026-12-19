@@ -1021,7 +1021,7 @@ static int32_t run_hart_slice_core_raw(
                 jit_budget = (int64_t)min_insns;
             }
 
-            if (jit_budget > 0) {
+            if (jit_budget > 1) {
                 rv64_clint_live_t clint_live;
                 clint_live.has_clint = has_clint;
                 clint_live.sbi_timer_armed = sbi_timer_armed;

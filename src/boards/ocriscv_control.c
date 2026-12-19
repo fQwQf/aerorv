@@ -74,6 +74,9 @@ struct ocriscv_control {
     uint32_t input_count;
     ocriscv_uart_tx_fn uart_tx;
     void *uart_user;
+    ocriscv_gdb_t *gdb;
+    ocriscv_host_poll_fn host_poll;
+    void *host_poll_user;
 };
 
 static bool control_sync_plic_mips(ocriscv_control_t *control) {
@@ -277,6 +280,21 @@ void ocriscv_control_set_console(ocriscv_control_t *control, ocriscv_uart_t *uar
     control_lock(control);
     control->console_uart = uart;
     control->console_vcon = vcon;
+    control_unlock(control);
+}
+
+void ocriscv_control_set_gdb(ocriscv_control_t *control, ocriscv_gdb_t *gdb) {
+    if (control == NULL) return;
+    control_lock(control);
+    control->gdb = gdb;
+    control_unlock(control);
+}
+
+void ocriscv_control_set_host_poll(ocriscv_control_t *control, ocriscv_host_poll_fn fn, void *user) {
+    if (control == NULL) return;
+    control_lock(control);
+    control->host_poll = fn;
+    control->host_poll_user = user;
     control_unlock(control);
 }
 
@@ -767,6 +785,7 @@ static void *control_mt_hart_main(void *arg) {
         }
 
         ocriscv_machine_tick_devices(m, ocriscv_host_monotonic_ns());
+        if (__builtin_expect(c->host_poll != NULL, 0)) c->host_poll(c->host_poll_user);
         if (c->syscon != NULL) {
             int act = ocriscv_syscon_requested_action(c->syscon);
             if (act != OCRISCV_SYSCON_ACTION_NONE) {
@@ -986,7 +1005,12 @@ static void *control_mt_hart_main(void *arg) {
                                            ? (UINT64_MAX / 100ULL) * 100ULL
                                            : wait_ticks * 100ULL;
                     if (wait_ns < 100000ULL) wait_ns = 100000ULL; /* 100us min sleep */
+                    if ((c->host_poll != NULL || c->gdb != NULL) && wait_ns > 2000000ULL)
+                        wait_ns = 2000000ULL;
                     control_mt_cond_wait_ns(c, wait_ns);
+                    ocriscv_machine_tick_devices(m, ocriscv_host_monotonic_ns());
+                    if (c->host_poll != NULL) c->host_poll(c->host_poll_user);
+                    (void)control_sync_plic_mips(c);
                     continue;
                 }
                 if (c->wfi_wait && started != 0U && (sh->wfi_mask & started) == started) {
@@ -1152,6 +1176,8 @@ int ocriscv_control_run(ocriscv_control_t *control, ocriscv_control_result_t *ou
             return 0;
         }
         ocriscv_machine_tick_devices(control->machine, ocriscv_host_monotonic_ns());
+        if (__builtin_expect(control->host_poll != NULL, 0))
+            control->host_poll(control->host_poll_user);
         if (control->syscon != NULL) {
             int act = ocriscv_syscon_requested_action(control->syscon);
             if (act != OCRISCV_SYSCON_ACTION_NONE) {
@@ -1237,6 +1263,14 @@ int ocriscv_control_run(ocriscv_control_t *control, ocriscv_control_result_t *ou
             slice_clint = &hc_wall_copy;
             ocriscv_set_live_wallclock(control->machine, now, true);
         }
+        if (__builtin_expect(control->gdb != NULL, 0)) {
+            chunk = ocriscv_gdb_adjust_slice_budget(control->gdb, hart, chunk);
+            if (__atomic_load_n(&control->stop_flag, __ATOMIC_ACQUIRE) != 0 || chunk <= 0) {
+                out->steps_executed = total;
+                out->exit_code = 0;
+                return 0;
+            }
+        }
         int rc = ocriscv_run_slice(control->machine, hart, chunk, slice_clint, &res);
         if (wallclock) ocriscv_set_live_wallclock(control->machine, now, false);
         total += res.steps_executed;
@@ -1251,6 +1285,8 @@ int ocriscv_control_run(ocriscv_control_t *control, ocriscv_control_result_t *ou
                 out->exit_code = 3;
                 return 3;
             }
+            if (__builtin_expect(control->gdb != NULL, 0))
+                ocriscv_gdb_after_slice(control->gdb, hart, res.steps_executed);
             continue;
         }
         if (rc == OCRISCV_EXIT_MMIO_READ || rc == OCRISCV_EXIT_MMIO_WRITE) {
@@ -1326,6 +1362,8 @@ int ocriscv_control_run(ocriscv_control_t *control, ocriscv_control_result_t *ou
                 out->trap_pc = ocriscv_get_pc(control->machine, hart);
                 return 3;
             }
+            if (__builtin_expect(control->gdb != NULL, 0))
+                ocriscv_gdb_after_slice(control->gdb, hart, 1);
             continue;
         }
         if (rc == OCRISCV_EXIT_ECALL) {
@@ -1343,6 +1381,8 @@ int ocriscv_control_run(ocriscv_control_t *control, ocriscv_control_result_t *ou
                 out->steps_executed = total;
                 return out->exit_code;
             }
+            if (__builtin_expect(control->gdb != NULL, 0))
+                ocriscv_gdb_after_slice(control->gdb, hart, 1);
             continue;
         }
         if (rc == OCRISCV_EXIT_WFI) {
@@ -1397,6 +1437,25 @@ int ocriscv_control_run(ocriscv_control_t *control, ocriscv_control_result_t *ou
                             (MIP_SSIP | MIP_STIP | MIP_MTIP | MIP_MEIP | MIP_SEIP);
                         if (pending != 0ULL) { woke_io = true; break; }
                         if (deadline.tv_sec == 0) break;
+                        if (control->host_poll != NULL || control->gdb != NULL) {
+                            struct timespec step_ts;
+                            if (clock_gettime(CLOCK_REALTIME, &step_ts) == 0) {
+                                uint64_t sns = (uint64_t)step_ts.tv_nsec + 2000000ULL;
+                                step_ts.tv_sec += (time_t)(sns / 1000000000ULL);
+                                step_ts.tv_nsec = (long)(sns % 1000000000ULL);
+                                bool past = (step_ts.tv_sec > deadline.tv_sec) ||
+                                            (step_ts.tv_sec == deadline.tv_sec && step_ts.tv_nsec >= deadline.tv_nsec);
+                                int wr = pthread_cond_timedwait(&control->cv, &control->mu, past ? &deadline : &step_ts);
+                                pthread_mutex_unlock(&control->mu);
+                                ocriscv_machine_tick_devices(control->machine, ocriscv_host_monotonic_ns());
+                                if (control->host_poll != NULL) control->host_poll(control->host_poll_user);
+                                if (control->gdb != NULL) (void)ocriscv_gdb_adjust_slice_budget(control->gdb, hart, 256);
+                                pthread_mutex_lock(&control->mu);
+                                (void)control_sync_plic_mips(control);
+                                if (past && wr == ETIMEDOUT) break;
+                                continue;
+                            }
+                        }
                         int wr = pthread_cond_timedwait(&control->cv, &control->mu, &deadline);
                         if (wr == ETIMEDOUT) break;
                     }

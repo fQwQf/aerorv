@@ -1449,6 +1449,43 @@ void ocriscv_net_stack_get_stats(const ocriscv_net_stack_t *s, ocriscv_net_stack
 /* Attach a POSIX host socket backend (DNS resolver, UDP datagram NAT, TCP stream proxy).
  * Returns false on platforms without host socket support. */
 bool ocriscv_net_stack_attach_host_network(ocriscv_net_stack_t *stack);
+uint32_t ocriscv_net_stack_get_guest_ip(const ocriscv_net_stack_t *s);
+uint32_t ocriscv_net_stack_get_gateway_ip(const ocriscv_net_stack_t *s);
+bool ocriscv_net_stack_send_arp_request(ocriscv_net_stack_t *s, uint32_t target_ip);
+/* QEMU-compatible inbound TCP/UDP host port forwarding (e.g. "tcp::2222-:22" or "2222:22") */
+bool ocriscv_net_stack_add_hostfwd(ocriscv_net_stack_t *stack, bool is_udp,
+                                   uint32_t bind_ip, uint16_t host_port,
+                                   uint32_t guest_ip, uint16_t guest_port,
+                                   uint16_t *out_bound_port);
+bool ocriscv_net_stack_parse_hostfwd(ocriscv_net_stack_t *stack, const char *spec,
+                                     uint16_t *out_bound_port);
+/* Linux /dev/net/tun raw L2 TAP backend */
+ocriscv_net_backend_t *ocriscv_net_tap_create(const char *ifname, char *out_ifname, size_t out_cap);
+void ocriscv_net_tap_destroy(ocriscv_net_backend_t *backend);
+
+/* --- Host Directory Passthrough: In-Process VirtIO-FS (ID 26, FUSE 7.31) & VirtIO-9P (ID 9, 9P2000.L) --- */
+#define OCRISCV_VIRTIO_FS_BASE_ADDR  0x10015000ULL
+#define OCRISCV_VIRTIO_FS_STRIDE     0x1000ULL
+#define OCRISCV_VIRTIO_FS_BASE_IRQ   23
+#define OCRISCV_VIRTIO_FS_MAX_SLOTS  4
+#define OCRISCV_VIRTIO_9P_BASE_ADDR  0x10019000ULL
+#define OCRISCV_VIRTIO_9P_STRIDE     0x1000ULL
+#define OCRISCV_VIRTIO_9P_BASE_IRQ   27
+#define OCRISCV_VIRTIO_9P_MAX_SLOTS  4
+typedef struct ocriscv_virtio_fs ocriscv_virtio_fs_t;
+typedef struct ocriscv_virtio_9p ocriscv_virtio_9p_t;
+ocriscv_virtio_fs_t *ocriscv_virtio_fs_create(ocriscv_machine_t *machine, ocriscv_plic_t *plic,
+                                              int irq, uint64_t base_addr,
+                                              const char *host_dir, const char *mount_tag,
+                                              bool read_only);
+void ocriscv_virtio_fs_destroy(ocriscv_virtio_fs_t *fs);
+ocriscv_device_t *ocriscv_virtio_fs_device(ocriscv_virtio_fs_t *fs);
+ocriscv_virtio_9p_t *ocriscv_virtio_9p_create(ocriscv_machine_t *machine, ocriscv_plic_t *plic,
+                                              int irq, uint64_t base_addr,
+                                              const char *host_dir, const char *mount_tag,
+                                              bool read_only);
+void ocriscv_virtio_9p_destroy(ocriscv_virtio_9p_t *p9);
+ocriscv_device_t *ocriscv_virtio_9p_device(ocriscv_virtio_9p_t *p9);
 
 /* --- Pure-C zlib/DEFLATE helpers (stored/fixed-Huffman compress + full inflate) --- */
 uint32_t ocriscv_crc32(const void *data, size_t len);
@@ -1567,6 +1604,43 @@ void ocriscv_control_set_console(ocriscv_control_t *control, ocriscv_uart_t *uar
                                  ocriscv_virtio_console_t *vcon);
 size_t ocriscv_control_inject_input(ocriscv_control_t *control, const void *data, size_t len);
 size_t ocriscv_control_pending_input(const ocriscv_control_t *control);
+
+/* GDB Remote Serial Protocol (RSP) Stub & Host Display/Network Frontends */
+typedef struct ocriscv_gdb ocriscv_gdb_t;
+typedef void (*ocriscv_host_poll_fn)(void *user);
+void ocriscv_control_set_gdb(ocriscv_control_t *control, ocriscv_gdb_t *gdb);
+void ocriscv_control_set_host_poll(ocriscv_control_t *control, ocriscv_host_poll_fn fn, void *user);
+
+ocriscv_gdb_t *ocriscv_gdb_create(ocriscv_machine_t *machine, ocriscv_control_t *control,
+                                  const char *bind_host, uint16_t port, bool freeze_on_start);
+void ocriscv_gdb_destroy(ocriscv_gdb_t *g);
+uint16_t ocriscv_gdb_port(const ocriscv_gdb_t *g);
+bool ocriscv_gdb_needs_step_hook(const ocriscv_gdb_t *g);
+int32_t ocriscv_gdb_adjust_slice_budget(ocriscv_gdb_t *g, uint32_t hart, int32_t chunk);
+void ocriscv_gdb_after_slice(ocriscv_gdb_t *g, uint32_t hart, int64_t steps_executed);
+
+/* Pure-C11 RFB 3.8 / VNC Server & Zero-Build-Dep Dynamic dlopen SDL2 Frontend */
+typedef struct ocriscv_vnc_server ocriscv_vnc_server_t;
+typedef struct ocriscv_sdl_frontend ocriscv_sdl_frontend_t;
+bool ocriscv_vnc_parse_spec(const char *spec, char *out_host, size_t host_cap, uint16_t *out_port);
+ocriscv_vnc_server_t *ocriscv_vnc_server_create(const char *bind_host, uint16_t port,
+                                                ocriscv_framebuffer_t *fb,
+                                                ocriscv_virtio_gpu_t *vgpu,
+                                                ocriscv_virtio_input_t *kbd,
+                                                ocriscv_virtio_input_t *ptr);
+void ocriscv_vnc_server_destroy(ocriscv_vnc_server_t *s);
+uint16_t ocriscv_vnc_server_port(const ocriscv_vnc_server_t *s);
+void ocriscv_vnc_server_poll(ocriscv_vnc_server_t *s);
+
+ocriscv_sdl_frontend_t *ocriscv_sdl_frontend_create(ocriscv_control_t *control,
+                                                    ocriscv_framebuffer_t *fb,
+                                                    ocriscv_virtio_gpu_t *vgpu,
+                                                    ocriscv_virtio_input_t *kbd,
+                                                    ocriscv_virtio_input_t *ptr,
+                                                    const char *title);
+void ocriscv_sdl_frontend_destroy(ocriscv_sdl_frontend_t *ui);
+void ocriscv_sdl_frontend_poll(ocriscv_sdl_frontend_t *ui);
+bool ocriscv_sdl_frontend_write_audio(ocriscv_sdl_frontend_t *ui, const void *pcm_s16le, size_t bytes);
 
 /* Lifecycle */
 ocriscv_machine_t *ocriscv_create(uint64_t ram_base, uint64_t ram_size, uint32_t num_harts);
@@ -1718,6 +1792,16 @@ bool ocriscv_register_custom_csr(ocriscv_machine_t *machine,
                                  ocriscv_custom_csr_write_fn write_fn,
                                  void *user);
 uint64_t ocriscv_read_csr_debug(const ocriscv_machine_t *machine, uint32_t hart, uint32_t csr);
+bool ocriscv_write_csr_debug(ocriscv_machine_t *machine, uint32_t hart, uint32_t csr, uint64_t value);
+uint64_t ocriscv_get_freg(const ocriscv_machine_t *machine, uint32_t hart, uint32_t index);
+void ocriscv_set_freg(ocriscv_machine_t *machine, uint32_t hart, uint32_t index, uint64_t value);
+int ocriscv_get_privilege(const ocriscv_machine_t *machine, uint32_t hart);
+bool ocriscv_debug_translate_va(const ocriscv_machine_t *machine, uint32_t hart,
+                                uint64_t va, uint64_t *out_pa);
+bool ocriscv_debug_mem_read(const ocriscv_machine_t *machine, uint32_t hart,
+                            uint64_t addr, void *dst, size_t len);
+bool ocriscv_debug_mem_write(ocriscv_machine_t *machine, uint32_t hart,
+                             uint64_t addr, const void *src, size_t len);
 
 /* --- Multi-Slot Physical Memory Regions (SRAM / BootROM alongside Primary DDR) --- */
 #define OCRISCV_MAX_AUX_MEM_REGIONS 4U

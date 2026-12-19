@@ -8,11 +8,12 @@ SBI_SRC := src/sbi/ocriscv_sbi.c
 BUS_SRC := src/bus/ocriscv_platform.c src/bus/ocriscv_plic.c src/bus/ocriscv_pci.c
 BOARDS_SRC := src/boards/ocriscv_fdt.c src/boards/ocriscv_boot.c src/boards/ocriscv_uefi.c \
 	src/boards/ocriscv_control.c src/boards/ocriscv_snapshot_devices.c src/boards/ocriscv_board.c \
-	src/boards/ocriscv_ext_loader.c
+	src/boards/ocriscv_ext_loader.c src/boards/ocriscv_gdb.c
 VIRTIO_SRC := src/devices/virtio/ocriscv_virtio_block.c src/devices/virtio/ocriscv_virtio_console.c \
 	src/devices/virtio/ocriscv_virtio_net.c src/devices/virtio/ocriscv_virtio_input.c \
 	src/devices/virtio/ocriscv_virtio_gpu.c src/devices/virtio/ocriscv_virtio_sound.c \
-	src/devices/virtio/ocriscv_virtio_scsi.c src/devices/virtio/ocriscv_multiport.c
+	src/devices/virtio/ocriscv_virtio_scsi.c src/devices/virtio/ocriscv_multiport.c \
+	src/devices/virtio/ocriscv_virtio_fs.c
 PCI_DEV_SRC := src/devices/pci/ocriscv_pci_devices.c src/devices/pci/ocriscv_xhci.c \
 	src/devices/pci/ocriscv_usb.c src/devices/pci/ocriscv_hda.c src/devices/pci/ocriscv_ac97.c
 SOC_DEV_SRC := src/devices/soc/ocriscv_uart.c src/devices/soc/ocriscv_basic_dev.c \
@@ -22,7 +23,8 @@ OC_DEV_SRC := src/devices/oc/ocriscv_oc_bridge.c src/devices/oc/ocriscv_oc_value
 BACKEND_SRC := src/backends/ocriscv_disk_images.c src/backends/ocriscv_storage_extra.c \
 	src/backends/ocriscv_iso_backend.c src/backends/ocriscv_optical_archive.c \
 	src/backends/ocriscv_gpt.c src/backends/ocriscv_zlib.c src/backends/ocriscv_net_stack.c \
-	src/backends/ocriscv_net_posix.c src/backends/ocriscv_audio_channel.c
+	src/backends/ocriscv_net_posix.c src/backends/ocriscv_audio_channel.c \
+	src/backends/ocriscv_display_host.c
 MEDIA_SRC := src/backends/ocriscv_h264.c src/backends/ocriscv_opus.c
 
 PLATFORM_SRC := $(SBI_SRC) $(BUS_SRC) $(BOARDS_SRC) $(VIRTIO_SRC) $(PCI_DEV_SRC) $(SOC_DEV_SRC) $(OC_DEV_SRC) $(BACKEND_SRC)
@@ -169,6 +171,8 @@ test-core: core cli
 	"$$tmp/pluggable_jit_test" "$$tmp/jit_ext_plugin.so"; \
 	$(CC_LINUX) $(CORE_CFLAGS) tests/sbi_v3_conformance_test.c $(CORE_LIB) -lm -ldl -o "$$tmp/sbi_v3_test"; \
 	"$$tmp/sbi_v3_test" "$$tmp/jit_ext_plugin.so"; \
+	$(CC_LINUX) $(CORE_CFLAGS) tests/qemu_parity_test.c $(CORE_LIB) -lm -ldl -o "$$tmp/qemu_parity_test"; \
+	"$$tmp/qemu_parity_test"; \
 	sh tests/run_core_cli_test.sh "$(CLI_BIN)"; \
 	echo "Core/CLI tests OK"
 
@@ -186,7 +190,8 @@ test-jit:
 # dynamic .so/.dll plugin SDK, and VM snapshots. Default targets remain untouched.
 MINIMAL_BUS_SRC := src/bus/ocriscv_platform.c src/bus/ocriscv_plic.c
 MINIMAL_VIRTIO_SRC := src/devices/virtio/ocriscv_virtio_block.c src/devices/virtio/ocriscv_virtio_console.c \
-	src/devices/virtio/ocriscv_virtio_net.c src/devices/virtio/ocriscv_multiport.c
+	src/devices/virtio/ocriscv_virtio_net.c src/devices/virtio/ocriscv_multiport.c \
+	src/devices/virtio/ocriscv_virtio_fs.c
 MINIMAL_SOC_DEV_SRC := src/devices/soc/ocriscv_uart.c src/devices/soc/ocriscv_basic_dev.c \
 	src/devices/soc/ocriscv_pflash.c src/devices/soc/ocriscv_soc_dma.c
 MINIMAL_BACKEND_SRC := src/backends/ocriscv_disk_images.c src/backends/ocriscv_storage_extra.c \
@@ -280,6 +285,8 @@ test-minimal: minimal minimal-size
 		"$$tmp/pluggable_jit_test" "$$tmp/jit_ext_plugin.so"; \
 		$(CC_LINUX) $(MIN_CFLAGS) tests/sbi_v3_conformance_test.c "$$lib" $(MIN_LDFLAGS) -lm -ldl -o "$$tmp/sbi_v3_test"; \
 		"$$tmp/sbi_v3_test" "$$tmp/jit_ext_plugin.so"; \
+		$(CC_LINUX) $(MIN_CFLAGS) tests/qemu_parity_test.c "$$lib" $(MIN_LDFLAGS) -lm -ldl -o "$$tmp/qemu_parity_test"; \
+		"$$tmp/qemu_parity_test"; \
 		OCRISCV_TEST_MINIMAL=1 sh tests/run_core_cli_test.sh "$$cli_bin"; \
 	done; \
 	echo "Minimal/Tiny Server VMM tests OK"

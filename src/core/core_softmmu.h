@@ -247,8 +247,14 @@ static uint32_t softmmu_select_context(aerovm_cpu_t *ctx, uint64_t want_satp) {
     return victim;
 }
 
+static void aerovm_la64_softmmu_sync_active(aerovm_cpu_t *ctx);
+
 void rv64_softmmu_sync_active(aerovm_cpu_t *ctx) {
     if (RV_UNLIKELY(!ctx->softmmu_initialized)) {
+        return;
+    }
+    if (RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64)) {
+        aerovm_la64_softmmu_sync_active(ctx);
         return;
     }
     int b = softmmu_bank_index(ctx);

@@ -78,6 +78,7 @@ uint8_t *aerovm_jit_cpu_translate_ram(void *cpu_ctx, uint64_t guest_va,
 #if RV_JIT_SUPPORTED
 #include "jit/jit_os_mem.h"
 #include "jit/jit_ir.h"
+#include "arch/loongarch64/aerovm_la64_jit.h"
 
 #if RV_JIT_A64
 #include "jit/arch/aarch64/jit_a64_emit.h"
@@ -191,7 +192,12 @@ static inline void jit_update_l1_tag(aerovm_cpu_t *ctx) {
     if (jit == NULL) {
         return;
     }
-    uint32_t satp_id = (ctx->privilege == RV_PRIV_M) ? 0U : jit_get_satp_id(jit, ctx->satp);
+    uint32_t satp_id;
+    if (JIT_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64)) {
+        satp_id = jit_get_satp_id(jit, aerovm_la64_mmu_context_key(ctx));
+    } else {
+        satp_id = (ctx->privilege == RV_PRIV_M) ? 0U : jit_get_satp_id(jit, ctx->satp);
+    }
     ctx->jit_l1_tag = (jit->va_gen << 32) | (uint64_t)satp_id;
 }
 
@@ -1699,8 +1705,8 @@ static bool jit_resolve_fetch_page(aerovm_cpu_t *ctx, uint64_t va, uint32_t flag
                 *out_limit_4k = 4096U;
                 return true;
             }
-            *out_trap_cause = RV_CAUSE_INSN_ACCESS_FAULT;
-            *out_trap_tval = pa;
+            *out_trap_cause = (ctx->arch == AEROVM_ARCH_LOONGARCH64) ? LA64_CAUSE_ADEF : RV_CAUSE_INSN_ACCESS_FAULT;
+            *out_trap_tval = (ctx->arch == AEROVM_ARCH_LOONGARCH64) ? va : pa;
             return false;
         }
         uint64_t ram_off = pa - m->ram_base;
@@ -1726,8 +1732,8 @@ static bool jit_resolve_fetch_page(aerovm_cpu_t *ctx, uint64_t va, uint32_t flag
                     *out_limit_4k = lim;
                     return true;
                 }
-                /* Primary fetch on unallocated sparse zero page: low16 == 0x0000 -> illegal insn */
-                *out_trap_cause = RV_CAUSE_ILLEGAL_INSN;
+                /* Primary fetch on unallocated sparse zero page: 0x00000000 -> illegal insn */
+                *out_trap_cause = (ctx->arch == AEROVM_ARCH_LOONGARCH64) ? LA64_EXCCODE_INE : RV_CAUSE_ILLEGAL_INSN;
                 *out_trap_tval = 0ULL;
                 return false;
             }
@@ -1760,7 +1766,7 @@ static bool jit_resolve_fetch_page(aerovm_cpu_t *ctx, uint64_t va, uint32_t flag
             *out_limit_4k = 4096U;
             return true;
         }
-        *out_trap_cause = RV_CAUSE_INSN_ACCESS_FAULT;
+        *out_trap_cause = (ctx->arch == AEROVM_ARCH_LOONGARCH64) ? LA64_CAUSE_ADEF : RV_CAUSE_INSN_ACCESS_FAULT;
         *out_trap_tval = va;
         return false;
     }
@@ -1788,7 +1794,7 @@ static bool jit_resolve_fetch_page(aerovm_cpu_t *ctx, uint64_t va, uint32_t flag
             *out_limit_4k = lim;
             return true;
         }
-        *out_trap_cause = RV_CAUSE_ILLEGAL_INSN;
+        *out_trap_cause = (ctx->arch == AEROVM_ARCH_LOONGARCH64) ? LA64_EXCCODE_INE : RV_CAUSE_ILLEGAL_INSN;
         *out_trap_tval = 0ULL;
         return false;
     }
@@ -1877,8 +1883,65 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
     bool seen_slow_op = false;
     bool seen_status_csr_op = false;
     int slow_op_count = 0;
+    const bool is_la64 = JIT_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64);
 
-    while (count < max_insns && page_off + 2U <= limit_4k) {
+    if (is_la64) {
+        while (count < max_insns && page_off + 4U <= limit_4k) {
+            uint32_t insn;
+            memcpy(&insn, host_page + page_off, 4U);
+            bool is_term = false, uses_slow = false, writes_fp = false, is_fp_op = false;
+            jit_insn_t cand;
+            la64_jit_decode_insn(insn, cur_pc, page_base_va, flags, &cand,
+                                 &is_term, &uses_slow, &writes_fp, &is_fp_op);
+            if (uses_slow && slow_op_count >= (JIT_MAX_SLOW_STUBS - 3)) {
+                break;
+            }
+            insns[count] = cand;
+            jit_insn_t *in = &insns[count];
+            if (uses_slow) { seen_slow_op = true; slow_op_count++; }
+            if (writes_fp && !tb_writes_fp) {
+                if (seen_slow_op) has_slow_before_first_fp_write = true;
+                tb_writes_fp = true;
+            }
+            if (is_fp_op) tb_has_fp_op = true;
+            count++;
+            if (in->ikind == IKIND_INLINE && in->opcode == 0x6FU) {
+                uint64_t target_pc = cur_pc + (uint64_t)jit_imm_j(in->insn);
+                bool already_visited = (target_pc == start_pc);
+                if (!already_visited) {
+                    for (uint16_t k = 0U; k < count; k++) {
+                        if (insns[k].pc == target_pc) { already_visited = true; break; }
+                    }
+                }
+                if (!already_visited && inline_jal_budget > 0 && count + 1U < max_insns &&
+                    (target_pc & 3ULL) == 0ULL && (target_pc & ~0xFFFULL) == page_base_va &&
+                    (uint32_t)(target_pc & 0xFFFULL) + 4U <= limit_4k) {
+                    in->is_inlined_jal = true;
+                    in->jal_link_off = (uint16_t)((cur_pc + 4ULL) - page_base_va);
+                    inline_jal_budget--;
+                    cur_pc = target_pc;
+                    page_off = (uint32_t)(target_pc & 0xFFFULL);
+                    continue;
+                }
+                ended_with_term = true;
+                break;
+            }
+            if (is_term) {
+                bool trace_fallthrough =
+                    !is_single_step &&
+                    (in->ikind == IKIND_INLINE && in->opcode == 0x63U &&
+                     jit_imm_b(in->insn) > 0 && count < max_insns &&
+                     count < RV_JIT_TRACE_MAX_INSNS);
+                if (!trace_fallthrough) {
+                    ended_with_term = true;
+                    break;
+                }
+                seen_slow_op = true;
+            }
+            cur_pc += 4ULL;
+            page_off += 4U;
+        }
+    } else while (count < max_insns && page_off + 2U <= limit_4k) {
         uint16_t low16;
         memcpy(&low16, host_page + page_off, 2U);
         uint32_t insn = 0U;
@@ -2772,12 +2835,13 @@ int64_t rv64_jit_run(aerovm_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint
         uint64_t pc = ctx->pc;
         if (JIT_UNLIKELY((pc & (((ctx->isa.ext_mask & AEROVM_EXT_C) != 0ULL) ? 1ULL : 3ULL)) != 0ULL)) {
             pending_patch_off = 0U;
-            if (!jit_deliver_fetch_trap(ctx, RV_CAUSE_INSN_MISALIGNED, pc, &budget)) {
+            uint64_t align_cause = (ctx->arch == AEROVM_ARCH_LOONGARCH64) ? LA64_CAUSE_ADEF : RV_CAUSE_INSN_MISALIGNED;
+            if (!jit_deliver_fetch_trap(ctx, align_cause, pc, &budget)) {
                 break;
             }
             continue;
         }
-        if (JIT_UNLIKELY(ctx->privilege != RV_PRIV_M)) {
+        if (JIT_UNLIKELY(ctx->arch == AEROVM_ARCH_RISCV64 && ctx->privilege != RV_PRIV_M)) {
             uint32_t sm = (uint32_t)((ctx->satp >> 60) & 0xFULL);
             if (JIT_UNLIKELY(sm != RV_SATP_MODE_BARE && !rv64_satp_mode_is_paged(sm))) {
                 pending_patch_off = 0U;

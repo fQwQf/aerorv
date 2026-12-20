@@ -203,6 +203,7 @@ uint8_t *aerovm_fdt_build_for_machine(const aerovm_machine_t *machine,
     if (num_harts < 1U) num_harts = 1U;
     if (num_harts > 8U) num_harts = 8U;
     bool has_fb = (c->framebuffer_base != 0ULL && c->framebuffer_width > 0U && c->framebuffer_height > 0U);
+    bool is_la64 = (machine != NULL && aerovm_get_arch(machine) == AEROVM_ARCH_LOONGARCH64);
     const char *isa = "rv64imafdcv_zicsr_zifencei_zba_zbb_zbs_zicboz";
 
     fdt_writer_t w;
@@ -212,8 +213,8 @@ uint8_t *aerovm_fdt_build_for_machine(const aerovm_machine_t *machine,
     w_begin_node(&w, "");
     w_prop_u32(&w, "#address-cells", 2U);
     w_prop_u32(&w, "#size-cells", 2U);
-    w_prop_string(&w, "compatible", "riscv-virtio");
-    w_prop_string(&w, "model", "riscv-virtio,aerovm");
+    w_prop_string(&w, "compatible", is_la64 ? "linux,dummy-virt" : "riscv-virtio");
+    w_prop_string(&w, "model", is_la64 ? "loongarch-virt,aerovm" : "riscv-virtio,aerovm");
 
     w_begin_node(&w, "chosen");
     if (has_fb) {
@@ -282,6 +283,24 @@ uint8_t *aerovm_fdt_build_for_machine(const aerovm_machine_t *machine,
     w_begin_node(&w, "cpus");
     w_prop_u32(&w, "#address-cells", 1U);
     w_prop_u32(&w, "#size-cells", 0U);
+    if (is_la64) {
+        for (uint32_t h = 0; h < num_harts; ++h) {
+            snprintf(node, sizeof(node), "cpu@%u", h);
+            w_begin_node(&w, node);
+            w_prop_string(&w, "device_type", "cpu");
+            w_prop_string(&w, "compatible", "loongson,la464");
+            w_prop_u32(&w, "reg", h);
+            w_prop_u32(&w, "clock-frequency", 10000000U);
+            w_prop_string(&w, "status", "okay");
+            w_end_node(&w);
+        }
+        w_begin_node(&w, "interrupt-controller");
+        w_prop_string(&w, "compatible", "loongson,cpu-interrupt-controller");
+        w_prop_empty(&w, "interrupt-controller");
+        w_prop_u32(&w, "#interrupt-cells", 1U);
+        w_prop_u32(&w, "phandle", 1U);
+        w_end_node(&w);
+    } else {
     w_prop_u32(&w, "timebase-frequency", 10000000U);
     {
         bool emit_cboz = true;
@@ -337,6 +356,7 @@ uint8_t *aerovm_fdt_build_for_machine(const aerovm_machine_t *machine,
         w_end_node(&w);
         w_end_node(&w);
     }
+    } /* end !is_la64 cpus */
     w_end_node(&w);
 
     w_begin_node(&w, "soc");

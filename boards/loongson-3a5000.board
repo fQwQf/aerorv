@@ -1,0 +1,12 @@
+# Declarative Multi-Architecture Board Topology Manifest for AeroVM
+# Usage: ./build/aerovm -M boards/loongson-3a5000.board <la64-elf-or-kernel>
+
+name        = loongson-3a5000
+arch        = loongarch64
+description = "Loongson-3A5000 Quad-Core LA64 SoC (PLV0..3, DMW0..3, 64-entry MTLB, HPTW, 10 MHz Stable Counter & SoC DMA)"
+harts       = 4
+ram_base    = 0x80000000
+ram_size    = 256M
+uart_base   = 0x10000000
+features    = plic,clint,uart,syscon,rtc,dma
+sram        = llc-sram@0x08000000:256K

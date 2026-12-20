@@ -232,9 +232,19 @@ static bool mmu_walk_paged(aerovm_cpu_t *ctx, uint64_t va, uint64_t vpn, uint32_
     return false;
 }
 
+static bool aerovm_la64_mmu_translate(aerovm_cpu_t *ctx, uint64_t va, int acc,
+                                      uint64_t *out_pa, uint8_t **out_host_page,
+                                      uint64_t *trap_cause, uint64_t *trap_tval);
+static uint8_t *aerovm_la64_softmmu_fill_r(aerovm_cpu_t *ctx, uint64_t va, uint64_t expected_tag);
+static uint8_t *aerovm_la64_softmmu_fill_w(aerovm_cpu_t *ctx, uint64_t va, uint64_t expected_tag_and_flags);
+static int aerovm_la64_handle_trap(aerovm_cpu_t *ctx, uint64_t packed_cause, uint64_t tval);
+
 RV_INLINE bool mmu_translate(aerovm_cpu_t *ctx, uint64_t va, int acc,
                              uint64_t *out_pa, uint8_t **out_host_page,
                              uint64_t *trap_cause, uint64_t *trap_tval) {
+    if (RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64)) {
+        return aerovm_la64_mmu_translate(ctx, va, acc, out_pa, out_host_page, trap_cause, trap_tval);
+    }
     int eff_priv = ctx->privilege;
     uint64_t mstatus = ctx->mstatus;
     if (eff_priv == RV_PRIV_M && acc != RV_ACC_FETCH && (mstatus & RV_MSTATUS_MPRV) != 0ULL) {
@@ -320,7 +330,8 @@ bool rv64_mmu_translate_fetch_ex(aerovm_cpu_t *ctx, uint64_t va, uint64_t *out_p
     if (!mmu_translate(ctx, va, RV_ACC_FETCH, out_pa, out_host_page, trap_cause, trap_tval)) {
         return false;
     }
-    if (ctx->privilege != RV_PRIV_M && rv64_satp_mode_is_paged((uint32_t)((ctx->satp >> 60) & 0xFULL))) {
+    if (RV_LIKELY(ctx->arch == AEROVM_ARCH_RISCV64) &&
+        ctx->privilege != RV_PRIV_M && rv64_satp_mode_is_paged((uint32_t)((ctx->satp >> 60) & 0xFULL))) {
         uint64_t vpn = va >> 12;
         uint32_t idx = (uint32_t)(vpn & RV_TLB_MASK);
         uint8_t lvl = tlb_entry_current(ctx, &ctx->tlb[idx], vpn, ctx->satp)
@@ -442,6 +453,9 @@ static void softmmu_sp_prefill_w(aerovm_cpu_t *ctx, uint64_t va, uint64_t va_pag
 }
 
 uint8_t *rv64_softmmu_fill_r(aerovm_cpu_t *ctx, uint64_t va, uint64_t expected_tag) {
+    if (RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64)) {
+        return aerovm_la64_softmmu_fill_r(ctx, va, expected_tag);
+    }
     ctx->softmmu_fault_pending = 0U;
     uint64_t va_page = va & ~0xFFFULL;
     if (RV_UNLIKELY(va_page != expected_tag || !ctx->softmmu_initialized)) {
@@ -553,6 +567,9 @@ uint8_t *rv64_softmmu_fill_r(aerovm_cpu_t *ctx, uint64_t va, uint64_t expected_t
 }
 
 uint8_t *rv64_softmmu_fill_w(aerovm_cpu_t *ctx, uint64_t va, uint64_t expected_tag_and_flags) {
+    if (RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64)) {
+        return aerovm_la64_softmmu_fill_w(ctx, va, expected_tag_and_flags);
+    }
     ctx->softmmu_fault_pending = 0U;
     bool is_sc = (expected_tag_and_flags & 1ULL) != 0ULL;
     uint64_t expected_tag = expected_tag_and_flags & ~1ULL;
@@ -705,6 +722,9 @@ uint8_t *rv64_softmmu_fill_w(aerovm_cpu_t *ctx, uint64_t va, uint64_t expected_t
 }
 
 RV_INLINE bool needs_data_translation(const aerovm_cpu_t *ctx) {
+    if (RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64)) {
+        return true;
+    }
     if (ctx->satp == 0ULL) {
         return false;
     }
@@ -807,6 +827,9 @@ RV_INLINE void invalidate_reservation(aerovm_cpu_t *ctx, uint64_t phys_addr, uin
 RV_INLINE void rv64_sbi_record_pmu_fw_event(aerovm_cpu_t *ctx, uint32_t fw_event_code);
 
 static int handle_trap(aerovm_cpu_t *ctx, uint64_t cause, uint64_t tval) {
+    if (RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64)) {
+        return aerovm_la64_handle_trap(ctx, cause, tval);
+    }
     set_reservation_valid(ctx, 0);
     bool is_interrupt = (cause & RV_INTERRUPT_BIT) != 0ULL;
     uint64_t cause_code = cause & ~RV_INTERRUPT_BIT;

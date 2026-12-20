@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include "sbi/sbi_spec.h"
+#include "arch/loongarch64/aerovm_la64.h"
 
 #ifndef AEROVM_ISA_TYPES_DEFINED
 #define AEROVM_ISA_TYPES_DEFINED
@@ -514,6 +515,8 @@ typedef struct aerovm_vm_core {
     uint64_t sbi_impl_version;
     uint8_t  sbi_impl_id_set;
     uint8_t  _sbi_id_pad[7];
+    uint32_t arch;
+    uint32_t _arch_pad;
 } aerovm_vm_core_t;
 
 #define RV_FAST_UART_RING_SIZE 131072U
@@ -696,6 +699,12 @@ typedef struct aerovm_cpu {
 
     /* Per-hart Ratified RISC-V SBI v3.0 Runtime State (PMU, FWFT, STA) */
     rv64_sbi_hart_state_t sbi;
+
+    /* Modular multi-ISA selector & LoongArch64 architectural state (appended at tail
+     * so 100% of hot RV64 register/CSR/SoftMMU/JIT field offsets remain identical!) */
+    uint32_t arch;
+    uint32_t _arch_pad;
+    aerovm_la64_state_t la64;
 } aerovm_cpu_t;
 
 /* Shared internal helpers exported from aerovm_core.c for aerovm_jit.c */

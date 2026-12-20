@@ -6,7 +6,15 @@
 #define AEROVM_VERSION_PATCH 0
 #define AEROVM_VERSION_STRING "0.4.0"
 
-/* Pure C core API for the AeroVM RV64GC emulator (no JVM/JNI dependency).
+#ifndef AEROVM_ARCH_TYPES_DEFINED
+#define AEROVM_ARCH_TYPES_DEFINED
+typedef enum aerovm_arch {
+    AEROVM_ARCH_RISCV64     = 0,
+    AEROVM_ARCH_LOONGARCH64 = 1
+} aerovm_arch_t;
+#endif /* AEROVM_ARCH_TYPES_DEFINED */
+
+/* Pure C core API for the AeroVM Multi-ISA (RISC-V & LoongArch64) VMM.
  * Link with libaerovm.a or libaerovm.so and optionally enable the built-in
  * optimizing JIT (enabled by default for each created hart). */
 
@@ -1649,6 +1657,17 @@ bool aerovm_sdl_frontend_write_audio(aerovm_sdl_frontend_t *ui, const void *pcm_
 
 /* Lifecycle */
 aerovm_machine_t *aerovm_create(uint64_t ram_base, uint64_t ram_size, uint32_t num_harts);
+aerovm_machine_t *aerovm_create_arch(aerovm_arch_t arch, uint64_t ram_base, uint64_t ram_size, uint32_t num_harts);
+aerovm_arch_t aerovm_get_arch(const aerovm_machine_t *machine);
+bool aerovm_set_arch(aerovm_machine_t *machine, aerovm_arch_t arch);
+const char *aerovm_arch_name(aerovm_arch_t arch);
+bool aerovm_parse_arch(const char *name, aerovm_arch_t *out_arch);
+uint64_t aerovm_la64_get_csr(const aerovm_machine_t *machine, uint32_t hart, uint32_t csr);
+void aerovm_la64_set_csr(aerovm_machine_t *machine, uint32_t hart, uint32_t csr, uint64_t value);
+uint8_t aerovm_la64_get_fcc(const aerovm_machine_t *machine, uint32_t hart);
+void aerovm_la64_set_fcc(aerovm_machine_t *machine, uint32_t hart, uint8_t fcc_mask);
+uint32_t aerovm_la64_get_fcsr0(const aerovm_machine_t *machine, uint32_t hart);
+void aerovm_la64_set_fcsr0(aerovm_machine_t *machine, uint32_t hart, uint32_t fcsr0);
 void aerovm_destroy(aerovm_machine_t *machine);
 uint32_t aerovm_num_harts(const aerovm_machine_t *machine);
 void aerovm_reset(aerovm_machine_t *machine, uint32_t hart, uint64_t entry_pc);
@@ -1853,6 +1872,7 @@ typedef struct aerovm_board_desc {
     uint32_t features;
     uint32_t aux_mem_count;
     aerovm_mem_region_desc_t aux_mem[AEROVM_BOARD_MAX_MEM_REGIONS];
+    aerovm_arch_t arch;
 } aerovm_board_desc_t;
 #endif /* AEROVM_BOARD_TYPES_DEFINED */
 

@@ -321,7 +321,33 @@ uint8_t *rv64_jit_translate_ram(aerovm_cpu_t *ctx, uint64_t guest_va, bool is_wr
     }
 }
 
+static int aerovm_la64_exec_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *io_next_pc,
+                                 uint64_t *trap_cause, uint64_t *trap_tval);
+static int64_t aerovm_la64_jit_helper_sys(aerovm_cpu_t *ctx, uint32_t insn,
+                                          uint64_t packed_len_ret, uint64_t r12_tb_start);
+static int32_t aerovm_la64_run_slice(aerovm_cpu_t *ctx, int32_t maxSteps,
+                                     const int64_t *cparams, int64_t out[14]);
+
 int rv64_jit_step_guest_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t pc, uint8_t len) {
+    if (ctx != NULL && RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64)) {
+        ctx->pc = pc;
+        uint64_t seq_next = pc + (uint64_t)len, next_pc = seq_next, tc = 0ULL, tv = 0ULL;
+        int st = aerovm_la64_exec_insn(ctx, insn, &next_pc, &tc, &tv);
+        ctx->regs[0] = 0ULL;
+        if (st == STEP_OK) {
+            ctx->pc = next_pc;
+            if ((insn >> 26) == 0x01U) { ctx->jit_flags_dirty = 1U; ctx->jit_check_irq = 2U; return -1; }
+            return (next_pc != seq_next) ? -1 : 1;
+        }
+        if (st == STEP_TRAP) {
+            if (handle_trap(ctx, tc, tv) == RV_EXIT_UNHANDLED_TRAP) { ctx->jit_exit_code = RV_EXIT_UNHANDLED_TRAP; return 0; }
+            ctx->mcycle--; ctx->minstret--; ctx->jit_flags_dirty = 1U; return -1;
+        }
+        if (st == STEP_WFI) { ctx->pc = next_pc; ctx->jit_exit_code = RV_EXIT_WFI; return -1; }
+        if (st == STEP_MMIO_READ) { ctx->jit_exit_code = RV_EXIT_MMIO_READ; ctx->jit_vm_exit_steps++; return 0; }
+        if (st == STEP_MMIO_WRITE) { ctx->jit_exit_code = RV_EXIT_MMIO_WRITE; ctx->jit_vm_exit_steps++; return 0; }
+        return 0;
+    }
     if (ctx == NULL) return 0;
     ctx->pc = pc;
     uint64_t seq_next = pc + (uint64_t)len;
@@ -430,11 +456,15 @@ int64_t rv64_jit_helper_ld_slow(aerovm_cpu_t *ctx, uint64_t insn64, uint64_t ins
     int st = guest_load(ctx, addr, width, is_signed, is_fp, rd, next_pc, &raw, &tc, &tv);
     if (st == STEP_OK) {
         if (is_fp) {
-            ctx->fregs[rd] = (width == 4) ? fp_box_f32_bits((uint32_t)raw) : raw;
+            if (RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64)) {
+                ctx->fregs[rd] = (width == 4) ? (raw & 0xFFFFFFFFULL) : raw;
+            } else {
+                ctx->fregs[rd] = (width == 4) ? fp_box_f32_bits((uint32_t)raw) : raw;
+                csr_mark_fp_dirty(ctx);
+            }
 #if RV_JIT_A64
             ctx->state_dirty |= RV_STATE_DIRTY_FP;
 #endif
-            csr_mark_fp_dirty(ctx);
         } else if (rd != 0U) {
             uint64_t val;
             if (width == 1)      val = is_signed ? (uint64_t)(int64_t)(int8_t)raw : (raw & 0xFFULL);
@@ -555,6 +585,9 @@ int64_t rv64_jit_helper_wfi(aerovm_cpu_t *ctx, uint64_t insn_len, uint64_t retir
 }
 
 int64_t rv64_jit_helper_csr(aerovm_cpu_t *ctx, uint64_t insn64, uint64_t packed_len_ret, uint64_t r12_tb_start) {
+    if (RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64)) {
+        return aerovm_la64_jit_helper_sys(ctx, (uint32_t)insn64, packed_len_ret, r12_tb_start);
+    }
     uint32_t insn = (uint32_t)insn64;
     uint32_t insn_len = (uint32_t)(packed_len_ret & 0xFFULL);
     uint64_t retired_before = packed_len_ret >> 8;
@@ -853,6 +886,9 @@ static int32_t run_hart_slice_core_raw(
 
     if (ctx == NULL) {
         return RV_EXIT_BUDGET;
+    }
+    if (RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64)) {
+        return aerovm_la64_run_slice(ctx, maxSteps, cparams, out);
     }
 
     aerovm_vm_core_t *m = ctx->machine;
@@ -1304,15 +1340,15 @@ static bool complete_mmio_core(aerovm_cpu_t *ctx, uint64_t readValue, bool fault
     if (ctx->mmio_is_write == 0) {
         uint64_t raw = readValue;
         if (ctx->mmio_is_fp != 0) {
-            if (ctx->mmio_width == 4) {
-                ctx->fregs[ctx->mmio_rd] = fp_box_f32_bits((uint32_t)raw);
+            if (RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64)) {
+                ctx->fregs[ctx->mmio_rd] = (ctx->mmio_width == 4) ? (raw & 0xFFFFFFFFULL) : raw;
             } else {
-                ctx->fregs[ctx->mmio_rd] = raw;
+                ctx->fregs[ctx->mmio_rd] = (ctx->mmio_width == 4) ? fp_box_f32_bits((uint32_t)raw) : raw;
+                csr_mark_fp_dirty(ctx);
             }
 #if RV_JIT_A64
             ctx->state_dirty |= RV_STATE_DIRTY_FP;
 #endif
-            csr_mark_fp_dirty(ctx);
         } else if (ctx->mmio_rd != 0) {
             uint64_t val;
             switch (ctx->mmio_width) {

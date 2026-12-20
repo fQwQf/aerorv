@@ -42,8 +42,8 @@ MEDIA_SRC := src/backends/aerovm_h264.c src/backends/aerovm_opus.c
 PLATFORM_SRC := $(SBI_SRC) $(BUS_SRC) $(BOARDS_SRC) $(VIRTIO_SRC) $(PCI_DEV_SRC) $(SOC_DEV_SRC) $(IPC_DEV_SRC) $(BACKEND_SRC)
 SRC := src/aerovm_core.c src/aerovm_jit.c $(PLATFORM_SRC) $(MEDIA_SRC)
 
-CORE_MOD_HDR := $(wildcard src/core/*.h)
-JIT_MOD_HDR := $(wildcard src/jit/*.h src/jit/passes/*.h src/jit/batch/*.h src/jit/arch/*/*.h)
+CORE_MOD_HDR := $(wildcard src/core/*.h src/arch/*/*.h)
+JIT_MOD_HDR := $(wildcard src/jit/*.h src/jit/passes/*.h src/jit/batch/*.h src/jit/arch/*/*.h src/arch/*/*.h)
 SUBSYS_HDR := $(wildcard src/sbi/*.h src/bus/*.h src/boards/*.h src/devices/*/*.h src/backends/*.h)
 HDR := src/aerovm_core.h src/aerovm_jit.h include/aerovm.h include/aerovm_plugin.h $(CORE_MOD_HDR) $(JIT_MOD_HDR) $(SUBSYS_HDR)
 
@@ -159,6 +159,8 @@ test-core: core cli
 	"$$tmp/sbi_v3_test" "$$tmp/jit_ext_plugin.so"; \
 	$(CC_LINUX) $(CORE_CFLAGS) tests/qemu_parity_test.c $(AEROVM_LIB) -lm $(LIB_DL) -o "$$tmp/qemu_parity_test"; \
 	"$$tmp/qemu_parity_test"; \
+	$(CC_LINUX) $(CORE_CFLAGS) tests/loongarch64_test.c $(AEROVM_LIB) -lm $(LIB_DL) -o "$$tmp/loongarch64_test"; \
+	"$$tmp/loongarch64_test" "$(AEROVM_BIN)"; \
 	sh tests/run_core_cli_test.sh "$(AEROVM_BIN)"; \
 	echo "Core/CLI tests OK"
 
@@ -266,6 +268,8 @@ test-minimal: minimal minimal-size
 		"$$tmp/sbi_v3_test" "$$tmp/jit_ext_plugin.so"; \
 		$(CC_LINUX) $(MIN_CFLAGS) tests/qemu_parity_test.c "$$lib" $(MIN_LDFLAGS) -lm $(LIB_DL) -o "$$tmp/qemu_parity_test"; \
 		"$$tmp/qemu_parity_test"; \
+		$(CC_LINUX) $(MIN_CFLAGS) tests/loongarch64_test.c "$$lib" $(MIN_LDFLAGS) -lm $(LIB_DL) -o "$$tmp/loongarch64_test"; \
+		"$$tmp/loongarch64_test" "$$cli_bin"; \
 		AEROVM_TEST_MINIMAL=1 sh tests/run_core_cli_test.sh "$$cli_bin"; \
 	done; \
 	echo "Minimal/Tiny Server VMM tests OK"

@@ -110,6 +110,9 @@ static inline bool jit_vec_aligned_group(uint32_t reg, uint32_t nreg) {
 #define TB_FLAG_VS_ON         (1U << 19)
 
 static inline uint32_t jit_compute_flags(const aerovm_cpu_t *ctx) {
+    if (__builtin_expect(ctx->arch == AEROVM_ARCH_LOONGARCH64, 0)) {
+        return aerovm_la64_jit_compute_flags(ctx);
+    }
     int priv = ctx->privilege & 3;
     uint32_t f = (uint32_t)priv;
     uint64_t ms = ctx->mstatus;

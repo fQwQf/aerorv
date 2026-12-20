@@ -41,7 +41,24 @@ static void csr_reset(aerovm_cpu_t *ctx) {
     ctx->vtype = RV_VTYPE_VILL;
 }
 
+static void aerovm_la64_reset(aerovm_cpu_t *ctx, uint64_t entry_pc);
+
 static void cpu_reset(aerovm_cpu_t *ctx, uint64_t entry_pc) {
+    if (RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64)) {
+        ctx->jit_exec_steps = 0ULL;
+        ctx->jit_fallback_steps = 0ULL;
+        ctx->jit_vm_exit_steps = 0ULL;
+        ctx->jit_exit_code = 0U;
+        ctx->jit_in_run = 0U;
+        ctx->jit_tier_va = 0ULL;
+        ctx->softmmu_fault_pending = 0U;
+        __atomic_store_n(&ctx->async_exit_flags, 0U, __ATOMIC_RELEASE);
+        ctx->smc_inv_count = 0U;
+        ctx->smc_flush_all = 0U;
+        aerovm_la64_reset(ctx, entry_pc);
+        rv64_jit_flush(ctx);
+        return;
+    }
     memset(ctx->regs, 0, sizeof(ctx->regs));
     memset(ctx->fregs, 0, sizeof(ctx->fregs));
     memset(ctx->vregs, 0, sizeof(ctx->vregs));

@@ -143,11 +143,13 @@ typedef struct {
     bool gdb_freeze;
     const char *vnc_spec;
     bool sdl_display;
+    aerovm_arch_t arch;
+    bool arch_explicit;
 } cli_opts_t;
 
 static void usage(FILE *out, const char *prog) {
     fprintf(out,
-        "AeroVM " AEROVM_VERSION_STRING " — Pure-C11 RV64GCV+Svadu JIT VMM & RISC-V SBI v3.0 SEE\n"
+        "AeroVM " AEROVM_VERSION_STRING " — Featherweight Multi-ISA Pure-C11 JIT VMM (RISC-V & LoongArch64)\n"
         "Usage: %s [options] <elf-or-bin>\n"
         "       %s --iso A20OS.iso --drive root.img [options]\n"
         "Options:\n"
@@ -157,6 +159,7 @@ static void usage(FILE *out, const char *prog) {
         "  --ram SIZE        guest sparse RAM size in bytes (default 64 MiB; Linux 256 MiB)\n"
         "  --max-steps N     maximum retired steps (default 100M; Linux 2G)\n"
         "  --uart ADDR       UART16550 base address, 0 to disable (default 0x10000000)\n"
+        "  --arch ARCH       guest ISA architecture: riscv64 (rv64) or loongarch64 (la64)\n"
         "  -M, --machine M   board preset, external .board file, or .dtb file (use 'help' to list)\n"
         "  --board-file PATH load external declarative .board manifest file\n"
         "  --board-dtb PATH  instantiate machine topology, CPUs, memory & devices directly from FDT .dtb\n"
@@ -294,7 +297,8 @@ typedef struct {
 
 static bool parse_elf64(const uint8_t *buf, size_t len, uint64_t *entry,
                         cli_elf_seg_t *segs, uint32_t *seg_count,
-                        uint64_t *min_addr, uint64_t *max_addr) {
+                        uint64_t *min_addr, uint64_t *max_addr,
+                        aerovm_arch_t *out_elf_arch) {
     if (len < 64U || buf[0] != 0x7f || buf[1] != 'E' || buf[2] != 'L' || buf[3] != 'F') {
         fprintf(stderr, "aerovm: not an ELF file\n");
         return false;
@@ -303,8 +307,13 @@ static bool parse_elf64(const uint8_t *buf, size_t len, uint64_t *entry,
         fprintf(stderr, "aerovm: expected ELF64 little-endian\n");
         return false;
     }
-    if (rd16_le(buf + 18) != 243U) {
-        fprintf(stderr, "aerovm: expected ELF machine RISC-V (243)\n");
+    uint16_t em = rd16_le(buf + 18);
+    if (em == 243U) {
+        if (out_elf_arch) *out_elf_arch = AEROVM_ARCH_RISCV64;
+    } else if (em == 258U) {
+        if (out_elf_arch) *out_elf_arch = AEROVM_ARCH_LOONGARCH64;
+    } else {
+        fprintf(stderr, "aerovm: expected ELF machine RISC-V (243) or LoongArch (258), got %u\n", (unsigned)em);
         return false;
     }
     *entry = rd64_le(buf + 24);
@@ -618,7 +627,7 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
                  strcmp(a, "--virtio-pci-blk") == 0 || strcmp(a, "--audio-out") == 0 ||
                  strcmp(a, "--audio-in") == 0 || strcmp(a, "--snapshot-save") == 0 ||
                  strcmp(a, "--snapshot-load") == 0 || strcmp(a, "--disk-info") == 0 ||
-                 strcmp(a, "--iso-list") == 0 || strcmp(a, "--machine") == 0 || strcmp(a, "-M") == 0 || strcmp(a, "--cpu") == 0 || strcmp(a, "--sram") == 0 || strcmp(a, "--rom") == 0 || strcmp(a, "--plugin") == 0 || strcmp(a, "--plugin-dir") == 0 || strcmp(a, "--board-file") == 0 || strcmp(a, "--board-dtb") == 0 || strcmp(a, "--jit-disable-pass") == 0 || strcmp(a, "--jit-enable-pass") == 0 || strcmp(a, "--jit-only-passes") == 0 || strcmp(a, "--jit-disable-idiom") == 0 || strcmp(a, "--jit-enable-idiom") == 0 || strcmp(a, "--jit-backend") == 0 || strcmp(a, "--sbi-impl-id") == 0 || strcmp(a, "--hostfwd") == 0 || strcmp(a, "--net-fwd") == 0 ||
+                 strcmp(a, "--iso-list") == 0 || strcmp(a, "--machine") == 0 || strcmp(a, "-M") == 0 || strcmp(a, "--arch") == 0 || strcmp(a, "--cpu") == 0 || strcmp(a, "--sram") == 0 || strcmp(a, "--rom") == 0 || strcmp(a, "--plugin") == 0 || strcmp(a, "--plugin-dir") == 0 || strcmp(a, "--board-file") == 0 || strcmp(a, "--board-dtb") == 0 || strcmp(a, "--jit-disable-pass") == 0 || strcmp(a, "--jit-enable-pass") == 0 || strcmp(a, "--jit-only-passes") == 0 || strcmp(a, "--jit-disable-idiom") == 0 || strcmp(a, "--jit-enable-idiom") == 0 || strcmp(a, "--jit-backend") == 0 || strcmp(a, "--sbi-impl-id") == 0 || strcmp(a, "--hostfwd") == 0 || strcmp(a, "--net-fwd") == 0 ||
                  strcmp(a, "--net-tap") == 0 || strcmp(a, "--virtio-fs") == 0 || strcmp(a, "--share") == 0 ||
                  strcmp(a, "--9p") == 0 || strcmp(a, "--fsdev") == 0 || strcmp(a, "--gdb") == 0 ||
                  strcmp(a, "--vnc") == 0 || strcmp(a, "--display") == 0) {
@@ -771,6 +780,12 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
                 } else {
                     o->machine_name = v;
                 }
+            } else if (strcmp(a, "--arch") == 0) {
+                if (!aerovm_parse_arch(v, &o->arch)) {
+                    fprintf(stderr, "aerovm: unknown --arch '%s' (expected riscv64 or loongarch64)\n", v);
+                    return false;
+                }
+                o->arch_explicit = true;
             } else if (strcmp(a, "--cpu") == 0) {
                 if (strcmp(v, "help") == 0 || strcmp(v, "?") == 0) { cli_print_cpus(stdout); exit(0); }
                 o->cpu_profile = v;
@@ -861,6 +876,7 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
             fprintf(stderr, "aerovm: unknown board '%s' (use --list-machines)\n", o->machine_name);
             return false;
         }
+        if (!o->arch_explicit) o->arch = bd->arch;
         if (!o->base_explicit) o->base = bd->ram_base;
         if (!o->ram_explicit) o->ram_size = bd->default_ram_size;
         if (!o->harts_explicit) o->num_harts = bd->default_harts;
@@ -1010,10 +1026,10 @@ static bool write_dtb_file(const cli_opts_t *opts) {
     }
     size_t len = 0U;
     uint8_t *blob = NULL;
-    if (opts->has_dtb_board || opts->machine_name != NULL || opts->cpu_profile != NULL ||
+    if (opts->arch != AEROVM_ARCH_RISCV64 || opts->has_dtb_board || opts->machine_name != NULL || opts->cpu_profile != NULL ||
         opts->dma_enabled || opts->vfs_count > 0 || opts->p9_count > 0 ||
         opts->aux_mem_count > 0 || aerovm_plugin_count() > 0U) {
-        aerovm_machine_t *tm = aerovm_create(opts->base, 4ULL * 1024ULL * 1024ULL, opts->num_harts);
+        aerovm_machine_t *tm = aerovm_create_arch(opts->arch, opts->base, 4ULL * 1024ULL * 1024ULL, opts->num_harts);
         aerovm_soc_dma_t *tdma = NULL;
         if (tm != NULL) {
             const aerovm_board_desc_t *bd = NULL;
@@ -1479,8 +1495,15 @@ int main(int argc, char **argv) {
                       file[2] == 'L' && file[3] == 'F';
         use_elf = !opts.raw && is_elf;
         if (use_elf) {
-            if (!parse_elf64(file, file_len, &elf_entry, segs, &seg_count, &min_addr, &max_addr)) {
+            aerovm_arch_t elf_arch = AEROVM_ARCH_RISCV64;
+            if (!parse_elf64(file, file_len, &elf_entry, segs, &seg_count, &min_addr, &max_addr, &elf_arch)) {
                 free(file); return 2;
+            }
+            if (!opts.arch_explicit) {
+                opts.arch = elf_arch;
+                if (elf_arch == AEROVM_ARCH_LOONGARCH64 && opts.machine_name == NULL) {
+                    opts.machine_name = "loongarch-virt";
+                }
             }
             if (!opts.base_explicit) {
                 uint64_t aligned = (min_addr == 0ULL) ? CLI_DEFAULT_BASE : (min_addr & ~0xFFFULL);
@@ -1509,7 +1532,7 @@ int main(int argc, char **argv) {
     }
     }
 
-    aerovm_machine_t *m = aerovm_create(opts.base, opts.ram_size, opts.num_harts);
+    aerovm_machine_t *m = aerovm_create_arch(opts.arch, opts.base, opts.ram_size, opts.num_harts);
     if (m == NULL) {
         fprintf(stderr, "aerovm: failed to allocate guest RAM (base=%016" PRIx64 " size=%" PRIu64 ")\n",
                 opts.base, opts.ram_size);
@@ -1812,7 +1835,7 @@ int main(int argc, char **argv) {
             }
             aerovm_scsi_target_kind_t kind = optical ? AEROVM_SCSI_TARGET_OPTICAL : AEROVM_SCSI_TARGET_HDD;
             if (!aerovm_virtio_scsi_attach_target(vscsi, i, kind, scsi_backends[i],
-                    optical ? "OC-RISCV DVD-ROM" : "OC-RISCV HDD", opts.scsi_paths[i], false, false)) {
+                    optical ? "AeroVM DVD-ROM" : "AeroVM HDD", opts.scsi_paths[i], false, false)) {
                 fprintf(stderr, "aerovm: failed to attach SCSI target %d\n", i);
                 return 2;
             }
@@ -2017,7 +2040,7 @@ int main(int argc, char **argv) {
         fcfg.framebuffer_height = opts.fb_enabled ? (uint32_t)opts.fb_height : 0U;
         fcfg.num_harts = opts.num_harts;
         size_t dtb_len = 0U;
-        uint8_t *dtb = aerovm_fdt_build(&fcfg, &dtb_len);
+        uint8_t *dtb = aerovm_fdt_build_for_machine(m, &fcfg, &dtb_len);
         if (dtb == NULL || dtb_len == 0U || dtb_len > opts.ram_size - 0x200000ULL) {
             free(dtb);
             fprintf(stderr, "aerovm: failed to build EDK II FDT\n");

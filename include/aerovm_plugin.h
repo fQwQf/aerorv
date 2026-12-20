@@ -67,6 +67,14 @@ struct aerovm_device {
 
 #endif /* AEROVM_DEVICE_TYPES_DEFINED */
 
+#ifndef AEROVM_ARCH_TYPES_DEFINED
+#define AEROVM_ARCH_TYPES_DEFINED
+typedef enum aerovm_arch {
+    AEROVM_ARCH_RISCV64     = 0,
+    AEROVM_ARCH_LOONGARCH64 = 1
+} aerovm_arch_t;
+#endif /* AEROVM_ARCH_TYPES_DEFINED */
+
 #ifndef AEROVM_ISA_TYPES_DEFINED
 #define AEROVM_ISA_TYPES_DEFINED
 
@@ -166,6 +174,7 @@ typedef struct aerovm_board_desc {
     uint32_t features;
     uint32_t aux_mem_count;
     aerovm_mem_region_desc_t aux_mem[AEROVM_BOARD_MAX_MEM_REGIONS];
+    aerovm_arch_t arch;
 } aerovm_board_desc_t;
 
 #endif /* AEROVM_BOARD_TYPES_DEFINED */

@@ -288,7 +288,7 @@ static void bochs_build_edid(uint8_t out[128], int width, int height) {
     out[68]=(uint8_t)(((400>>4)&0xF0) | ((300>>8)&0x0F));
     out[69]=0; out[70]=0; out[71]=0x1E;
     out[75]=0xFC;
-    const char *name = "OC-RISCV T4\n ";
+    const char *name = "AeroVM T4\n   ";
     memcpy(out + 77, name, 13);
     out[93]=0x10; out[111]=0x10; out[126]=0;
     unsigned sum = 0; for (int i = 0; i < 127; ++i) sum += out[i];

@@ -23,7 +23,7 @@ AeroVM 的零重编译扩展架构遵循严格的**数据拓扑与行为逻辑�
 
 ## 2. 脚手架工程目录结构
 
-推荐将外部插件作为完全独立于模拟器源码树的工程维护（配套压缩包 `aerovm-soc-plugin-template.zip` 及仓库内 `native/examples/soc_plugin_template/` 提供了可直接编译自检的完整脚手架）：
+推荐将外部插件作为完全独立于模拟器源码树的工程维护（配套压缩包 `aerovm-soc-plugin-template.zip` 及仓库内 `examples/soc_plugin_template/` 提供了可直接编译自检的完整脚手架）：
 
 ```
 aerovm-soc-plugin-template/

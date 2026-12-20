@@ -127,6 +127,22 @@ static const aerovm_board_desc_t k_aerovm_builtin_boards[] = {
             { .name = "tcm-sram", .base = 0x08000000ULL, .size = 256ULL * 1024ULL, .read_only = false },
         },
     },
+    {
+        .name = "loongarch-virt",
+        .description = "LoongArch64 (LA64 v1.10) virt platform (Loongson-3A5000 class, DMW/MTLB/HPTW, 16550A UART, VirtIO/PCIe)",
+        .default_cpu_profile = "la464",
+        .hart_cpu_profiles = { NULL },
+        .default_harts = 1U,
+        .ram_base = 0x80000000ULL,
+        .default_ram_size = 256ULL * 1024ULL * 1024ULL,
+        .reset_vector = 0x80000000ULL,
+        .uart_base = 0x10000000ULL,
+        .features = AEROVM_BOARD_FEAT_PLIC | AEROVM_BOARD_FEAT_CLINT |
+                    AEROVM_BOARD_FEAT_UART | AEROVM_BOARD_FEAT_SYSCON |
+                    AEROVM_BOARD_FEAT_RTC,
+        .aux_mem_count = 0U,
+        .arch = AEROVM_ARCH_LOONGARCH64,
+    },
 };
 
 #define MAX_DYNAMIC_BOARDS 64U
@@ -248,6 +264,9 @@ static const aerovm_board_desc_t *board_lookup_loaded(const char *name) {
     if (board_streq_ci(name, "default") || board_streq_ci(name, "qemu-virt")) {
         return &k_aerovm_builtin_boards[0];
     }
+    if (board_streq_ci(name, "la64-virt") || board_streq_ci(name, "loongarch") || board_streq_ci(name, "la64")) {
+        return &k_aerovm_builtin_boards[5];
+    }
     const size_t bn = sizeof(k_aerovm_builtin_boards) / sizeof(k_aerovm_builtin_boards[0]);
     for (size_t i = 0U; i < bn; ++i) {
         if (board_streq_ci(k_aerovm_builtin_boards[i].name, name)) {
@@ -278,6 +297,18 @@ bool aerovm_board_apply_machine(const aerovm_board_desc_t *board,
                                  const char *cpu_override) {
     if (board == NULL || machine == NULL) return false;
     uint32_t nh = aerovm_num_harts(machine);
+    if (board->arch == AEROVM_ARCH_LOONGARCH64) {
+        if (aerovm_get_arch(machine) != AEROVM_ARCH_LOONGARCH64) {
+            if (!aerovm_set_arch(machine, AEROVM_ARCH_LOONGARCH64)) return false;
+        }
+        for (uint32_t i = 0U; i < board->aux_mem_count && i < AEROVM_BOARD_MAX_MEM_REGIONS; ++i) {
+            const aerovm_mem_region_desc_t *r = &board->aux_mem[i];
+            if (!aerovm_machine_add_memory_region(machine, r->base, r->size, r->read_only, r->name)) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     /* Apply CPU profile(s). Keep 'virt' with no cpu_override un-customized so legacy
      * FDT emission stays byte-for-byte identical. */

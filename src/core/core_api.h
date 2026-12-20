@@ -33,6 +33,50 @@ static const aerovm_cpu_t *aerovm_hart_ptr_const(const aerovm_machine_t *machine
 static bool sbi_v3_snapshot_save(void *user, uint8_t **out_data, size_t *out_len);
 static bool sbi_v3_snapshot_load(void *user, const uint8_t *data, size_t len);
 
+static bool la64_arch_snapshot_save(void *user, uint8_t **out_data, size_t *out_len) {
+    aerovm_machine_t *machine = (aerovm_machine_t *)user;
+    if (machine == NULL || machine->m == NULL || out_data == NULL || out_len == NULL) return false;
+    aerovm_vm_core_t *m = machine->m;
+    size_t sz = 8U + (size_t)m->num_harts * sizeof(aerovm_la64_state_t);
+    uint8_t *buf = (uint8_t *)calloc(1U, sz);
+    if (buf == NULL) return false;
+    write_le32(buf + 0, m->arch);
+    write_le32(buf + 4, m->num_harts);
+    for (uint32_t h = 0U; h < m->num_harts; ++h) {
+        if (m->harts[h] != NULL) {
+            memcpy(buf + 8U + (size_t)h * sizeof(aerovm_la64_state_t), &m->harts[h]->la64, sizeof(aerovm_la64_state_t));
+        }
+    }
+    *out_data = buf;
+    *out_len = sz;
+    return true;
+}
+
+static bool la64_arch_snapshot_load(void *user, const uint8_t *data, size_t len) {
+    aerovm_machine_t *machine = (aerovm_machine_t *)user;
+    if (machine == NULL || machine->m == NULL || data == NULL || len < 8U) return false;
+    aerovm_vm_core_t *m = machine->m;
+    uint32_t arch = read_le32(data + 0);
+    uint32_t nh = read_le32(data + 4);
+    if (arch > (uint32_t)AEROVM_ARCH_LOONGARCH64) return false;
+    if (len < 8U + (size_t)nh * sizeof(aerovm_la64_state_t)) return false;
+    m->arch = arch;
+    for (uint32_t h = 0U; h < m->num_harts && h < nh; ++h) {
+        aerovm_cpu_t *c = m->harts[h];
+        if (c != NULL) {
+            c->arch = arch;
+            memcpy(&c->la64, data + 8U + (size_t)h * sizeof(aerovm_la64_state_t), sizeof(aerovm_la64_state_t));
+            if (arch == (uint32_t)AEROVM_ARCH_LOONGARCH64) {
+                c->isa.ext_mask &= ~AEROVM_EXT_C;
+                la64_sync_priv_mirror(c);
+            }
+            rv64_softmmu_flush_all(c);
+            rv64_jit_flush(c);
+        }
+    }
+    return true;
+}
+
 aerovm_machine_t *aerovm_create(uint64_t ram_base, uint64_t ram_size, uint32_t num_harts) {
     if (ram_size > RV_MAX_NATIVE_RAM_BYTES) {
         return NULL;
@@ -57,7 +101,100 @@ aerovm_machine_t *aerovm_create(uint64_t ram_base, uint64_t ram_size, uint32_t n
     m->sbi_impl_id = AEROVM_SBI_IMPL_ID_DEFAULT;
     m->sbi_impl_version = AEROVM_SBI_IMPL_VERSION_3_0;
     (void)aerovm_snapshot_register(handle, "sbi_v3", handle, sbi_v3_snapshot_save, sbi_v3_snapshot_load);
+    (void)aerovm_snapshot_register(handle, "multi_arch", handle, la64_arch_snapshot_save, la64_arch_snapshot_load);
     return handle;
+}
+
+aerovm_machine_t *aerovm_create_arch(aerovm_arch_t arch, uint64_t ram_base, uint64_t ram_size, uint32_t num_harts) {
+    if (arch != AEROVM_ARCH_RISCV64 && arch != AEROVM_ARCH_LOONGARCH64) return NULL;
+    aerovm_machine_t *m = aerovm_create(ram_base, ram_size, num_harts);
+    if (m != NULL && arch != AEROVM_ARCH_RISCV64) {
+        (void)aerovm_set_arch(m, arch);
+    }
+    return m;
+}
+
+aerovm_arch_t aerovm_get_arch(const aerovm_machine_t *machine) {
+    if (machine == NULL || machine->m == NULL) return AEROVM_ARCH_RISCV64;
+    return (aerovm_arch_t)machine->m->arch;
+}
+
+bool aerovm_set_arch(aerovm_machine_t *machine, aerovm_arch_t arch) {
+    if (machine == NULL || machine->m == NULL) return false;
+    if (arch != AEROVM_ARCH_RISCV64 && arch != AEROVM_ARCH_LOONGARCH64) return false;
+    aerovm_vm_core_t *m = machine->m;
+    m->arch = (uint32_t)arch;
+    for (uint32_t h = 0U; h < m->num_harts; ++h) {
+        aerovm_cpu_t *c = m->harts[h];
+        if (c != NULL) {
+            c->arch = (uint32_t)arch;
+            if (arch == AEROVM_ARCH_RISCV64 && !c->isa_customized) {
+                c->isa = k_aerovm_cpu_profiles[0].isa;
+            }
+            cpu_reset(c, m->ram_base);
+        }
+    }
+    return true;
+}
+
+const char *aerovm_arch_name(aerovm_arch_t arch) {
+    switch (arch) {
+        case AEROVM_ARCH_RISCV64:     return "riscv64";
+        case AEROVM_ARCH_LOONGARCH64: return "loongarch64";
+        default:                      return "unknown";
+    }
+}
+
+bool aerovm_parse_arch(const char *name, aerovm_arch_t *out_arch) {
+    if (name == NULL || name[0] == '\0') return false;
+    char low[32];
+    size_t i = 0U;
+    for (; name[i] != '\0' && i + 1U < sizeof(low); ++i) {
+        char c = name[i];
+        low[i] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+    }
+    low[i] = '\0';
+    if (strcmp(low, "riscv64") == 0 || strcmp(low, "riscv") == 0 || strcmp(low, "rv64") == 0) {
+        if (out_arch) *out_arch = AEROVM_ARCH_RISCV64;
+        return true;
+    }
+    if (strcmp(low, "loongarch64") == 0 || strcmp(low, "loongarch") == 0 || strcmp(low, "la64") == 0) {
+        if (out_arch) *out_arch = AEROVM_ARCH_LOONGARCH64;
+        return true;
+    }
+    return false;
+}
+
+uint64_t aerovm_la64_get_csr(const aerovm_machine_t *machine, uint32_t hart, uint32_t csr) {
+    const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
+    if (ctx == NULL || ctx->arch != AEROVM_ARCH_LOONGARCH64) return 0ULL;
+    return aerovm_la64_csr_read((aerovm_cpu_t *)(uintptr_t)ctx, csr);
+}
+
+void aerovm_la64_set_csr(aerovm_machine_t *machine, uint32_t hart, uint32_t csr, uint64_t value) {
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
+    if (ctx == NULL || ctx->arch != AEROVM_ARCH_LOONGARCH64) return;
+    aerovm_la64_csr_write(ctx, csr, value);
+}
+
+uint8_t aerovm_la64_get_fcc(const aerovm_machine_t *machine, uint32_t hart) {
+    const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
+    return (ctx != NULL && ctx->arch == AEROVM_ARCH_LOONGARCH64) ? ctx->la64.fcc : 0U;
+}
+
+void aerovm_la64_set_fcc(aerovm_machine_t *machine, uint32_t hart, uint8_t fcc_mask) {
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
+    if (ctx != NULL && ctx->arch == AEROVM_ARCH_LOONGARCH64) ctx->la64.fcc = fcc_mask;
+}
+
+uint32_t aerovm_la64_get_fcsr0(const aerovm_machine_t *machine, uint32_t hart) {
+    const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
+    return (ctx != NULL && ctx->arch == AEROVM_ARCH_LOONGARCH64) ? ctx->la64.fcsr0 : 0U;
+}
+
+void aerovm_la64_set_fcsr0(aerovm_machine_t *machine, uint32_t hart, uint32_t fcsr0) {
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
+    if (ctx != NULL && ctx->arch == AEROVM_ARCH_LOONGARCH64) ctx->la64.fcsr0 = fcsr0 & 0x1F1F031FU;
 }
 
 void aerovm_destroy(aerovm_machine_t *machine) {
@@ -241,7 +378,16 @@ void aerovm_set_pc(aerovm_machine_t *machine, uint32_t hart, uint64_t pc) {
 
 void aerovm_set_privilege(aerovm_machine_t *machine, uint32_t hart, int privilege) {
     aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
-    if (ctx != NULL && (privilege == RV_PRIV_U || privilege == RV_PRIV_S || privilege == RV_PRIV_M)) {
+    if (ctx == NULL) return;
+    if (RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64)) {
+        if (privilege >= 0 && privilege <= 3) {
+            ctx->la64.crmd = (ctx->la64.crmd & ~LA64_CRMD_PLV_MASK) | ((uint64_t)privilege & 3ULL);
+            la64_sync_priv_mirror(ctx);
+            rv64_softmmu_sync_active(ctx);
+        }
+        return;
+    }
+    if (privilege == RV_PRIV_U || privilege == RV_PRIV_S || privilege == RV_PRIV_M) {
         ctx->privilege = (int32_t)privilege;
     }
 }
@@ -347,6 +493,9 @@ void aerovm_update_mip_bits(aerovm_machine_t *machine, uint32_t hart,
         return;
     }
     rv64_mip_update_atomic(ctx, set_bits, clear_bits);
+    if (RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64)) {
+        la64_sync_ext_irq_from_mip(ctx);
+    }
     if (set_bits != 0ULL && ctx->num_harts > 1U) {
         __atomic_fetch_or(&ctx->async_exit_flags, RV_EXIT_FLAG_IRQ, __ATOMIC_SEQ_CST);
     }
@@ -601,6 +750,32 @@ void aerovm_boot_supervisor(aerovm_machine_t *machine, uint32_t hart, uint64_t e
                              uint64_t dtb_pa) {
     aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx == NULL) return;
+    if (ctx->arch == AEROVM_ARCH_LOONGARCH64) {
+        cpu_reset(ctx, entry_pc);
+        /* Standard LoongArch64 Linux / UEFI ExitBootServices entry environment:
+         *   DMW0 = 0x8000_xxxx_xxxx_xxxx (Uncached MMIO, PLV0)
+         *   DMW1 = 0x9000_xxxx_xxxx_xxxx (Cached RAM, PLV0)
+         *   EUEN.FPE = 1, 3-level 4 KiB PWCL + HPTW_En */
+        ctx->la64.dmw[0] = 0x8000000000000001ULL;
+        ctx->la64.dmw[1] = 0x9000000000000011ULL;
+        if ((entry_pc >> 60) == 0x8ULL || (entry_pc >> 60) == 0x9ULL) {
+            ctx->la64.crmd = LA64_CRMD_PG | (1ULL << 5) | (1ULL << 7);
+        } else {
+            ctx->la64.crmd = LA64_CRMD_PG | (1ULL << 5) | (1ULL << 7);
+            ctx->pc = 0x9000000000000000ULL | (entry_pc & LA64_PHYS_MASK);
+        }
+        ctx->la64.euen = LA64_EUEN_FPE;
+        ctx->la64.pwcl = 12ULL | (9ULL << 5) | (21ULL << 10) | (9ULL << 15) | (30ULL << 20) | (9ULL << 25);
+        ctx->la64.pwch = LA64_PWCH_HPTW_EN;
+        la64_sync_priv_mirror(ctx);
+        __atomic_store_n(&ctx->hart_state, RV_HART_STATE_STARTED, __ATOMIC_RELEASE);
+        ctx->regs[4] = 0ULL;    /* $a0: fw_arg0 (0 = FDT direct boot unless overridden by EFI table) */
+        ctx->regs[5] = dtb_pa;  /* $a1: fw_arg1 */
+        ctx->regs[6] = dtb_pa;  /* $a2: fw_arg2 */
+        rv64_softmmu_flush_all(ctx);
+        if (ctx->jit != NULL) rv64_jit_flush(ctx);
+        return;
+    }
     cpu_reset(ctx, entry_pc);
     ctx->misa = (2ULL << 62) | (1ULL << 0) | (1ULL << 2) | (1ULL << 3) | (1ULL << 5) |
                 (1ULL << 8) | (1ULL << 12) | (1ULL << 18) | (1ULL << 20) | (1ULL << 21);
@@ -740,6 +915,9 @@ bool aerovm_register_custom_csr(aerovm_machine_t *machine,
 uint64_t aerovm_read_csr_debug(const aerovm_machine_t *machine, uint32_t hart, uint32_t csr) {
     const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
     if (ctx == NULL) return 0ULL;
+    if (ctx->arch == AEROVM_ARCH_LOONGARCH64) {
+        return aerovm_la64_csr_read((aerovm_cpu_t *)(uintptr_t)ctx, csr & 0x3FFFU);
+    }
     uint64_t val = 0ULL, tc = 0ULL, tv = 0ULL;
     if (csr_read(ctx, (int)(csr & 0xFFFU), RV_PRIV_M, &val, &tc, &tv)) return val;
     return 0ULL;
@@ -748,6 +926,10 @@ uint64_t aerovm_read_csr_debug(const aerovm_machine_t *machine, uint32_t hart, u
 bool aerovm_write_csr_debug(aerovm_machine_t *machine, uint32_t hart, uint32_t csr, uint64_t value) {
     aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx == NULL) return false;
+    if (ctx->arch == AEROVM_ARCH_LOONGARCH64) {
+        aerovm_la64_csr_write(ctx, csr & 0x3FFFU, value);
+        return true;
+    }
     uint64_t tc = 0ULL, tv = 0ULL;
     uint32_t c = csr & 0xFFFU;
     if (!csr_write(ctx, (int)c, value, RV_PRIV_M, &tc, &tv)) return false;
@@ -778,6 +960,10 @@ bool aerovm_debug_translate_va(const aerovm_machine_t *machine, uint32_t hart,
     if (out_pa) *out_pa = 0ULL;
     const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
     if (ctx == NULL || out_pa == NULL) return false;
+    if (ctx->arch == AEROVM_ARCH_LOONGARCH64) {
+        uint64_t tc = 0ULL, tv = 0ULL;
+        return aerovm_la64_mmu_translate((aerovm_cpu_t *)(uintptr_t)ctx, va, RV_ACC_LOAD, out_pa, NULL, &tc, &tv);
+    }
     int eff_priv = ctx->privilege;
     if (eff_priv == RV_PRIV_M && (ctx->mstatus & RV_MSTATUS_MPRV) != 0ULL) {
         eff_priv = (int)((ctx->mstatus & RV_MSTATUS_MPP_MASK) >> RV_MSTATUS_MPP_SHIFT);

@@ -2111,7 +2111,7 @@ static int test_usb_and_xhci(void) {
     p[12]=0x80; p[14]=6; p[15]=0x12; p[19]=36;
     if(!aerovm_usb_device_bulk_out(md,2,cbw,31)) do { fprintf(stderr, "usbtest fail line %d\n", __LINE__); return 1; } while (0);
     uint8_t inq[36]; int n=aerovm_usb_device_bulk_in(md,5,inq,36);
-    if(n!=36||inq[0]!=0||inq[2]!=5||memcmp(inq+8,"AEROVM ",8)!=0) { fprintf(stderr,"inq n=%d %s\n",n,inq+8); do { fprintf(stderr, "usbtest fail line %d\n", __LINE__); return 1; } while (0); }
+    if(n!=36||inq[0]!=0||inq[2]!=5||memcmp(inq+8,"AEROVM  ",8)!=0||memcmp(inq+16,"AeroVM USB HDD  ",16)!=0) { fprintf(stderr,"inq n=%d %s\n",n,inq+8); do { fprintf(stderr, "usbtest fail line %d\n", __LINE__); return 1; } while (0); }
     uint8_t csw[13]; n=aerovm_usb_device_bulk_in(md,5,csw,13);
     if(n!=13||csw[0]!=0x55||csw[1]!=0x53||csw[2]!=0x42||csw[3]!=0x53||((uint32_t)csw[4]|((uint32_t)csw[5]<<8)|((uint32_t)csw[6]<<16)|((uint32_t)csw[7]<<24))!=tag||csw[12]!=0) do { fprintf(stderr, "usbtest fail line %d\n", __LINE__); return 1; } while (0);
     /* READ CAPACITY(10) */

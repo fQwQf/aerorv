@@ -264,14 +264,14 @@ static void slow(a64_t *b, const jit_insn_t *in, unsigned i, uintptr_t fn) {
 static void system_exit(a64_t *b, const jit_insn_t *in, unsigned i) {
     sync_regs(b);
     save_pc(b, in->pc);
-    if (in->ikind == IKIND_ILLEGAL || in->insn == 0x100073) {
+    if (in->ikind == IKIND_ILLEGAL || (in->f3 == 0 && in->insn == 0x100073)) {
         bool bp = in->ikind != IKIND_ILLEGAL;
         imm(b, 1, bp ? RV_CAUSE_BREAKPOINT : RV_CAUSE_ILLEGAL_INSN);
         if (bp) mov(b, 2, 5);
         else imm(b, 2, in->insn);
         imm(b, 3, i);
         exit_call(b, (uintptr_t)rv64_jit_helper_trap);
-    } else if (in->insn == 0x73 || in->insn == 0x10500073) {
+    } else if (in->f3 == 0 && (in->insn == 0x73 || in->insn == 0x10500073)) {
         imm(b, 1, in->len);
         imm(b, 2, i);
         mov(b, 3, BUD);

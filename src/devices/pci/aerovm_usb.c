@@ -133,7 +133,7 @@ static uint8_t ua_str_mfg[18], ua_str_prod[38], ua_str_ser[10];
 static bool ua_strings_init;
 static void ua_init_strings(void) {
     if (ua_strings_init) return;
-    static const char *mfg="OC-RISCV", *prod="OC-RISCV USB Audio", *ser="0003";
+    static const char *mfg="AeroVM", *prod="AeroVM USB Audio", *ser="0003";
     const char *src[3] = { mfg, prod, ser }; uint8_t *dst[3] = { ua_str_mfg, ua_str_prod, ua_str_ser };
     for (int k = 0; k < 3; ++k) {
         int n = (int)strlen(src[k]); dst[k][0] = (uint8_t)(2 + n * 2); dst[k][1] = 0x03;
@@ -393,8 +393,8 @@ static void ms_init_tables(void) {
     if (ms_tables_init) return;
     ms_build_config(ms_cfg_disk, ms_other_disk, AEROVM_USB_MSD_DISK_PID, MS_BULK_MAX_PACKET);
     ms_build_config(ms_cfg_cd, ms_other_cd, AEROVM_USB_MSD_CDROM_PID, MS_BULK_MAX_PACKET);
-    ms_make_string(ms_str_mfg, "OC-RISCV"); ms_make_string(ms_str_prod_disk, "OC-RISCV USB Hard Disk");
-    ms_make_string(ms_str_prod_cd, "OC-RISCV USB CD-ROM"); ms_make_string(ms_str_ser, "0010");
+    ms_make_string(ms_str_mfg, "AeroVM"); ms_make_string(ms_str_prod_disk, "AeroVM USB Hard Disk");
+    ms_make_string(ms_str_prod_cd, "AeroVM USB CD-ROM"); ms_make_string(ms_str_ser, "0010");
     ms_tables_init = true;
 }
 struct aerovm_usb_mass_storage {
@@ -436,7 +436,7 @@ static int ms_exec_scsi_in(aerovm_usb_mass_storage_t *m, uint8_t *out, int max_l
     if (op == 0x12) { /* INQUIRY */
         int alloc = ms_be16(c+3); uint8_t d[36]; memset(d,0,36);
         d[0]= m->cdrom ? 5 : 0; d[1]= m->removable ? 0x80 : 0; d[2]=5; d[3]=2; d[4]=31; d[7]=2;
-        memcpy(d+8,"AEROVM ",8); memcpy(d+16,m->cdrom?"OC-RISCV USB CD ":"OC-RISCV USB HDD",16); memcpy(d+32,"0.15",4);
+        memcpy(d+8,"AEROVM  ",8); memcpy(d+16,m->cdrom?"AeroVM USB CD   ":"AeroVM USB HDD  ",16); memcpy(d+32,"0.15",4);
         int n = alloc < 36 ? alloc : 36; if (n > max_len) n = max_len; memcpy(out,d,(size_t)n); return n;
     }
     if (op == 0x03) { /* REQUEST SENSE */
@@ -751,7 +751,7 @@ static int hid_control(void *impl, int bm, int req, int wval, int widx, int wlen
             else if (dt == 2) n = hid_config_desc(h, resp, cap);
             else if (dt == 3) {
                 if (di == 0) { tmp[0] = 4; tmp[1] = 3; tmp[2] = 0x09; tmp[3] = 0x04; n = hid_trunc(tmp, 4, wlen, resp, cap); }
-                else if (di == 1) n = hid_string_desc("OC-RISCV", resp, cap, wlen);
+                else if (di == 1) n = hid_string_desc("AeroVM", resp, cap, wlen);
                 else if (di == 2) n = hid_string_desc(h->tablet ? "USB HID Tablet" : "USB HID Keyboard", resp, cap, wlen);
                 else if (di == 3) n = hid_string_desc(h->tablet ? "0002" : "0001", resp, cap, wlen);
             }

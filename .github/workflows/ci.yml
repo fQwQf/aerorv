@@ -1,4 +1,4 @@
-name: AeroVM Pure-C11 CI
+name: AeroVM Multi-ISA Pure-C11 CI
 
 on:
   push:
@@ -8,7 +8,7 @@ on:
 
 jobs:
   linux-c11-matrix:
-    name: Linux ${{ matrix.arch }} Pure-C11 Build & Conformance
+    name: Linux ${{ matrix.arch }} Pure-C11 Build & Multi-ISA Conformance
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -28,7 +28,7 @@ jobs:
           make -j"$(nproc)" all full-size minimal minimal-size
           ls -lh build/aerovm build/aerovm-full-os build/aerovm-minimal build/aerovm-tiny
 
-      - name: Run Core, SBI v3.0, Plugin SDK, QEMU-Parity & CLI Test Suites
+      - name: Run RISC-V, LoongArch64, SBI v3.0, Plugin SDK, QEMU-Parity & JIT Test Suites
         run: |
           make test-core
           make test-minimal

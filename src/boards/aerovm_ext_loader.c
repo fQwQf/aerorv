@@ -548,6 +548,8 @@ bool aerovm_load_board_manifest(const char *manifest_text, const char **out_boar
 
         if (ext_streq_ci(key, "name")) {
             snprintf(name_buf, sizeof(name_buf), "%s", val);
+        } else if (ext_streq_ci(key, "arch") || ext_streq_ci(key, "isa_arch")) {
+            if (!aerovm_parse_arch(val, &bd.arch)) return false;
         } else if (ext_streq_ci(key, "description") || ext_streq_ci(key, "desc")) {
             snprintf(desc_buf, sizeof(desc_buf), "%s", val);
         } else if (ext_streq_ci(key, "cpu") || ext_streq_ci(key, "default_cpu")) {

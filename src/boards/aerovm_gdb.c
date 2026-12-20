@@ -114,6 +114,84 @@ static const char k_riscv64_target_xml[] =
     "  </feature>\n"
     "</target>\n";
 
+static const char k_loongarch64_target_xml[] =
+    "<?xml version=\"1.0\"?>\n"
+    "<!DOCTYPE target SYSTEM \"gdb-target.dtd\">\n"
+    "<target version=\"1.0\">\n"
+    "  <architecture>loongarch64</architecture>\n"
+    "  <feature name=\"org.gnu.gdb.loongarch.base\">\n"
+    "    <reg name=\"r0\" bitsize=\"64\" type=\"uint64\" regnum=\"0\"/>\n"
+    "    <reg name=\"r1\" bitsize=\"64\" type=\"code_ptr\"/>\n"
+    "    <reg name=\"r2\" bitsize=\"64\" type=\"data_ptr\"/>\n"
+    "    <reg name=\"r3\" bitsize=\"64\" type=\"data_ptr\"/>\n"
+    "    <reg name=\"r4\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r5\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r6\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r7\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r8\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r9\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r10\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r11\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r12\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r13\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r14\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r15\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r16\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r17\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r18\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r19\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r20\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r21\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r22\" bitsize=\"64\" type=\"data_ptr\"/>\n"
+    "    <reg name=\"r23\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r24\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r25\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r26\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r27\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r28\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r29\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r30\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"r31\" bitsize=\"64\" type=\"uint64\"/>\n"
+    "    <reg name=\"orig_a0\" bitsize=\"64\" type=\"uint64\" regnum=\"32\"/>\n"
+    "    <reg name=\"pc\" bitsize=\"64\" type=\"code_ptr\" regnum=\"33\"/>\n"
+    "    <reg name=\"badv\" bitsize=\"64\" type=\"code_ptr\" regnum=\"34\"/>\n"
+    "  </feature>\n"
+    "  <feature name=\"org.gnu.gdb.loongarch.fpu\">\n"
+    "    <reg name=\"f0\" bitsize=\"64\" type=\"ieee_double\" regnum=\"35\"/>\n"
+    "    <reg name=\"f1\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f2\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f3\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f4\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f5\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f6\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f7\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f8\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f9\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f10\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f11\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f12\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f13\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f14\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f15\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f16\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f17\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f18\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f19\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f20\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f21\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f22\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f23\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f24\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f25\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f26\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f27\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f28\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f29\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f30\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "    <reg name=\"f31\" bitsize=\"64\" type=\"ieee_double\"/>\n"
+    "  </feature>\n"
+    "</target>\n";
+
 struct aerovm_gdb {
     aerovm_machine_t *machine;
     aerovm_control_t *control;
@@ -224,6 +302,14 @@ static void gdb_send_stop_reply(aerovm_gdb_t *g, int sig, bool is_swbreak) {
 }
 
 static bool gdb_read_one_reg(const aerovm_gdb_t *g, uint32_t h, uint32_t regno, uint64_t *out) {
+    if (aerovm_get_arch(g->machine) == AEROVM_ARCH_LOONGARCH64) {
+        if (regno < 32U) { *out = aerovm_get_reg(g->machine, h, regno); return true; }
+        if (regno == 32U) { *out = aerovm_get_reg(g->machine, h, 4U); return true; }
+        if (regno == 33U) { *out = aerovm_get_pc(g->machine, h); return true; }
+        if (regno == 34U) { *out = aerovm_la64_get_csr(g->machine, h, 0x07U); return true; }
+        if (regno >= 35U && regno < 67U) { *out = aerovm_get_freg(g->machine, h, regno - 35U); return true; }
+        return false;
+    }
     if (regno < 32U) { *out = aerovm_get_reg(g->machine, h, regno); return true; }
     if (regno == 32U) { *out = aerovm_get_pc(g->machine, h); return true; }
     if (regno >= 33U && regno < 65U) { *out = aerovm_get_freg(g->machine, h, regno - 33U); return true; }
@@ -236,6 +322,14 @@ static bool gdb_read_one_reg(const aerovm_gdb_t *g, uint32_t h, uint32_t regno, 
 }
 
 static bool gdb_write_one_reg(aerovm_gdb_t *g, uint32_t h, uint32_t regno, uint64_t val) {
+    if (aerovm_get_arch(g->machine) == AEROVM_ARCH_LOONGARCH64) {
+        if (regno < 32U) { aerovm_set_reg(g->machine, h, regno, val); return true; }
+        if (regno == 32U) return true;
+        if (regno == 33U) { aerovm_set_pc(g->machine, h, val); return true; }
+        if (regno == 34U) { aerovm_la64_set_csr(g->machine, h, 0x07U, val); return true; }
+        if (regno >= 35U && regno < 67U) { aerovm_set_freg(g->machine, h, regno - 35U, val); return true; }
+        return false;
+    }
     if (regno < 32U) { aerovm_set_reg(g->machine, h, regno, val); return true; }
     if (regno == 32U) { aerovm_set_pc(g->machine, h, val); return true; }
     if (regno >= 33U && regno < 65U) { aerovm_set_freg(g->machine, h, regno - 33U, val); return true; }
@@ -305,7 +399,9 @@ static bool gdb_handle_command(aerovm_gdb_t *g, const char *pkt, size_t plen) {
                 (void)gdb_send_str(g, "E22");
                 return false;
             }
-            size_t xml_len = sizeof(k_riscv64_target_xml) - 1U;
+            bool is_la64 = (aerovm_get_arch(g->machine) == AEROVM_ARCH_LOONGARCH64);
+            const char *xml = is_la64 ? k_loongarch64_target_xml : k_riscv64_target_xml;
+            size_t xml_len = is_la64 ? (sizeof(k_loongarch64_target_xml) - 1U) : (sizeof(k_riscv64_target_xml) - 1U);
             if (off >= xml_len) {
                 (void)gdb_send_str(g, "l");
                 return false;
@@ -316,7 +412,7 @@ static bool gdb_handle_command(aerovm_gdb_t *g, const char *pkt, size_t plen) {
             uint8_t *out = (uint8_t *)malloc(take + 2U);
             if (!out) { (void)gdb_send_str(g, "E12"); return false; }
             out[0] = more ? 'm' : 'l';
-            memcpy(out + 1U, k_riscv64_target_xml + off, take);
+            memcpy(out + 1U, xml + off, take);
             (void)gdb_send_packet_raw(g, out, take + 1U);
             free(out);
             return false;
@@ -366,14 +462,14 @@ static bool gdb_handle_command(aerovm_gdb_t *g, const char *pkt, size_t plen) {
     }
 
     case 'g': {
-        /* 33 x 64-bit integer/PC registers (plus 32 FPRs + priv = 66 regs) */
-        char out[66 * 16 + 1];
-        for (uint32_t r = 0U; r < 66U; ++r) {
+        uint32_t nregs = (aerovm_get_arch(g->machine) == AEROVM_ARCH_LOONGARCH64) ? 67U : 66U;
+        char out[67 * 16 + 1];
+        for (uint32_t r = 0U; r < nregs; ++r) {
             uint64_t val = 0ULL;
             (void)gdb_read_one_reg(g, g->cur_hart, r, &val);
             u64_to_le_hex(val, out + r * 16U);
         }
-        out[66 * 16] = '\0';
+        out[nregs * 16U] = '\0';
         (void)gdb_send_str(g, out);
         return false;
     }
@@ -381,7 +477,8 @@ static bool gdb_handle_command(aerovm_gdb_t *g, const char *pkt, size_t plen) {
     case 'G': {
         const char *hex = pkt + 1;
         size_t hlen = plen - 1U;
-        for (uint32_t r = 0U; r < 66U && (r + 1U) * 16U <= hlen; ++r) {
+        uint32_t nregs = (aerovm_get_arch(g->machine) == AEROVM_ARCH_LOONGARCH64) ? 67U : 66U;
+        for (uint32_t r = 0U; r < nregs && (r + 1U) * 16U <= hlen; ++r) {
             uint64_t val = 0ULL;
             if (le_hex_to_u64(hex + r * 16U, 16U, &val))
                 (void)gdb_write_one_reg(g, g->cur_hart, r, val);

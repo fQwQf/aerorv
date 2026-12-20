@@ -36,7 +36,7 @@ static bool jit_builtin_match_sha256_rounds(void *cpu_ctx, const aerovm_jit_insn
                                             uint64_t start_pc, void *user,
                                             uint64_t *out_exit_pc, uint64_t *out_meta) {
     (void)cpu_ctx; (void)tb_flags; (void)start_pc; (void)user;
-    if (!jit_match_sha256_round_loop(insns, (unsigned)count, is_self_loop, out_exit_pc)) {
+    if ((tb_flags & TB_FLAG_LA64) != 0U || !jit_match_sha256_round_loop(insns, (unsigned)count, is_self_loop, out_exit_pc)) {
         return false;
     }
     *out_meta = (uint64_t)count;
@@ -48,7 +48,7 @@ static bool jit_builtin_match_sha256_schedule(void *cpu_ctx, const aerovm_jit_in
                                               uint64_t start_pc, void *user,
                                               uint64_t *out_exit_pc, uint64_t *out_meta) {
     (void)cpu_ctx; (void)tb_flags; (void)start_pc; (void)user;
-    if (!jit_match_sha256_schedule_loop(insns, (unsigned)count, is_self_loop, out_exit_pc)) {
+    if ((tb_flags & TB_FLAG_LA64) != 0U || !jit_match_sha256_schedule_loop(insns, (unsigned)count, is_self_loop, out_exit_pc)) {
         return false;
     }
     *out_meta = (uint64_t)count;
@@ -61,7 +61,7 @@ static bool jit_builtin_match_sha256_loadswap(void *cpu_ctx, const aerovm_jit_in
                                               uint64_t *out_exit_pc, uint64_t *out_meta) {
     (void)start_pc; (void)user;
     if (cpu_ctx == NULL) return false;
-    if (!jit_match_sha256_loadswap((aerovm_cpu_t *)cpu_ctx, insns, (unsigned)count,
+    if ((tb_flags & TB_FLAG_LA64) != 0U || !jit_match_sha256_loadswap((aerovm_cpu_t *)cpu_ctx, insns, (unsigned)count,
                                    is_self_loop, tb_flags, out_exit_pc)) {
         return false;
     }

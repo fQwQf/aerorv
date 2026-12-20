@@ -1068,6 +1068,8 @@ illegal:
 
 #include "core/core_rvv.h"
 #include "core/core_jit_helpers.h"
+#include "arch/loongarch64/aerovm_la64_mmu.h"
+#include "arch/loongarch64/aerovm_la64_cpu.h"
 #include "core/core_api.h"
 #include "core/core_snapshot.h"
 

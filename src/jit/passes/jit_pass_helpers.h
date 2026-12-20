@@ -63,7 +63,7 @@ static inline bool jit_opt_insn_has_superop(const jit_opt_plan_t *plan, unsigned
 }
 
 static inline bool jit_decode_shift(const jit_insn_t *in, jit_shift_desc_t *out) {
-    if (in->ikind != IKIND_INLINE) return false;
+    if (in->ikind != IKIND_INLINE || in->jal_link_off != 0U) return false;
     if (in->opcode != 0x13U && in->opcode != 0x1BU) return false;
     if (in->f3 != 1U && in->f3 != 5U) return false;
     bool w = (in->opcode == 0x1BU);
@@ -91,7 +91,7 @@ static inline bool jit_decode_shift(const jit_insn_t *in, jit_shift_desc_t *out)
 }
 
 static inline bool jit_decode_combine(const jit_insn_t *in, bool *w, unsigned *f3) {
-    if (in->ikind != IKIND_INLINE) return false;
+    if (in->ikind != IKIND_INLINE || in->jal_link_off != 0U) return false;
     if (in->opcode != 0x33U && in->opcode != 0x3BU) return false;
     *w = (in->opcode == 0x3BU);
     *f3 = in->f3;
@@ -126,8 +126,10 @@ static inline bool jit_reads_gpr(const jit_insn_t *in, unsigned g) {
     switch (in->opcode) {
     case 0x13U: case 0x1BU: return in->rs1 == g;
     case 0x33U: case 0x3BU: return in->rs1 == g || in->rs2 == g;
-    case 0x03U: case 0x67U: return in->rs1 == g;
-    case 0x23U: case 0x2FU: case 0x63U: return in->rs1 == g || in->rs2 == g;
+    case 0x03U: return in->rs1 == g || (in->jal_link_off == 2U && in->rs3 == g);
+    case 0x67U: return in->rs1 == g;
+    case 0x23U: return in->rs1 == g || in->rs2 == g || (in->jal_link_off == 2U && in->rs3 == g);
+    case 0x2FU: case 0x63U: return in->rs1 == g || in->rs2 == g;
     case 0x37U: case 0x17U: case 0x6FU: return false;
     default: return true;
     }

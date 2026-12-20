@@ -20,7 +20,8 @@ static inline uint32_t jit_pass_run_fuse_not_logic(aerovm_jit_opt_ctx_t *ctx, vo
         if (!jit_ir_is_unclaimed(plan, i)) continue;
         const jit_insn_t *ni = &insns[i];
         if (ni->ikind != IKIND_INLINE || ni->opcode != 0x13U || ni->f3 != 4U ||
-            jit_imm_i(ni->insn) != -1 || ni->rd == 0U || ni->rd == ni->rs1) continue;
+            ni->jal_link_off != 0U || jit_imm_i(ni->insn) != -1 ||
+            ni->rd == 0U || ni->rd == ni->rs1) continue;
 
         unsigned kmax = i + 4U;
         if (kmax >= count) kmax = count - 1U;

@@ -144,6 +144,77 @@ static void alu(a64_t *b, const jit_insn_t *in) {
     bool w = (in->opcode & 8) != 0;
     uint32_t sf = w ? 0 : 0x80000000u;
     int x = read_gpr(b, in->rs1, 1);
+    if (immediate && in->jal_link_off >= 3U) {
+        if (in->jal_link_off == 3U) {
+            uint64_t hi = (uint64_t)(uint32_t)((int32_t)in->insn >> 12) << 32;
+            int x_lu = read_gpr(b, in->rd, 1);
+            rr(b, 0x53007c00u, d, x_lu);
+            if (hi) { imm(b, 2, (int64_t)hi); rrr(b, 0xaa000000u, d, d, 2); }
+        } else if (in->jal_link_off == 4U) {
+            uint64_t hi = ((uint64_t)((in->insn >> 20) & 0xFFFU)) << 52;
+            imm(b, 2, 0x000FFFFFFFFFFFFFLL);
+            rrr(b, 0x8a000000u, d, x, 2);
+            if (hi) { imm(b, 2, (int64_t)hi); rrr(b, 0xaa000000u, d, d, 2); }
+        } else if (in->jal_link_off == 6U) { /* BSTRPICK.D -> UBFX Xd, Xn, #lsb, #width */
+            uint32_t imm12 = (in->insn >> 20) & 0xFFFU;
+            uint32_t msb = (imm12 >> 6) & 0x3FU;
+            uint32_t lsb = imm12 & 0x3FU;
+            word(b, 0xd3400000u | (lsb << 16) | (msb << 10) | ((uint32_t)x << 5) | (uint32_t)d);
+        } else if (in->jal_link_off == 9U) { /* ADDU16I.D */
+            int32_t simm32 = (int32_t)(in->insn & 0xFFFF0000U);
+            addi(b, d, x, simm32);
+        } else { /* jal_link_off == 10U: REVB.4H (REV16 Xd, Xn) / REVB.2W (REV32 Xd, Xn) */
+            uint32_t kind = (in->insn >> 20) & 1U;
+            rr(b, kind ? 0xdac00800u : 0xdac00400u, d, x);
+        }
+        write_gpr(b, in->rd, d);
+        return;
+    }
+    if (!immediate && (k == 0x02U || k == 0x03U)) {
+        int y = read_gpr(b, in->rs2, 2);
+        if (k == 0x03U && !w && f == 1U) { /* BYTEPICK.D -> EXTR Xd, Xm(y), Xn(x), #sh */
+            uint32_t sh = in->jal_link_off & 63U;
+            word(b, 0x93c00000u | ((uint32_t)y << 16) | (sh << 10) | ((uint32_t)x << 5) | (uint32_t)d);
+            write_gpr(b, in->rd, d);
+            return;
+        }
+        if (k == 0x03U) { /* BSTRINS.D / BSTRINS.W */
+            uint32_t msb = w ? ((in->jal_link_off >> 5) & 0x1FU) : ((in->jal_link_off >> 6) & 0x3FU);
+            uint32_t lsb = w ? (in->jal_link_off & 0x1FU) : (in->jal_link_off & 0x3FU);
+            uint32_t width = msb - lsb + 1U;
+            uint64_t fmask = (width >= 64U) ? ~0ULL : ((1ULL << width) - 1ULL);
+            uint64_t smask = fmask << lsb;
+            mov(b, 3, x);
+            uint32_t bfi_base = w ? 0x33000000u : 0xb3400000u;
+            uint32_t mod = w ? 32U : 64U;
+            uint32_t immr = (mod - lsb) & (mod - 1U);
+            uint32_t imms = width - 1U;
+            (void)smask;
+            word(b, bfi_base | (immr << 16) | (imms << 10) | ((uint32_t)y << 5) | 3U);
+            if (w && !b->omit_sxtw) rr(b, 0x93407c00u, d, 3);
+            else mov(b, d, 3);
+            write_gpr(b, in->rd, d);
+            return;
+        }
+        if (w) {
+            if (f == 4U) { /* REVB.2H: REV16 Wd, Wn */
+                rr(b, 0x5ac00400u, d, x);
+            } else { /* ALSL.W: ADD Wd, Wm, Wn, LSL #(f+1) */
+                word(b, 0x0b000000u | ((uint32_t)x << 16) | ((f + 1U) << 10) | ((uint32_t)y << 5) | (uint32_t)d);
+            }
+            if (!b->omit_sxtw) rr(b, 0x93407c00u, d, d);
+        } else {
+            if (f == 0U)      rrr(b, 0x9b207c00u, d, x, y); /* smull xd, wn, wm */
+            else if (f == 1U) rrr(b, 0x9ba07c00u, d, x, y); /* umull xd, wn, wm */
+            else if (f == 2U) rrr(b, 0x8b001000u, d, y, x); /* add xd, xm, xn, lsl #4 */
+            else if (f == 3U) { rrr(b, 0xaa000000u, d, x, y); word(b, 0xaa2003e0u | ((uint32_t)d << 16) | (uint32_t)d); }
+            else { /* f = 4..7: ALSL.WU: ADD Wd, Wm, Wn, LSL #(f-3) (auto zero-extends to Xd) */
+                word(b, 0x0b000000u | ((uint32_t)x << 16) | ((f - 3U) << 10) | ((uint32_t)y << 5) | (uint32_t)d);
+            }
+        }
+        write_gpr(b, in->rd, d);
+        return;
+    }
     if (immediate && f == 0) {
         addi(b, d, x, jit_imm_i(in->insn));
     } else if (immediate && f == 1 && (n >> 4) == 0x60) {
@@ -168,7 +239,7 @@ static void alu(a64_t *b, const jit_insn_t *in) {
         unsigned shamt = (in->insn >> 20) & (w ? 31u : 63u);
         a64_emit_shift_imm(b, d, x, f == 1, (in->insn >> 26) == 0x10, w, shamt);
     } else if (immediate && !w && (f == 4 || f == 6 || f == 7)) {
-        int64_t immv = jit_imm_i(in->insn);
+        int64_t immv = in->jal_link_off ? (int64_t)((in->insn >> 20) & 0xFFFU) : jit_imm_i(in->insn);
         if (f == 4 && immv == -1) {
             word(b, 0xaa200000u | ((uint32_t)x << 16) | ((uint32_t)ZR << 5) | (uint32_t)d);
         } else {
@@ -191,7 +262,7 @@ static void alu(a64_t *b, const jit_insn_t *in) {
                 imm(b, y, n & 63);
                 k &= ~1u;
             } else {
-                imm(b, y, jit_imm_i(in->insn));
+                imm(b, y, in->jal_link_off ? (int64_t)((in->insn >> 20) & 0xFFFU) : jit_imm_i(in->insn));
                 k = 0;
             }
         } else y = read_gpr(b, in->rs2, 2);
@@ -332,10 +403,14 @@ static void a64_patch_branch19(rv64_jit_state_t *jit, uint32_t off, uint32_t tar
  * Hot path falls through on TLB hit; miss/refill and slow exit are emitted
  * in the TB cold section at the end. */
 static int translate_mem(a64_t *b, const jit_insn_t *in, unsigned i, bool store,
-                         int disp, unsigned width, uintptr_t fn, int cache_slot) {
+                         int disp, unsigned idx_reg, unsigned width, uintptr_t fn, int cache_slot) {
     int base = read_gpr(b, in->rs1, 1);
     int va;
-    if (disp == 0) {
+    if (idx_reg != 0U) {
+        int ix = read_gpr(b, idx_reg, 2);
+        rrr(b, 0x8b000000u, 1, base, ix);
+        va = 1;
+    } else if (disp == 0) {
         va = base;
     } else {
         addi(b, 1, base, disp);
@@ -365,7 +440,7 @@ static int translate_mem(a64_t *b, const jit_insn_t *in, unsigned i, bool store,
         cj->miss_branch_off = miss_br;
         cj->resume_label = resume_label;
         cj->pc = in->pc;
-        cj->insn = in->insn;
+        cj->insn = (idx_reg != 0U) ? (in->insn & ~1U) : in->insn;
         cj->idx = (uint16_t)i;
         cj->len = in->len;
         cj->va_reg = (uint8_t)va;
@@ -405,7 +480,7 @@ static int translate_mem(a64_t *b, const jit_insn_t *in, unsigned i, bool store,
     j->resume_off = b->pos;
     j->fix_mask = b->s32_before ? b->s32_before[i] : 0u;
     j->pc = in->pc;
-    j->insn = in->insn;
+    j->insn = (idx_reg != 0U) ? (in->insn & ~1U) : in->insn;
     j->idx = (uint16_t)i;
     j->len = in->len;
     j->is_store = store ? 1U : 0U;
@@ -421,8 +496,9 @@ static void memory(a64_t *b, const jit_insn_t *in, unsigned i, int cache_slot) {
     bool fp = (in->opcode & 4) != 0;
     unsigned size = in->f3 & 3;
     uintptr_t fn = store ? (uintptr_t)rv64_jit_helper_st_slow : (uintptr_t)rv64_jit_helper_ld_slow;
-    int va = translate_mem(b, in, i, store, store ? jit_imm_s(in->insn) : jit_imm_i(in->insn),
-                           1u << size, fn, cache_slot);
+    bool indexed = (in->jal_link_off == 2U);
+    int va = translate_mem(b, in, i, store, indexed ? 0 : (store ? jit_st_imm_in(in) : jit_ld_imm_in(in)),
+                           indexed ? in->rs3 : 0U, 1u << size, fn, cache_slot);
     if (store) {
         int v;
         if (fp) { ld(b, 2, rv_freg_off(in->rs2)); v = 2; }
@@ -433,7 +509,7 @@ static void memory(a64_t *b, const jit_insn_t *in, unsigned i, int cache_slot) {
         if (!fp && in->f3 < 3) rrr(b, 0x38a06800u | (size << 30), d, 0, va);
         else rrr(b, 0x38606800u | (size << 30), d, 0, va);
         if (fp) {
-            if (size == 2) rr(b, 0xb2607c00, 1, 1);
+            if (size == 2 && (b->flags & TB_FLAG_LA64) == 0U) rr(b, 0xb2607c00, 1, 1);
             st(b, 1, rv_freg_off(in->rd));
             fp_dirty(b);
         } else write_gpr(b, in->rd, d);
@@ -681,7 +757,7 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
     if (lazy_ok) {
         for (unsigned i = 0; i < count; ++i) {
             const jit_insn_t *in = &insns[i];
-            if (in->ikind != IKIND_INLINE) { lazy_ok = false; break; }
+            if (in->ikind != IKIND_INLINE || in->jal_link_off > 1U) { lazy_ok = false; break; }
             unsigned rd = in->rd, r1 = in->rs1, r2 = in->rs2;
             switch (in->opcode) {
             case 0x03:
@@ -890,7 +966,7 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
          * materializing rd for architectural liveness); for other encodable
          * masks use ANDS flags + conditional branch, eliminating the compare. */
         if (i + 1u < count && state_arr[i] == AEROVM_JIT_IR_NORMAL && state_arr[i + 1u] == AEROVM_JIT_IR_NORMAL &&
-            in->ikind == IKIND_INLINE && in->opcode == 0x13 && in->f3 == 7 &&
+            in->ikind == IKIND_INLINE && in->opcode == 0x13 && in->f3 == 7 && in->jal_link_off == 0U &&
             in->rd != 0u && in->rs1 != 0u &&
             insns[i + 1u].ikind == IKIND_INLINE && insns[i + 1u].opcode == 0x63 &&
             (insns[i + 1u].f3 == 0u || insns[i + 1u].f3 == 1u)) {
@@ -915,7 +991,7 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
                                       (((bit >> 5) & 1u) << 31) |
                                       ((bit & 31u) << 19) | (uint32_t)src;
                         word(b, tb);
-                        direct(b, br->pc + jit_imm_b(br->insn), i + 2u);
+                        direct(b, br->pc + jit_br_imm_in(br), i + 2u);
                         uint32_t delta = (b->pos - other) >> 2;
                         uint32_t *w = (uint32_t *)(jit->writable + other);
                         *w |= (delta & 0x3fffu) << 5;
@@ -927,9 +1003,9 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
                     word(b, 0xf2000000u | (N << 22) | (immr << 16) | (imms << 10) |
                              ((uint32_t)x << 5) | (uint32_t)d);
                     write_gpr(b, ain->rd, d);
-                    static const unsigned cond[] = {EQ, NE, 0, 0, LT, GE, LO, HS};
+                    static const unsigned cond[] = {EQ, NE, EQ, NE, LT, GE, LO, HS};
                     uint32_t other = label(b, cond[br->f3] ^ 1);
-                    direct(b, br->pc + jit_imm_b(br->insn), i + 2u);
+                    direct(b, br->pc + jit_br_imm_in(br), i + 2u);
                     bind(b, other);
                     direct(b, br->pc + br->len, i + 2u);
                     goto done;
@@ -951,12 +1027,13 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
          * one instruction, so folding cannot obscure a budget exit. */
         const jit_insn_t *next_in = i+1 < count ? in+1 : NULL;
         /* PC-relative AUIPC + JALR (PIE call/return idiom) -> direct chainable branch. */
-        if (next_in && in->opcode == 0x17 && in->rd && next_in->opcode == 0x67 &&
+        if (next_in && in->opcode == 0x17 && in->jal_link_off != 8U && in->rd && next_in->opcode == 0x67 &&
             next_in->rs1 == in->rd && next_in->ikind == IKIND_INLINE) {
             int64_t hi = (int64_t)(int32_t)(in->insn & ~4095u);
-            uint64_t target = ((in->pc + hi + (int64_t)jit_imm_i(next_in->insn)) & ~1ULL);
+            uint64_t base_pc = (in->jal_link_off == 5U) ? (in->pc & ~0xFFFULL) : in->pc;
+            uint64_t target = ((base_pc + hi + (int64_t)jit_jalr_imm_in(next_in)) & ~1ULL);
             if (in->rd != next_in->rd) {
-                addi(b, 0, PC, (int64_t)(in->pc - b->start) + hi);
+                addi(b, 0, PC, (int64_t)(base_pc - b->start) + hi);
                 write_gpr(b, in->rd, 0);
             }
             if (next_in->rd) {
@@ -966,7 +1043,8 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
             direct(b, target, (unsigned)i + 2U);
             goto done;
         }
-        if (next_in && in->rd && (in->opcode == 0x37 || in->opcode == 0x17) &&
+        if (next_in && in->rd && (in->opcode == 0x37 || (in->opcode == 0x17 && in->jal_link_off != 8U)) &&
+            next_in->jal_link_off == 0U &&
             ((next_in->opcode == 0x13 && !next_in->f3) ||
              (in->opcode == 0x37 && next_in->opcode == 0x1b && !next_in->f3)) &&
             next_in->rs1 == in->rd && next_in->rd == in->rd) {
@@ -978,8 +1056,9 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
             } else {
                 val = (int32_t)(in->insn & ~4095u) + (int64_t)jit_imm_i(next_in->insn);
             }
+            uint64_t base_pc = (in->jal_link_off == 5U) ? (in->pc & ~0xFFFULL) : in->pc;
             if (in->opcode == 0x37) imm(b, 0, val);
-            else addi(b, 0, PC, (int64_t)(in->pc - b->start) + val);
+            else addi(b, 0, PC, (int64_t)(base_pc - b->start) + val);
             write_gpr(b, in->rd, 0);
             ++i;
             if (i+1 == count) direct(b, next_in->pc + next_in->len, count);
@@ -990,23 +1069,32 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
             imm(b, 0, (int32_t)(in->insn & ~4095u));
             write_gpr(b, in->rd, 0);
             break;
-        case 0x17:
-            addi(b, 0, PC, (int64_t)(in->pc - b->start) + (int32_t)(in->insn & ~4095u));
+        case 0x17: {
+            int64_t imm_pc = (in->jal_link_off == 8U) ? (int64_t)(int32_t)in->insn : (int64_t)(int32_t)(in->insn & ~4095u);
+            uint64_t base_pc = (in->jal_link_off == 5U) ? (in->pc & ~0xFFFULL) : in->pc;
+            addi(b, 0, PC, (int64_t)(base_pc - b->start) + imm_pc);
             write_gpr(b, in->rd, 0);
             break;
+        }
         case 0x13: case 0x1b: case 0x33: case 0x3b:
             alu(b, in);
             break;
         case 0x63: {
-            static const unsigned cond[] = {EQ,NE,0,0,LT,GE,LO,HS};
-            uint64_t taken = in->pc + (uint64_t)jit_imm_b(in->insn);
+            static const unsigned cond[] = {EQ,NE,EQ,NE,LT,GE,LO,HS};
+            uint64_t taken = in->pc + (uint64_t)jit_br_imm_in(in);
             bool forward = taken > in->pc;
             bool interior = (i + 1u < count) && forward && (taken != next);
-            bool zero_rs = (in->f3 == 0U || in->f3 == 1U) &&
+            bool is_fcc_br = (in->f3 == 2U || in->f3 == 3U);
+            bool zero_rs = !is_fcc_br && (in->f3 == 0U || in->f3 == 1U) &&
                            ((in->rs1 == 0U) != (in->rs2 == 0U));
             if (interior) {
                 uint32_t br_off;
-                if (zero_rs) {
+                if (is_fcc_br) {
+                    memop(b, true, 1, CTX, CPU_OFF(la64.fcc), 0);
+                    imm(b, 2, 1U << (in->rs3 & 7U));
+                    rrr(b, 0x6a000000u, ZR, 1, 2);
+                    br_off = label(b, cond[in->f3]);
+                } else if (zero_rs) {
                     unsigned r = in->rs1 ? in->rs1 : in->rs2;
                     int x = read_gpr(b, r, 1);
                     br_off = label_cbz(b, x, in->f3 == 1U);
@@ -1040,8 +1128,14 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
                     direct(b, next, i+1);
                 }
             } else {
-                int x = read_gpr(b, in->rs1, 1), y = read_gpr(b, in->rs2, 2);
-                cmp(b, x, y);
+                if (is_fcc_br) {
+                    memop(b, true, 1, CTX, CPU_OFF(la64.fcc), 0);
+                    imm(b, 2, 1U << (in->rs3 & 7U));
+                    rrr(b, 0x6a000000u, ZR, 1, 2);
+                } else {
+                    int x = read_gpr(b, in->rs1, 1), y = read_gpr(b, in->rs2, 2);
+                    cmp(b, x, y);
+                }
                 if (forward) {
                     uint32_t taken_lbl = label(b, cond[in->f3]);
                     direct(b, next, i+1);
@@ -1062,10 +1156,10 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
                 write_gpr(b, in->rd, 0);
             }
             if (in->is_inlined_jal && i+1 < count) break;
-            direct(b, in->pc + jit_imm_j(in->insn), i+1);
+            direct(b, in->pc + jit_jal_imm_in(in), i+1);
             goto done;
         case 0x67:
-            addi(b, 1, read_gpr(b, in->rs1, 1), jit_imm_i(in->insn));
+            addi(b, 1, read_gpr(b, in->rs1, 1), jit_jalr_imm_in(in));
             rr(b, 0x927ff800, 1, 1);
             addi(b, 0, PC, next - b->start);
             write_gpr(b, in->rd, 0);
@@ -1074,7 +1168,8 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
             if (unlinked) { st(b, 1, CPU_OFF(pc)); leave(b); }
             else {
                 int slot = -1;
-                if (b->jit->ic_used < RV_JIT_IC_SIZE)
+                bool is_ret = (in->rd == 0U && in->rs1 == 1U && jit_jalr_imm_in(in) == 0);
+                if (!is_ret && b->jit->ic_used < RV_JIT_IC_SIZE)
                     slot = (int)b->jit->ic_used++;
                 indirect(b, slot);
             }
@@ -1095,6 +1190,12 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
                 goto done;
             }
             if (csr_fast(b, in, i)) break;
+            if (in->jal_link_off != 0U && in->f3 == 5U) {
+                jit_insn_t raw_in = *in;
+                raw_in.insn = 0x04000000U | ((uint32_t)in->rs1 << 5) | (uint32_t)in->rd;
+                system_exit(b, &raw_in, i);
+                goto done;
+            }
             system_exit(b, in, i);
             goto done;
         case 0x0f:

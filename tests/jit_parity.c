@@ -2651,6 +2651,131 @@ static void check_isa_zicond_and_custom_parity(void) {
     aerovm_destroy(vm);
 }
 
+
+static uint32_t jp_la_2ri12(uint32_t op10, int32_t imm12, uint32_t rj, uint32_t rd) {
+    return (op10 << 22) | (((uint32_t)imm12 & 0xFFFU) << 10) | ((rj & 31U) << 5) | (rd & 31U);
+}
+static uint32_t jp_la_1ri21(uint32_t op6, uint32_t rj, int32_t offs21_words) {
+    uint32_t u = (uint32_t)offs21_words & 0x1FFFFFU;
+    return (op6 << 26) | ((u & 0xFFFFU) << 10) | ((rj & 31U) << 5) | ((u >> 16) & 0x1FU);
+}
+static uint32_t jp_la_i26(uint32_t op6, int32_t offs26_words) {
+    uint32_t u = (uint32_t)offs26_words & 0x3FFFFFFU;
+    return (op6 << 26) | ((u & 0xFFFFU) << 10) | ((u >> 16) & 0x3FFU);
+}
+
+static void check_cross_isa_tb_chaining_and_page_va(void) {
+    const uint64_t base = 0x80000000ULL;
+    const uint64_t ram_sz = 1ULL << 20;
+    aerovm_machine_t *vm = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, base, ram_sz, 1U);
+    assert(vm != NULL);
+    aerovm_set_jit_enabled(vm, true);
+    aerovm_cpu_t *cpu = vm->m->harts[0];
+    assert(rv64_jit_is_active(cpu));
+
+    /* Part A: Direct LA64 cross-page TB chaining (verifies TB_FLAG_LA64 fits in 20-bit x86-64 exit packing) */
+    uint32_t p0[3] = {
+        jp_la_2ri12(0x00BU, 1, 4, 4),    /* ADDI.D $r4, $r4, 1 */
+        jp_la_2ri12(0x00BU, -1, 5, 5),   /* ADDI.D $r5, $r5, -1 */
+        jp_la_i26(0x14U, 1022),          /* B base + 0x1000 */
+    };
+    uint32_t p1[2] = {
+        jp_la_1ri21(0x11U, 5, -1024),    /* BNEZ $r5, base + 0x000 */
+        0x06488000U,                     /* IDLE 0 */
+    };
+    assert(aerovm_ram_write(vm, base, p0, sizeof(p0)));
+    assert(aerovm_ram_write(vm, base + 0x1000ULL, p1, sizeof(p1)));
+    aerovm_reset(vm, 0U, base);
+    aerovm_set_reg(vm, 0U, 4U, 0ULL);
+    aerovm_set_reg(vm, 0U, 5U, 64ULL);
+
+    aerovm_slice_result_t sr;
+    memset(&sr, 0, sizeof(sr));
+    assert(aerovm_run_slice(vm, 0U, 10000, NULL, &sr) == AEROVM_EXIT_WFI);
+    assert(aerovm_get_reg(vm, 0U, 4U) == 64ULL);
+    assert(cpu->jit->cross_chain_cnt >= 2U);
+    aerovm_destroy(vm);
+
+    /* Part B: Sv39 page-straddling TB (pa_page2) must NOT falsely mark pa_page2 as RV_VA_PAGE_ALIASED,
+     * while true same-SATP VA aliasing MUST mark RV_VA_PAGE_ALIASED and unlink cross-page chains! */
+    aerovm_machine_t *svm = aerovm_create(base, ram_sz, 1U);
+    assert(svm != NULL);
+    aerovm_set_jit_enabled(svm, true);
+    aerovm_cpu_t *scpu = svm->m->harts[0];
+    assert(rv64_jit_is_active(scpu));
+
+    const uint64_t l2_pa = base + 0x10000ULL;
+    const uint64_t l1_pa = base + 0x11000ULL;
+    const uint64_t l0_pa = base + 0x12000ULL;
+    const uint64_t p0_pa = base + 0x20000ULL;
+    const uint64_t p1_pa = base + 0x21000ULL;
+    const uint64_t p2_pa = base + 0x22000ULL;
+    for (uint32_t off = 0x10000U; off < 0x28000U; off += 4U) {
+        ram_write_u32_off(scpu, off, 0U);
+    }
+
+    uint64_t pte_l2 = ((l1_pa >> 12) << 10) | 0x01ULL;
+    uint64_t pte_l1 = ((l0_pa >> 12) << 10) | 0x01ULL;
+    uint64_t flags_rwx = 0xCFULL; /* V|R|W|X|A|D (S-mode executable) */
+    uint64_t pte_p0 = ((p0_pa >> 12) << 10) | flags_rwx;
+    uint64_t pte_p1 = ((p1_pa >> 12) << 10) | flags_rwx;
+    uint64_t pte_p2 = ((p2_pa >> 12) << 10) | flags_rwx;
+    ram_write_u64_off(scpu, (uint32_t)(l2_pa - base) + 0U * 8U, pte_l2);
+    ram_write_u64_off(scpu, (uint32_t)(l1_pa - base) + 0U * 8U, pte_l1);
+    ram_write_u64_off(scpu, (uint32_t)(l0_pa - base) + 0x10U * 8U, pte_p0);
+    ram_write_u64_off(scpu, (uint32_t)(l0_pa - base) + 0x11U * 8U, pte_p1);
+    ram_write_u64_off(scpu, (uint32_t)(l0_pa - base) + 0x12U * 8U, pte_p2);
+    ram_write_u64_off(scpu, (uint32_t)(l0_pa - base) + 0x14U * 8U, pte_p1); /* alias of P1 at VA 0x14000 */
+
+    ram_write_u32_off(scpu, (uint32_t)(p0_pa - base + 0xFFCU), t_enc_i(0x13, 10, 0, 10, 1));
+    ram_write_u32_off(scpu, (uint32_t)(p1_pa - base + 0x000U), t_enc_i(0x13, 10, 0, 10, 2));
+    ram_write_u32_off(scpu, (uint32_t)(p1_pa - base + 0x004U), 0x0040006FU); /* jal x0, +4 */
+    ram_write_u32_off(scpu, (uint32_t)(p1_pa - base + 0x008U), t_enc_i(0x13, 10, 0, 10, 4));
+    ram_write_u32_off(scpu, (uint32_t)(p1_pa - base + 0x00CU), t_enc_i(0x13, 11, 0, 11, -1));
+    {
+        uint32_t off = 0xFF0U;
+        uint32_t jal_p2 = (((off >> 20) & 1U) << 31) | (((off >> 1) & 0x3FFU) << 21) |
+                          (((off >> 11) & 1U) << 20) | (((off >> 12) & 0xFFU) << 12) | 0x6FU;
+        ram_write_u32_off(scpu, (uint32_t)(p1_pa - base + 0x010U), jal_p2);
+    }
+    {
+        uint32_t off = (uint32_t)(-0xFF8);
+        uint32_t bne_p1 = (((off >> 12) & 1U) << 31) | (((off >> 5) & 0x3FU) << 25) |
+                          (0U << 20) | (11U << 15) | (1U << 12) |
+                          (((off >> 1) & 0xFU) << 8) | (((off >> 11) & 1U) << 7) | 0x63U;
+        ram_write_u32_off(scpu, (uint32_t)(p2_pa - base + 0x000U), bne_p1);
+    }
+    ram_write_u32_off(scpu, (uint32_t)(p2_pa - base + 0x004U), 0x00100073U); /* ebreak */
+
+    rv64_jit_flush(scpu);
+    rv64_tlb_flush_all(scpu);
+    scpu->privilege = RV_PRIV_S;
+    scpu->mstatus = RV_DEFAULT_MSTATUS;
+    scpu->satp = (8ULL << 60) | (l2_pa >> 12); /* Sv39 */
+    scpu->stvec = 0x18000ULL;
+    scpu->regs[10] = 0ULL;
+    scpu->regs[11] = 16ULL;
+    scpu->pc = 0x10FFCULL;
+
+    memset(&sr, 0, sizeof(sr));
+    (void)aerovm_run_slice(svm, 0U, 5000, NULL, &sr);
+    assert(scpu->regs[10] == 3ULL + 16ULL * 4ULL);
+
+    uint32_t p1_idx = (uint32_t)((p1_pa - base) >> 12);
+    assert(scpu->jit->page_va[p1_idx].va_page == 0x11000ULL);
+    assert(scpu->jit->page_va[p1_idx].va_page != RV_VA_PAGE_ALIASED);
+    assert(scpu->jit->cross_chain_cnt >= 2U);
+
+    /* Now execute via the aliased VA 0x14008 under the SAME SATP -> must mark RV_VA_PAGE_ALIASED & unlink! */
+    scpu->regs[11] = 1ULL;
+    scpu->pc = 0x14008ULL;
+    (void)aerovm_run_slice(svm, 0U, 16, NULL, &sr);
+    assert(scpu->jit->page_va[p1_idx].va_page == RV_VA_PAGE_ALIASED);
+    assert(scpu->jit->cross_chain_cnt == 0U);
+
+    aerovm_destroy(svm);
+}
+
 int main(void) {
     const uint64_t base = 0x80000000;
     aerovm_vm_core_t *m = create_machine(base, 1u << 20, 2);
@@ -2734,6 +2859,7 @@ int main(void) {
 #endif
     check_isa_zicond_and_custom_parity();
     check_commit9_bottleneck_optimizations();
+    check_cross_isa_tb_chaining_and_page_va();
     printf("JIT directed fusion/SXTW/mem-widths + superpage prefill + SHA helpers OK\n");
     destroy_machine(m);
     return 0;

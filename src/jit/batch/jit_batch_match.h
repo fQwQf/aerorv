@@ -47,64 +47,133 @@ static bool jit_fetch_insn_at(aerovm_cpu_t *ctx, uint64_t pc, uint32_t flags,
 }
 
 static bool jit_match_mem_loop(const jit_insn_t *insns, unsigned count, bool loop, jit_mem_loop_t *out) {
-    if (!loop || out == NULL || count == 0U) return false;
+    if (!loop || out == NULL || count < 3U) return false;
     for (unsigned i = 0U; i < count; ++i) {
-        if (insns[i].ikind != IKIND_INLINE) return false;
+        if (insns[i].ikind != IKIND_INLINE || insns[i].jal_link_off != 0U) return false;
     }
     uint64_t start_pc = insns[0].pc;
     const jit_insn_t *last = &insns[count - 1U];
-    if (last->opcode != 0x63U || last->f3 != 1U) return false; /* bne */
-    uint32_t creg = 0U;
-    if (last->rs1 != 0U && last->rs2 == 0U) creg = last->rs1;
-    else if (last->rs2 != 0U && last->rs1 == 0U) creg = last->rs2;
-    else return false;
+    if (last->opcode != 0x63U) return false;
     if ((uint64_t)(last->pc + (uint64_t)jit_imm_b(last->insn)) != start_pc) return false;
-    if (count == 4U) {
-        /* sb/sh/sw/sd val,0(ptr); addi ptr,ptr,width; addi count,count,-1; bne count,x0,loop */
-        const jit_insn_t *st = &insns[0];
-        if (st->opcode != 0x23U || st->f3 > 3U) return false;
-        if ((st->insn & 0xFE000F80U) != 0U) return false;
-        uint32_t ptr = st->rs1, val = st->rs2;
-        if (ptr == 0U || creg == 0U || ptr == creg || val == ptr || val == creg) return false;
-        uint32_t step = 1U << st->f3;
-        const jit_insn_t *a1 = &insns[1], *a2 = &insns[2];
-        if (a1->opcode != 0x13U || a1->f3 != 0U || a1->rd != ptr || a1->rs1 != ptr ||
-            jit_imm_i(a1->insn) != (int32_t)step) return false;
-        if (a2->opcode != 0x13U || a2->f3 != 0U || a2->rd != creg || a2->rs1 != creg ||
-            jit_imm_i(a2->insn) != -1) return false;
-        *out = (jit_mem_loop_t){ .kind = 1U, .shift = st->f3, .dst_reg = (uint8_t)ptr,
-                                 .val_reg = (uint8_t)val, .count_reg = (uint8_t)creg,
-                                 .exit_pc = last->pc + last->len };
-        return true;
+
+    /* 1. Down-counted memset (4-insn) & memcpy (6-insn):
+     *    Accepts `bne creg, x0`, `bne x0, creg`, `blt x0, creg` (LA64 __memset/__memcpy), and `bltu x0, creg`. */
+    uint32_t creg = 0U;
+    if (last->f3 == 1U) {
+        if (last->rs1 != 0U && last->rs2 == 0U) creg = last->rs1;
+        else if (last->rs2 != 0U && last->rs1 == 0U) creg = last->rs2;
+    } else if ((last->f3 == 4U || last->f3 == 6U) && last->rs1 == 0U && last->rs2 != 0U) {
+        creg = last->rs2;
     }
-    if (count == 6U) {
-        /* lbu/lhu/lwu/ld tmp,0(src); sb/sh/sw/sd tmp,0(dst);
-         * addi src,src,width; addi dst,dst,width; addi count,count,-1; bne */
-        const jit_insn_t *ld = &insns[0], *st = &insns[1];
-        if (ld->opcode != 0x03U || (ld->insn & 0xFFF00000U) != 0U) return false;
-        uint8_t shift;
-        if (ld->f3 == 3U) shift = 3U;
-        else if (ld->f3 == 4U) shift = 0U;
-        else if (ld->f3 == 5U) shift = 1U;
-        else if (ld->f3 == 6U) shift = 2U;
-        else return false;
-        if (st->opcode != 0x23U || st->f3 != shift || (st->insn & 0xFE000F80U) != 0U) return false;
-        uint32_t tmp = ld->rd, src = ld->rs1, dst = st->rs1;
-        if (tmp == 0U || src == 0U || dst == 0U || creg == 0U ||
-            tmp == src || tmp == dst || tmp == creg ||
-            src == dst || src == creg || dst == creg) return false;
-        if (st->rs2 != tmp) return false;
-        uint32_t step = 1U << shift;
-        const jit_insn_t *a1 = &insns[2], *a2 = &insns[3], *a3 = &insns[4];
-        if (a1->opcode != 0x13U || a1->f3 != 0U || a1->rd != src || a1->rs1 != src ||
-            jit_imm_i(a1->insn) != (int32_t)step) return false;
-        if (a2->opcode != 0x13U || a2->f3 != 0U || a2->rd != dst || a2->rs1 != dst ||
-            jit_imm_i(a2->insn) != (int32_t)step) return false;
-        if (a3->opcode != 0x13U || a3->f3 != 0U || a3->rd != creg || a3->rs1 != creg ||
-            jit_imm_i(a3->insn) != -1) return false;
-        *out = (jit_mem_loop_t){ .kind = 2U, .shift = shift, .dst_reg = (uint8_t)dst,
-                                 .src_reg = (uint8_t)src, .val_reg = (uint8_t)tmp,
-                                 .count_reg = (uint8_t)creg, .exit_pc = last->pc + last->len };
+    if (creg != 0U) {
+        if (count == 4U) {
+            /* sb/sh/sw/sd val,0(ptr); addi ptr,ptr,width; addi count,count,-1; bne/blt(x0,count) */
+            const jit_insn_t *st = &insns[0];
+            if (st->opcode != 0x23U || st->f3 > 3U) return false;
+            if ((st->insn & 0xFE000F80U) != 0U) return false;
+            uint32_t ptr = st->rs1, val = st->rs2;
+            if (ptr == 0U || ptr == creg || val == ptr || val == creg) return false;
+            uint32_t step = 1U << st->f3;
+            const jit_insn_t *a1 = &insns[1], *a2 = &insns[2];
+            if (a1->opcode != 0x13U || a1->f3 != 0U || a1->rd != ptr || a1->rs1 != ptr ||
+                jit_imm_i(a1->insn) != (int32_t)step) return false;
+            if (a2->opcode != 0x13U || a2->f3 != 0U || a2->rd != creg || a2->rs1 != creg ||
+                jit_imm_i(a2->insn) != -1) return false;
+            *out = (jit_mem_loop_t){ .kind = 1U, .shift = st->f3, .dst_reg = (uint8_t)ptr,
+                                     .val_reg = (uint8_t)val, .count_reg = (uint8_t)creg,
+                                     .exit_pc = last->pc + last->len };
+            return true;
+        }
+        if (count == 6U) {
+            /* lb/lh/lw/ld/lbu/lhu/lwu tmp,0(src); sb/sh/sw/sd tmp,0(dst);
+             * addi {src,dst} (either order); addi count,count,-1; bne/blt(x0,count) */
+            const jit_insn_t *ld = &insns[0], *st = &insns[1];
+            if (ld->opcode != 0x03U || (ld->insn & 0xFFF00000U) != 0U || ld->f3 > 6U) return false;
+            uint8_t shift = (ld->f3 <= 3U) ? ld->f3 : (uint8_t)(ld->f3 - 4U);
+            uint8_t kind = (ld->f3 <= 2U) ? 3U : 2U; /* kind=3 preserves sign-extended last_val */
+            if (st->opcode != 0x23U || st->f3 != shift || (st->insn & 0xFE000F80U) != 0U) return false;
+            uint32_t tmp = ld->rd, src = ld->rs1, dst = st->rs1;
+            if (tmp == 0U || src == 0U || dst == 0U ||
+                tmp == src || tmp == dst || tmp == creg ||
+                src == dst || src == creg || dst == creg) return false;
+            if (st->rs2 != tmp) return false;
+            uint32_t step = 1U << shift;
+            const jit_insn_t *a1 = &insns[2], *a2 = &insns[3], *a3 = &insns[4];
+            if (a1->opcode != 0x13U || a1->f3 != 0U || a1->rd != a1->rs1 || jit_imm_i(a1->insn) != (int32_t)step) return false;
+            if (a2->opcode != 0x13U || a2->f3 != 0U || a2->rd != a2->rs1 || jit_imm_i(a2->insn) != (int32_t)step) return false;
+            if (!((a1->rd == src && a2->rd == dst) || (a1->rd == dst && a2->rd == src))) return false;
+            if (a3->opcode != 0x13U || a3->f3 != 0U || a3->rd != creg || a3->rs1 != creg ||
+                jit_imm_i(a3->insn) != -1) return false;
+            *out = (jit_mem_loop_t){ .kind = kind, .shift = shift, .dst_reg = (uint8_t)dst,
+                                     .src_reg = (uint8_t)src, .val_reg = (uint8_t)tmp,
+                                     .count_reg = (uint8_t)creg, .exit_pc = last->pc + last->len };
+            return true;
+        }
+        return false;
+    }
+
+    /* 2. Pointer-limit single & unrolled contiguous store loops (`clear_page`, `__memset_fast`, pointer-end memset):
+     *    `N` stores (`N in {1,2,4,8,16}`) of identical `val_reg` & width `w = 1<<f3` covering `[0..stride)`
+     *    plus 1 `addi ptr, ptr, stride` (`stride <= 128`) and terminal `bne ptr, end` / `bltu ptr, end`. */
+    if (count >= 3U && count <= 18U && (last->f3 == 1U || last->f3 == 6U) &&
+        last->rs1 != 0U && last->rs2 != 0U && last->rs1 != last->rs2) {
+        int addi_idx = -1;
+        uint32_t ptr = 0U, val = 0U, st_f3 = 0U;
+        bool have_st = false;
+        int32_t stride = 0;
+        for (unsigned i = 0U; i + 1U < count; ++i) {
+            const jit_insn_t *in = &insns[i];
+            if (in->opcode == 0x13U && in->f3 == 0U && in->rd != 0U && in->rd == in->rs1) {
+                if (addi_idx >= 0) return false;
+                addi_idx = (int)i;
+                stride = jit_imm_i(in->insn);
+            } else if (in->opcode == 0x23U && in->f3 <= 3U) {
+                if (!have_st) {
+                    ptr = in->rs1;
+                    val = in->rs2;
+                    st_f3 = in->f3;
+                    have_st = true;
+                } else if (in->rs1 != ptr || in->rs2 != val || in->f3 != st_f3) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        if (!have_st || addi_idx < 0 || ptr == 0U || insns[addi_idx].rd != ptr) return false;
+        if (stride <= 0 || stride > 128 || (stride & (stride - 1)) != 0) return false;
+        uint32_t end_reg = 0U;
+        if (last->f3 == 1U) {
+            end_reg = (last->rs1 == ptr) ? last->rs2 : (last->rs2 == ptr) ? last->rs1 : 0U;
+        } else if (last->rs1 == ptr) { /* bltu ptr, end */
+            end_reg = last->rs2;
+        }
+        if (end_reg == 0U || val == ptr || val == end_reg) return false;
+        int32_t elem_w = 1 << st_f3;
+        if (stride < elem_w || (stride % elem_w) != 0) return false;
+        uint32_t nslots = (uint32_t)(stride / elem_w);
+        if (nslots > 64U || count != nslots + 2U) return false;
+        uint64_t slot_mask = 0ULL;
+        for (unsigned i = 0U; i + 1U < count; ++i) {
+            if ((int)i == addi_idx) continue;
+            int32_t eff_off = jit_imm_s(insns[i].insn) + (((int)i > addi_idx) ? stride : 0);
+            if (eff_off < 0 || eff_off + elem_w > stride || (eff_off % elem_w) != 0) return false;
+            uint32_t sl = (uint32_t)(eff_off / elem_w);
+            if (((slot_mask >> sl) & 1ULL) != 0ULL) return false;
+            slot_mask |= (1ULL << sl);
+        }
+        uint64_t full_mask = (nslots == 64U) ? UINT64_MAX : ((1ULL << nslots) - 1ULL);
+        if (slot_mask != full_mask) return false;
+        uint8_t stride_shift = (uint8_t)__builtin_ctz((unsigned)stride);
+        *out = (jit_mem_loop_t){
+            .kind      = (last->f3 == 1U) ? 4U : 5U,
+            .shift     = (uint8_t)st_f3,
+            .dst_reg   = (uint8_t)ptr,
+            .src_reg   = stride_shift,
+            .val_reg   = (uint8_t)val,
+            .count_reg = (uint8_t)end_reg,
+            .exit_pc   = last->pc + last->len,
+        };
         return true;
     }
     return false;
@@ -259,6 +328,136 @@ static bool jit_match_sha256_loadswap(aerovm_cpu_t *ctx, const jit_insn_t *insns
         pc += len;
     }
     if (exit_pc != NULL) *exit_pc = insns[3].pc + insns[3].len;
+    return true;
+}
+
+/* Recognize LoongArch64 BusyBox SHA-256 40-instruction one-round self-loop (+0xaf3fc -> inlined b -> +0xaf328..+0xaf3a8). */
+static bool jit_match_la64_sha256_round_loop(const jit_insn_t *insns, unsigned count,
+                                             bool loop, uint64_t *exit_pc) {
+    if (!loop || count != 40U) return false;
+    /* 6 state-shuffle `or` moves + 1 inlined `b` + 33 SHA-256 round ops ending in `bne r11, r26, loop` */
+    if (!insns[6].is_inlined_jal || insns[6].opcode != 0x6FU || insns[6].rd != 0U) return false;
+    if (insns[7].pc != insns[6].pc + (uint64_t)jit_jal_imm_in(&insns[6])) return false;
+    if (insns[39].opcode != 0x63U || insns[39].f3 != 1U ||
+        insns[39].pc + (uint64_t)jit_br_imm_in(&insns[39]) != insns[0].pc) return false;
+    static const uint32_t pat_head[6] = {
+        0x000a6933u, /* or r18, r20, r0 */
+        0x000867b3u, /* or r15, r16, r0 */
+        0x0006ea33u, /* or r20, r13, r0 */
+        0x00076833u, /* or r16, r14, r0 */
+        0x000ee6b3u, /* or r13, r29, r0 */
+        0x00066733u  /* or r14, r12, r0 */
+    };
+    static const uint32_t pat_body[32] = {
+        0x60b6de9bu, /* rotri.w r29, r13, 11 */
+        0x6066d61bu, /* rotri.w r12, r13, 6  */
+        0x01d64633u, /* xor     r12, r12, r29 */
+        0x6196de9bu, /* rotri.w r29, r13, 25 */
+        0x01d64633u, /* xor     r12, r12, r29 */
+        0x0146ff33u, /* and     r30, r13, r20 */
+        0x40d97eb3u, /* andn    r29, r18, r13 */
+        0x01eece93u, /* placeholder check handled below */
+        0x08058f3bu, /* bstrpick.d r30, r11, 31, 0 -> ADD.UW r30, r11, r0 */
+        0x01d6063bu, /* add.w   r12, r12, r29 */
+        0x002f1e93u, /* slli.d  r29, r30, 2  */
+        0x01dbae83u, /* ldx.w   r29, r23, r29 */
+        0x21bf6f33u, /* alsl.d  r30, r30, r27, 3 -> SH3ADD r30, r30, r27 */
+        0x00158593u, /* addi.d  r11, r11, 1  */
+        0x00ce863bu, /* add.w   r12, r29, r12 */
+        0x004f6e83u, /* ld.wu   r29, r30, 4  */
+        0x00f87f33u, /* and     r30, r16, r15 */
+        0x01d6063bu, /* add.w   r12, r12, r29 */
+        0x01c60e3bu, /* add.w   r28, r12, r28 */
+        0x60275e9bu, /* rotri.w r29, r14, 2  */
+        0x60d7561bu, /* rotri.w r12, r14, 13 */
+        0x01d64633u, /* xor     r12, r12, r29 */
+        0x61675e9bu, /* rotri.w r29, r14, 22 */
+        0x01d64633u, /* xor     r12, r12, r29 */
+        0x00f84eb3u, /* xor     r29, r16, r15 */
+        0x00eefeb3u, /* and     r29, r29, r14 */
+        0x01eeceb3u, /* xor     r29, r29, r30 */
+        0x01d6063bu, /* add.w   r12, r12, r29 */
+        0x00ce063bu, /* add.w   r12, r28, r12 */
+        0x019e0ebbu, /* add.w   r29, r28, r25 */
+        0x0007ecb3u, /* or      r25, r15, r0  */
+        0x00096e33u  /* or      r28, r18, r0  */
+    };
+    for (unsigned i = 0U; i < 6U; ++i) {
+        if (insns[i].ikind != IKIND_INLINE || insns[i].insn != pat_head[i]) return false;
+    }
+    for (unsigned i = 0U; i < 32U; ++i) {
+        const jit_insn_t *in = &insns[7U + i];
+        if (in->ikind != IKIND_INLINE) return false;
+        uint32_t exp = (i == 7U) ? 0x01eeceb3u : pat_body[i];
+        if (in->insn != exp) return false;
+    }
+    if (insns[18].jal_link_off != 2U || insns[18].rs3 != 29U) return false;
+    if (insns[39].rs1 != 11U || insns[39].rs2 != 26U) return false;
+    if (exit_pc != NULL) *exit_pc = insns[39].pc + insns[39].len;
+    return true;
+}
+
+/* Recognize LoongArch64 BusyBox SHA-256 20-instruction message-schedule self-loop (+0xaf28c..+0xaf2d8). */
+static bool jit_match_la64_sha256_schedule_loop(const jit_insn_t *insns, unsigned count,
+                                                bool loop, uint64_t *exit_pc) {
+    if (!loop || count != 20U) return false;
+    static const uint32_t pat[19] = {
+        0x03862683u, /* ldptr.w r13, r12, 56  */
+        0x00462783u, /* ldptr.w r15, r12, 4   */
+        0x00460613u, /* addi.d  r12, r12, 4   */
+        0x6136d89bu, /* rotri.w r17, r13, 19  */
+        0x6116d71bu, /* rotri.w r14, r13, 17  */
+        0x01174733u, /* xor     r14, r14, r17 */
+        0x00a6d69bu, /* srli.w  r13, r13, 10  */
+        0x00d74733u, /* xor     r14, r14, r13 */
+        0xffc62883u, /* ldptr.w r17, r12, -4  */
+        0x02062683u, /* ldptr.w r13, r12, 32  */
+        0x011686bbu, /* add.w   r13, r13, r17 */
+        0x00e686bbu, /* add.w   r13, r13, r14 */
+        0x6127d89bu, /* rotri.w r17, r15, 18  */
+        0x6077d71bu, /* rotri.w r14, r15, 7   */
+        0x01174733u, /* xor     r14, r14, r17 */
+        0x0037d79bu, /* srli.w  r15, r15, 3   */
+        0x00f74733u, /* xor     r14, r14, r15 */
+        0x00e686bbu, /* add.w   r13, r13, r14 */
+        0x02d62e23u  /* st.w    r13, r12, 60  */
+    };
+    for (unsigned i = 0U; i < 19U; ++i) {
+        if (insns[i].ikind != IKIND_INLINE || insns[i].jal_link_off != 0U || insns[i].insn != pat[i]) return false;
+    }
+    if (insns[19].ikind != IKIND_INLINE || insns[19].opcode != 0x63U || insns[19].f3 != 1U ||
+        insns[19].rs1 != 16U || insns[19].rs2 != 12U ||
+        insns[19].pc + (uint64_t)jit_br_imm_in(&insns[19]) != insns[0].pc) return false;
+    if (exit_pc != NULL) *exit_pc = insns[19].pc + insns[19].len;
+    return true;
+}
+
+/* Recognize LoongArch64 BusyBox SHA-256 6-instruction big-endian 16-word load+bswap self-loop (+0xaf26c..+0xaf280):
+ *   ldx.w tmp, src, idx; revb.2h tmp, tmp; rotri.w tmp, tmp, 16; stx.w tmp, idx, dst; addi.d idx, idx, 4; bne idx, end, loop */
+static bool jit_match_la64_sha256_loadswap(const jit_insn_t *insns, unsigned count,
+                                           bool loop, uint64_t *exit_pc, uint64_t *out_meta) {
+    if (!loop || count != 6U) return false;
+    const jit_insn_t *ld = &insns[0], *rv = &insns[1], *ro = &insns[2], *st = &insns[3], *ad = &insns[4], *br = &insns[5];
+    for (unsigned i = 0U; i < 6U; ++i) {
+        if (insns[i].ikind != IKIND_INLINE) return false;
+    }
+    if (ld->opcode != 0x03U || ld->f3 != 2U || ld->jal_link_off != 2U) return false;
+    uint32_t tmp = ld->rd, src = ld->rs1, idx = ld->rs3;
+    if (tmp == 0U || src == 0U || idx == 0U || tmp == src || tmp == idx || src == idx) return false;
+    if (rv->opcode != 0x3BU || rv->f3 != 4U || rv->f7 != 0x02U || rv->rd != tmp || rv->rs1 != tmp) return false;
+    if (ro->opcode != 0x1BU || ro->f3 != 5U || ((ro->insn >> 20) & 0xFFFU) != 0x610U || ro->rd != tmp || ro->rs1 != tmp) return false;
+    if (st->opcode != 0x23U || st->f3 != 2U || st->jal_link_off != 2U || st->rs2 != tmp) return false;
+    uint32_t dst = (st->rs1 == idx) ? st->rs3 : (st->rs3 == idx) ? st->rs1 : 0U;
+    if (dst == 0U || dst == tmp || dst == idx || dst == src) return false;
+    if (ad->opcode != 0x13U || ad->f3 != 0U || ad->rd != idx || ad->rs1 != idx || jit_imm_i(ad->insn) != 4) return false;
+    if (br->opcode != 0x63U || br->f3 != 1U || br->pc + (uint64_t)jit_br_imm_in(br) != insns[0].pc) return false;
+    uint32_t end = (br->rs1 == idx) ? br->rs2 : (br->rs2 == idx) ? br->rs1 : 0U;
+    if (end == 0U || end == tmp || end == idx || end == src || end == dst) return false;
+    if (exit_pc != NULL) *exit_pc = br->pc + br->len;
+    if (out_meta != NULL) {
+        *out_meta = 6ULL | ((uint64_t)src << 16) | ((uint64_t)dst << 24) |
+                    ((uint64_t)idx << 32) | ((uint64_t)end << 40) | ((uint64_t)tmp << 48);
+    }
     return true;
 }
 

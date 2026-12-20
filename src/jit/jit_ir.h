@@ -44,6 +44,36 @@ static inline int64_t jit_imm_j(uint32_t insn) {
     return (int64_t)jit_sign_extend32(raw, 21);
 }
 
+static inline int64_t jit_br_imm_in(const aerovm_jit_insn_t *in) {
+    return __builtin_expect(in->jal_link_off == 7U, 0)
+               ? (int64_t)(int32_t)in->insn
+               : jit_imm_b(in->insn);
+}
+
+static inline int64_t jit_jal_imm_in(const aerovm_jit_insn_t *in) {
+    return __builtin_expect(!in->is_inlined_jal && in->jal_link_off == 7U, 0)
+               ? (int64_t)(int32_t)in->insn
+               : jit_imm_j(in->insn);
+}
+
+static inline int32_t jit_jalr_imm_in(const aerovm_jit_insn_t *in) {
+    return __builtin_expect(in->jal_link_off == 7U, 0)
+               ? (int32_t)in->insn
+               : jit_imm_i(in->insn);
+}
+
+static inline int32_t jit_ld_imm_in(const aerovm_jit_insn_t *in) {
+    return __builtin_expect((in->jal_link_off & 0xC000U) == 0x4000U, 0)
+               ? (int32_t)(int16_t)(uint16_t)((in->jal_link_off & 0x3FFFU) << 2)
+               : jit_imm_i(in->insn);
+}
+
+static inline int32_t jit_st_imm_in(const aerovm_jit_insn_t *in) {
+    return __builtin_expect((in->jal_link_off & 0xC000U) == 0x4000U, 0)
+               ? (int32_t)(int16_t)(uint16_t)((in->jal_link_off & 0x3FFFU) << 2)
+               : jit_imm_s(in->insn);
+}
+
 static inline int32_t rv_reg_off(uint32_t reg) {
     return (int32_t)(reg * 8U);
 }
@@ -106,7 +136,7 @@ static inline bool jit_vec_aligned_group(uint32_t reg, uint32_t nreg) {
 #define TB_FLAG_ECALL_U_DELEG (1U << 15)
 #define TB_FLAG_TW            (1U << 16)
 #define TB_FLAG_CLINT_TICK    (1U << 17)
-#define TB_FLAG_SINGLE_STEP   (1U << 18)
+/* Bit 18 is reserved for TB_FLAG_LA64; bits 0..19 pack into x86-64 (flags << 12) | page_off. */
 #define TB_FLAG_VS_ON         (1U << 19)
 
 static inline uint32_t jit_compute_flags(const aerovm_cpu_t *ctx) {

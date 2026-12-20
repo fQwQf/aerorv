@@ -107,8 +107,9 @@ static void atomic_mem(a64_t *b, const jit_insn_t *in, unsigned i) {
             }
             bind(b, bad);
             bind(b, mismatch);
+            if ((b->flags & TB_FLAG_LA64) != 0U) word(b, 0xd2400108u); /* eor x8, x8, #1 */
         }
     }
-    if (!wide) rr(b, 0x93407c00, 8, 8);
+    if (!wide && !sc) rr(b, 0x93407c00, 8, 8);
     write_gpr(b, in->rd, 8);
 }

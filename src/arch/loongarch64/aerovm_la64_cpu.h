@@ -38,9 +38,10 @@ static void aerovm_la64_reset(aerovm_cpu_t *ctx, uint64_t entry_pc) {
     /* PRCFG1: SAVE_NUM=8, TIMER_BITS=48 (47), VSMAX=7 */
     ctx->la64.prcfg1 = 8ULL | (47ULL << 4) | (7ULL << 12);
     /* PRCFG2: supported page sizes 4K, 16K, 2M, 1G */
-    ctx->la64.prcfg2 = (1ULL << 12) | (1ULL << 14) | (1ULL << 21) | (1ULL << 30);
-    /* PRCFG3: unified MTLB (type 1), 64 entries (63) */
-    ctx->la64.prcfg3 = 1ULL | ((uint64_t)(LA64_TLB_ENTRIES - 1U) << 4);
+    ctx->la64.prcfg2 = (1ULL << 12) | (1ULL << 14) | (1ULL << 21) | (1ULL << 24) | (1ULL << 25) | (1ULL << 30);
+    /* PRCFG3: STLB + MTLB (type 2), MTLB=64 (63), STLB=8 ways (7) x 2^8 sets (8) = 2048 entries */
+    ctx->la64.prcfg3 = 2ULL | ((uint64_t)(LA64_MTLB_ENTRIES - 1U) << 4) |
+                       ((uint64_t)(LA64_STLB_WAYS - 1U) << 12) | (8ULL << 20);
     /* Disable compressed RV64C check in shared fetch alignment guard (all LA64 insns are 32-bit) */
     ctx->isa.ext_mask &= ~AEROVM_EXT_C;
     __atomic_store_n(&ctx->hart_state,
@@ -98,9 +99,12 @@ static int aerovm_la64_handle_trap(aerovm_cpu_t *ctx, uint64_t packed_cause, uin
         ctx->la64.tlbrprmd = (crmd & LA64_CRMD_PLV_MASK) |
                              ((crmd & LA64_CRMD_IE) ? LA64_PRMD_PIE : 0ULL) |
                              ((crmd & LA64_CRMD_WE) ? LA64_PRMD_PWE : 0ULL);
+        uint8_t stlb_ps = (uint8_t)(ctx->la64.stlbps & 0x3FULL);
+        if (stlb_ps < 12U) stlb_ps = 12U;
+        uint64_t vppn_mask = ~((1ULL << (stlb_ps + 1U)) - 1ULL) & LA64_PHYS_MASK;
         ctx->la64.tlbrera = ctx->pc & ~3ULL;
         ctx->la64.tlbrbadv = tval;
-        ctx->la64.tlbrehi = tval & ~0x1FFFULL & LA64_PHYS_MASK;
+        ctx->la64.tlbrehi = (tval & vppn_mask) | (uint64_t)stlb_ps;
         ctx->la64.in_tlbr = 1U;
         ctx->la64.crmd = (crmd & ~(LA64_CRMD_PLV_MASK | LA64_CRMD_IE | LA64_CRMD_PG | LA64_CRMD_WE)) |
                          LA64_CRMD_DA;
@@ -138,7 +142,10 @@ static int aerovm_la64_handle_trap(aerovm_cpu_t *ctx, uint64_t packed_cause, uin
         ecode == LA64_EXCCODE_ALE) {
         ctx->la64.badv = tval;
         if (ecode != LA64_EXCCODE_ADE && ecode != LA64_EXCCODE_ALE) {
-            ctx->la64.tlbehi = (tval & ~0x1FFFULL) & LA64_PHYS_MASK;
+            uint8_t stlb_ps = (uint8_t)(ctx->la64.stlbps & 0x3FULL);
+            if (stlb_ps < 12U) stlb_ps = 12U;
+            uint64_t vppn_mask = ~((1ULL << (stlb_ps + 1U)) - 1ULL) & LA64_PHYS_MASK;
+            ctx->la64.tlbehi = tval & vppn_mask;
         }
     } else if (ecode == LA64_EXCCODE_INE || ecode == LA64_EXCCODE_IPE ||
                ecode == LA64_EXCCODE_FPD || ecode == LA64_EXCCODE_SYS ||
@@ -191,7 +198,10 @@ static uint64_t aerovm_la64_csr_read(aerovm_cpu_t *ctx, uint32_t csr) {
         case LA64_CSR_ASID:      return s->asid;
         case LA64_CSR_PGDL:      return s->pgdl;
         case LA64_CSR_PGDH:      return s->pgdh;
-        case LA64_CSR_PGD:       return ((s->badv >> 63) != 0ULL) ? s->pgdh : s->pgdl;
+        case LA64_CSR_PGD: {
+            uint64_t bv = (s->in_tlbr != 0U) ? s->tlbrbadv : s->badv;
+            return ((bv >> 63) != 0ULL) ? s->pgdh : s->pgdl;
+        }
         case LA64_CSR_PWCL:      return s->pwcl;
         case LA64_CSR_PWCH:      return s->pwch;
         case LA64_CSR_STLBPS:    return s->stlbps;
@@ -245,13 +255,23 @@ static void aerovm_la64_csr_write(aerovm_cpu_t *ctx, uint32_t csr, uint64_t val)
     aerovm_la64_state_t *s = &ctx->la64;
     bool flush_mmu = false;
     switch (csr) {
-        case LA64_CSR_CRMD:
+        case LA64_CSR_CRMD: {
+            uint64_t prev_mode = s->crmd & (LA64_CRMD_PLV_MASK | LA64_CRMD_DA | LA64_CRMD_PG);
             s->crmd = val & LA64_CRMD_WRITE_MASK;
-            la64_sync_priv_mirror(ctx);
-            flush_mmu = true;
+            uint64_t next_mode = s->crmd & (LA64_CRMD_PLV_MASK | LA64_CRMD_DA | LA64_CRMD_PG);
+            if (prev_mode != next_mode) {
+                la64_sync_priv_mirror(ctx);
+                flush_mmu = true;
+            }
             break;
+        }
         case LA64_CSR_PRMD:      s->prmd = val & 0xFULL; break;
-        case LA64_CSR_EUEN:      s->euen = val & 0xFULL; break;
+        case LA64_CSR_EUEN: {
+            uint64_t next_eu = val & 0xFULL;
+            if (((s->euen ^ next_eu) & LA64_EUEN_FPE) != 0ULL) flush_mmu = true;
+            s->euen = next_eu;
+            break;
+        }
         case LA64_CSR_MISC:      s->misc = val; break;
         case LA64_CSR_ECFG:      s->ecfg = val & (LA64_ECFG_LIE_MASK | LA64_ECFG_VS_MASK); break;
         case LA64_CSR_ESTAT:
@@ -274,7 +294,28 @@ static void aerovm_la64_csr_write(aerovm_cpu_t *ctx, uint32_t csr, uint64_t val)
         case LA64_CSR_PGDH:      s->pgdh = val & ~0xFFFULL; flush_mmu = true; break;
         case LA64_CSR_PWCL:      s->pwcl = val; flush_mmu = true; break;
         case LA64_CSR_PWCH:      s->pwch = val; flush_mmu = true; break;
-        case LA64_CSR_STLBPS:    s->stlbps = val & 0x3FULL; break;
+        case LA64_CSR_STLBPS: {
+            uint64_t next_ps = val & 0x3FULL;
+            if (s->stlbps != next_ps) {
+                s->stlbps = next_ps;
+                /* Recompute non-canonical STLB count if STLBPS changed while entries exist */
+                uint32_t nc = 0U;
+                for (uint32_t word = 0U; word < 4U; ++word) {
+                    uint64_t sm = s->stlb_set_valid[word];
+                    while (sm != 0ULL) {
+                        uint32_t b = (uint32_t)__builtin_ctzll(sm);
+                        sm &= sm - 1ULL;
+                        uint32_t base = ((word << 6) | b) << 3;
+                        for (uint32_t w = 0U; w < LA64_STLB_WAYS; ++w) {
+                            if (la64_stlb_slot_is_noncanon(ctx, base + w, &s->tlb[base + w])) nc++;
+                        }
+                    }
+                }
+                s->stlb_noncanon_count = nc;
+                flush_mmu = true;
+            }
+            break;
+        }
         case LA64_CSR_RVACFG:    s->rvacfg = val & 0xFULL; break;
         case LA64_CSR_SAVE0: case LA64_CSR_SAVE1: case LA64_CSR_SAVE2: case LA64_CSR_SAVE3:
         case LA64_CSR_SAVE4: case LA64_CSR_SAVE5: case LA64_CSR_SAVE6: case LA64_CSR_SAVE7:
@@ -295,7 +336,10 @@ static void aerovm_la64_csr_write(aerovm_cpu_t *ctx, uint32_t csr, uint64_t val)
             }
             break;
         }
-        case LA64_CSR_CNTC:      s->cntc = val; break;
+        case LA64_CSR_CNTC:
+            if ((s->cntc == 0ULL) != (val == 0ULL)) ctx->jit_flags_dirty = 1U;
+            s->cntc = val;
+            break;
         case LA64_CSR_TICLR:
             if ((val & 1ULL) != 0ULL) {
                 s->estat &= ~LA64_ESTAT_IS_TI;
@@ -340,9 +384,9 @@ static uint32_t la64_cpucfg_read(uint32_t idx) {
         case 0x01U: /* LA64(2) | PGMMU | IOCSR | PALEN=47 | VALEN=47 | UAL | RI | EP | RPLV | HP | CRC32 */
             return 2U | (1U << 2) | (1U << 3) | (47U << 4) | (47U << 12) |
                    (1U << 20) | (1U << 21) | (1U << 22) | (1U << 23) | (1U << 24) | (1U << 25);
-        case 0x02U: /* FP | FP_SP | FP_DP | FP_VER=1 | LLFTP | LLFTP_VER=1 | LAM */
+        case 0x02U: /* FP | FP_SP | FP_DP | FP_VER=1 | LLFTP | LLFTP_VER=1 | LAM | PTW (bit 24) */
             return (1U << 0) | (1U << 1) | (1U << 2) | (1U << 3) |
-                   (1U << 14) | (1U << 15) | (1U << 22);
+                   (1U << 14) | (1U << 15) | (1U << 22) | (1U << 24);
         case 0x03U: /* SFB | UCACC | LLEXC | SCDLY | LLDBAR | ITLBHMC | ICHMC | SPW_LVL=4 | SPW_HP_HF */
             return (1U << 1) | (1U << 2) | (1U << 3) | (1U << 4) | (1U << 5) |
                    (1U << 6) | (1U << 7) | (4U << 17) | (1U << 20);
@@ -885,6 +929,11 @@ static int aerovm_la64_exec_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *io_
             uint64_t idx = (dw > 0U) ? ((badv >> db) & ((1ULL << dw) - 1ULL)) : 0ULL;
             uint64_t val = 0ULL;
             (void)la64_read_phys_u64(ctx, (base & ~0xFFFULL) + (idx << 3), &val);
+            if ((val & LA64_TLBELO_HUGE) != 0ULL && db >= 13U && ctx->la64.in_tlbr != 0U) {
+                uint8_t hps = (uint8_t)(db - 1U);
+                uint64_t pair_mask = ~((1ULL << db) - 1ULL) & LA64_PHYS_MASK;
+                ctx->la64.tlbrehi = (badv & pair_mask) | (uint64_t)hps;
+            }
             if (rd != 0U) ctx->regs[rd] = val;
             return STEP_OK;
         }
@@ -893,9 +942,15 @@ static int aerovm_la64_exec_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *io_
             uint64_t base = ctx->regs[rj];
             uint64_t badv = ctx->la64.in_tlbr ? ctx->la64.tlbrbadv : ctx->la64.badv;
             if ((base & LA64_TLBELO_HUGE) != 0ULL) {
-                uint64_t lo = base & ~LA64_TLBELO_HGLOBAL;
+                uint8_t hps = ctx->la64.in_tlbr
+                    ? (uint8_t)(ctx->la64.tlbrehi & 0x3FULL)
+                    : (uint8_t)((ctx->la64.tlbidx >> LA64_TLBIDX_PS_SHIFT) & 0x3FULL);
+                if (hps < 12U) hps = 20U;
+                uint64_t lo = base & ~(LA64_TLBELO_HUGE | LA64_TLBELO_HGLOBAL);
                 if ((base & LA64_TLBELO_HGLOBAL) != 0ULL) lo |= LA64_TLBELO_G;
-                else lo &= ~LA64_TLBELO_G;
+                uint64_t pair_ppn_mask = ~((1ULL << (hps + 1U)) - 1ULL) & LA64_TLBELO_PPN_MASK;
+                lo = (lo & ~LA64_TLBELO_PPN_MASK) | (lo & pair_ppn_mask);
+                if ((seq & 1U) != 0U) lo += (1ULL << hps);
                 if (seq == 0U) ctx->la64.tlbrelo0 = lo;
                 else           ctx->la64.tlbrelo1 = lo;
             } else {
@@ -924,9 +979,29 @@ static int aerovm_la64_exec_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *io_
         }
         if (insn == 0x06482000U || insn == 0x06482400U) { /* TLBCLR / TLBFLUSH */
             uint16_t cur_asid = (uint16_t)(ctx->la64.asid & 0x3FFU);
-            for (uint32_t i = 0U; i < LA64_TLB_ENTRIES; ++i) {
-                if (insn == 0x06482400U || (!ctx->la64.tlb[i].g && ctx->la64.tlb[i].asid == cur_asid)) {
-                    ctx->la64.tlb[i].e = 0U;
+            uint32_t arch_idx = (uint32_t)(ctx->la64.tlbidx & LA64_TLBIDX_IDX_MASK);
+            if (insn == 0x06482000U && arch_idx < LA64_STLB_ENTRIES) {
+                uint32_t set = arch_idx & (LA64_STLB_SETS - 1U);
+                for (uint32_t w = 0U; w < LA64_STLB_WAYS; ++w) {
+                    uint32_t sl = (set << 3) | w;
+                    if (!ctx->la64.tlb[sl].g && ctx->la64.tlb[sl].asid == cur_asid) {
+                        la64_tlb_clear_entry_slot(ctx, sl);
+                    }
+                }
+            } else if (insn == 0x06482400U && arch_idx < LA64_STLB_ENTRIES) {
+                uint32_t set = arch_idx & (LA64_STLB_SETS - 1U);
+                for (uint32_t w = 0U; w < LA64_STLB_WAYS; ++w) {
+                    la64_tlb_clear_entry_slot(ctx, (set << 3) | w);
+                }
+            } else {
+                uint64_t mm = ctx->la64.mtlb_valid_mask;
+                while (mm != 0ULL) {
+                    uint32_t k = (uint32_t)__builtin_ctzll(mm);
+                    mm &= mm - 1ULL;
+                    uint32_t sl = LA64_STLB_ENTRIES + k;
+                    if (insn == 0x06482400U || (!ctx->la64.tlb[sl].g && ctx->la64.tlb[sl].asid == cur_asid)) {
+                        la64_tlb_clear_entry_slot(ctx, sl);
+                    }
                 }
             }
             rv64_softmmu_flush_all(ctx);
@@ -934,50 +1009,63 @@ static int aerovm_la64_exec_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *io_
             return STEP_OK;
         }
         if (insn == 0x06482800U) { /* TLBSRCH */
-            int hit = la64_tlb_lookup(ctx, ctx->la64.tlbehi, (uint16_t)(ctx->la64.asid & 0x3FFU));
-            if (hit >= 0) {
-                ctx->la64.tlbidx = (ctx->la64.tlbidx & LA64_TLBIDX_PS_MASK) | (uint64_t)(uint32_t)hit;
+            int hit_slot = la64_tlb_lookup_slot(ctx, ctx->la64.tlbehi, (uint16_t)(ctx->la64.asid & 0x3FFU));
+            if (hit_slot >= 0) {
+                uint32_t arch_idx = la64_tlb_slot_to_arch((uint32_t)hit_slot);
+                ctx->la64.tlbidx = (ctx->la64.tlbidx & LA64_TLBIDX_PS_MASK) | (uint64_t)arch_idx;
             } else {
                 ctx->la64.tlbidx |= LA64_TLBIDX_NE;
             }
             return STEP_OK;
         }
         if (insn == 0x06482C00U) { /* TLBRD */
-            uint32_t idx = (uint32_t)(ctx->la64.tlbidx & (LA64_TLB_ENTRIES - 1U));
-            const la64_tlb_entry_t *ent = &ctx->la64.tlb[idx];
-            if (ent->e) {
-                ctx->la64.tlbehi = ent->vppn;
-                ctx->la64.tlbelo0 = ent->lo[0] | (ent->g ? LA64_TLBELO_G : 0ULL);
-                ctx->la64.tlbelo1 = ent->lo[1] | (ent->g ? LA64_TLBELO_G : 0ULL);
-                ctx->la64.tlbidx = (uint64_t)idx | ((uint64_t)ent->ps << LA64_TLBIDX_PS_SHIFT);
-                ctx->la64.asid = (ctx->la64.asid & ~0x3FFULL) | ent->asid;
-            } else {
-                ctx->la64.tlbidx = (uint64_t)idx | LA64_TLBIDX_NE;
-                ctx->la64.tlbehi = 0ULL;
-                ctx->la64.tlbelo0 = 0ULL;
-                ctx->la64.tlbelo1 = 0ULL;
+            uint32_t arch_idx = (uint32_t)(ctx->la64.tlbidx & LA64_TLBIDX_IDX_MASK);
+            if (arch_idx < LA64_TLB_ENTRIES) {
+                const la64_tlb_entry_t *ent = &ctx->la64.tlb[la64_tlb_arch_to_slot(arch_idx)];
+                if (ent->e) {
+                    ctx->la64.tlbehi = ent->vppn;
+                    ctx->la64.tlbelo0 = ent->lo[0] | (ent->g ? LA64_TLBELO_G : 0ULL);
+                    ctx->la64.tlbelo1 = ent->lo[1] | (ent->g ? LA64_TLBELO_G : 0ULL);
+                    ctx->la64.tlbidx = (uint64_t)arch_idx | ((uint64_t)ent->ps << LA64_TLBIDX_PS_SHIFT);
+                    ctx->la64.asid = (ctx->la64.asid & ~0x3FFULL) | ent->asid;
+                    return STEP_OK;
+                }
             }
+            ctx->la64.tlbidx = (uint64_t)arch_idx | LA64_TLBIDX_NE;
+            ctx->la64.tlbehi = 0ULL;
+            ctx->la64.tlbelo0 = 0ULL;
+            ctx->la64.tlbelo1 = 0ULL;
             return STEP_OK;
         }
         if (insn == 0x06483000U || insn == 0x06483400U) { /* TLBWR / TLBFILL */
-            uint32_t idx = (insn == 0x06483000U)
-                ? (uint32_t)(ctx->la64.tlbidx & (LA64_TLB_ENTRIES - 1U))
-                : ((ctx->la64.tlb_fill_cursor++) & (LA64_TLB_ENTRIES - 1U));
             bool in_refill = ctx->la64.in_tlbr != 0U;
             uint64_t ehi = in_refill ? (ctx->la64.tlbrehi & ~0x1FFFULL) : ctx->la64.tlbehi;
             uint8_t ps   = in_refill ? (uint8_t)(ctx->la64.tlbrehi & 0x3FULL)
                                      : (uint8_t)((ctx->la64.tlbidx >> LA64_TLBIDX_PS_SHIFT) & 0x3FULL);
-            if (ps == 0U) ps = (uint8_t)(ctx->la64.stlbps & 0x3FULL);
+            if (ps == 0U) ps = la64_eff_stlb_ps(ctx);
+            uint16_t cur_asid = (uint16_t)(ctx->la64.asid & 0x3FFU);
+            uint32_t arch_idx = (insn == 0x06483000U)
+                ? (uint32_t)(ctx->la64.tlbidx & LA64_TLBIDX_IDX_MASK)
+                : la64_tlb_choose_fill_arch_idx(ctx, ehi, ps);
+            if (arch_idx >= LA64_TLB_ENTRIES) {
+                arch_idx = LA64_STLB_ENTRIES + (arch_idx & (LA64_MTLB_ENTRIES - 1U));
+            }
+            uint32_t slot = la64_tlb_arch_to_slot(arch_idx);
+            bool replaced_valid = (ctx->la64.tlb[slot].e != 0U) ||
+                                  (la64_tlb_lookup_slot(ctx, ehi, cur_asid) >= 0);
             uint64_t lo0 = in_refill ? ctx->la64.tlbrelo0 : ctx->la64.tlbelo0;
             uint64_t lo1 = in_refill ? ctx->la64.tlbrelo1 : ctx->la64.tlbelo1;
             bool e = in_refill ? true : ((ctx->la64.tlbidx & LA64_TLBIDX_NE) == 0ULL);
-            la64_tlb_install_entry(ctx, idx, ehi, ps, (uint16_t)(ctx->la64.asid & 0x3FFU), lo0, lo1, e);
-            rv64_softmmu_flush_all(ctx);
-            rv64_jit_invalidate_va_cache(ctx);
+            la64_tlb_install_entry(ctx, arch_idx, ehi, ps, cur_asid, lo0, lo1, e);
+            if (replaced_valid) {
+                rv64_softmmu_flush_all(ctx);
+                rv64_jit_invalidate_va_cache(ctx);
+            }
             return STEP_OK;
         }
         if (insn == 0x06483800U) { /* ERTN */
-            if (ctx->la64.in_tlbr != 0U) {
+            bool was_tlbr = (ctx->la64.in_tlbr != 0U);
+            if (was_tlbr) {
                 uint64_t p = ctx->la64.tlbrprmd;
                 ctx->la64.crmd = (ctx->la64.crmd & ~(LA64_CRMD_PLV_MASK | LA64_CRMD_IE | LA64_CRMD_DA | LA64_CRMD_WE)) |
                                  (p & LA64_PRMD_PPLV_MASK) |
@@ -998,7 +1086,9 @@ static int aerovm_la64_exec_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *io_
             }
             la64_sync_priv_mirror(ctx);
             rv64_softmmu_sync_active(ctx);
-            rv64_jit_on_satp_change(ctx);
+            if (was_tlbr) {
+                rv64_jit_on_satp_change(ctx);
+            }
             return STEP_OK;
         }
         if ((insn >> 15) == 0x00C91U) { /* IDLE */
@@ -1008,12 +1098,62 @@ static int aerovm_la64_exec_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *io_
             uint32_t inv_op = rd;
             if (inv_op > 6U) { *trap_cause = LA64_EXCCODE_INE; *trap_tval = insn; return STEP_TRAP; }
             uint16_t asid = (uint16_t)(ctx->regs[rj] & 0x3FFULL);
-            uint64_t va = ctx->regs[rk] & LA64_PHYS_MASK;
-            for (uint32_t i = 0U; i < LA64_TLB_ENTRIES; ++i) {
-                la64_tlb_entry_t *ent = &ctx->la64.tlb[i];
+            uint64_t raw_va = ctx->regs[rk];
+            uint64_t va = raw_va & LA64_PHYS_MASK;
+            uint32_t max_killed_ps = la64_eff_stlb_ps(ctx);
+            uint32_t ptbase = (uint32_t)(ctx->la64.pwcl & 0x1FU);
+            if (ptbase > max_killed_ps) max_killed_ps = ptbase;
+            if ((inv_op == 5U || inv_op == 6U) && RV_LIKELY(ctx->la64.stlb_noncanon_count == 0U)) {
+                uint8_t stlb_ps = la64_eff_stlb_ps(ctx);
+                uint32_t set = (uint32_t)((va >> (stlb_ps + 1U)) & (LA64_STLB_SETS - 1U));
+                if (((ctx->la64.stlb_set_valid[set >> 6] >> (set & 63U)) & 1ULL) != 0ULL) {
+                    uint32_t base = set << 3;
+                    for (uint32_t w = 0U; w < LA64_STLB_WAYS; ++w) {
+                        const la64_tlb_entry_t *ent = &ctx->la64.tlb[base + w];
+                        if (!ent->e) continue;
+                        uint64_t pm = ~((1ULL << (ent->ps + 1U)) - 1ULL) & LA64_PHYS_MASK;
+                        bool match = ((va & pm) == ent->vppn);
+                        bool kill = (inv_op == 5U) ? (ent->g == 0U && ent->asid == asid && match)
+                                                   : ((ent->g != 0U || ent->asid == asid) && match);
+                        if (kill) { if (ent->ps > max_killed_ps) max_killed_ps = ent->ps; la64_tlb_clear_entry_slot(ctx, base + w); }
+                    }
+                }
+            } else {
+                for (uint32_t word = 0U; word < 4U; ++word) {
+                    uint64_t sm = ctx->la64.stlb_set_valid[word];
+                    while (sm != 0ULL) {
+                        uint32_t b = (uint32_t)__builtin_ctzll(sm);
+                        sm &= sm - 1ULL;
+                        uint32_t base = ((word << 6) | b) << 3;
+                        for (uint32_t w = 0U; w < LA64_STLB_WAYS; ++w) {
+                            const la64_tlb_entry_t *ent = &ctx->la64.tlb[base + w];
+                            if (!ent->e) continue;
+                            uint64_t pm = ~((1ULL << (ent->ps + 1U)) - 1ULL) & LA64_PHYS_MASK;
+                            bool va_match = ((va & pm) == ent->vppn);
+                            bool kill = false;
+                            switch (inv_op) {
+                                case 0U: case 1U: kill = true; break;
+                                case 2U: kill = (ent->g != 0U); break;
+                                case 3U: kill = (ent->g == 0U); break;
+                                case 4U: kill = (ent->g == 0U && ent->asid == asid); break;
+                                case 5U: kill = (ent->g == 0U && ent->asid == asid && va_match); break;
+                                case 6U: kill = ((ent->g != 0U || ent->asid == asid) && va_match); break;
+                                default: break;
+                            }
+                            if (kill) { if (ent->ps > max_killed_ps) max_killed_ps = ent->ps; la64_tlb_clear_entry_slot(ctx, base + w); }
+                        }
+                    }
+                }
+            }
+            uint64_t mm = ctx->la64.mtlb_valid_mask;
+            while (mm != 0ULL) {
+                uint32_t k = (uint32_t)__builtin_ctzll(mm);
+                mm &= mm - 1ULL;
+                uint32_t sl = LA64_STLB_ENTRIES + k;
+                const la64_tlb_entry_t *ent = &ctx->la64.tlb[sl];
                 if (!ent->e) continue;
-                uint64_t pair_mask = ~((1ULL << (ent->ps + 1U)) - 1ULL) & LA64_PHYS_MASK;
-                bool va_match = ((va & pair_mask) == ent->vppn);
+                uint64_t pm = ~((1ULL << (ent->ps + 1U)) - 1ULL) & LA64_PHYS_MASK;
+                bool va_match = ((va & pm) == ent->vppn);
                 bool kill = false;
                 switch (inv_op) {
                     case 0U: case 1U: kill = true; break;
@@ -1024,10 +1164,20 @@ static int aerovm_la64_exec_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *io_
                     case 6U: kill = ((ent->g != 0U || ent->asid == asid) && va_match); break;
                     default: break;
                 }
-                if (kill) ent->e = 0U;
+                if (kill) { if (ent->ps > max_killed_ps) max_killed_ps = ent->ps; la64_tlb_clear_entry_slot(ctx, sl); }
             }
-            rv64_softmmu_flush_all(ctx);
-            rv64_jit_invalidate_va_cache(ctx);
+            if ((inv_op == 5U || inv_op == 6U) && ctx->la64.has_huge_ptw == 0U && max_killed_ps <= 14U) {
+                uint64_t pair_bytes = 1ULL << (max_killed_ps + 1U);
+                uint64_t base_va = raw_va & ~(pair_bytes - 1ULL);
+                for (uint64_t off = 0ULL; off < pair_bytes; off += 0x1000ULL) {
+                    (void)rv64_tlb_flush_va(ctx, base_va + off);
+                    rv64_jit_invalidate_va_page(ctx, base_va + off);
+                }
+            } else {
+                if (inv_op <= 1U) ctx->la64.has_huge_ptw = 0U;
+                rv64_softmmu_flush_all(ctx);
+                rv64_jit_invalidate_va_cache(ctx);
+            }
             return STEP_OK;
         }
     }
@@ -1048,17 +1198,17 @@ static int aerovm_la64_exec_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *io_
                 float vj = bits_to_f32((uint32_t)ctx->fregs[rj]);
                 float vk = bits_to_f32((uint32_t)ctx->fregs[rk]);
                 float va = bits_to_f32((uint32_t)ctx->fregs[fa]);
-                float r = (kind == 0U) ? (vj * vk + va) :
-                          (kind == 1U) ? (vj * vk - va) :
-                          (kind == 2U) ? -(vj * vk + va) : -(vj * vk - va);
+                float r = (kind == 0U) ? __builtin_fmaf(vj, vk, va) :
+                          (kind == 1U) ? __builtin_fmaf(vj, vk, -va) :
+                          (kind == 2U) ? -__builtin_fmaf(vj, vk, va) : -__builtin_fmaf(vj, vk, -va);
                 ctx->fregs[rd] = (uint64_t)f32_to_bits(r);
             } else {
                 double vj = bits_to_f64(ctx->fregs[rj]);
                 double vk = bits_to_f64(ctx->fregs[rk]);
                 double va = bits_to_f64(ctx->fregs[fa]);
-                double r = (kind == 0U) ? (vj * vk + va) :
-                           (kind == 1U) ? (vj * vk - va) :
-                           (kind == 2U) ? -(vj * vk + va) : -(vj * vk - va);
+                double r = (kind == 0U) ? __builtin_fma(vj, vk, va) :
+                           (kind == 1U) ? __builtin_fma(vj, vk, -va) :
+                           (kind == 2U) ? -__builtin_fma(vj, vk, va) : -__builtin_fma(vj, vk, -va);
                 ctx->fregs[rd] = f64_to_bits(r);
             }
             return STEP_OK;
@@ -1263,22 +1413,34 @@ static int aerovm_la64_exec_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *io_
                 case 0x04748U: ctx->fregs[rd] = f64_to_bits((double)(int32_t)ctx->fregs[rj]); return STEP_OK;     /* FFINT.D.W */
                 case 0x0474AU: ctx->fregs[rd] = f64_to_bits((double)(int64_t)ctx->fregs[rj]); return STEP_OK;     /* FFINT.D.L */
                 case 0x046A1U: case 0x046B1U: { /* FTINTRZ.W.S / FTINT.W.S */
-                    int32_t iv = (int32_t)bits_to_f32((uint32_t)ctx->fregs[rj]);
+                    float fv = bits_to_f32((uint32_t)ctx->fregs[rj]);
+                    int32_t iv = __builtin_isnan(fv) ? INT32_MAX :
+                                 (fv >= 2147483648.0f) ? INT32_MAX :
+                                 (fv < -2147483648.0f) ? INT32_MIN : (int32_t)fv;
                     ctx->fregs[rd] = (uint32_t)iv;
                     return STEP_OK;
                 }
                 case 0x046A2U: case 0x046B2U: { /* FTINTRZ.W.D / FTINT.W.D */
-                    int32_t iv = (int32_t)bits_to_f64(ctx->fregs[rj]);
+                    double dv = bits_to_f64(ctx->fregs[rj]);
+                    int32_t iv = __builtin_isnan(dv) ? INT32_MAX :
+                                 (dv >= 2147483648.0) ? INT32_MAX :
+                                 (dv < -2147483648.0) ? INT32_MIN : (int32_t)dv;
                     ctx->fregs[rd] = (uint32_t)iv;
                     return STEP_OK;
                 }
                 case 0x046A9U: case 0x046B9U: { /* FTINTRZ.L.S / FTINT.L.S */
-                    int64_t lv = (int64_t)bits_to_f32((uint32_t)ctx->fregs[rj]);
+                    float fv = bits_to_f32((uint32_t)ctx->fregs[rj]);
+                    int64_t lv = __builtin_isnan(fv) ? INT64_MAX :
+                                 (fv >= 9223372036854775808.0f) ? INT64_MAX :
+                                 (fv < -9223372036854775808.0f) ? INT64_MIN : (int64_t)fv;
                     ctx->fregs[rd] = (uint64_t)lv;
                     return STEP_OK;
                 }
                 case 0x046AAU: case 0x046BAU: { /* FTINTRZ.L.D / FTINT.L.D */
-                    int64_t lv = (int64_t)bits_to_f64(ctx->fregs[rj]);
+                    double dv = bits_to_f64(ctx->fregs[rj]);
+                    int64_t lv = __builtin_isnan(dv) ? INT64_MAX :
+                                 (dv >= 9223372036854775808.0) ? INT64_MAX :
+                                 (dv < -9223372036854775808.0) ? INT64_MIN : (int64_t)dv;
                     ctx->fregs[rd] = (uint64_t)lv;
                     return STEP_OK;
                 }
@@ -1535,6 +1697,94 @@ static bool la64_fetch_insn32(aerovm_cpu_t *ctx, uint32_t *out_insn,
     return false;
 }
 
+int64_t aerovm_la64_jit_helper_fp_conv(aerovm_cpu_t *ctx, uint64_t insn64) {
+    uint32_t insn = (uint32_t)insn64;
+    uint32_t rd   = (insn >> 7) & 0x1FU;
+    uint32_t rj   = (insn >> 15) & 0x1FU;
+    uint32_t sub  = (insn >> 27) & 0x1FU;
+    switch (sub) {
+        case 0U: ctx->fregs[rd] = f64_to_bits((double)(int32_t)ctx->fregs[rj]); break; /* FFINT.D.W */
+        case 1U: ctx->fregs[rd] = f64_to_bits((double)(int64_t)ctx->fregs[rj]); break; /* FFINT.D.L */
+        case 2U: { /* FTINTRZ.W.D */
+            double dv = bits_to_f64(ctx->fregs[rj]);
+            int32_t iv = __builtin_isnan(dv) ? INT32_MAX :
+                         (dv >= 2147483648.0) ? INT32_MAX :
+                         (dv < -2147483648.0) ? INT32_MIN : (int32_t)dv;
+            ctx->fregs[rd] = (uint32_t)iv;
+            break;
+        }
+        case 3U: { /* FTINTRZ.L.D */
+            double dv = bits_to_f64(ctx->fregs[rj]);
+            int64_t lv = __builtin_isnan(dv) ? INT64_MAX :
+                         (dv >= 9223372036854775808.0) ? INT64_MAX :
+                         (dv < -9223372036854775808.0) ? INT64_MIN : (int64_t)dv;
+            ctx->fregs[rd] = (uint64_t)lv;
+            break;
+        }
+        case 4U: ctx->fregs[rd] = (uint64_t)f32_to_bits((float)(int32_t)ctx->fregs[rj]); break; /* FFINT.S.W */
+        case 5U: ctx->fregs[rd] = (uint64_t)f32_to_bits((float)(int64_t)ctx->fregs[rj]); break; /* FFINT.S.L */
+        case 6U: { /* FTINTRZ.W.S */
+            float fv = bits_to_f32((uint32_t)ctx->fregs[rj]);
+            int32_t iv = __builtin_isnan(fv) ? INT32_MAX :
+                         (fv >= 2147483648.0f) ? INT32_MAX :
+                         (fv < -2147483648.0f) ? INT32_MIN : (int32_t)fv;
+            ctx->fregs[rd] = (uint32_t)iv;
+            break;
+        }
+        case 7U: { /* FTINTRZ.L.S */
+            float fv = bits_to_f32((uint32_t)ctx->fregs[rj]);
+            int64_t lv = __builtin_isnan(fv) ? INT64_MAX :
+                         (fv >= 9223372036854775808.0f) ? INT64_MAX :
+                         (fv < -9223372036854775808.0f) ? INT64_MIN : (int64_t)fv;
+            ctx->fregs[rd] = (uint64_t)lv;
+            break;
+        }
+        default: break;
+    }
+    return 0;
+}
+
+int64_t aerovm_la64_jit_helper_fcmp_d(aerovm_cpu_t *ctx, uint64_t insn64) {
+    uint32_t insn  = (uint32_t)insn64;
+    uint32_t cd    = (insn >> 7) & 7U;
+    uint32_t f3    = (insn >> 12) & 7U;
+    uint32_t rj    = (insn >> 15) & 0x1FU;
+    uint32_t rk    = (insn >> 20) & 0x1FU;
+    uint32_t ccode = (insn >> 27) & 0x1FU;
+    bool un, eq, lt;
+    if (f3 == 1U) { /* Single-precision FCMP.cond.S */
+        float a = bits_to_f32((uint32_t)ctx->fregs[rj]);
+        float b = bits_to_f32((uint32_t)ctx->fregs[rk]);
+        un = __builtin_isnan(a) || __builtin_isnan(b);
+        eq = !un && (a == b);
+        lt = !un && (a < b);
+    } else {
+        double a = bits_to_f64(ctx->fregs[rj]);
+        double b = bits_to_f64(ctx->fregs[rk]);
+        un = __builtin_isnan(a) || __builtin_isnan(b);
+        eq = !un && (a == b);
+        lt = !un && (a < b);
+    }
+    bool res = false;
+    switch (ccode) {
+        case 0x0U: res = false; break;
+        case 0x1U: res = lt; break;
+        case 0x2U: res = eq; break;
+        case 0x3U: res = lt || eq; break;
+        case 0x4U: res = un; break;
+        case 0x5U: res = un || lt; break;
+        case 0x6U: res = un || eq; break;
+        case 0x7U: res = un || lt || eq; break;
+        case 0x8U: res = !un && !eq; break;
+        case 0xAU: res = !un; break;
+        case 0xCU: res = un || !eq; break;
+        default: break;
+    }
+    if (res) ctx->la64.fcc |= (uint8_t)(1U << cd);
+    else     ctx->la64.fcc &= (uint8_t)~(1U << cd);
+    return 0;
+}
+
 /* C Helper invoked from Native Host JIT (`IKIND_SYS_HELPER`) for non-lowered LA64 ops */
 static int64_t aerovm_la64_jit_helper_sys(aerovm_cpu_t *ctx, uint32_t insn,
                                           uint64_t packed_len_ret, uint64_t r12_tb_start) {
@@ -1543,6 +1793,7 @@ static int64_t aerovm_la64_jit_helper_sys(aerovm_cpu_t *ctx, uint32_t insn,
     rv64_clint_flush_steps(ctx, r12_at_insn);
     la64_timer_tick(ctx, rv64_jit_helper_rdtime(ctx));
 
+    uint64_t prev_crmd_mode = ctx->la64.crmd & (LA64_CRMD_PLV_MASK | LA64_CRMD_DA | LA64_CRMD_PG);
     uint64_t next_pc = ctx->pc + 4ULL;
     uint64_t tc = 0ULL, tv = 0ULL;
     int st = aerovm_la64_exec_insn(ctx, insn, &next_pc, &tc, &tv);
@@ -1550,9 +1801,30 @@ static int64_t aerovm_la64_jit_helper_sys(aerovm_cpu_t *ctx, uint32_t insn,
 
     if (RV_LIKELY(st == STEP_OK)) {
         ctx->pc = next_pc;
-        ctx->jit_flags_dirty = 1U;
+        la64_sync_ext_irq_from_mip(ctx);
+        bool irq_ready = ((ctx->la64.crmd & LA64_CRMD_IE) != 0ULL) && (la64_pending_irqs(ctx) != 0ULL);
         if ((insn >> 26) == 0x01U) {
-            ctx->jit_check_irq = 2U;
+            bool is_csr_op = ((insn >> 24) == 0x04U);
+            bool is_pure_read = (is_csr_op && (((insn >> 5) & 0x1FU) == 0U)) ||
+                                ((insn >> 22) == 0x018U) ||
+                                ((insn >> 18) == 0x0190U) ||
+                                ((insn >> 18) == 0x0191U) ||
+                                (((insn >> 10) >= 0x19200U) && ((insn >> 10) <= 0x19203U));
+            bool is_crmd_ie_only = is_csr_op && (((insn >> 10) & 0x3FFFU) == LA64_CSR_CRMD) &&
+                ((ctx->la64.crmd & (LA64_CRMD_PLV_MASK | LA64_CRMD_DA | LA64_CRMD_PG)) == prev_crmd_mode);
+            if (!is_pure_read && !is_crmd_ie_only) {
+                ctx->jit_flags_dirty = 1U;
+            }
+            bool wrote_tcfg = is_csr_op && (((insn >> 5) & 0x1FU) != 0U) &&
+                              (((insn >> 10) & 0x3FFFU) == LA64_CSR_TCFG);
+            if (irq_ready || wrote_tcfg) {
+                ctx->jit_check_irq = 3U;
+            }
+        } else if ((insn >> 10) == 0x04530U) { /* MOVGR2FCSR may update rounding mode */
+            ctx->jit_flags_dirty = 1U;
+            if (RV_UNLIKELY(irq_ready)) ctx->jit_check_irq = 3U;
+        } else if (RV_UNLIKELY(irq_ready)) {
+            ctx->jit_check_irq = 3U;
         }
         return (int64_t)(retired_before + 1ULL);
     }
@@ -1571,7 +1843,7 @@ static int64_t aerovm_la64_jit_helper_sys(aerovm_cpu_t *ctx, uint32_t insn,
         ctx->pc = next_pc;
         la64_sync_ext_irq_from_mip(ctx);
         if (la64_pending_irqs(ctx) != 0ULL) {
-            ctx->jit_check_irq = 1U;
+            ctx->jit_check_irq = 3U;
         } else {
             ctx->jit_exit_code = RV_EXIT_WFI;
             ctx->jit_vm_exit_steps++;
@@ -1681,6 +1953,9 @@ static int32_t aerovm_la64_run_slice(aerovm_cpu_t *ctx, int32_t maxSteps,
         /* 2. Native Host JIT Fast Path (x86-64 / AArch64) */
         if (RV_LIKELY(ctx->jit_enabled != 0 && ctx->jit_failed == 0)) {
             int64_t jit_budget = (int64_t)(maxSteps - steps);
+            if (live_wallclock && jit_budget > 262144) {
+                jit_budget = 262144;
+            }
             if (ctx->la64.timer_active && ticks_per_256 > 0ULL && mtime < ctx->la64.timer_deadline) {
                 uint64_t delta = ctx->la64.timer_deadline - mtime;
                 uint64_t batches = (delta - 1ULL) / ticks_per_256 + 1ULL;
@@ -1708,6 +1983,10 @@ static int32_t aerovm_la64_run_slice(aerovm_cpu_t *ctx, int32_t maxSteps,
                     steps += (int32_t)executed;
                     clint_accum = clint_live.clint_accum;
                     mtime = clint_live.mtime;
+                    if (live_wallclock) {
+                        uint64_t live = rv64_jit_helper_rdtime(ctx);
+                        if (live > mtime) mtime = live;
+                    }
                     la64_timer_tick(ctx, mtime);
                 }
                 if (RV_UNLIKELY(ctx->jit_exit_code != 0U)) {
@@ -1722,7 +2001,8 @@ static int32_t aerovm_la64_run_slice(aerovm_cpu_t *ctx, int32_t maxSteps,
                     }
                     break;
                 }
-                if (executed > 0) continue;
+                if (executed > 0 && ctx->jit_need_interp == 0U) continue;
+                ctx->jit_need_interp = 0U;
             }
         }
 
@@ -1800,8 +2080,11 @@ static int32_t aerovm_la64_run_slice(aerovm_cpu_t *ctx, int32_t maxSteps,
     out[0] = exit_code;
     out[1] = steps;
     out[7] = (int64_t)mtime;
-    /* Expose non-zero pending IRQ indicator in out[8] so aerovm_control WFI wait wakes immediately! */
+    /* Expose non-zero pending IRQ indicator in out[8] and LA64 timer deadline in out[9..11] */
     out[8] = (int64_t)(rv64_mip_load_atomic(ctx) | (la64_pending_irqs(ctx) ? RV_MIP_MEIP : 0ULL));
+    out[9] = 1;
+    out[10] = ctx->la64.timer_active ? (int64_t)ctx->la64.timer_deadline : (int64_t)UINT64_MAX;
+    out[11] = ctx->la64.timer_active ? 1 : 0;
     out[12] = (m != NULL && __atomic_load_n(&m->fast_uart_tx_count, __ATOMIC_ACQUIRE) != 0U) ? 1 : 0;
     out[13] = slice_state_dirty_out(ctx);
     return exit_code;

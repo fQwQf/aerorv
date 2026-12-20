@@ -749,6 +749,8 @@ int64_t rv64_jit_helper_priv(aerovm_cpu_t *ctx, uint64_t insn, uint64_t len, uin
 #endif
 int64_t rv64_jit_helper_csr(aerovm_cpu_t *ctx, uint64_t insn, uint64_t packed_len_ret, uint64_t r12_tb_start);
 int64_t rv64_jit_helper_fp_mid(aerovm_cpu_t *ctx, uint64_t insn);
+int64_t aerovm_la64_jit_helper_fcmp_d(aerovm_cpu_t *ctx, uint64_t insn64);
+int64_t aerovm_la64_jit_helper_fp_conv(aerovm_cpu_t *ctx, uint64_t insn64);
 int64_t rv64_jit_helper_cbo_zero(aerovm_cpu_t *ctx, uint64_t insn, uint64_t packed_len_ret, uint64_t r12_tb_start);
 int64_t rv64_jit_helper_vec(aerovm_cpu_t *ctx, uint64_t insn, uint64_t packed_len_ret, uint64_t r12_tb_start);
 int64_t rv64_jit_helper_vec_slow(aerovm_cpu_t *ctx, uint64_t insn, uint64_t insn_len, uint64_t retired_before);

@@ -21,7 +21,7 @@ static inline uint32_t jit_pass_run_load_burst(aerovm_jit_opt_ctx_t *ctx, void *
     while (i + 1U < count) {
         const jit_insn_t *h = &insns[i];
         if (jit_ir_state_at(plan, i) == AEROVM_JIT_IR_DEAD_SKIP ||
-            h->ikind != IKIND_INLINE || h->opcode != 0x03U ||
+            h->ikind != IKIND_INLINE || h->opcode != 0x03U || h->jal_link_off != 0U ||
             h->rs1 == 0U || h->rd == h->rs1) {
             i++;
             continue;
@@ -37,7 +37,7 @@ static inline uint32_t jit_pass_run_load_burst(aerovm_jit_opt_ctx_t *ctx, void *
         while (i + len < count && len < 12U) {
             const jit_insn_t *nx = &insns[i + len];
             if (jit_ir_state_at(plan, i + len) == AEROVM_JIT_IR_DEAD_SKIP ||
-                nx->ikind != IKIND_INLINE ||
+                nx->ikind != IKIND_INLINE || nx->jal_link_off != 0U ||
                 nx->opcode != 0x03U || nx->rs1 != base) {
                 break;
             }

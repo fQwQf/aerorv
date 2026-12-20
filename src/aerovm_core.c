@@ -676,13 +676,16 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
     }
 
     aerovm_vm_core_t *m = ctx->machine;
+    const bool is_la64 = RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64);
+    const uint64_t sc_ok_val   = is_la64 ? 1ULL : 0ULL;
+    const uint64_t sc_fail_val = is_la64 ? 0ULL : 1ULL;
     bool smp = (ctx->num_harts > 1U);
     uint64_t addr = ctx->regs[rs1];
     bool xlate = needs_data_translation(ctx);
 
     if (f3 == 2U) { /* 32-bit .W */
         if ((addr & 3ULL) != 0ULL) {
-            *trap_cause = is_lr ? RV_CAUSE_LOAD_MISALIGNED : RV_CAUSE_STORE_MISALIGNED;
+            *trap_cause = is_la64 ? LA64_EXCCODE_ALE : (is_lr ? RV_CAUSE_LOAD_MISALIGNED : RV_CAUSE_STORE_MISALIGNED);
             *trap_tval = addr;
             return false;
         }
@@ -692,8 +695,8 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
                 return false;
             }
             if (!ram_in_bounds(ctx, pa, 4ULL)) {
-                *trap_cause = RV_CAUSE_LOAD_ACCESS_FAULT;
-                *trap_tval = pa;
+                *trap_cause = is_la64 ? LA64_CAUSE_ADEM : RV_CAUSE_LOAD_ACCESS_FAULT;
+                *trap_tval = is_la64 ? addr : pa;
                 return false;
             }
             uint64_t off = pa - m->ram_base;
@@ -701,8 +704,8 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
             if (smp) {
                 uint8_t *page = ram_get_or_alloc_page_m(m, ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
                 if (RV_UNLIKELY(page == NULL)) {
-                    *trap_cause = RV_CAUSE_LOAD_ACCESS_FAULT;
-                    *trap_tval = pa;
+                    *trap_cause = is_la64 ? LA64_CAUSE_ADEM : RV_CAUSE_LOAD_ACCESS_FAULT;
+                    *trap_tval = is_la64 ? addr : pa;
                     return false;
                 }
                 uint32_t *ptr = (uint32_t *)(page + (off & RV_RAM_PAGE_MASK));
@@ -725,16 +728,16 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
             set_reservation_valid(ctx, 0);
             if (ok) {
                 if (!ram_in_bounds(ctx, pa, 4ULL)) {
-                    *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
-                    *trap_tval = pa;
+                    *trap_cause = is_la64 ? LA64_CAUSE_ADEM : RV_CAUSE_STORE_ACCESS_FAULT;
+                    *trap_tval = is_la64 ? addr : pa;
                     return false;
                 }
                 uint64_t off = pa - m->ram_base;
                 if (smp) {
                     uint8_t *page = ram_get_or_alloc_page_m(m, ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
                     if (RV_UNLIKELY(page == NULL)) {
-                        *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
-                        *trap_tval = pa;
+                        *trap_cause = is_la64 ? LA64_CAUSE_ADEM : RV_CAUSE_STORE_ACCESS_FAULT;
+                        *trap_tval = is_la64 ? addr : pa;
                         return false;
                     }
                     uint32_t *ptr = (uint32_t *)(page + (off & RV_RAM_PAGE_MASK));
@@ -745,13 +748,13 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
                     if (cas_ok) {
                         rv64_jit_smc_write_range(ctx, off, 4U);
                     }
-                    if (rd != 0U) ctx->regs[rd] = cas_ok ? 0ULL : 1ULL;
+                    if (rd != 0U) ctx->regs[rd] = cas_ok ? sc_ok_val : sc_fail_val;
                 } else {
                     ram_write_u32_off(ctx, off, (uint32_t)ctx->regs[rs2]);
-                    if (rd != 0U) ctx->regs[rd] = 0ULL;
+                    if (rd != 0U) ctx->regs[rd] = sc_ok_val;
                 }
             } else {
-                if (rd != 0U) ctx->regs[rd] = 1ULL;
+                if (rd != 0U) ctx->regs[rd] = sc_fail_val;
             }
             return true;
         }
@@ -760,8 +763,8 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
             return false;
         }
         if (!ram_in_bounds(ctx, pa, 4ULL)) {
-            *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
-            *trap_tval = pa;
+            *trap_cause = is_la64 ? LA64_CAUSE_ADEM : RV_CAUSE_STORE_ACCESS_FAULT;
+            *trap_tval = is_la64 ? addr : pa;
             return false;
         }
         uint64_t off = pa - m->ram_base;
@@ -770,8 +773,8 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
         if (smp) {
             uint8_t *page = ram_get_or_alloc_page_m(m, ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
             if (RV_UNLIKELY(page == NULL)) {
-                *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
-                *trap_tval = pa;
+                *trap_cause = is_la64 ? LA64_CAUSE_ADEM : RV_CAUSE_STORE_ACCESS_FAULT;
+                *trap_tval = is_la64 ? addr : pa;
                 return false;
             }
             uint32_t *ptr = (uint32_t *)(page + (off & RV_RAM_PAGE_MASK));
@@ -827,7 +830,7 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
         return true;
     } else { /* 64-bit .D */
         if ((addr & 7ULL) != 0ULL) {
-            *trap_cause = is_lr ? RV_CAUSE_LOAD_MISALIGNED : RV_CAUSE_STORE_MISALIGNED;
+            *trap_cause = is_la64 ? LA64_EXCCODE_ALE : (is_lr ? RV_CAUSE_LOAD_MISALIGNED : RV_CAUSE_STORE_MISALIGNED);
             *trap_tval = addr;
             return false;
         }
@@ -837,8 +840,8 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
                 return false;
             }
             if (!ram_in_bounds(ctx, pa, 8ULL)) {
-                *trap_cause = RV_CAUSE_LOAD_ACCESS_FAULT;
-                *trap_tval = pa;
+                *trap_cause = is_la64 ? LA64_CAUSE_ADEM : RV_CAUSE_LOAD_ACCESS_FAULT;
+                *trap_tval = is_la64 ? addr : pa;
                 return false;
             }
             uint64_t off = pa - m->ram_base;
@@ -846,8 +849,8 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
             if (smp) {
                 uint8_t *page = ram_get_or_alloc_page_m(m, ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
                 if (RV_UNLIKELY(page == NULL)) {
-                    *trap_cause = RV_CAUSE_LOAD_ACCESS_FAULT;
-                    *trap_tval = pa;
+                    *trap_cause = is_la64 ? LA64_CAUSE_ADEM : RV_CAUSE_LOAD_ACCESS_FAULT;
+                    *trap_tval = is_la64 ? addr : pa;
                     return false;
                 }
                 uint64_t *ptr = (uint64_t *)(page + (off & RV_RAM_PAGE_MASK));
@@ -870,16 +873,16 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
             set_reservation_valid(ctx, 0);
             if (ok) {
                 if (!ram_in_bounds(ctx, pa, 8ULL)) {
-                    *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
-                    *trap_tval = pa;
+                    *trap_cause = is_la64 ? LA64_CAUSE_ADEM : RV_CAUSE_STORE_ACCESS_FAULT;
+                    *trap_tval = is_la64 ? addr : pa;
                     return false;
                 }
                 uint64_t off = pa - m->ram_base;
                 if (smp) {
                     uint8_t *page = ram_get_or_alloc_page_m(m, ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
                     if (RV_UNLIKELY(page == NULL)) {
-                        *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
-                        *trap_tval = pa;
+                        *trap_cause = is_la64 ? LA64_CAUSE_ADEM : RV_CAUSE_STORE_ACCESS_FAULT;
+                        *trap_tval = is_la64 ? addr : pa;
                         return false;
                     }
                     uint64_t *ptr = (uint64_t *)(page + (off & RV_RAM_PAGE_MASK));
@@ -890,13 +893,13 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
                     if (cas_ok) {
                         rv64_jit_smc_write_range(ctx, off, 8U);
                     }
-                    if (rd != 0U) ctx->regs[rd] = cas_ok ? 0ULL : 1ULL;
+                    if (rd != 0U) ctx->regs[rd] = cas_ok ? sc_ok_val : sc_fail_val;
                 } else {
                     ram_write_u64_off(ctx, off, ctx->regs[rs2]);
-                    if (rd != 0U) ctx->regs[rd] = 0ULL;
+                    if (rd != 0U) ctx->regs[rd] = sc_ok_val;
                 }
             } else {
-                if (rd != 0U) ctx->regs[rd] = 1ULL;
+                if (rd != 0U) ctx->regs[rd] = sc_fail_val;
             }
             return true;
         }
@@ -905,8 +908,8 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
             return false;
         }
         if (!ram_in_bounds(ctx, pa, 8ULL)) {
-            *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
-            *trap_tval = pa;
+            *trap_cause = is_la64 ? LA64_CAUSE_ADEM : RV_CAUSE_STORE_ACCESS_FAULT;
+            *trap_tval = is_la64 ? addr : pa;
             return false;
         }
         uint64_t off = pa - m->ram_base;
@@ -915,8 +918,8 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
         if (smp) {
             uint8_t *page = ram_get_or_alloc_page_m(m, ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
             if (RV_UNLIKELY(page == NULL)) {
-                *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
-                *trap_tval = pa;
+                *trap_cause = is_la64 ? LA64_CAUSE_ADEM : RV_CAUSE_STORE_ACCESS_FAULT;
+                *trap_tval = is_la64 ? addr : pa;
                 return false;
             }
             uint64_t *ptr = (uint64_t *)(page + (off & RV_RAM_PAGE_MASK));

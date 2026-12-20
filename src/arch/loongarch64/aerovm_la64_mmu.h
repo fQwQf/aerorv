@@ -38,16 +38,19 @@ uint64_t aerovm_la64_mmu_context_key(const aerovm_cpu_t *ctx) {
 
 uint32_t aerovm_la64_jit_compute_flags(const aerovm_cpu_t *ctx) {
     uint32_t plv = la64_cur_plv(ctx);
-    uint32_t f = TB_FLAG_LA64;
+    uint32_t f = TB_FLAG_LA64 | ((plv & 3U) << 5);
     if (!la64_is_paged(ctx)) {
         f |= 3U; /* Direct physical fetch mode (matches RV_PRIV_M direct physical path) */
     } else {
         /* Mapped mode: map PLV3(user)->0, PLV0(kernel)->1, PLV1/2->2, and keep exact PLV in [6:5] */
         uint32_t low = (plv == LA64_PLV3) ? 0U : (plv == LA64_PLV0) ? 1U : 2U;
-        f |= low | TB_FLAG_SV39 | ((plv & 3U) << 5);
+        f |= low | TB_FLAG_SV39;
     }
     if ((ctx->la64.euen & LA64_EUEN_FPE) != 0ULL) {
         f |= TB_FLAG_FP_ON;
+    }
+    if (ctx->la64.cntc == 0ULL) {
+        f |= TB_FLAG_TIME_OK;
     }
     uint32_t la_rm = (ctx->la64.fcsr0 >> 8) & 3U;
     /* Map LA64 RM (0=RNE, 1=RZ, 2=RP/+inf, 3=RM/-inf) to canonical RM (0=RNE, 1=RTZ, 2=RDN, 3=RUP) */
@@ -139,10 +142,74 @@ static bool la64_check_tlbelo_perms(uint64_t lo, uint32_t cur_plv, int acc, uint
     return true;
 }
 
-static void la64_tlb_install_entry(aerovm_cpu_t *ctx, uint32_t idx, uint64_t vppn,
+/* Map architectural TLB index (0..2047 STLB [way=10:8, set=7:0], 2048..2111 MTLB)
+ * to cache-contiguous storage slot so all 8 ways of an STLB set sit adjacent in L1D. */
+static inline uint32_t la64_tlb_arch_to_slot(uint32_t arch_idx) {
+    if (arch_idx < LA64_STLB_ENTRIES) {
+        uint32_t set = arch_idx & (LA64_STLB_SETS - 1U);
+        uint32_t way = (arch_idx >> 8) & (LA64_STLB_WAYS - 1U);
+        return (set << 3) | way;
+    }
+    return LA64_STLB_ENTRIES + ((arch_idx - LA64_STLB_ENTRIES) & (LA64_MTLB_ENTRIES - 1U));
+}
+
+static inline uint32_t la64_tlb_slot_to_arch(uint32_t slot) {
+    if (slot < LA64_STLB_ENTRIES) {
+        uint32_t set = slot >> 3;
+        uint32_t way = slot & 7U;
+        return (way << 8) | set;
+    }
+    return slot;
+}
+
+static inline uint8_t la64_eff_stlb_ps(const aerovm_cpu_t *ctx) {
+    uint8_t ps = (uint8_t)(ctx->la64.stlbps & 0x3FULL);
+    return (ps >= 12U && ps <= 30U) ? ps : 12U;
+}
+
+static inline bool la64_stlb_slot_is_noncanon(const aerovm_cpu_t *ctx, uint32_t slot, const la64_tlb_entry_t *ent) {
+    if (!ent->e || slot >= LA64_STLB_ENTRIES) return false;
+    uint8_t stlb_ps = la64_eff_stlb_ps(ctx);
+    uint32_t set = slot >> 3;
+    return (ent->ps != stlb_ps) || (((ent->vppn >> (stlb_ps + 1U)) & 0xFFULL) != (uint64_t)set);
+}
+
+static inline void la64_stlb_refresh_set_bit(aerovm_cpu_t *ctx, uint32_t set) {
+    uint32_t base = set << 3;
+    uint64_t any = 0ULL;
+    for (uint32_t w = 0U; w < LA64_STLB_WAYS; ++w) {
+        any |= ctx->la64.tlb[base + w].e;
+    }
+    if (any != 0ULL) ctx->la64.stlb_set_valid[set >> 6] |= (1ULL << (set & 63U));
+    else             ctx->la64.stlb_set_valid[set >> 6] &= ~(1ULL << (set & 63U));
+}
+
+static void la64_tlb_clear_entry_slot(aerovm_cpu_t *ctx, uint32_t slot) {
+    la64_tlb_entry_t *ent = &ctx->la64.tlb[slot];
+    if (!ent->e) return;
+    if (slot < LA64_STLB_ENTRIES) {
+        if (la64_stlb_slot_is_noncanon(ctx, slot, ent) && ctx->la64.stlb_noncanon_count > 0U) {
+            ctx->la64.stlb_noncanon_count--;
+        }
+        ent->e = 0U;
+        la64_stlb_refresh_set_bit(ctx, slot >> 3);
+    } else {
+        ent->e = 0U;
+        ctx->la64.mtlb_valid_mask &= ~(1ULL << (slot - LA64_STLB_ENTRIES));
+    }
+}
+
+static void la64_tlb_install_entry(aerovm_cpu_t *ctx, uint32_t arch_idx, uint64_t vppn,
                                    uint8_t ps, uint16_t asid, uint64_t lo0, uint64_t lo1, bool e) {
-    idx &= (LA64_TLB_ENTRIES - 1U);
-    la64_tlb_entry_t *ent = &ctx->la64.tlb[idx];
+    if (arch_idx >= LA64_TLB_ENTRIES) {
+        arch_idx = LA64_STLB_ENTRIES + (arch_idx & (LA64_MTLB_ENTRIES - 1U));
+    }
+    uint32_t slot = la64_tlb_arch_to_slot(arch_idx);
+    la64_tlb_entry_t *ent = &ctx->la64.tlb[slot];
+    if (ent->e && slot < LA64_STLB_ENTRIES &&
+        la64_stlb_slot_is_noncanon(ctx, slot, ent) && ctx->la64.stlb_noncanon_count > 0U) {
+        ctx->la64.stlb_noncanon_count--;
+    }
     if (ps < 12U) ps = 12U;
     if (ps > 30U) ps = 30U;
     uint64_t pair_mask = ~((1ULL << (ps + 1U)) - 1ULL) & LA64_PHYS_MASK;
@@ -153,17 +220,83 @@ static void la64_tlb_install_entry(aerovm_cpu_t *ctx, uint32_t idx, uint64_t vpp
     ent->ps = ps;
     ent->g = (uint8_t)(((lo0 & LA64_TLBELO_G) != 0ULL && (lo1 & LA64_TLBELO_G) != 0ULL) ? 1U : 0U);
     ent->e = e ? 1U : 0U;
+    if (slot < LA64_STLB_ENTRIES) {
+        if (ent->e && la64_stlb_slot_is_noncanon(ctx, slot, ent)) {
+            ctx->la64.stlb_noncanon_count++;
+        }
+        la64_stlb_refresh_set_bit(ctx, slot >> 3);
+    } else {
+        uint64_t bit = 1ULL << (slot - LA64_STLB_ENTRIES);
+        if (ent->e) ctx->la64.mtlb_valid_mask |= bit;
+        else        ctx->la64.mtlb_valid_mask &= ~bit;
+    }
 }
 
-static int la64_tlb_lookup(const aerovm_cpu_t *ctx, uint64_t va, uint16_t asid) {
+static inline uint32_t la64_tlb_choose_fill_arch_idx(aerovm_cpu_t *ctx, uint64_t vppn, uint8_t ps) {
+    uint8_t stlb_ps = la64_eff_stlb_ps(ctx);
+    uint32_t cur = ctx->la64.tlb_fill_cursor++;
+    if (RV_LIKELY(ps == stlb_ps)) {
+        uint32_t set = (uint32_t)((vppn >> (stlb_ps + 1U)) & (LA64_STLB_SETS - 1U));
+        uint32_t way = cur & (LA64_STLB_WAYS - 1U);
+        return (way << 8) | set;
+    }
+    return LA64_STLB_ENTRIES + (cur & (LA64_MTLB_ENTRIES - 1U));
+}
+
+/* Returns internal storage `slot` (0..2111), or -1 on miss. */
+static int la64_tlb_lookup_slot(const aerovm_cpu_t *ctx, uint64_t va, uint16_t asid) {
     uint64_t va48 = va & LA64_PHYS_MASK;
-    for (uint32_t i = 0U; i < LA64_TLB_ENTRIES; ++i) {
-        const la64_tlb_entry_t *ent = &ctx->la64.tlb[i];
+    uint8_t stlb_ps = la64_eff_stlb_ps(ctx);
+    uint32_t set = (uint32_t)((va48 >> (stlb_ps + 1U)) & (LA64_STLB_SETS - 1U));
+
+    /* 1. O(1) 8-way set-associative STLB probe */
+    if (((ctx->la64.stlb_set_valid[set >> 6] >> (set & 63U)) & 1ULL) != 0ULL) {
+        uint64_t stlb_pair_mask = ~((1ULL << (stlb_ps + 1U)) - 1ULL) & LA64_PHYS_MASK;
+        uint64_t want_vppn = va48 & stlb_pair_mask;
+        uint32_t base = set << 3;
+        for (uint32_t w = 0U; w < LA64_STLB_WAYS; ++w) {
+            const la64_tlb_entry_t *ent = &ctx->la64.tlb[base + w];
+            if (!ent->e) continue;
+            if (!ent->g && ent->asid != asid) continue;
+            if (RV_LIKELY(ent->ps == stlb_ps)) {
+                if (ent->vppn == want_vppn) return (int)(base + w);
+            } else {
+                uint64_t pm = ~((1ULL << (ent->ps + 1U)) - 1ULL) & LA64_PHYS_MASK;
+                if ((va48 & pm) == ent->vppn) return (int)(base + w);
+            }
+        }
+    }
+
+    /* 2. Fast bitmask-driven 64-entry fully-associative MTLB probe */
+    uint64_t mm = ctx->la64.mtlb_valid_mask;
+    while (mm != 0ULL) {
+        uint32_t k = (uint32_t)__builtin_ctzll(mm);
+        mm &= mm - 1ULL;
+        uint32_t slot = LA64_STLB_ENTRIES + k;
+        const la64_tlb_entry_t *ent = &ctx->la64.tlb[slot];
         if (!ent->e) continue;
         if (!ent->g && ent->asid != asid) continue;
         uint64_t pair_mask = ~((1ULL << (ent->ps + 1U)) - 1ULL) & LA64_PHYS_MASK;
-        if ((va48 & pair_mask) == ent->vppn) {
-            return (int)i;
+        if ((va48 & pair_mask) == ent->vppn) return (int)slot;
+    }
+
+    /* 3. Rare fallback only if guest explicitly placed a non-canonical entry in STLB via TLBWR */
+    if (RV_UNLIKELY(ctx->la64.stlb_noncanon_count != 0U)) {
+        for (uint32_t word = 0U; word < 4U; ++word) {
+            uint64_t sm = ctx->la64.stlb_set_valid[word];
+            while (sm != 0ULL) {
+                uint32_t b = (uint32_t)__builtin_ctzll(sm);
+                sm &= sm - 1ULL;
+                uint32_t s = (word << 6) | b;
+                if (s == set) continue;
+                uint32_t base = s << 3;
+                for (uint32_t w = 0U; w < LA64_STLB_WAYS; ++w) {
+                    const la64_tlb_entry_t *ent = &ctx->la64.tlb[base + w];
+                    if (!ent->e || (!ent->g && ent->asid != asid)) continue;
+                    uint64_t pm = ~((1ULL << (ent->ps + 1U)) - 1ULL) & LA64_PHYS_MASK;
+                    if ((va48 & pm) == ent->vppn) return (int)(base + w);
+                }
+            }
         }
     }
     return -1;
@@ -223,6 +356,7 @@ static bool la64_walk_page_table(aerovm_cpu_t *ctx, uint64_t va, uint32_t cur_pl
         }
         /* Check Directory Huge-Page Leaf (bit 6 = HUGE) */
         if ((entry & LA64_TLBELO_HUGE) != 0ULL) {
+            ctx->la64.has_huge_ptw = 1U;
             uint64_t lo = entry & ~LA64_TLBELO_HGLOBAL;
             if ((entry & LA64_TLBELO_HGLOBAL) != 0ULL) lo |= LA64_TLBELO_G;
             else lo &= ~LA64_TLBELO_G;
@@ -250,15 +384,18 @@ static bool la64_walk_page_table(aerovm_cpu_t *ctx, uint64_t va, uint32_t cur_pl
         return false;
     }
 
-    /* Install refilled pair into architectural MTLB */
-    uint32_t fill_idx = (ctx->la64.tlb_fill_cursor++) & (LA64_TLB_ENTRIES - 1U);
-    uint16_t cur_asid = (uint16_t)(ctx->la64.asid & 0x3FFU);
-    la64_tlb_install_entry(ctx, fill_idx, va, (uint8_t)ptbase, cur_asid, pte0, pte1, true);
-
     uint64_t lo = ((pt_idx & 1ULL) != 0ULL) ? pte1 : pte0;
     if (!la64_check_tlbelo_perms(lo, cur_plv, acc, out_cause)) {
         return false;
     }
+
+    /* Install validated pair into architectural STLB/MTLB (updating existing slot in-place if present) */
+    uint16_t cur_asid = (uint16_t)(ctx->la64.asid & 0x3FFU);
+    int exist_slot = la64_tlb_lookup_slot(ctx, va, cur_asid);
+    uint32_t fill_idx = (exist_slot >= 0)
+        ? la64_tlb_slot_to_arch((uint32_t)exist_slot)
+        : la64_tlb_choose_fill_arch_idx(ctx, va, (uint8_t)ptbase);
+    la64_tlb_install_entry(ctx, fill_idx, va, (uint8_t)ptbase, cur_asid, pte0, pte1, true);
     uint64_t page_off_mask = (1ULL << ptbase) - 1ULL;
     uint64_t pa_base = (lo & LA64_TLBELO_PPN_MASK) & ~page_off_mask;
     *out_pa = pa_base | (va & page_off_mask);
@@ -307,26 +444,30 @@ static bool aerovm_la64_mmu_translate(aerovm_cpu_t *ctx, uint64_t va, int acc,
         return false;
     }
 
-    /* 4. Probe 64-entry architectural unified MTLB */
+    /* 4. Probe 2048-entry STLB + 64-entry MTLB */
     uint16_t cur_asid = (uint16_t)(ctx->la64.asid & 0x3FFU);
-    int hit = la64_tlb_lookup(ctx, va, cur_asid);
-    if (hit >= 0) {
-        const la64_tlb_entry_t *ent = &ctx->la64.tlb[hit];
+    int hit_slot = la64_tlb_lookup_slot(ctx, va, cur_asid);
+    if (hit_slot >= 0) {
+        const la64_tlb_entry_t *ent = &ctx->la64.tlb[hit_slot];
         uint32_t odd = (uint32_t)((va >> ent->ps) & 1ULL);
         uint64_t lo = ent->lo[odd];
-        uint64_t ec = 0ULL;
-        if (!la64_check_tlbelo_perms(lo, cur_plv, acc, &ec)) {
-            *trap_cause = ec;
-            *trap_tval = va;
-            return false;
+        /* Under HPTW (CSR.PWCH.HPTW_En), an unpopulated sibling half (V==0) triggers HPTW re-walk
+         * because Linux handle_tlb_{load,store}_ptw updates RAM PTEs without issuing INVTLB. */
+        if (!((ctx->la64.pwch & LA64_PWCH_HPTW_EN) != 0ULL && (lo & LA64_TLBELO_V) == 0ULL)) {
+            uint64_t ec = 0ULL;
+            if (!la64_check_tlbelo_perms(lo, cur_plv, acc, &ec)) {
+                *trap_cause = ec;
+                *trap_tval = va;
+                return false;
+            }
+            uint64_t page_off_mask = (1ULL << ent->ps) - 1ULL;
+            uint64_t pa = ((lo & LA64_TLBELO_PPN_MASK) & ~page_off_mask) | (va & page_off_mask);
+            *out_pa = pa;
+            if (out_host_page != NULL) {
+                *out_host_page = mmu_resolve_host_page(ctx, pa & ~0xFFFULL, acc == RV_ACC_STORE);
+            }
+            return true;
         }
-        uint64_t page_off_mask = (1ULL << ent->ps) - 1ULL;
-        uint64_t pa = ((lo & LA64_TLBELO_PPN_MASK) & ~page_off_mask) | (va & page_off_mask);
-        *out_pa = pa;
-        if (out_host_page != NULL) {
-            *out_host_page = mmu_resolve_host_page(ctx, pa & ~0xFFFULL, acc == RV_ACC_STORE);
-        }
-        return true;
     }
 
     /* 5. Software TLB Refill Exception when TLBRENTRY != 0 and HPTW_En == 0 */

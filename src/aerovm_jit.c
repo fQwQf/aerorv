@@ -243,8 +243,9 @@ bool rv64_jit_ensure_init(aerovm_cpu_t *ctx) {
     jit->ss_table = (rv64_ss_tb_t *)calloc(RV_JIT_SS_SIZE, sizeof(rv64_ss_tb_t));
     uint32_t pages_4k = (m->smc_code_page_4k_len > 0U) ? m->smc_code_page_4k_len : calc_code_page_4k_len(m->ram_size);
     jit->page_tb_head = (int32_t *)malloc(pages_4k * sizeof(int32_t));
+    jit->page_va = (rv64_page_va_t *)calloc(pages_4k, sizeof(rv64_page_va_t));
     if (jit->tb_pool == NULL || jit->phys_ht_head == NULL || jit->l1_cache == NULL ||
-        jit->icache == NULL ||
+        jit->icache == NULL || jit->page_va == NULL ||
         jit->cross_chains == NULL || jit->ss_table == NULL || jit->page_tb_head == NULL) {
         free(jit->tb_pool);
         free(jit->phys_ht_head);
@@ -253,6 +254,7 @@ bool rv64_jit_ensure_init(aerovm_cpu_t *ctx) {
         free(jit->cross_chains);
         free(jit->ss_table);
         free(jit->page_tb_head);
+        free(jit->page_va);
         rv64_jit_os_free(jit);
         free(jit);
         ctx->jit_failed = 1;
@@ -318,6 +320,7 @@ bool rv64_jit_ensure_init(aerovm_cpu_t *ctx) {
         free(jit->cross_chains);
         free(jit->ss_table);
         free(jit->page_tb_head);
+        free(jit->page_va);
         rv64_jit_os_free(jit);
         free(jit);
         ctx->jit_failed = 1;
@@ -362,6 +365,7 @@ void rv64_jit_destroy(aerovm_cpu_t *ctx) {
     free(jit->cross_chains);
     free(jit->ss_table);
     free(jit->page_tb_head);
+    free(jit->page_va);
     free(jit);
     ctx->jit = NULL;
     ctx->jit_l1_cache = NULL;
@@ -378,6 +382,9 @@ void rv64_jit_invalidate_va_cache(aerovm_cpu_t *ctx) {
     jit->va_gen++;
     if (JIT_UNLIKELY(jit->va_gen == 0ULL)) {
         memset(jit->l1_cache, 0, RV_JIT_L1_SIZE * sizeof(rv64_l1_entry_t));
+        if (jit->icache != NULL) {
+            memset(jit->icache, 0, RV_JIT_IC_SIZE * sizeof(rv64_l1_entry_t));
+        }
         jit->va_gen = 1ULL;
     }
     memset(jit->l1_va_page_filter, 0, sizeof(jit->l1_va_page_filter));
@@ -507,6 +514,10 @@ void rv64_jit_invalidate_phys_page(aerovm_cpu_t *ctx, uint32_t ram_page_4k) {
         tid = next_tid;
     }
     jit->page_tb_head[ram_page_4k] = -1;
+    if (jit->page_va != NULL) {
+        jit->page_va[ram_page_4k].tag = 0ULL;
+        jit->page_va[ram_page_4k].va_page = UINT64_MAX;
+    }
     jit->smc_gen++;
     rv64_jit_invalidate_va_cache(ctx);
 }
@@ -584,6 +595,9 @@ static void rv64_jit_flush_body(aerovm_cpu_t *ctx) {
     if (jit->ss_table != NULL) {
         memset(jit->ss_table, 0, RV_JIT_SS_SIZE * sizeof(rv64_ss_tb_t));
     }
+    if (jit->page_va != NULL && jit->page_tb_head_len > 0U) {
+        memset(jit->page_va, 0, (size_t)jit->page_tb_head_len * sizeof(rv64_page_va_t));
+    }
     jit->compiled_blocks = 0;
     jit->ic_used = 0U;
     jit->flush_gen++;
@@ -601,13 +615,19 @@ void rv64_jit_on_ram_resize(aerovm_cpu_t *ctx) {
     uint32_t new_len = (m->smc_code_page_4k_len > 0U) ? m->smc_code_page_4k_len : calc_code_page_4k_len(m->ram_size);
     if (new_len != jit->page_tb_head_len) {
         int32_t *new_heads = (int32_t *)malloc(new_len * sizeof(int32_t));
-        if (new_heads != NULL) {
+        rv64_page_va_t *new_va = (rv64_page_va_t *)calloc(new_len, sizeof(rv64_page_va_t));
+        if (new_heads != NULL && new_va != NULL) {
             for (uint32_t i = 0U; i < new_len; i++) {
                 new_heads[i] = -1;
             }
             free(jit->page_tb_head);
+            free(jit->page_va);
             jit->page_tb_head = new_heads;
+            jit->page_va = new_va;
             jit->page_tb_head_len = new_len;
+        } else {
+            free(new_heads);
+            free(new_va);
         }
     }
 }
@@ -1893,12 +1913,15 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
             jit_insn_t cand;
             la64_jit_decode_insn(insn, cur_pc, page_base_va, flags, &cand,
                                  &is_term, &uses_slow, &writes_fp, &is_fp_op);
-            if (uses_slow && slow_op_count >= (JIT_MAX_SLOW_STUBS - 3)) {
+            if (uses_slow && slow_op_count >= (JIT_MAX_SLOW_STUBS - 4)) {
                 break;
             }
             insns[count] = cand;
             jit_insn_t *in = &insns[count];
-            if (uses_slow) { seen_slow_op = true; slow_op_count++; }
+            if (uses_slow) {
+                seen_slow_op = true;
+                slow_op_count += (in->opcode == 0x73U && in->f3 == 5U) ? 2 : 1;
+            }
             if (writes_fp && !tb_writes_fp) {
                 if (seen_slow_op) has_slow_before_first_fp_write = true;
                 tb_writes_fp = true;
@@ -1906,7 +1929,7 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
             if (is_fp_op) tb_has_fp_op = true;
             count++;
             if (in->ikind == IKIND_INLINE && in->opcode == 0x6FU) {
-                uint64_t target_pc = cur_pc + (uint64_t)jit_imm_j(in->insn);
+                uint64_t target_pc = cur_pc + (uint64_t)jit_jal_imm_in(in);
                 bool already_visited = (target_pc == start_pc);
                 if (!already_visited) {
                     for (uint16_t k = 0U; k < count; k++) {
@@ -1930,7 +1953,7 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
                 bool trace_fallthrough =
                     !is_single_step &&
                     (in->ikind == IKIND_INLINE && in->opcode == 0x63U &&
-                     jit_imm_b(in->insn) > 0 && count < max_insns &&
+                     jit_br_imm_in(in) > 0 && count < max_insns &&
                      count < RV_JIT_TRACE_MAX_INSNS);
                 if (!trace_fallthrough) {
                     ended_with_term = true;
@@ -2145,12 +2168,12 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
     if (!is_cross_page_tb && (jit->allow_tail_self_loop || !is_single_step)) {
         const jit_insn_t *last = &insns[count - 1U];
         if (last->ikind == IKIND_INLINE && last->opcode == 0x63U) {
-            uint64_t taken_pc = last->pc + (uint64_t)jit_imm_b(last->insn);
+            uint64_t taken_pc = last->pc + (uint64_t)jit_br_imm_in(last);
             if (taken_pc == start_pc) {
                 is_self_loop = true;
             }
         } else if (last->ikind == IKIND_INLINE && last->opcode == 0x6FU && !last->is_inlined_jal) {
-            uint64_t target_pc = last->pc + (uint64_t)jit_imm_j(last->insn);
+            uint64_t target_pc = last->pc + (uint64_t)jit_jal_imm_in(last);
             if (target_pc == start_pc) {
                 is_self_loop = true;
             }
@@ -2205,7 +2228,7 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
                     if (in->f3 == 0U || in->f3 == 4U || in->f3 == 6U || in->f3 == 7U) {
                         trait_alu_imm++;
                     }
-                    if (in->f3 == 4U && (in->insn >> 20) == 0xFFFU) {
+                    if (in->f3 == 4U && in->jal_link_off == 0U && (in->insn >> 20) == 0xFFFU) {
                         tb_traits |= AEROVM_JIT_TRAIT_NOT_IMM;
                     }
                 }
@@ -2236,6 +2259,7 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
             case 0x03U:
                 trait_loads++;
                 if (in->rs1) gpr_score[in->rs1] += 2U;
+                if (in->jal_link_off == 2U && in->rs3) gpr_score[in->rs3] += 2U;
                 if (in->rd)  {
                     gpr_score[in->rd] += 2U;
                     gpr_written[in->rd] = true;
@@ -2244,6 +2268,7 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
                 break;
             case 0x23U:
                 if (in->rs1) gpr_score[in->rs1] += 2U;
+                if (in->jal_link_off == 2U && in->rs3) gpr_score[in->rs3] += 2U;
                 if (in->rs2) gpr_score[in->rs2] += 2U;
                 break;
             case 0x2FU:
@@ -2265,6 +2290,7 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
             case 0x07U:
                 if (in->f3 == 2U || in->f3 == 3U) {
                     if (in->rs1) gpr_score[in->rs1] += 2U;
+                    if (in->jal_link_off == 2U && in->rs3) gpr_score[in->rs3] += 2U;
                     if (in->f3 == 2U) fpr_used_s[in->rd] = true;
                     else { fpr_d_score[in->rd] += 2U; fpr_d_written[in->rd] = true; }
                 } else {
@@ -2275,6 +2301,7 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
             case 0x27U:
                 if (in->f3 == 2U || in->f3 == 3U) {
                     if (in->rs1) gpr_score[in->rs1] += 2U;
+                    if (in->jal_link_off == 2U && in->rs3) gpr_score[in->rs3] += 2U;
                     if (in->f3 == 2U) fpr_used_s[in->rs2] = true;
                     else fpr_d_score[in->rs2] += 2U;
                 } else {
@@ -2338,6 +2365,19 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
                 } else if (f7 == 0x51U) {
                     fpr_d_score[in->rs1] += 2U; fpr_d_score[in->rs2] += 2U;
                     if (in->rd) { gpr_score[in->rd] += 2U; gpr_written[in->rd] = true; }
+                } else if (f7 == 0x52U) {
+                    fpr_d_score[in->rs1] += 2U; fpr_d_score[in->rs2] += 2U;
+                } else if (f7 == 0x54U) {
+                    fpr_used_s[in->rs1] = true; fpr_used_s[in->rs2] = true;
+                } else if (f7 == 0x56U) {
+                    uint32_t sub = in->rs3;
+                    if (sub == 0U)      { fpr_used_s[in->rs1] = true; fpr_d_score[in->rd] += 2U; fpr_d_written[in->rd] = true; }
+                    else if (sub == 1U) { fpr_d_score[in->rs1] += 2U; fpr_d_score[in->rd] += 2U; fpr_d_written[in->rd] = true; }
+                    else if (sub == 2U) { fpr_d_score[in->rs1] += 2U; fpr_used_s[in->rd] = true; }
+                    else if (sub == 3U) { fpr_d_score[in->rs1] += 2U; fpr_d_score[in->rd] += 2U; fpr_d_written[in->rd] = true; }
+                    else if (sub == 5U) { fpr_d_score[in->rs1] += 2U; fpr_used_s[in->rd] = true; }
+                    else if (sub == 7U) { fpr_used_s[in->rs1] = true; fpr_d_score[in->rd] += 2U; fpr_d_written[in->rd] = true; }
+                    else                { fpr_used_s[in->rs1] = true; fpr_used_s[in->rd] = true; }
                 } else if (f7 == 0x61U || f7 == 0x71U) {
                     fpr_d_score[in->rs1] += 2U;
                     if (in->rd) { gpr_score[in->rd] += 2U; gpr_written[in->rd] = true; }
@@ -2353,8 +2393,15 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
                         gpr_score[in->rs1] += 2U;
                     }
                 } else {
-                    if ((in->f3 == 1U || in->f3 == 2U || in->f3 == 3U) && in->rs1 != 0U) {
+                    if ((in->f3 == 1U || in->f3 == 2U || in->f3 == 3U || in->f3 == 5U) && in->rs1 != 0U) {
                         gpr_score[in->rs1] += 2U;
+                    }
+                    if (in->jal_link_off != 0U && (in->f3 == 3U || in->f3 == 5U) && in->rs2 != 0U) {
+                        gpr_score[in->rs2] += 2U;
+                    }
+                    if (in->f3 == 4U && in->rs1 != 0U) {
+                        gpr_score[in->rs1] += 2U;
+                        gpr_written[in->rs1] = true;
                     }
                     if (in->rd != 0U) {
                         gpr_score[in->rd] += 2U;
@@ -2512,19 +2559,9 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
     jit->phys_ht_head[h] = tid;
 
     if ((ram_page_4k & RV_JIT_ROM_PAGE_FLAG) == 0U) {
-        int32_t old_head = jit->page_tb_head[ram_page_4k];
-        if (old_head >= 0) {
-            tb->sv39_va_tag = jit->tb_pool[old_head].sv39_va_tag;
-            tb->sv39_va_page = jit->tb_pool[old_head].sv39_va_page;
-        } else {
-            tb->sv39_va_tag = 0ULL;
-            tb->sv39_va_page = UINT64_MAX;
-        }
-        tb->next_on_page1 = old_head;
+        tb->next_on_page1 = jit->page_tb_head[ram_page_4k];
         jit->page_tb_head[ram_page_4k] = tid;
     } else {
-        tb->sv39_va_tag = 0ULL;
-        tb->sv39_va_page = UINT64_MAX;
         tb->next_on_page1 = -1;
     }
     tb->next_on_page2 = -1;
@@ -2682,6 +2719,28 @@ static inline void jit_apply_sfence(aerovm_cpu_t *ctx) {
     rv64_jit_invalidate_va_cache(ctx);
 }
 
+static inline void jit_observe_sv39_page_va(aerovm_cpu_t *ctx, rv64_jit_state_t *jit,
+                                            uint32_t pa_page, uint64_t cur_vp,
+                                            uint32_t *pending_patch_off_io) {
+    if ((pa_page & RV_JIT_ROM_PAGE_FLAG) != 0U || pa_page >= jit->page_tb_head_len ||
+        jit->page_va == NULL) {
+        return;
+    }
+    rv64_page_va_t *pva = &jit->page_va[pa_page];
+    if (pva->tag != ctx->jit_l1_tag) {
+        pva->tag = ctx->jit_l1_tag;
+        pva->va_page = cur_vp;
+    } else if (pva->va_page != cur_vp) {
+        if (pva->va_page != RV_VA_PAGE_ALIASED) {
+            pva->va_page = RV_VA_PAGE_ALIASED;
+            jit_unlink_cross_chains(jit);
+            if (pending_patch_off_io != NULL) {
+                *pending_patch_off_io = 0U;
+            }
+        }
+    }
+}
+
 static void jit_try_patch_chain(aerovm_cpu_t *ctx, rv64_jit_state_t *jit,
                                 uint32_t pending_patch_off, uint32_t pending_patch_flags,
                                 uint32_t pending_patch_pa_page, uint8_t pending_patch_is_cross,
@@ -2707,14 +2766,13 @@ static void jit_try_patch_chain(aerovm_cpu_t *ctx, rv64_jit_state_t *jit,
     uint64_t src_vp = UINT64_MAX;
     if (can_cross && fetch_sv39) {
         if ((pending_patch_pa_page & RV_JIT_ROM_PAGE_FLAG) != 0U ||
-            pending_patch_pa_page >= jit->page_tb_head_len) {
+            pending_patch_pa_page >= jit->page_tb_head_len ||
+            jit->page_va == NULL) {
             can_cross = false;
         } else {
-            int32_t src_head = jit->page_tb_head[pending_patch_pa_page];
-            if (src_head >= 0 &&
-                jit->tb_pool[src_head].sv39_va_tag == ctx->jit_l1_tag &&
-                jit->tb_pool[src_head].sv39_va_page != RV_VA_PAGE_ALIASED) {
-                src_vp = jit->tb_pool[src_head].sv39_va_page;
+            const rv64_page_va_t *pva = &jit->page_va[pending_patch_pa_page];
+            if (pva->tag == ctx->jit_l1_tag && pva->va_page != RV_VA_PAGE_ALIASED) {
+                src_vp = pva->va_page;
             } else {
                 can_cross = false;
             }
@@ -2806,11 +2864,13 @@ int64_t rv64_jit_run(aerovm_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint
             jit_apply_sfence(ctx);
         }
 
-        /* 3. Deliver pending interrupts immediately after SRET/MRET/sstatus/sie/CSR writes */
+        /* 3. Deliver pending interrupts immediately after SRET/MRET/ERTN/status/CSR writes */
         if (JIT_UNLIKELY(ctx->jit_check_irq != 0U)) {
             uint8_t irq_mode = ctx->jit_check_irq;
             ctx->jit_check_irq = 0U;
-            if ((rv64_mip_load_atomic(ctx) & ctx->mie) != 0ULL || (irq_mode >= 2U && ctx->jit_clint_ticking != 0U)) {
+            if (irq_mode >= 3U ||
+                (rv64_mip_load_atomic(ctx) & ctx->mie) != 0ULL ||
+                (irq_mode >= 2U && ctx->jit_clint_ticking != 0U)) {
                 ctx->jit_need_interp = 0U;
                 break;
             }
@@ -2927,24 +2987,14 @@ int64_t rv64_jit_run(aerovm_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint
                 }
             }
 
-            /* Alias-safe Sv39 physical-page VA tracking (100% sound under same-SATP VA aliasing!) */
+            /* Alias-safe per-physical-page Sv39 VA tracking (decoupled from straddling pa_page2!) */
             bool fetch_sv39 = ((flags & 3U) != RV_PRIV_M) && ((flags & TB_FLAG_SV39) != 0U);
-            if (fetch_sv39 && (tb->pa_page1 & RV_JIT_ROM_PAGE_FLAG) == 0U &&
-                tb->pa_page1 < jit->page_tb_head_len) {
-                int32_t head_tid = jit->page_tb_head[tb->pa_page1];
-                if (head_tid >= 0) {
-                    rv64_tb_t *rep = &jit->tb_pool[head_tid];
-                    uint64_t cur_vp = pc & ~0xFFFULL;
-                    if (rep->sv39_va_tag != ctx->jit_l1_tag) {
-                        rep->sv39_va_tag = ctx->jit_l1_tag;
-                        rep->sv39_va_page = cur_vp;
-                    } else if (rep->sv39_va_page != cur_vp) {
-                        if (rep->sv39_va_page != RV_VA_PAGE_ALIASED) {
-                            rep->sv39_va_page = RV_VA_PAGE_ALIASED;
-                            jit_unlink_cross_chains(jit);
-                            pending_patch_off = 0U;
-                        }
-                    }
+            if (fetch_sv39) {
+                uint64_t cur_vp = pc & ~0xFFFULL;
+                jit_observe_sv39_page_va(ctx, jit, tb->pa_page1, cur_vp, &pending_patch_off);
+                if (JIT_UNLIKELY(tb->pa_page2 != RV_JIT_NO_PAGE2)) {
+                    jit_observe_sv39_page_va(ctx, jit, tb->pa_page2, cur_vp + 0x1000ULL,
+                                             &pending_patch_off);
                 }
             }
 

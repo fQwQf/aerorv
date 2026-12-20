@@ -16,6 +16,16 @@
  *        UART16550 console output, and Syscon poweroff).
  *   4. Standalone CLI Auto-Detection, Loongson-3A5000 Board Manifest FDT, & GDB RSP
  *      (<architecture>loongarch64</architecture> target XML + single-step with active JIT).
+ *   5. Cross-ISA Ported JIT Optimizations Parity Suite:
+ *      - Inline 0x2FU Atomics (LL/SC ^1 polarity & reservation break, all 9 AM*[_DB].{W,D},
+ *        and architectural INE trap on rd == rj).
+ *      - Inline PLV0 CSRRD, Scratch CSRWR/CSRXCHG (SAVE0..7/TID), PLV0 CSRXCHG CRMD.IE fast
+ *        path, CPUID, CACOP, and RDTIME.D across all rj/rd combinations.
+ *      - Inline Single-Precision FP (.S) zero-extended FPRs, FMA.S, FSQRT.S, FCVT.S.D/D.S,
+ *        FCMP.cond.S, and FFINT/FTINTRZ.{W,L}.{S,D}.
+ *      - Shared Pass-1.5 (s32-domain, upper32-elision, coalesce-load-burst), monomorphic
+ *        JIRL $zero,rj,0 IC, generalized batch-mem-loop (kind=1..5), batch-byte-scan, and
+ *        LA64 SHA-256 load+bswap idiom.
  */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
@@ -117,6 +127,7 @@ static uint32_t la_i26(uint32_t op6, int32_t offs26_words) {
 #define LA_ORN(rd, rj, rk)         la_3r(0x002CU, (rk), (rj), (rd))
 #define LA_ANDN(rd, rj, rk)        la_3r(0x002DU, (rk), (rj), (rd))
 
+#define LA_LD_B(rd, rj, si12)      la_2ri12(0x0A0U, (si12), (rj), (rd))
 #define LA_LD_W(rd, rj, si12)      la_2ri12(0x0A2U, (si12), (rj), (rd))
 #define LA_LD_D(rd, rj, si12)      la_2ri12(0x0A3U, (si12), (rj), (rd))
 #define LA_ST_B(rd, rj, si12)      la_2ri12(0x0A4U, (si12), (rj), (rd))
@@ -124,16 +135,22 @@ static uint32_t la_i26(uint32_t op6, int32_t offs26_words) {
 #define LA_ST_D(rd, rj, si12)      la_2ri12(0x0A7U, (si12), (rj), (rd))
 #define LA_LD_BU(rd, rj, si12)     la_2ri12(0x0A8U, (si12), (rj), (rd))
 #define LA_LD_WU(rd, rj, si12)     la_2ri12(0x0AAU, (si12), (rj), (rd))
+#define LA_FLD_S(fd, rj, si12)     la_2ri12(0x0ACU, (si12), (rj), (fd))
+#define LA_FST_S(fd, rj, si12)     la_2ri12(0x0ADU, (si12), (rj), (fd))
 #define LA_FLD_D(fd, rj, si12)     la_2ri12(0x0AEU, (si12), (rj), (fd))
 #define LA_FST_D(fd, rj, si12)     la_2ri12(0x0AFU, (si12), (rj), (fd))
 
 #define LA_BEQZ(rj, offs21_w)      la_1ri21(0x10U, (rj), (offs21_w))
 #define LA_BNEZ(rj, offs21_w)      la_1ri21(0x11U, (rj), (offs21_w))
+#define LA_JIRL(rd, rj, offs16_w)  la_2ri16(0x13U, (offs16_w), (rj), (rd))
 #define LA_B(offs26_w)             la_i26(0x14U, (offs26_w))
 #define LA_BNE(rj, rd, offs16_w)   la_2ri16(0x17U, (offs16_w), (rj), (rd))
+#define LA_BLT(rj, rd, offs16_w)   la_2ri16(0x18U, (offs16_w), (rj), (rd))
+#define LA_BLTU(rj, rd, offs16_w)  la_2ri16(0x1AU, (offs16_w), (rj), (rd))
 
 #define LA_CSRRD(rd, csr)          ((0x04U << 24) | (((csr) & 0x3FFFU) << 10) | ((rd) & 31U))
 #define LA_CSRWR(rd, csr)          ((0x04U << 24) | (((csr) & 0x3FFFU) << 10) | (1U << 5) | ((rd) & 31U))
+#define LA_CSRXCHG(rd, rj, csr)    ((0x04U << 24) | (((csr) & 0x3FFFU) << 10) | (((rj) & 31U) << 5) | ((rd) & 31U))
 #define LA_SYSCALL(code)           ((0x002B0U << 15) | ((code) & 0x7FFFU))
 #define LA_ERTN                    0x06483800U
 #define LA_IDLE(lvl)               (0x06488000U | ((lvl) & 0x7FFFU))
@@ -201,6 +218,13 @@ static void test_la64_jit_differential_parity(void) {
     size_t loop_top = n;
     prog[n++] = LA_ADD_D(21, 21, 20);
     prog[n++] = la_3r(0x0059U, 21, 20, 22);           /* ALSL.D r22, r20, r21, sa2=1 */
+    prog[n++] = la_3r(0x005BU, 21, 22, 22);           /* ALSL.D r22, r22, r21, sa2=3 */
+    prog[n++] = la_3r(0x003EU, 22, 21, 14);           /* MULW.D.W r14, r21, r22 */
+    prog[n++] = la_3r(0x003FU, 14, 22, 15);           /* MULW.D.WU r15, r22, r14 */
+    prog[n++] = LA_NOR(21, 21, 15);
+    prog[n++] = la_1ri20(0x0DU, 5, 14);               /* PCALAU12I r14, 5 */
+    prog[n++] = LA_ADD_D(22, 22, 14);
+    prog[n++] = la_3r(0x0202U, 2, 1, 4);              /* FADD.D f4, f1, f2 */
     prog[n++] = la_3r(0x0009U, 22, 20, 14);           /* ALSL.W r14, r20, r22, sa2=1 */
     prog[n++] = la_3r(0x000DU, 22, 20, 15);           /* ALSL.WU r15, r20, r22, sa2=1 */
     prog[n++] = LA_XOR(21, 21, 14);
@@ -211,6 +235,16 @@ static void test_la64_jit_differential_parity(void) {
     prog[n++] = (0x003U << 22) | (31U << 16) | (0U << 10) | (16U << 5) | 18U;  /* BSTRPICK.D 31,0 */
     prog[n++] = (0x003U << 22) | (47U << 16) | (8U << 10) | (17U << 5) | 19U;  /* BSTRPICK.D 47,8 */
     prog[n++] = (0x002U << 22) | (23U << 16) | (4U << 10) | (18U << 5) | 19U;  /* BSTRINS.D 23,4 */
+    prog[n++] = (0x003U << 21) | (1U << 15) | (27U << 16) | (5U << 10) | (17U << 5) | 14U; /* BSTRPICK.W 27,5 */
+    prog[n++] = (0x003U << 21) | (0U << 15) | (19U << 16) | (3U << 10) | (14U << 5) | 19U; /* BSTRINS.W 19,3 */
+    prog[n++] = la_2r(0x000CU, 19, 14);               /* REVB.2H */
+    prog[n++] = la_2r(0x000DU, 19, 15);               /* REVB.4H */
+    prog[n++] = la_2r(0x000EU, 19, 16);               /* REVB.2W */
+    prog[n++] = LA_XOR(19, 14, 15);
+    prog[n++] = LA_XOR(19, 19, 16);
+    prog[n++] = la_1ri20(0x0CU, -7, 14);              /* PCADDI r14, -7 */
+    prog[n++] = la_2ri16(0x04U, 3, 14, 14);           /* ADDU16I.D r14, r14, 3 */
+    prog[n++] = LA_ADD_D(19, 19, 14);
     prog[n++] = la_2r(0x000FU, 19, 19);               /* REVB.D */
     prog[n++] = la_2r(0x0009U, 19, 12);               /* CLZ.D */
     prog[n++] = la_2r(0x000BU, 19, 13);               /* CTZ.D */
@@ -233,6 +267,8 @@ static void test_la64_jit_differential_parity(void) {
     prog[n++] = LA_ADD_D(21, 21, 18);
     prog[n++] = la_4r(0x082U, 3, 2, 1, 4);            /* FMADD.D f4 = f1 * f2 + f3 */
     prog[n++] = (0x0C2U << 20) | (0x03U << 15) | (2U << 10) | (4U << 5) | 0U; /* FCMP.CLT.D fcc0, f4, f2 */
+    prog[n++] = (0x12U << 26) | (2U << 10) | (0U << 8) | (0U << 5) | 0U;      /* BCEQZ fcc0, +2 */
+    prog[n++] = LA_ADDI_D(21, 21, 13);
     prog[n++] = la_4r(0x0D0U, 0, 4, 1, 1);            /* FSEL f1 = fcc0 ? f4 : f1 */
     prog[n++] = LA_FST_D(4, 3, 32);
     prog[n++] = LA_FLD_D(5, 3, 32);
@@ -973,12 +1009,487 @@ static void test_la64_cli_and_gdb(const char *cli_bin) {
     printf("LA64_CLI_AUTODETECT_BOARD_FDT_AND_GDB_OK\n");
 }
 
+/* ============================================================================
+ * 5. Cross-ISA Ported JIT Optimizations Directed & Differential Parity Suite
+ * ============================================================================ */
+static void test_la64_cross_isa_optimizations(void) {
+    const uint64_t base = 0x80000000ULL;
+    const uint64_t ram_sz = 4ULL * 1024ULL * 1024ULL;
+    const uint64_t scratch_pa = base + 0x180000ULL;
+
+    aerovm_machine_t *m_jit = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, base, ram_sz, 1U);
+    aerovm_machine_t *m_int = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, base, ram_sz, 1U);
+    ASSERT_TRUE(m_jit != NULL && m_int != NULL);
+    aerovm_set_jit_enabled(m_jit, true);
+    aerovm_set_jit_enabled(m_int, false);
+
+    uint32_t *prog = (uint32_t *)calloc(2048, sizeof(uint32_t));
+    ASSERT_TRUE(prog != NULL);
+    size_t n = 0U;
+
+    /* Enable FPU (CSR.EUEN.FPE = 1) and setup scratch base $r3 */
+    prog[n++] = LA_ORI(12, 0, 1);
+    prog[n++] = LA_CSRWR(12, 0x002U);
+    n = emit_li64(prog, n, 3, scratch_pa);
+
+    /* (A) Inline PLV0 CSRRD, Scratch CSRWR/CSRXCHG (TID, SAVE0..3), CPUID, CACOP,
+     *     PLV0 CSRXCHG CRMD.IE fast path, and RDTIME.D across all rj/rd forms */
+    n = emit_li64(prog, n, 12, 0x55AA33CCULL);
+    prog[n++] = LA_CSRWR(12, 0x040U);                  /* CSR.TID = 0x55AA33CC */
+    n = emit_li64(prog, n, 13, 0xCAFEBABE11223344ULL);
+    prog[n++] = LA_CSRWR(13, 0x030U);                  /* CSR.SAVE0 */
+    n = emit_li64(prog, n, 14, 0x0000FFFF0000FFFFULL); /* mask for CSRXCHG */
+    n = emit_li64(prog, n, 15, 0x123456789ABCDEF0ULL);
+    prog[n++] = LA_CSRXCHG(15, 14, 0x030U);            /* CSRXCHG SAVE0 */
+    prog[n++] = LA_CSRRD(16, 0x030U);                  /* CSRRD SAVE0 */
+    prog[n++] = LA_CSRRD(17, 0x020U);                  /* CSRRD CPUID */
+    prog[n++] = (0x018U << 22) | (3U << 5) | 0U;       /* CACOP 0, sp, 0 */
+    prog[n++] = la_2r(0x0001AU, 0, 18);                /* RDTIME.D r18, $zero */
+    prog[n++] = la_2r(0x0001AU, 19, 20);               /* RDTIME.D r20, r19 (writes time->r20, tid->r19) */
+    prog[n++] = la_2r(0x0001AU, 21, 21);               /* RDTIME.D r21, r21 (same reg -> time wins) */
+    prog[n++] = la_2r(0x0001AU, 22, 0);                /* RDTIME.D $zero, r22 (tid->r22) */
+
+    /* Toggle CRMD.IE (bit 2 = 4) inline via PLV0 CSRXCHG inside a multi-iter loop */
+    prog[n++] = LA_ORI(12, 0, 8);
+    prog[n++] = LA_ORI(13, 0, 4);                      /* mask = LA64_CRMD_IE (4) */
+    size_t ie_loop = n;
+    prog[n++] = LA_ORI(14, 0, 4);
+    prog[n++] = LA_CSRXCHG(14, 13, 0x000U);            /* enable CRMD.IE */
+    prog[n++] = LA_CSRRD(23, 0x000U);                  /* verify IE=1 visible */
+    prog[n++] = LA_ORI(14, 0, 0);
+    prog[n++] = LA_CSRXCHG(14, 13, 0x000U);            /* disable CRMD.IE */
+    prog[n++] = LA_ADDI_D(12, 12, -1);
+    prog[n++] = LA_BNEZ(12, (int32_t)ie_loop - (int32_t)n);
+
+    /* (B) Inline 0x2FU Atomics: LL.W/SC.W & LL.D/SC.D (^1 success=1 / broken=0) + all 9 AM*[_DB] */
+    n = emit_li64(prog, n, 12, 0x0000000010203040ULL);
+    prog[n++] = LA_ST_D(12, 3, 0);
+    prog[n++] = la_2ri14(0x20U, 0, 3, 13);             /* LL.W r13, sp, 0 */
+    prog[n++] = LA_ADDI_W(14, 13, 5);
+    prog[n++] = la_2ri14(0x21U, 0, 3, 14);             /* SC.W r14, sp, 0 -> r14 == 1 */
+    prog[n++] = la_2ri14(0x20U, 0, 3, 13);             /* LL.W */
+    prog[n++] = LA_ST_W(13, 3, 0);                     /* intervening store breaks reservation */
+    prog[n++] = LA_ORI(15, 0, 99);
+    prog[n++] = la_2ri14(0x21U, 0, 3, 15);             /* SC.W -> r15 == 0 (fail!) */
+
+    prog[n++] = la_2ri14(0x22U, 0, 3, 13);             /* LL.D */
+    prog[n++] = LA_ADDI_D(16, 13, 11);
+    prog[n++] = la_2ri14(0x23U, 0, 3, 16);             /* SC.D -> r16 == 1 */
+    prog[n++] = la_2ri14(0x22U, 0, 3, 13);             /* LL.D */
+    prog[n++] = LA_ST_D(13, 3, 0);                     /* break reservation */
+    prog[n++] = LA_ORI(17, 0, 77);
+    prog[n++] = la_2ri14(0x23U, 0, 3, 17);             /* SC.D -> r17 == 0 */
+    /* Stash SC results into [sp+16..40] */
+    prog[n++] = LA_ST_W(14, 3, 16);
+    prog[n++] = LA_ST_W(15, 3, 20);
+    prog[n++] = LA_ST_W(16, 3, 24);
+    prog[n++] = LA_ST_W(17, 3, 28);
+
+    /* Exercise all 9 AM* families (.W, .D, and _DB) */
+    n = emit_li64(prog, n, 12, 0x80000000FFFFFFF0ULL);
+    prog[n++] = LA_ST_D(12, 3, 8);
+    prog[n++] = LA_ADDI_D(4, 3, 8);
+    n = emit_li64(prog, n, 5, 0x0000000000000025ULL);
+    prog[n++] = la_3r(0x70C0U, 5, 4, 6);               /* AMSWAP.W */
+    prog[n++] = la_3r(0x70C3U, 5, 4, 7);               /* AMADD.D */
+    prog[n++] = la_3r(0x70C5U, 5, 4, 8);               /* AMAND.D */
+    prog[n++] = la_3r(0x70C7U, 5, 4, 9);               /* AMOR.D */
+    prog[n++] = la_3r(0x70C9U, 5, 4, 10);              /* AMXOR.D */
+    prog[n++] = la_3r(0x70CBU, 5, 4, 11);              /* AMMAX.D */
+    prog[n++] = la_3r(0x70CDU, 5, 4, 12);              /* AMMIN.D */
+    prog[n++] = la_3r(0x70CFU, 5, 4, 13);              /* AMMAX_U.D */
+    prog[n++] = la_3r(0x70E3U, 5, 4, 14);              /* AMMIN_U_DB.D */
+
+    /* (C) Single-Precision FP (.S) Zero-Ext FPRs, FMA.S, FSQRT.S, FCVT, FCMP.cond.S, FFINT/FTINTRZ */
+    n = emit_li64(prog, n, 12, 0xFFFFFFFF3FC00000ULL); /* 1.5f with upper-32 = 0xFFFFFFFF */
+    prog[n++] = la_2r(0x04529U, 12, 6);                /* MOVGR2FR.W f6, r12 -> must zero upper 32! */
+    prog[n++] = la_2r(0x0452EU, 6, 24);                /* MOVFR2GR.D r24, f6 -> 0x000000003FC00000 */
+    prog[n++] = LA_FST_S(6, 3, 64);
+    n = emit_li64(prog, n, 12, 0x40100000ULL);         /* 2.25f */
+    prog[n++] = LA_ST_W(12, 3, 68);
+    prog[n++] = LA_FLD_S(7, 3, 68);                    /* FLD.S f7 = 2.25f */
+    prog[n++] = LA_ORI(13, 0, 64);
+    prog[n++] = la_3r(0x7060U, 13, 3, 8);              /* FLDX.S f8 = 1.5f */
+    prog[n++] = la_3r(0x0201U, 7, 8, 9);               /* FADD.S f9 = 3.75f */
+    prog[n++] = la_3r(0x0205U, 8, 9, 10);              /* FSUB.S f10 = 2.25f */
+    prog[n++] = la_2r(0x04511U, 10, 11);               /* FSQRT.S f11 = 1.5f */
+    prog[n++] = la_3r(0x0209U, 7, 11, 12);             /* FMUL.S f12 = 3.375f */
+    prog[n++] = la_3r(0x020DU, 8, 12, 13);             /* FDIV.S f13 = 2.25f */
+    prog[n++] = la_4r(0x081U, 8, 7, 11, 14);           /* FMADD.S f14 = 1.5*2.25 + 1.5 = 4.875f */
+    prog[n++] = la_2r(0x04505U, 14, 15);               /* FNEG.S f15 = -4.875f */
+    prog[n++] = la_2r(0x04501U, 15, 16);               /* FABS.S f16 = +4.875f */
+    prog[n++] = la_2r(0x04649U, 15, 17);               /* FCVT.D.S f17 = -4.875 */
+    prog[n++] = la_2r(0x046A2U, 17, 18);               /* FTINTRZ.W.D f18 = -4 */
+    prog[n++] = la_2r(0x04748U, 18, 19);               /* FFINT.D.W f19 = -4.0 */
+    prog[n++] = la_2r(0x046AAU, 17, 20);               /* FTINTRZ.L.D f20 = -4L */
+    prog[n++] = la_2r(0x0474AU, 20, 21);               /* FFINT.D.L f21 = -4.0 */
+    prog[n++] = la_2r(0x04646U, 21, 22);               /* FCVT.S.D f22 = -4.0f */
+    prog[n++] = la_2r(0x046A1U, 15, 23);               /* FTINTRZ.W.S f23 = -4 */
+    prog[n++] = la_2r(0x04744U, 23, 24);               /* FFINT.S.W f24 = -4.0f */
+    prog[n++] = (0x0C1U << 20) | (0x06U << 15) | (16U << 10) | (15U << 5) | 3U; /* FCMP.CLT.S fcc3, f15, f16 */
+    prog[n++] = LA_ORI(13, 0, 72);
+    prog[n++] = la_3r(0x7070U, 13, 3, 24);             /* FSTX.S f24, sp, r13 */
+
+    /* (D) Shared Pass-1.5, Monomorphic JIRL $zero,rj,0 IC, batch-mem-loop (kind=1,3,4,5),
+     *     batch-byte-scan (strlen), and LA64 SHA-256 load+bswap idiom */
+    /* 1. Down-counted BLT $zero, count memset (kind=1): fill 48 bytes at [sp+256] with 0xAB */
+    prog[n++] = LA_ADDI_D(4, 3, 256);
+    prog[n++] = LA_ORI(5, 0, 0xAB);
+    prog[n++] = LA_ORI(6, 0, 48);
+    size_t mset_lp = n;
+    prog[n++] = LA_ST_B(5, 4, 0);
+    prog[n++] = LA_ADDI_D(4, 4, 1);
+    prog[n++] = LA_ADDI_D(6, 6, -1);
+    prog[n++] = LA_BLT(0, 6, (int32_t)mset_lp - (int32_t)n);
+
+    /* 2. Down-counted BLT $zero, count signed LD.B memcpy (kind=3): copy 48 bytes [sp+256] -> [sp+320] */
+    prog[n++] = LA_ADDI_D(4, 3, 256);
+    prog[n++] = LA_ADDI_D(5, 3, 320);
+    prog[n++] = LA_ORI(6, 0, 48);
+    size_t mcpy_lp = n;
+    prog[n++] = LA_LD_B(7, 4, 0);
+    prog[n++] = LA_ST_B(7, 5, 0);
+    prog[n++] = LA_ADDI_D(5, 5, 1);
+    prog[n++] = LA_ADDI_D(4, 4, 1);
+    prog[n++] = LA_ADDI_D(6, 6, -1);
+    prog[n++] = LA_BLT(0, 6, (int32_t)mcpy_lp - (int32_t)n);
+
+    /* 3. Unrolled 64B BLTU ptr, end __memset_fast (kind=5) at [sp+512..768) */
+    prog[n++] = LA_ADDI_D(4, 3, 512);
+    prog[n++] = LA_ADDI_D(5, 4, 256);
+    n = emit_li64(prog, n, 6, 0x1122334455667788ULL);
+    size_t m64_lp = n;
+    for (int k = 0; k < 8; ++k) prog[n++] = LA_ST_D(6, 4, k * 8);
+    prog[n++] = LA_ADDI_D(4, 4, 64);
+    prog[n++] = LA_BLTU(4, 5, (int32_t)m64_lp - (int32_t)n);
+
+    /* 4. Unrolled 128B BNE ptr, end clear_page (kind=4) at [sp+1024..1536) */
+    prog[n++] = LA_ADDI_D(4, 3, 1024);
+    prog[n++] = LA_ADDI_D(5, 4, 512);
+    n = emit_li64(prog, n, 6, 0xA5A5A5A55A5A5A5AULL);
+    size_t m128_lp = n;
+    prog[n++] = LA_ADDI_D(4, 4, 128);
+    for (int k = 0; k < 16; ++k) prog[n++] = LA_ST_D(6, 4, -128 + k * 8);
+    prog[n++] = LA_BNE(4, 5, (int32_t)m128_lp - (int32_t)n);
+
+    /* 5. batch-byte-scan strlen over the 48 non-zero 0xAB bytes at [sp+256] (byte 304 is 0) */
+    prog[n++] = LA_ST_B(0, 3, 304);
+    prog[n++] = LA_ADDI_D(8, 3, 256);
+    size_t scan_lp = n;
+    prog[n++] = LA_LD_BU(9, 8, 0);
+    prog[n++] = LA_ADDI_D(8, 8, 1);
+    prog[n++] = LA_BNEZ(9, (int32_t)scan_lp - (int32_t)n);
+
+    /* 6. LA64 SHA-256 6-insn load+bswap loop: swap 16 words from [sp+512] -> [sp+800] */
+    prog[n++] = LA_ADDI_D(10, 3, 512);
+    prog[n++] = LA_ADDI_D(11, 3, 800);
+    prog[n++] = LA_ORI(12, 0, 0);
+    prog[n++] = LA_ORI(13, 0, 64);
+    size_t lsw_lp = n;
+    prog[n++] = la_3r(0x7010U, 12, 10, 14);            /* LDX.W r14, r10, r12 */
+    prog[n++] = la_2r(0x000CU, 14, 14);                /* REVB.2H r14, r14 */
+    prog[n++] = (0x0099U << 15) | (16U << 10) | (14U << 5) | 14U; /* ROTRI.W r14, r14, 16 */
+    prog[n++] = la_3r(0x7030U, 12, 11, 14);            /* STX.W r14, r11, r12 */
+    prog[n++] = LA_ADDI_D(12, 12, 4);
+    prog[n++] = LA_BNE(12, 13, (int32_t)lsw_lp - (int32_t)n);
+
+    /* 7. Monomorphic JIRL $zero, rj, 0 indirect jump IC + coalesce-load-burst + upper32-elision */
+    prog[n++] = LA_ORI(25, 0, 32);
+    prog[n++] = LA_ORI(26, 0, 0);
+    size_t ic_target_patch = n;
+    n += 4U; /* emit_li64(r27, target_pa) */
+    size_t ic_loop = n;
+    prog[n++] = LA_LD_D(12, 3, 512);
+    prog[n++] = LA_LD_D(13, 3, 520);
+    prog[n++] = LA_LD_D(14, 3, 528);
+    prog[n++] = LA_LD_D(15, 3, 536);
+    prog[n++] = (0x003U << 22) | (31U << 16) | (0U << 10) | (12U << 5) | 12U; /* BSTRPICK.D 31,0 */
+    prog[n++] = LA_ADD_W(12, 12, 13);                  /* upper32-elision eliminates BSTRPICK.D */
+    prog[n++] = LA_JIRL(0, 27, 0);                     /* dynamic tail-jump via per-site IC */
+    size_t ic_target = n;
+    (void)emit_li64(prog, ic_target_patch, 27, base + (uint64_t)ic_target * 4ULL);
+    prog[n++] = LA_ADD_D(26, 26, 12);
+    prog[n++] = LA_XOR(26, 26, 14);
+    prog[n++] = LA_ADD_D(26, 26, 15);
+    prog[n++] = LA_ADDI_D(25, 25, -1);
+    prog[n++] = LA_BNEZ(25, (int32_t)ic_loop - (int32_t)n);
+
+    prog[n++] = LA_IDLE(0);
+
+    size_t code_bytes = n * sizeof(uint32_t);
+    ASSERT_TRUE(aerovm_ram_write(m_jit, base, prog, code_bytes));
+    ASSERT_TRUE(aerovm_ram_write(m_int, base, prog, code_bytes));
+    aerovm_reset(m_jit, 0U, base);
+    aerovm_reset(m_int, 0U, base);
+
+    aerovm_clint_t cp;
+    memset(&cp, 0, sizeof(cp));
+    cp.mtime = 0x12345678ULL;
+    cp.mtimecmp = UINT64_MAX;
+    cp.stimecmp = UINT64_MAX;
+    cp.ticks_per_256_insns = 0;
+
+    aerovm_slice_result_t r_jit, r_int;
+    memset(&r_jit, 0, sizeof(r_jit));
+    memset(&r_int, 0, sizeof(r_int));
+    ASSERT_EQ64(aerovm_run_slice(m_jit, 0U, 200000, &cp, &r_jit), AEROVM_EXIT_WFI);
+    ASSERT_EQ64(aerovm_run_slice(m_int, 0U, 200000, &cp, &r_int), AEROVM_EXIT_WFI);
+
+    ASSERT_EQ64(r_jit.steps_executed, r_int.steps_executed);
+    ASSERT_EQ64(aerovm_get_pc(m_jit, 0U), aerovm_get_pc(m_int, 0U));
+    ASSERT_EQ64(aerovm_la64_get_fcc(m_jit, 0U), aerovm_la64_get_fcc(m_int, 0U));
+    for (uint32_t reg = 0U; reg < 32U; ++reg) {
+        ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, reg), aerovm_get_reg(m_int, 0U, reg));
+        ASSERT_EQ64(aerovm_get_freg(m_jit, 0U, reg), aerovm_get_freg(m_int, 0U, reg));
+    }
+
+    /* Spot-check architectural invariants directly */
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 18U), 0x12345678ULL);        /* RDTIME.D r18, $zero */
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 19U), 0x55AA33CCULL);        /* RDTIME.D TID output */
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 20U), 0x12345678ULL);        /* RDTIME.D counter output */
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 21U), 0x12345678ULL);        /* RDTIME.D same-reg counter */
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 22U), 0x55AA33CCULL);        /* RDTIME.D $zero, r22 */
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 23U) & 4ULL, 4ULL);          /* CRMD.IE observed 1 */
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 24U), 0x000000003FC00000ULL);/* Zero-ext MOVGR2FR.W */
+    ASSERT_EQ64((aerovm_la64_get_fcc(m_jit, 0U) >> 3) & 1U, 1U);       /* FCMP.CLT.S(-4.875, +4.875) */
+
+    uint8_t sc_res[16];
+    ASSERT_TRUE(aerovm_ram_read(m_jit, scratch_pa + 16ULL, sc_res, sizeof(sc_res)));
+    ASSERT_EQ64(sc_res[0], 1U); /* SC.W success == 1 */
+    ASSERT_EQ64(sc_res[4], 0U); /* SC.W broken  == 0 */
+    ASSERT_EQ64(sc_res[8], 1U); /* SC.D success == 1 */
+    ASSERT_EQ64(sc_res[12], 0U);/* SC.D broken  == 0 */
+
+    uint8_t buf_jit[1600], buf_int[1600];
+    ASSERT_TRUE(aerovm_ram_read(m_jit, scratch_pa, buf_jit, sizeof(buf_jit)));
+    ASSERT_TRUE(aerovm_ram_read(m_int, scratch_pa, buf_int, sizeof(buf_int)));
+    ASSERT_TRUE(memcmp(buf_jit, buf_int, sizeof(buf_jit)) == 0);
+
+    free(prog);
+    aerovm_destroy(m_jit);
+    aerovm_destroy(m_int);
+
+    /* (E) Verify AMADD.D with rd == rj (rd != 0) raises architectural EXCCODE_INE (0x0D) in JIT & Interp */
+    for (int mode = 0; mode < 2; ++mode) {
+        aerovm_machine_t *mt = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, base, ram_sz, 1U);
+        ASSERT_TRUE(mt != NULL);
+        aerovm_set_jit_enabled(mt, mode == 0);
+        uint32_t tprog[32];
+        size_t tn = 0U;
+        tn = emit_li64(tprog, tn, 12, base + 0x1000ULL);
+        tprog[tn++] = LA_CSRWR(12, 0x00CU);            /* EENTRY = base + 0x1000 */
+        tn = emit_li64(tprog, tn, 14, scratch_pa);
+        tprog[tn++] = LA_ORI(15, 0, 1);
+        tprog[tn++] = la_3r(0x70C3U, 15, 14, 14);      /* AMADD.D r14, r15, r14 -> illegal rd == rj! */
+        tprog[tn++] = LA_IDLE(0);
+
+        uint32_t hprog[8];
+        size_t hn = 0U;
+        hprog[hn++] = LA_CSRRD(20, 0x005U);            /* CSR.ESTAT */
+        hprog[hn++] = (0x003U << 22) | (21U << 16) | (16U << 10) | (20U << 5) | 21U; /* Ecode = bits[21:16] */
+        hprog[hn++] = LA_IDLE(0);
+
+        ASSERT_TRUE(aerovm_ram_write(mt, base, tprog, tn * 4U));
+        ASSERT_TRUE(aerovm_ram_write(mt, base + 0x1000ULL, hprog, hn * 4U));
+        aerovm_reset(mt, 0U, base);
+        aerovm_slice_result_t sr;
+        memset(&sr, 0, sizeof(sr));
+        ASSERT_EQ64(aerovm_run_slice(mt, 0U, 1024, NULL, &sr), AEROVM_EXIT_WFI);
+        ASSERT_EQ64(aerovm_get_reg(mt, 0U, 21U), 0x0DU); /* LA64_EXCCODE_INE == 0x0D */
+        aerovm_destroy(mt);
+    }
+
+    printf("LA64_CROSS_ISA_OPTIMIZATIONS_PARITY_OK\n");
+}
+
+
+/* ============================================================================
+ * 6. Cross-Page / Page-Straddling TB Chaining, PLT + Compact rel8 va_pc-First IC,
+ *    PCALAU12I+ORI Folding, LDX/STX LEA, & Page-Pair Granular INVTLB (op=5,6)
+ * ============================================================================ */
+static void test_la64_chaining_plt_straddle_invtlb(void) {
+    const uint64_t base = 0x80000000ULL;
+    const uint64_t ram_sz = 4ULL * 1024ULL * 1024ULL;
+
+    aerovm_machine_t *m_jit = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, base, ram_sz, 1U);
+    aerovm_machine_t *m_int = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, base, ram_sz, 1U);
+    ASSERT_TRUE(m_jit != NULL && m_int != NULL);
+    aerovm_set_jit_enabled(m_jit, true);
+    aerovm_set_jit_enabled(m_int, false);
+
+    const uint64_t dir2_pa   = base + 0x10000ULL;
+    const uint64_t dir1_pa   = base + 0x11000ULL;
+    const uint64_t pt_code   = base + 0x12000ULL;
+    const uint64_t pt_data   = base + 0x14000ULL;
+    const uint64_t code_p0   = base + 0x30000ULL;
+    const uint64_t code_p1   = base + 0x31000ULL;
+    const uint64_t code_p2   = base + 0x32000ULL;
+    const uint64_t data_a    = base + 0x40000ULL;
+    const uint64_t data_b    = base + 0x41000ULL;
+    const uint64_t data_keep = base + 0x42000ULL;
+
+    aerovm_machine_t *vms[2] = { m_jit, m_int };
+    uint8_t zero4k[4096];
+    memset(zero4k, 0, sizeof(zero4k));
+
+    for (int vi = 0; vi < 2; ++vi) {
+        aerovm_machine_t *m = vms[vi];
+        ASSERT_TRUE(aerovm_ram_write(m, dir2_pa, zero4k, 4096));
+        ASSERT_TRUE(aerovm_ram_write(m, dir1_pa, zero4k, 4096));
+        ASSERT_TRUE(aerovm_ram_write(m, pt_code, zero4k, 4096));
+        ASSERT_TRUE(aerovm_ram_write(m, pt_data, zero4k, 4096));
+        ASSERT_TRUE(aerovm_ram_write(m, code_p0, zero4k, 4096));
+        ASSERT_TRUE(aerovm_ram_write(m, code_p1, zero4k, 4096));
+        ASSERT_TRUE(aerovm_ram_write(m, code_p2, zero4k, 4096));
+        ASSERT_TRUE(aerovm_ram_write(m, data_a, zero4k, 4096));
+        ASSERT_TRUE(aerovm_ram_write(m, data_b, zero4k, 4096));
+        ASSERT_TRUE(aerovm_ram_write(m, data_keep, zero4k, 4096));
+
+        uint8_t e8[8];
+        wr64_le(e8, dir1_pa);
+        ASSERT_TRUE(aerovm_ram_write(m, dir2_pa + 0U * 8U, e8, 8));
+        wr64_le(e8, pt_code);
+        ASSERT_TRUE(aerovm_ram_write(m, dir1_pa + 128U * 8U, e8, 8)); /* VA 0x1000_0000 */
+        wr64_le(e8, pt_data);
+        ASSERT_TRUE(aerovm_ram_write(m, dir1_pa + 256U * 8U, e8, 8)); /* VA 0x2000_0000 */
+
+        const uint64_t pte_rx = 0x1ULL | (1ULL << 4) | (1ULL << 7); /* V|MAT=CC|P, PLV0, NX=0 */
+        const uint64_t pte_rw = 0x1ULL | 0x2ULL | (1ULL << 4) | (1ULL << 7) | (1ULL << 8) | (1ULL << 62);
+        wr64_le(e8, code_p0 | pte_rx);
+        ASSERT_TRUE(aerovm_ram_write(m, pt_code + 0U * 8U, e8, 8));
+        wr64_le(e8, code_p1 | pte_rx);
+        ASSERT_TRUE(aerovm_ram_write(m, pt_code + 1U * 8U, e8, 8));
+        wr64_le(e8, code_p2 | pte_rx);
+        ASSERT_TRUE(aerovm_ram_write(m, pt_code + 2U * 8U, e8, 8));
+
+        wr64_le(e8, data_a | pte_rw);
+        ASSERT_TRUE(aerovm_ram_write(m, pt_data + 0U * 8U, e8, 8));
+        wr64_le(e8, data_keep | pte_rw);
+        ASSERT_TRUE(aerovm_ram_write(m, pt_data + 8U * 8U, e8, 8)); /* VA 0x2000_8000 */
+
+        wr64_le(e8, 0xAAAA111122223333ULL);
+        ASSERT_TRUE(aerovm_ram_write(m, data_a + 0ULL, e8, 8));
+        wr64_le(e8, 0xBBBB444455556666ULL);
+        ASSERT_TRUE(aerovm_ram_write(m, data_b + 0ULL, e8, 8));
+        wr64_le(e8, 0x7777888899990000ULL);
+        ASSERT_TRUE(aerovm_ram_write(m, data_keep + 0ULL, e8, 8));
+
+        wr64_le(e8, 0x10002080ULL);
+        ASSERT_TRUE(aerovm_ram_write(m, data_keep + 0x100ULL, e8, 8));
+        for (uint32_t j = 0U; j < 4U; ++j) {
+            wr64_le(e8, 0x10002100ULL + (uint64_t)j * 16ULL);
+            ASSERT_TRUE(aerovm_ram_write(m, data_keep + 0x200ULL + (uint64_t)j * 8ULL, e8, 8));
+        }
+    }
+
+    uint32_t strad_w0 = LA_ADDI_D(20, 0, 7); /* at 0x10000FFC */
+
+    uint32_t p1[64];
+    size_t n1 = 0U;
+    p1[n1++] = LA_ADDI_D(20, 20, 11);                                 /* 0x000 */
+    p1[n1++] = LA_B(1);                                               /* 0x004 -> 0x008 */
+    size_t loop_top = n1;                                             /* 0x008 */
+    p1[n1++] = la_1ri20(0x0DU, 1, 12);                                /* PCALAU12I r12, +1 -> 0x10002000 */
+    p1[n1++] = LA_ORI(12, 12, 0x040);                                 /* ORI r12, r12, 0x40 -> 0x10002040 */
+    p1[n1++] = LA_JIRL(1, 12, 0);                                     /* call PLT stub (rel8 IC!) */
+    p1[n1++] = LA_ANDI(13, 21, 3);
+    p1[n1++] = (0x0041U << 16) | (3U << 10) | (13U << 5) | 13U;       /* SLLI.D r13, r13, 3 */
+    p1[n1++] = la_3r(0x7018U, 13, 22, 14);                            /* LDX.D r14, r22, r13 */
+    p1[n1++] = LA_JIRL(0, 14, 0);                                     /* 4-way computed-goto JIRL */
+    size_t after_disp = n1;                                           /* 0x024 */
+    p1[n1++] = la_3r(0x7038U, 13, 23, 20);                            /* STX.D r20, r23, r13 */
+    p1[n1++] = LA_ADDI_D(21, 21, -1);
+    {
+        int32_t loop_back = (int32_t)loop_top - (int32_t)n1;
+        p1[n1++] = LA_BNEZ(21, loop_back);
+    }
+
+    n1 = emit_li64(p1, n1, 12, 0x20000000ULL);
+    p1[n1++] = LA_LD_D(24, 12, 0);
+    n1 = emit_li64(p1, n1, 13, 0x20008000ULL);
+    p1[n1++] = LA_LD_D(25, 13, 0);
+
+    const uint64_t pte_rw_b = data_b | 0x1ULL | 0x2ULL | (1ULL << 4) | (1ULL << 7) | (1ULL << 8) | (1ULL << 62);
+    n1 = emit_li64(p1, n1, 14, 0x9000000000000000ULL | pt_data);
+    n1 = emit_li64(p1, n1, 15, pte_rw_b);
+    p1[n1++] = LA_ST_D(15, 14, 0);
+    p1[n1++] = LA_ORI(16, 0, 1);                                      /* ASID = 1 */
+    p1[n1++] = LA_INVTLB(5U, 16U, 12U);                               /* INVTLB op=5, asid=1, va=0x20000000 */
+    p1[n1++] = LA_LD_D(26, 12, 0);                                    /* must observe data_b! */
+    p1[n1++] = LA_LD_D(27, 13, 0);                                    /* untouched neighbor page */
+    p1[n1++] = LA_INVTLB(6U, 16U, 12U);                               /* INVTLB op=6 */
+    p1[n1++] = LA_LD_D(28, 12, 0);
+    p1[n1++] = LA_IDLE(0);
+
+    uint32_t p2[128];
+    memset(p2, 0, sizeof(p2));
+    p2[0x040U / 4U + 0U] = la_1ri20(0x0DU, 0x10006, 15);              /* PCALAU12I r15 -> 0x20008000 */
+    p2[0x040U / 4U + 1U] = LA_LD_D(15, 15, 0x100);                    /* LD.D r15, [0x20008100] */
+    p2[0x040U / 4U + 2U] = LA_JIRL(0, 15, 0);                         /* PLT tail jump (rel8 IC!) */
+
+    p2[0x080U / 4U + 0U] = LA_ADDI_D(20, 20, 3);
+    p2[0x080U / 4U + 1U] = LA_JIRL(0, 1, 0);                          /* RET */
+
+    for (uint32_t j = 0U; j < 4U; ++j) {
+        uint32_t idx = (0x100U + j * 16U) / 4U;
+        uint64_t handler_va = 0x10002000ULL + (uint64_t)(idx + 1U) * 4ULL;
+        uint64_t back_va = 0x10001000ULL + (uint64_t)after_disp * 4ULL;
+        int32_t back_words = (int32_t)((int64_t)(back_va - handler_va) >> 2);
+        p2[idx + 0U] = LA_ADDI_D(20, 20, (int32_t)(10U + j * 7U));
+        p2[idx + 1U] = LA_B(back_words);                              /* cross-page B back to P1! */
+    }
+
+    uint32_t boot[32];
+    size_t bn = 0U;
+    boot[bn++] = LA_ORI(12, 0, 1);
+    boot[bn++] = LA_CSRWR(12, 0x018U);                                /* CSR.ASID = 1 */
+    bn = emit_li64(boot, bn, 12, dir2_pa);
+    boot[bn++] = LA_CSRWR(12, 0x019U);                                /* CSR.PGDL */
+    bn = emit_li64(boot, bn, 22, 0x20008200ULL);                      /* jump table base */
+    bn = emit_li64(boot, bn, 23, 0x20008300ULL);                      /* STX scratch base */
+    boot[bn++] = LA_ORI(21, 0, 32);                                   /* 32 loop iterations */
+    boot[bn++] = LA_INVTLB(0U, 0U, 0U);
+    bn = emit_li64(boot, bn, 12, 0x10000FFCULL);
+    boot[bn++] = LA_JIRL(0, 12, 0);
+
+    for (int vi = 0; vi < 2; ++vi) {
+        aerovm_machine_t *m = vms[vi];
+        ASSERT_TRUE(aerovm_ram_write(m, base, boot, bn * 4U));
+        ASSERT_TRUE(aerovm_ram_write(m, code_p0 + 0xFFCULL, &strad_w0, 4U));
+        ASSERT_TRUE(aerovm_ram_write(m, code_p1, p1, n1 * 4U));
+        ASSERT_TRUE(aerovm_ram_write(m, code_p2, p2, sizeof(p2)));
+        aerovm_boot_supervisor(m, 0U, 0x9000000000000000ULL | base, base + 0x300000ULL);
+    }
+
+    aerovm_slice_result_t r_jit, r_int;
+    memset(&r_jit, 0, sizeof(r_jit));
+    memset(&r_int, 0, sizeof(r_int));
+    ASSERT_EQ64(aerovm_run_slice(m_jit, 0U, 200000, NULL, &r_jit), AEROVM_EXIT_WFI);
+    ASSERT_EQ64(aerovm_run_slice(m_int, 0U, 200000, NULL, &r_int), AEROVM_EXIT_WFI);
+
+    ASSERT_EQ64(r_jit.steps_executed, r_int.steps_executed);
+    for (uint32_t reg = 0U; reg < 32U; ++reg) {
+        ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, reg), aerovm_get_reg(m_int, 0U, reg));
+    }
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 24U), 0xAAAA111122223333ULL);
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 25U), 0x7777888899990000ULL);
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 26U), 0xBBBB444455556666ULL);
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 27U), 0x7777888899990000ULL);
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 28U), 0xBBBB444455556666ULL);
+
+    aerovm_destroy(m_jit);
+    aerovm_destroy(m_int);
+    printf("LA64_CHAINING_PLT_STRADDLE_INVTLB_OK\n");
+}
+
 int main(int argc, char **argv) {
     const char *cli_bin = (argc > 1) ? argv[1] : NULL;
     test_la64_jit_differential_parity();
     test_la64_mmu_priv_timer_snapshot();
     test_la64_linux_boot_and_virtio();
     test_la64_cli_and_gdb(cli_bin);
+    test_la64_cross_isa_optimizations();
+    test_la64_chaining_plt_straddle_invtlb();
     printf("LOONGARCH64_FULL_SUITE_OK\n");
     return 0;
 }

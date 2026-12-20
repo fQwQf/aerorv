@@ -35,7 +35,7 @@ extern "C" {
 #endif
 
 /* Executable code buffer sizes (lazy demand-paged on Linux & Windows; 0 extra RAM when secondary hart unused) */
-#define RV_JIT_CODE_CAP           (64U * 1024U * 1024U)
+#define RV_JIT_CODE_CAP           (128U * 1024U * 1024U)
 #define RV_JIT_SECONDARY_CODE_CAP (32U * 1024U * 1024U)
 #if RV_JIT_A64
 /* Allow 255 instructions, including worst-case atomic/vector slow exits. */
@@ -61,7 +61,7 @@ extern "C" {
 #define RV_JIT_A64_TRACE_MAX_INSNS RV_JIT_TRACE_MAX_INSNS
 
 /* Per-call-site monomorphic indirect-jump caches (AArch64 jalr inline cache) */
-#define RV_JIT_IC_SIZE  16384U
+#define RV_JIT_IC_SIZE  32768U
 
 /* Physical-PC Translation Block pool & chained hash table (131,072 TBs) */
 #define RV_JIT_MAX_TBS       131072U
@@ -134,9 +134,12 @@ typedef struct rv64_tb {
     int32_t  next_in_ht;    /* Next TB index in phys_ht bucket, or -1 */
     int32_t  next_on_page1; /* Next TB index on physical page pa_page1, or -1 */
     int32_t  next_on_page2; /* Next TB index on physical page pa_page2, or -1 */
-    uint64_t sv39_va_tag;   /* Canonical page-head Sv39 L1 tag for alias-safe cross-page chaining */
-    uint64_t sv39_va_page;  /* Canonical VA page under sv39_va_tag, or RV_VA_PAGE_ALIASED */
 } rv64_tb_t;
+
+typedef struct rv64_page_va {
+    uint64_t tag;     /* Active Sv39/paged jit_l1_tag observing this 4 KiB physical page */
+    uint64_t va_page; /* Canonical VA page under tag, or RV_VA_PAGE_ALIASED */
+} rv64_page_va_t;
 
 typedef struct rv64_cross_chain {
     uint32_t patch_off;
@@ -233,9 +236,10 @@ typedef struct rv64_jit_state {
     uint32_t cross_chain_cnt;
     uint32_t cross_chain_cap;
 
-    /* Per-4KiB physical RAM page local TB lists (SMC bitmask lives shared on aerovm_vm_core_t) */
-    int32_t  *page_tb_head;
-    uint32_t  page_tb_head_len;
+    /* Per-4KiB physical RAM page local TB lists & per-page VA alias tracker */
+    int32_t         *page_tb_head;
+    rv64_page_va_t  *page_va;
+    uint32_t         page_tb_head_len;
 
     int32_t  compiled_blocks;
     uint64_t flush_gen;

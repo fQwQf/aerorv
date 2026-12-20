@@ -23,10 +23,18 @@ typedef struct {
 static inline bool rv64_sha_sext32_ok(uint64_t v) {
     return (int64_t)v == (int64_t)(int32_t)(uint32_t)v;
 }
+static inline int rv64_sha_softmmu_bank(const aerovm_cpu_t *ctx) {
+    if (RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64)) {
+        if ((ctx->la64.crmd & (LA64_CRMD_PG | LA64_CRMD_DA)) != LA64_CRMD_PG) return 1;
+        uint32_t plv = (uint32_t)(ctx->la64.crmd & LA64_CRMD_PLV_MASK);
+        return (plv == LA64_PLV3) ? 0 : ((plv == LA64_PLV0) ? 1 : 2);
+    }
+    return softmmu_bank_index(ctx);
+}
 static bool rv64_sha_resolve_page(aerovm_cpu_t *ctx, uint64_t page, rv64_sha_page_t *out) {
     if (ctx == NULL || ctx->machine == NULL || !ctx->softmmu_initialized) return false;
     rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[ctx->softmmu_ctx_cur];
-    int bank = softmmu_bank_index(ctx);
+    int bank = rv64_sha_softmmu_bank(ctx);
     uint32_t idx = (uint32_t)((page >> 12) & RV_SOFTMMU_MASK);
     rv64_softmmu_entry_t *e = &sc->r[bank][idx];
     uint64_t tag = __atomic_load_n(&e->tag, __ATOMIC_ACQUIRE);
@@ -68,18 +76,37 @@ int64_t rv64_jit_sha256_rounds(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb_c
 #if defined(__x86_64__)
     if (!rv64_host_has_sha2()) return 0;
 #endif
-    uint64_t wptr = ctx->regs[12];
-    uint64_t kptr = ctx->regs[19];
-    uint64_t endp = ctx->regs[21];
-    if (!rv64_sha_sext32_ok(ctx->regs[13]) || !rv64_sha_sext32_ok(ctx->regs[14]) ||
-        !rv64_sha_sext32_ok(ctx->regs[10]) || !rv64_sha_sext32_ok(ctx->regs[20]) ||
-        !rv64_sha_sext32_ok(ctx->regs[24]) || !rv64_sha_sext32_ok(ctx->regs[15]) ||
-        !rv64_sha_sext32_ok(ctx->regs[28]) || !rv64_sha_sext32_ok(ctx->regs[23])) {
-        return 0;
+    const bool is_la64 = RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64);
+    uint64_t wptr, kptr, rounds, la_idx0 = 0ULL;
+    if (is_la64) {
+        la_idx0 = ctx->regs[11];
+        uint64_t la_end = ctx->regs[26];
+        if (la_end <= la_idx0 || la_end > 64ULL) return 0;
+        if (ctx->regs[25] != ctx->regs[15] || ctx->regs[28] != ctx->regs[18]) return 0;
+        if (!rv64_sha_sext32_ok(ctx->regs[12]) || !rv64_sha_sext32_ok(ctx->regs[14]) ||
+            !rv64_sha_sext32_ok(ctx->regs[16]) || !rv64_sha_sext32_ok(ctx->regs[25]) ||
+            !rv64_sha_sext32_ok(ctx->regs[29]) || !rv64_sha_sext32_ok(ctx->regs[13]) ||
+            !rv64_sha_sext32_ok(ctx->regs[20]) || !rv64_sha_sext32_ok(ctx->regs[28])) {
+            return 0;
+        }
+        wptr = ctx->regs[23] + la_idx0 * 4ULL;
+        kptr = ctx->regs[27] + la_idx0 * 8ULL;
+        if ((wptr & 3ULL) != 0ULL || ((kptr + 4ULL) & 3ULL) != 0ULL) return 0;
+        rounds = la_end - la_idx0;
+    } else {
+        wptr = ctx->regs[12];
+        kptr = ctx->regs[19];
+        uint64_t endp = ctx->regs[21];
+        if (!rv64_sha_sext32_ok(ctx->regs[13]) || !rv64_sha_sext32_ok(ctx->regs[14]) ||
+            !rv64_sha_sext32_ok(ctx->regs[10]) || !rv64_sha_sext32_ok(ctx->regs[20]) ||
+            !rv64_sha_sext32_ok(ctx->regs[24]) || !rv64_sha_sext32_ok(ctx->regs[15]) ||
+            !rv64_sha_sext32_ok(ctx->regs[28]) || !rv64_sha_sext32_ok(ctx->regs[23])) {
+            return 0;
+        }
+        if ((wptr & 3ULL) != 0ULL || ((kptr + 4ULL) & 3ULL) != 0ULL) return 0;
+        if (endp <= kptr || ((endp - kptr) & 7ULL) != 0ULL) return 0;
+        rounds = (endp - kptr) >> 3;
     }
-    if ((wptr & 3ULL) != 0ULL || ((kptr + 4ULL) & 3ULL) != 0ULL) return 0;
-    if (endp <= kptr || ((endp - kptr) & 7ULL) != 0ULL) return 0;
-    uint64_t rounds = (endp - kptr) >> 3;
     if (rounds == 0U || rounds > 64U) return 0;
     uint64_t max_rounds = budget / tb_count;
     bool partial = max_rounds < rounds;
@@ -123,10 +150,10 @@ int64_t rv64_jit_sha256_rounds(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb_c
         }
     }
     uint32_t st[8] __attribute__((aligned(16))) = {
-        (uint32_t)ctx->regs[13], (uint32_t)ctx->regs[14],
-        (uint32_t)ctx->regs[10], (uint32_t)ctx->regs[20],
-        (uint32_t)ctx->regs[24], (uint32_t)ctx->regs[15],
-        (uint32_t)ctx->regs[28], (uint32_t)ctx->regs[23]
+        (uint32_t)ctx->regs[is_la64 ? 12 : 13], (uint32_t)ctx->regs[14],
+        (uint32_t)ctx->regs[is_la64 ? 16 : 10], (uint32_t)ctx->regs[is_la64 ? 25 : 20],
+        (uint32_t)ctx->regs[is_la64 ? 29 : 24], (uint32_t)ctx->regs[is_la64 ? 13 : 15],
+        (uint32_t)ctx->regs[is_la64 ? 20 : 28], (uint32_t)ctx->regs[is_la64 ? 28 : 23]
     };
     uint32_t vec_rounds = ((uint32_t)k_rounds - 1U) & ~3U;
     if (vec_rounds != 0U) {
@@ -156,19 +183,34 @@ int64_t rv64_jit_sha256_rounds(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb_c
         t1_last = t1;
     }
     #define RV_SHA_OUT(r, v) do { ctx->regs[(r)] = (uint64_t)(int64_t)(int32_t)(uint32_t)(v); } while (0)
-    RV_SHA_OUT(13, a);
-    RV_SHA_OUT(14, b);
-    RV_SHA_OUT(10, c);
-    RV_SHA_OUT(11, d);
-    RV_SHA_OUT(20, d);
-    ctx->regs[12] = w_start + k_rounds * 4ULL;
-    RV_SHA_OUT(15, f);
-    RV_SHA_OUT(17, h);
-    ctx->regs[19] = kptr + k_rounds * 8ULL;
-    RV_SHA_OUT(22, t1_last);
-    RV_SHA_OUT(23, h);
-    RV_SHA_OUT(24, e);
-    RV_SHA_OUT(28, g);
+    if (is_la64) {
+        ctx->regs[11] = la_idx0 + k_rounds;
+        RV_SHA_OUT(12, a);
+        RV_SHA_OUT(14, b);
+        RV_SHA_OUT(16, c);
+        RV_SHA_OUT(15, d);
+        RV_SHA_OUT(25, d);
+        RV_SHA_OUT(29, e);
+        RV_SHA_OUT(13, f);
+        RV_SHA_OUT(20, g);
+        RV_SHA_OUT(18, h);
+        RV_SHA_OUT(28, h);
+        RV_SHA_OUT(30, c & d);
+    } else {
+        RV_SHA_OUT(13, a);
+        RV_SHA_OUT(14, b);
+        RV_SHA_OUT(10, c);
+        RV_SHA_OUT(11, d);
+        RV_SHA_OUT(20, d);
+        ctx->regs[12] = w_start + k_rounds * 4ULL;
+        RV_SHA_OUT(15, f);
+        RV_SHA_OUT(17, h);
+        ctx->regs[19] = kptr + k_rounds * 8ULL;
+        RV_SHA_OUT(22, t1_last);
+        RV_SHA_OUT(23, h);
+        RV_SHA_OUT(24, e);
+        RV_SHA_OUT(28, g);
+    }
     #undef RV_SHA_OUT
     int64_t steps = (int64_t)(k_rounds * tb_count);
     return partial ? -steps : steps;
@@ -177,7 +219,7 @@ int64_t rv64_jit_sha256_rounds(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb_c
 static bool rv64_sha_resolve_page_w(aerovm_cpu_t *ctx, uint64_t page, rv64_sha_page_t *out) {
     if (ctx == NULL || ctx->machine == NULL || !ctx->softmmu_initialized || ctx->res_valid != 0) return false;
     rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[ctx->softmmu_ctx_cur];
-    int bank = softmmu_bank_index(ctx);
+    int bank = rv64_sha_softmmu_bank(ctx);
     uint32_t idx = (uint32_t)((page >> 12) & RV_SOFTMMU_MASK);
     rv64_softmmu_entry_t *e = &sc->w[bank][idx];
     uint64_t tag = __atomic_load_n(&e->tag, __ATOMIC_ACQUIRE);
@@ -216,7 +258,8 @@ int64_t rv64_jit_sha256_schedule(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb
 #if defined(__x86_64__)
     if (!rv64_host_has_sha2()) return 0;
 #endif
-    uint64_t p = ctx->regs[13];
+    const bool is_la64 = RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64);
+    uint64_t p = ctx->regs[is_la64 ? 12 : 13];
     uint64_t endp = ctx->regs[16];
     if ((p & 3ULL) != 0ULL || endp <= p || ((endp - p) & 3ULL) != 0ULL) return 0;
     uint64_t rounds = (endp - p) >> 2;
@@ -283,35 +326,87 @@ int64_t rv64_jit_sha256_schedule(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb
             rv64_sha_store32(wp, nwp, wr_start + (uint64_t)i * 4ULL, W[16U + i]);
     }
     uint32_t last = (uint32_t)k_rounds - 1U;
-    uint32_t a4 = W[last + 14U];
     uint32_t a5 = W[last + 1U];
-    uint32_t s1a = a4 >> 17;
-    uint32_t s1b = a4 << 15;
-    uint32_t s1c = a4 >> 19;
-    s1b += s1a;
-    uint32_t s1d = a4 << 13;
-    s1d += s1c;
-    uint32_t sigma1 = (s1b ^ s1d) ^ (a4 >> 10);
-    uint32_t x14 = sigma1 + (W[last] + W[last + 9U]);
-    uint32_t t17 = a5 >> 18;
-    uint32_t t10 = (a5 << 14) + t17;
-    uint32_t t11 = ((a5 << 25) + (a5 >> 7)) ^ t10;
-    uint32_t sum0 = (a5 >> 3) ^ t11;
-    uint32_t x15 = sum0 + x14;
     #define RV_SHA_OUT(r, v) do { ctx->regs[(r)] = (uint64_t)(int64_t)(int32_t)(uint32_t)(v); } while (0)
-    RV_SHA_OUT(10, t10);
-    RV_SHA_OUT(11, t11);
-    ctx->regs[13] = p + k_rounds * 4ULL;
-    RV_SHA_OUT(14, x14);
-    RV_SHA_OUT(15, x15);
-    RV_SHA_OUT(17, t17);
+    if (is_la64) {
+        ctx->regs[12] = p + k_rounds * 4ULL;
+        RV_SHA_OUT(13, W[16U + last]);
+        RV_SHA_OUT(14, rv64_sha_ror32(a5, 7) ^ rv64_sha_ror32(a5, 18) ^ (a5 >> 3));
+        RV_SHA_OUT(15, a5 >> 3);
+        RV_SHA_OUT(17, rv64_sha_ror32(a5, 18));
+    } else {
+        uint32_t a4 = W[last + 14U];
+        uint32_t s1a = a4 >> 17;
+        uint32_t s1b = a4 << 15;
+        uint32_t s1c = a4 >> 19;
+        s1b += s1a;
+        uint32_t s1d = a4 << 13;
+        s1d += s1c;
+        uint32_t sigma1 = (s1b ^ s1d) ^ (a4 >> 10);
+        uint32_t x14 = sigma1 + (W[last] + W[last + 9U]);
+        uint32_t t17 = a5 >> 18;
+        uint32_t t10 = (a5 << 14) + t17;
+        uint32_t t11 = ((a5 << 25) + (a5 >> 7)) ^ t10;
+        uint32_t sum0 = (a5 >> 3) ^ t11;
+        uint32_t x15 = sum0 + x14;
+        RV_SHA_OUT(10, t10);
+        RV_SHA_OUT(11, t11);
+        ctx->regs[13] = p + k_rounds * 4ULL;
+        RV_SHA_OUT(14, x14);
+        RV_SHA_OUT(15, x15);
+        RV_SHA_OUT(17, t17);
+    }
     #undef RV_SHA_OUT
     int64_t sched_steps = (int64_t)(k_rounds * tb_count);
     return partial ? -sched_steps : sched_steps;
 }
 
 int64_t rv64_jit_sha256_loadswap(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb_count, uint64_t tb_pc) {
-    if (ctx == NULL || ctx->machine == NULL || tb_count != 4U) return 0;
+    if (ctx == NULL || ctx->machine == NULL) return 0;
+    if (RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64)) {
+        if ((tb_count & 0xFFFFULL) != 6ULL) return 0;
+        uint32_t src_r = (uint32_t)((tb_count >> 16) & 31ULL);
+        uint32_t dst_r = (uint32_t)((tb_count >> 24) & 31ULL);
+        uint32_t idx_r = (uint32_t)((tb_count >> 32) & 31ULL);
+        uint32_t end_r = (uint32_t)((tb_count >> 40) & 31ULL);
+        uint32_t tmp_r = (uint32_t)((tb_count >> 48) & 31ULL);
+        uint64_t src_b = ctx->regs[src_r], dst_b = ctx->regs[dst_r];
+        uint64_t idx0  = ctx->regs[idx_r], endv  = ctx->regs[end_r];
+        if ((src_b & 3ULL) != 0ULL || (dst_b & 3ULL) != 0ULL) return 0;
+        if ((idx0 & 3ULL) != 0ULL || (endv & 3ULL) != 0ULL || endv <= idx0) return 0;
+        uint64_t words = (endv - idx0) >> 2;
+        if (words == 0ULL || words > 64ULL || words * 6ULL > budget) return 0;
+        uint64_t rd_s = src_b + idx0, rd_e = src_b + endv;
+        uint64_t wr_s = dst_b + idx0, wr_e = dst_b + endv;
+        if (rd_e < rd_s || wr_e < wr_s || (wr_s < rd_e && rd_s < wr_e)) return 0;
+        rv64_sha_page_t rp[2], wp[2];
+        unsigned nrp = 0U, nwp = 0U;
+        for (uint64_t pg = rd_s & ~0xFFFULL;; pg += 0x1000ULL) {
+            if (nrp >= 2U || !rv64_sha_resolve_page(ctx, pg, &rp[nrp++])) return 0;
+            if (pg == ((rd_e - 1ULL) & ~0xFFFULL)) break;
+            if (pg > ((rd_e - 1ULL) & ~0xFFFULL)) return 0;
+        }
+        for (uint64_t pg = wr_s & ~0xFFFULL;; pg += 0x1000ULL) {
+            if (nwp >= 2U || !rv64_sha_resolve_page_w(ctx, pg, &wp[nwp++])) return 0;
+            if (pg == ((wr_e - 1ULL) & ~0xFFFULL)) break;
+            if (pg > ((wr_e - 1ULL) & ~0xFFFULL)) return 0;
+        }
+        const uint8_t *rh = (nrp == 1U) ? (rp[0].host + (rd_s & 0xFFFULL)) : NULL;
+        uint8_t *wh = (nwp == 1U) ? (wp[0].host + (wr_s & 0xFFFULL)) : NULL;
+        uint32_t last_val = 0U;
+        for (uint64_t j = 0ULL; j < words; ++j) {
+            uint32_t raw;
+            if (rh != NULL) memcpy(&raw, rh + j * 4ULL, 4u);
+            else            raw = rv64_sha_load32(rp, nrp, rd_s + j * 4ULL);
+            last_val = __builtin_bswap32(raw);
+            if (wh != NULL) memcpy(wh + j * 4ULL, &last_val, 4u);
+            else            rv64_sha_store32(wp, nwp, wr_s + j * 4ULL, last_val);
+        }
+        ctx->regs[idx_r] = endv;
+        ctx->regs[tmp_r] = (uint64_t)(int64_t)(int32_t)last_val;
+        return (int64_t)(words * 6ULL);
+    }
+    if (tb_count != 4U) return 0;
     uint64_t s0 = ctx->regs[8];
     uint64_t s3 = ctx->regs[19];
     uint64_t s2 = ctx->regs[18];
@@ -418,27 +513,47 @@ int64_t rv64_jit_mem_loop(aerovm_cpu_t *ctx, uint64_t budget, uint64_t meta) {
     uint32_t src_reg = (uint32_t)((meta >> 40) & 31ULL);
     uint32_t val_reg = (uint32_t)((meta >> 48) & 31ULL);
     uint32_t count_reg = (uint32_t)((meta >> 56) & 31ULL);
-    if (tb_count == 0U || (kind != 1U && kind != 2U) || shift > 3U ||
+    if (tb_count == 0U || kind < 1U || kind > 5U || shift > 3U ||
         dst_reg == 0U || count_reg == 0U) {
         return 0;
     }
-    uint64_t step = 1ULL << shift;
-    uint64_t count = ctx->regs[count_reg];
-    if ((int64_t)count <= 0) return 0;
+    const bool is_copy = (kind == 2U || kind == 3U);
+    const bool is_ptr_limit = (kind == 4U || kind == 5U);
+    uint32_t stride_shift = is_ptr_limit ? src_reg : shift;
+    if (stride_shift > 7U) return 0;
+    uint64_t elem_step = 1ULL << shift;
+    uint64_t step = 1ULL << stride_shift;
+    uint64_t dst_va = ctx->regs[dst_reg];
+    uint64_t count;
+    if (is_ptr_limit) {
+        uint64_t end_va = ctx->regs[count_reg];
+        if (end_va <= dst_va) return 0;
+        uint64_t diff = end_va - dst_va;
+        if (kind == 4U) { /* bne ptr, end */
+            if ((diff & (step - 1ULL)) != 0ULL) return 0;
+            count = diff >> stride_shift;
+        } else { /* bltu ptr, end */
+            count = ((diff - 1ULL) >> stride_shift) + 1ULL;
+        }
+    } else {
+        count = ctx->regs[count_reg];
+        if ((int64_t)count <= 0) return 0;
+    }
     uint64_t max_iters = budget / tb_count;
     if (max_iters == 0ULL) return 0;
+    uint64_t cap_iters = (RV_MEMLOOP_MAX_ITERS * 8ULL) >> stride_shift;
     uint64_t iters = count;
     if (iters > max_iters) iters = max_iters;
-    if (iters > RV_MEMLOOP_MAX_ITERS) iters = RV_MEMLOOP_MAX_ITERS;
-    if (iters < 4ULL) return 0;
-    uint64_t dst_va = ctx->regs[dst_reg];
-    uint64_t src_va = (kind == 2U) ? ctx->regs[src_reg] : 0ULL;
-    if ((dst_va & (step - 1ULL)) != 0ULL || (kind == 2U && (src_va & (step - 1ULL)) != 0ULL)) {
+    if (iters > cap_iters) iters = cap_iters;
+    uint64_t min_iters = (step >= 32ULL) ? 2ULL : 4ULL;
+    if (iters < min_iters) return 0;
+    uint64_t src_va = is_copy ? ctx->regs[src_reg] : 0ULL;
+    if ((dst_va & (elem_step - 1ULL)) != 0ULL || (is_copy && (src_va & (elem_step - 1ULL)) != 0ULL)) {
         return 0;
     }
     uint64_t bytes = iters * step;
     if (bytes < iters || bytes > RV_MEMLOOP_MAX_ITERS * 8ULL) return 0;
-    if (kind == 2U && dst_va < src_va + bytes && src_va < dst_va + bytes) {
+    if (is_copy && dst_va < src_va + bytes && src_va < dst_va + bytes) {
         return 0;
     }
     bool xlate = needs_data_translation(ctx);
@@ -451,7 +566,7 @@ int64_t rv64_jit_mem_loop(aerovm_cpu_t *ctx, uint64_t budget, uint64_t meta) {
     uint32_t dst_pages = (uint32_t)(((dst_end_page - dst_start_page) >> 12) + 1ULL);
     uint64_t src_start_page = 0ULL;
     uint32_t src_pages = 0U;
-    if (src_va != 0ULL) {
+    if (is_copy) {
         src_start_page = src_va & ~0xFFFULL;
         uint64_t src_end_page = (src_va + bytes - 1ULL) & ~0xFFFULL;
         src_pages = (uint32_t)(((src_end_page - src_start_page) >> 12) + 1ULL);
@@ -473,7 +588,7 @@ int64_t rv64_jit_mem_loop(aerovm_cpu_t *ctx, uint64_t budget, uint64_t meta) {
         }
         dst_pa_page[i] = pa & ~0xFFFULL;
     }
-    if (kind == 2U) {
+    if (is_copy) {
         for (uint32_t i = 0U; i < src_pages; ++i) {
             uint64_t va = src_start_page + ((uint64_t)i << 12);
             uint64_t pa = va;
@@ -491,7 +606,7 @@ int64_t rv64_jit_mem_loop(aerovm_cpu_t *ctx, uint64_t budget, uint64_t meta) {
         if (page64 == NULL) return 0;
         dst_host[i] = page64 + (off & RV_RAM_PAGE_MASK);
     }
-    if (kind == 2U) {
+    if (is_copy) {
         for (uint32_t i = 0U; i < src_pages; ++i) {
             uint64_t off = src_pa_page[i] - m->ram_base;
             uint8_t *page64 = __atomic_load_n(&m->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)], __ATOMIC_ACQUIRE);
@@ -500,8 +615,8 @@ int64_t rv64_jit_mem_loop(aerovm_cpu_t *ctx, uint64_t budget, uint64_t meta) {
         }
     }
 
-    if (kind == 1U) {
-        uint64_t v = ctx->regs[val_reg];
+    if (!is_copy) {
+        uint64_t v = (val_reg == 0U) ? 0ULL : ctx->regs[val_reg];
         uint8_t pat[8];
         uint32_t width = 1U << shift;
         bool uniform_byte = true;
@@ -553,11 +668,18 @@ int64_t rv64_jit_mem_loop(aerovm_cpu_t *ctx, uint64_t budget, uint64_t meta) {
         for (uint32_t b = 0U; b < width; ++b) {
             last_val |= ((uint64_t)src_host[li][lo + b]) << (b * 8U);
         }
+        if (kind == 3U) {
+            if (shift == 0U)      last_val = (uint64_t)(int64_t)(int8_t)last_val;
+            else if (shift == 1U) last_val = (uint64_t)(int64_t)(int16_t)last_val;
+            else if (shift == 2U) last_val = (uint64_t)(int64_t)(int32_t)last_val;
+        }
         if (val_reg != 0U) ctx->regs[val_reg] = last_val;
         ctx->regs[src_reg] = src_va + bytes;
     }
     ctx->regs[dst_reg] = dst_va + bytes;
-    ctx->regs[count_reg] = count - iters;
+    if (!is_ptr_limit) {
+        ctx->regs[count_reg] = count - iters;
+    }
     int64_t steps = (int64_t)(iters * (uint64_t)tb_count);
     return (iters == count) ? steps : -steps;
 }

@@ -35,8 +35,13 @@ static bool jit_builtin_match_sha256_rounds(void *cpu_ctx, const aerovm_jit_insn
                                             uint32_t count, bool is_self_loop, uint32_t tb_flags,
                                             uint64_t start_pc, void *user,
                                             uint64_t *out_exit_pc, uint64_t *out_meta) {
-    (void)cpu_ctx; (void)tb_flags; (void)start_pc; (void)user;
-    if ((tb_flags & TB_FLAG_LA64) != 0U || !jit_match_sha256_round_loop(insns, (unsigned)count, is_self_loop, out_exit_pc)) {
+    (void)cpu_ctx; (void)start_pc; (void)user;
+    if ((tb_flags & TB_FLAG_LA64) != 0U) {
+        if (!jit_match_la64_sha256_round_loop(insns, (unsigned)count, is_self_loop, out_exit_pc)) return false;
+        *out_meta = (uint64_t)count;
+        return true;
+    }
+    if (!jit_match_sha256_round_loop(insns, (unsigned)count, is_self_loop, out_exit_pc)) {
         return false;
     }
     *out_meta = (uint64_t)count;
@@ -47,8 +52,13 @@ static bool jit_builtin_match_sha256_schedule(void *cpu_ctx, const aerovm_jit_in
                                               uint32_t count, bool is_self_loop, uint32_t tb_flags,
                                               uint64_t start_pc, void *user,
                                               uint64_t *out_exit_pc, uint64_t *out_meta) {
-    (void)cpu_ctx; (void)tb_flags; (void)start_pc; (void)user;
-    if ((tb_flags & TB_FLAG_LA64) != 0U || !jit_match_sha256_schedule_loop(insns, (unsigned)count, is_self_loop, out_exit_pc)) {
+    (void)cpu_ctx; (void)start_pc; (void)user;
+    if ((tb_flags & TB_FLAG_LA64) != 0U) {
+        if (!jit_match_la64_sha256_schedule_loop(insns, (unsigned)count, is_self_loop, out_exit_pc)) return false;
+        *out_meta = (uint64_t)count;
+        return true;
+    }
+    if (!jit_match_sha256_schedule_loop(insns, (unsigned)count, is_self_loop, out_exit_pc)) {
         return false;
     }
     *out_meta = (uint64_t)count;
@@ -60,8 +70,11 @@ static bool jit_builtin_match_sha256_loadswap(void *cpu_ctx, const aerovm_jit_in
                                               uint64_t start_pc, void *user,
                                               uint64_t *out_exit_pc, uint64_t *out_meta) {
     (void)start_pc; (void)user;
+    if ((tb_flags & TB_FLAG_LA64) != 0U) {
+        return jit_match_la64_sha256_loadswap(insns, (unsigned)count, is_self_loop, out_exit_pc, out_meta);
+    }
     if (cpu_ctx == NULL) return false;
-    if ((tb_flags & TB_FLAG_LA64) != 0U || !jit_match_sha256_loadswap((aerovm_cpu_t *)cpu_ctx, insns, (unsigned)count,
+    if (!jit_match_sha256_loadswap((aerovm_cpu_t *)cpu_ctx, insns, (unsigned)count,
                                    is_self_loop, tb_flags, out_exit_pc)) {
         return false;
     }
@@ -240,8 +253,9 @@ static inline bool jit_match_registered_idiom(void *cpu_ctx,
         if (is_smp) return false;
         const bool has_sha = (host_caps & AEROVM_HOST_CAP_SHA2) != 0ULL;
         uint64_t exit_pc = 0ULL;
+        const bool is_la64 = (tb_flags & TB_FLAG_LA64) != 0U;
         if (!is_self_loop) {
-            if (!has_sha || cpu_ctx == NULL) return false;
+            if (is_la64 || !has_sha || cpu_ctx == NULL) return false;
             if (jit_match_sha256_loadswap((aerovm_cpu_t *)cpu_ctx, insns, (unsigned)count,
                                           false, tb_flags, &exit_pc)) {
                 g_jit_idiom_slots[2].matches++;
@@ -256,7 +270,8 @@ static inline bool jit_match_registered_idiom(void *cpu_ctx,
             return false;
         }
         if (has_sha) {
-            if (jit_match_sha256_round_loop(insns, (unsigned)count, true, &exit_pc)) {
+            if (is_la64 ? jit_match_la64_sha256_round_loop(insns, (unsigned)count, true, &exit_pc)
+                        : jit_match_sha256_round_loop(insns, (unsigned)count, true, &exit_pc)) {
                 g_jit_idiom_slots[0].matches++;
                 if (out_match != NULL) {
                     out_match->fn_addr    = g_jit_idiom_slots[0].desc.raw_fn_addr;
@@ -266,13 +281,25 @@ static inline bool jit_match_registered_idiom(void *cpu_ctx,
                 }
                 return true;
             }
-            if (jit_match_sha256_schedule_loop(insns, (unsigned)count, true, &exit_pc)) {
+            if (is_la64 ? jit_match_la64_sha256_schedule_loop(insns, (unsigned)count, true, &exit_pc)
+                        : jit_match_sha256_schedule_loop(insns, (unsigned)count, true, &exit_pc)) {
                 g_jit_idiom_slots[1].matches++;
                 if (out_match != NULL) {
                     out_match->fn_addr    = g_jit_idiom_slots[1].desc.raw_fn_addr;
                     out_match->exit_pc    = exit_pc;
                     out_match->meta       = (uint64_t)count;
                     out_match->is_4arg_pc = false;
+                }
+                return true;
+            }
+            uint64_t ls_meta = 0ULL;
+            if (is_la64 && jit_match_la64_sha256_loadswap(insns, (unsigned)count, true, &exit_pc, &ls_meta)) {
+                g_jit_idiom_slots[2].matches++;
+                if (out_match != NULL) {
+                    out_match->fn_addr    = g_jit_idiom_slots[2].desc.raw_fn_addr;
+                    out_match->exit_pc    = exit_pc;
+                    out_match->meta       = ls_meta;
+                    out_match->is_4arg_pc = true;
                 }
                 return true;
             }
@@ -305,8 +332,10 @@ static inline bool jit_match_registered_idiom(void *cpu_ctx,
     for (uint32_t a = 0U; a < n; ++a) {
         jit_idiom_slot_t *slot = &g_jit_idiom_slots[g_jit_active_idiom_indices[a]];
         const aerovm_jit_idiom_t *id = &slot->desc;
-        if (id->loop_only && !is_self_loop) continue;
-        if (!id->loop_only && is_self_loop) continue;
+        bool eff_loop_only = id->loop_only ||
+                             (((tb_flags & TB_FLAG_LA64) != 0U) && (id->match == jit_builtin_match_sha256_loadswap));
+        if (eff_loop_only && !is_self_loop) continue;
+        if (!eff_loop_only && is_self_loop) continue;
         if (id->forbid_smp && is_smp) continue;
         if ((host_caps & id->req_host_caps) != id->req_host_caps) continue;
 

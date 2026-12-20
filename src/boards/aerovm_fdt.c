@@ -21,6 +21,7 @@ struct aerovm_fdt_writer {
     size_t slen, scap;
     uint8_t *str_buf;
     size_t tlen, tcap;
+    uint32_t irq_bias;
     bool oom;
 };
 typedef struct aerovm_fdt_writer fdt_writer_t;
@@ -180,7 +181,7 @@ void aerovm_fdt_prop_reg(aerovm_fdt_writer_t *w, uint64_t base, uint64_t size) {
 void aerovm_fdt_prop_plic_irq(aerovm_fdt_writer_t *w, uint32_t irq) {
     if (w == NULL) return;
     w_prop_u32(w, "interrupt-parent", 2U);
-    w_prop_u32(w, "interrupts", irq);
+    w_prop_u32(w, "interrupts", w->irq_bias + irq);
 }
 void aerovm_fdt_prop_string(aerovm_fdt_writer_t *w, const char *name, const char *value) {
     if (w != NULL && name != NULL && value != NULL) w_prop_string(w, name, value);
@@ -204,10 +205,13 @@ uint8_t *aerovm_fdt_build_for_machine(const aerovm_machine_t *machine,
     if (num_harts > 8U) num_harts = 8U;
     bool has_fb = (c->framebuffer_base != 0ULL && c->framebuffer_width > 0U && c->framebuffer_height > 0U);
     bool is_la64 = (machine != NULL && aerovm_get_arch(machine) == AEROVM_ARCH_LOONGARCH64);
+    bool la64_low_ram = is_la64 && (c->ram_base < 0x10000000ULL);
+    uint32_t irq_bias = 0U;
     const char *isa = "rv64imafdcv_zicsr_zifencei_zba_zbb_zbs_zicboz";
 
     fdt_writer_t w;
     memset(&w, 0, sizeof(w));
+    w.irq_bias = irq_bias;
     char node[96];
 
     w_begin_node(&w, "");
@@ -365,39 +369,55 @@ uint8_t *aerovm_fdt_build_for_machine(const aerovm_machine_t *machine,
     w_prop_string(&w, "compatible", "simple-bus");
     w_prop_empty(&w, "ranges");
 
-    uint32_t irq_ext[8 * 4];
-    size_t irq_n = 0U;
-    for (uint32_t h = 0; h < num_harts; ++h) {
-        uint32_t intc = (h == 0U) ? 1U : (10U + h);
-        irq_ext[irq_n++] = intc; irq_ext[irq_n++] = 3U;
-        irq_ext[irq_n++] = intc; irq_ext[irq_n++] = 7U;
-    }
-    w_begin_node(&w, "clint@2000000");
-    const char *clint_compat[2] = { "sifive,clint0", "riscv,clint0" };
-    w_prop_string_list(&w, "compatible", clint_compat, 2U);
-    uint64_t clint_reg[2] = { 0x02000000ULL, 0x10000ULL };
-    w_prop_u64_arr(&w, "reg", clint_reg, 2U);
-    w_prop_u32_arr(&w, "interrupts-extended", irq_ext, irq_n);
-    w_end_node(&w);
+    if (la64_low_ram) {
+        w_begin_node(&w, "interrupt-controller@1fe01400");
+        w_prop_string(&w, "compatible", "loongson,liointc-1.0");
+        uint64_t lio_reg[2] = { AEROVM_LIOINTC_BASE_ADDR, AEROVM_LIOINTC_SIZE };
+        w_prop_u64_arr(&w, "reg", lio_reg, 2U);
+        w_prop_empty(&w, "interrupt-controller");
+        w_prop_u32(&w, "#interrupt-cells", 1U);
+        w_prop_u32(&w, "interrupt-parent", 1U);
+        w_prop_u32(&w, "interrupts", 2U);
+        w_prop_string(&w, "interrupt-names", "int0");
+        uint32_t pmap[4] = { 0xFFFFFFFFU, 0U, 0U, 0U };
+        w_prop_u32_arr(&w, "loongson,parent_int_map", pmap, 4U);
+        w_prop_u32(&w, "phandle", 2U);
+        w_end_node(&w);
+    } else {
+        uint32_t irq_ext[8 * 4];
+        size_t irq_n = 0U;
+        for (uint32_t h = 0; h < num_harts; ++h) {
+            uint32_t intc = (h == 0U) ? 1U : (10U + h);
+            irq_ext[irq_n++] = intc; irq_ext[irq_n++] = 3U;
+            irq_ext[irq_n++] = intc; irq_ext[irq_n++] = 7U;
+        }
+        w_begin_node(&w, "clint@2000000");
+        const char *clint_compat[2] = { "sifive,clint0", "riscv,clint0" };
+        w_prop_string_list(&w, "compatible", clint_compat, 2U);
+        uint64_t clint_reg[2] = { 0x02000000ULL, 0x10000ULL };
+        w_prop_u64_arr(&w, "reg", clint_reg, 2U);
+        w_prop_u32_arr(&w, "interrupts-extended", irq_ext, irq_n);
+        w_end_node(&w);
 
-    irq_n = 0U;
-    for (uint32_t h = 0; h < num_harts; ++h) {
-        uint32_t intc = (h == 0U) ? 1U : (10U + h);
-        irq_ext[irq_n++] = intc; irq_ext[irq_n++] = 11U;
-        irq_ext[irq_n++] = intc; irq_ext[irq_n++] = 9U;
+        irq_n = 0U;
+        for (uint32_t h = 0; h < num_harts; ++h) {
+            uint32_t intc = (h == 0U) ? 1U : (10U + h);
+            irq_ext[irq_n++] = intc; irq_ext[irq_n++] = 11U;
+            irq_ext[irq_n++] = intc; irq_ext[irq_n++] = 9U;
+        }
+        w_begin_node(&w, "plic@c000000");
+        const char *plic_compat[2] = { "sifive,plic-1.0.0", "riscv,plic0" };
+        w_prop_string_list(&w, "compatible", plic_compat, 2U);
+        uint64_t plic_reg[2] = { 0x0c000000ULL, 0x04000000ULL };
+        w_prop_u64_arr(&w, "reg", plic_reg, 2U);
+        w_prop_u32(&w, "#address-cells", 0U);
+        w_prop_u32(&w, "#interrupt-cells", 1U);
+        w_prop_empty(&w, "interrupt-controller");
+        w_prop_u32_arr(&w, "interrupts-extended", irq_ext, irq_n);
+        w_prop_u32(&w, "riscv,ndev", 63U);
+        w_prop_u32(&w, "phandle", 2U);
+        w_end_node(&w);
     }
-    w_begin_node(&w, "plic@c000000");
-    const char *plic_compat[2] = { "sifive,plic-1.0.0", "riscv,plic0" };
-    w_prop_string_list(&w, "compatible", plic_compat, 2U);
-    uint64_t plic_reg[2] = { 0x0c000000ULL, 0x04000000ULL };
-    w_prop_u64_arr(&w, "reg", plic_reg, 2U);
-    w_prop_u32(&w, "#address-cells", 0U);
-    w_prop_u32(&w, "#interrupt-cells", 1U);
-    w_prop_empty(&w, "interrupt-controller");
-    w_prop_u32_arr(&w, "interrupts-extended", irq_ext, irq_n);
-    w_prop_u32(&w, "riscv,ndev", 63U);
-    w_prop_u32(&w, "phandle", 2U);
-    w_end_node(&w);
 
     w_begin_node(&w, "serial@10000000");
     w_prop_string(&w, "compatible", "ns16550a");
@@ -407,24 +427,24 @@ uint8_t *aerovm_fdt_build_for_machine(const aerovm_machine_t *machine,
     w_prop_u32(&w, "reg-shift", 0U);
     w_prop_u32(&w, "reg-io-width", 1U);
     w_prop_u32(&w, "interrupt-parent", 2U);
-    w_prop_u32(&w, "interrupts", 10U);
+    w_prop_u32(&w, "interrupts", irq_bias + 10U);
     w_end_node(&w);
 
-    w_begin_node(&w, "test@100000");
+    w_begin_node(&w, la64_low_ram ? "test@100e0000" : "test@100000");
     const char *sys_compat[3] = { "sifive,test1", "sifive,test0", "syscon" };
     w_prop_string_list(&w, "compatible", sys_compat, 3U);
-    uint64_t sys_reg[2] = { 0x00100000ULL, 0x1000ULL };
+    uint64_t sys_reg[2] = { la64_low_ram ? AEROVM_LA64_SYSCON_BASE_ADDR : 0x00100000ULL, 0x1000ULL };
     w_prop_u64_arr(&w, "reg", sys_reg, 2U);
     w_prop_u32(&w, "phandle", 3U);
     w_end_node(&w);
 
     if (emit_rtc) {
-        w_begin_node(&w, "rtc@101000");
+        w_begin_node(&w, la64_low_ram ? "rtc@10101000" : "rtc@101000");
         w_prop_string(&w, "compatible", "google,goldfish-rtc");
-        uint64_t rtc_reg[2] = { 0x00101000ULL, 0x1000ULL };
+        uint64_t rtc_reg[2] = { la64_low_ram ? AEROVM_LA64_RTC_BASE_ADDR : 0x00101000ULL, 0x1000ULL };
         w_prop_u64_arr(&w, "reg", rtc_reg, 2U);
         w_prop_u32(&w, "interrupt-parent", 2U);
-        w_prop_u32(&w, "interrupts", 19U);
+        w_prop_u32(&w, "interrupts", irq_bias + 19U);
         w_end_node(&w);
     }
     for (int32_t i = 0; i < c->virtio_blk_count; ++i) {
@@ -435,7 +455,7 @@ uint8_t *aerovm_fdt_build_for_machine(const aerovm_machine_t *machine,
         uint64_t reg[2] = { base, 0x1000ULL };
         w_prop_u64_arr(&w, "reg", reg, 2U);
         w_prop_u32(&w, "interrupt-parent", 2U);
-        w_prop_u32(&w, "interrupts", 1U + (uint32_t)i);
+        w_prop_u32(&w, "interrupts", irq_bias + 1U + (uint32_t)i);
         w_end_node(&w);
     }
 #define EMIT_VIRTIO_NODE(addr, irq) do { \
@@ -445,7 +465,7 @@ uint8_t *aerovm_fdt_build_for_machine(const aerovm_machine_t *machine,
         uint64_t _reg[2] = { (uint64_t)(addr), 0x1000ULL }; \
         w_prop_u64_arr(&w, "reg", _reg, 2U); \
         w_prop_u32(&w, "interrupt-parent", 2U); \
-        w_prop_u32(&w, "interrupts", (uint32_t)(irq)); \
+        w_prop_u32(&w, "interrupts", irq_bias + (uint32_t)(irq)); \
         w_end_node(&w); \
     } while (0)
     if (c->flags & AEROVM_FDT_VIRTIO_NET) EMIT_VIRTIO_NODE(0x10009000ULL, 9U);

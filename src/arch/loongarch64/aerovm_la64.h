@@ -26,7 +26,11 @@ typedef enum aerovm_arch {
 
 /* 48-bit physical address space (PALEN = 48, VALEN = 48) */
 #define LA64_PHYS_MASK          0x0000FFFFFFFFFFFFULL
-#define LA64_TLB_ENTRIES        64U
+#define LA64_STLB_SETS          256U
+#define LA64_STLB_WAYS          8U
+#define LA64_STLB_ENTRIES       (LA64_STLB_SETS * LA64_STLB_WAYS) /* 2048 entries (arch idx 0..2047) */
+#define LA64_MTLB_ENTRIES       64U                                /* 64 entries (arch idx 2048..2111) */
+#define LA64_TLB_ENTRIES        (LA64_STLB_ENTRIES + LA64_MTLB_ENTRIES) /* 2112 total dual-page entries */
 
 /* Privilege levels (PLV0 = kernel / highest, PLV3 = user / lowest) */
 #define LA64_PLV0               0U
@@ -196,9 +200,15 @@ typedef enum aerovm_arch {
 #define TB_FLAG_SV39            (1U << 7)
 #define TB_FLAG_FP_ON           (1U << 8)
 #define TB_FLAG_FRM_SHIFT       9U
+#define TB_FLAG_TIME_OK         (1U << 12)
 #define TB_FLAG_CLINT_TICK      (1U << 17)
 #endif
-#define TB_FLAG_LA64            (1U << 20)
+#ifndef TB_FLAG_TIME_OK
+#define TB_FLAG_TIME_OK         (1U << 12)
+#endif
+#define TB_FLAG_LA64            (1U << 18)
+_Static_assert(((uint64_t)TB_FLAG_LA64 << 12) <= 0xFFFFFFFFULL,
+               "TB_FLAG_LA64 must fit in 20-bit x86-64 chain-exit packed flags");
 
 typedef struct la64_tlb_entry {
     uint64_t vppn;    /* Virtual pair page number (VA & ~((1ULL << (ps + 1)) - 1ULL)) */
@@ -267,8 +277,8 @@ typedef struct aerovm_la64_state {
     uint64_t timer_period;
     uint8_t  timer_active;
     uint8_t  in_tlbr;   /* 1 while inside TLB refill exception before ERTN */
-    uint8_t  fcc;       /* 8 1-bit FP condition flags $fcc0..$fcc7 */
-    uint8_t  _pad0;
+    uint8_t  fcc;          /* 8 1-bit FP condition flags $fcc0..$fcc7 */
+    uint8_t  has_huge_ptw; /* 1 if HPTW encountered a directory huge-page leaf */
     uint32_t fcsr0;
 
     /* Per-core IOCSR IPI & mailbox registers */
@@ -276,9 +286,11 @@ typedef struct aerovm_la64_state {
     uint32_t ipi_enable;
     uint64_t mailbuf[4];
 
-    /* 64-entry architectural unified MTLB */
+    /* Architectural 2048-entry 8-way STLB (256 sets) + 64-entry fully-associative MTLB */
     uint32_t tlb_fill_cursor;
-    uint32_t _pad1;
+    uint32_t stlb_noncanon_count;
+    uint64_t mtlb_valid_mask;
+    uint64_t stlb_set_valid[4]; /* 256-bit non-empty set bitmap for O(1) lookup & invalidation */
     la64_tlb_entry_t tlb[LA64_TLB_ENTRIES];
 } aerovm_la64_state_t;
 
@@ -287,5 +299,6 @@ struct aerovm_cpu;
 /* Cross-TU LoongArch64 helpers exported from aerovm_core.c for aerovm_jit.c */
 uint64_t aerovm_la64_mmu_context_key(const struct aerovm_cpu *ctx);
 uint32_t aerovm_la64_jit_compute_flags(const struct aerovm_cpu *ctx);
+int64_t  aerovm_la64_jit_helper_fcmp_d(struct aerovm_cpu *ctx, uint64_t insn64);
 
 #endif /* AEROVM_LA64_H */

@@ -164,6 +164,13 @@ void aerovm_plic_import_state(aerovm_plic_t *plic, const uint32_t priorities[64]
                                const uint64_t enables[16], const uint32_t thresholds[16],
                                uint64_t levels, uint64_t pending, uint64_t claimed);
 
+/* Loongson LIOINTC 32-source local I/O interrupt controller & LA64 low-RAM-safe SoC MMIO map */
+#define AEROVM_LIOINTC_BASE_ADDR     0x1FE01400ULL
+#define AEROVM_LIOINTC_SIZE          0x00000080ULL
+#define AEROVM_LA64_SYSCON_BASE_ADDR 0x100E0000ULL
+#define AEROVM_LA64_RTC_BASE_ADDR    0x10101000ULL
+typedef struct aerovm_liointc aerovm_liointc_t;
+
 /* ============================================================================
  * Pure-C platform device model / machine bus API
  *
@@ -299,6 +306,10 @@ bool aerovm_uart_import_state(aerovm_uart_t *uart, const aerovm_uart_state_t *st
 #define AEROVM_SYSCON_ACTION_SHUTDOWN 1
 #define AEROVM_SYSCON_ACTION_REBOOT   2
 typedef struct aerovm_syscon aerovm_syscon_t;
+aerovm_liointc_t *aerovm_liointc_create(aerovm_plic_t *plic, uint64_t base_addr);
+void aerovm_liointc_destroy(aerovm_liointc_t *lio);
+aerovm_device_t *aerovm_liointc_device(aerovm_liointc_t *lio);
+
 aerovm_syscon_t *aerovm_syscon_create(void);
 void aerovm_syscon_destroy(aerovm_syscon_t *syscon);
 aerovm_device_t *aerovm_syscon_device(aerovm_syscon_t *syscon);

@@ -28,7 +28,8 @@ static void wr64(uint8_t *p, uint64_t v) { wr32(p, (uint32_t)v); wr32(p + 4, (ui
 /* Build minimal New-World LoongArch64 UEFI System Table + DEVICE_TREE_GUID + EFI Memory Map
  * in one 4 KiB page at `efi_page_pa` so both EFI-stubbed and direct FDT LA64 kernels boot! */
 static bool la64_write_efi_boot_page(aerovm_machine_t *machine, uint64_t efi_page_pa,
-                                     uint64_t dtb_pa, const char *bootargs,
+                                     uint64_t dtb_pa, uint64_t initrd_start, uint64_t initrd_end,
+                                     const char *bootargs,
                                      uint64_t *out_cmdline_pa, uint64_t *out_systab_pa) {
     uint8_t page[4096];
     memset(page, 0, sizeof(page));
@@ -43,11 +44,14 @@ static bool la64_write_efi_boot_page(aerovm_machine_t *machine, uint64_t efi_pag
      *   +0x0C HeaderSize = 120, +0x68 NumberOfTableEntries = 2, +0x70 ConfigurationTable */
     uint64_t systab_pa = efi_page_pa + 0x400ULL;
     uint64_t cfgtab_pa = efi_page_pa + 0x500ULL;
+    uint64_t rtprop_pa = efi_page_pa + 0x580ULL;
+    uint64_t initrd_tbl_pa = efi_page_pa + 0x590ULL;
     uint64_t memmap_pa = efi_page_pa + 0x600ULL;
+    bool has_ird = (initrd_end > initrd_start);
     wr64(page + 0x400, 0x5453595320494249ULL);
-    wr32(page + 0x408, 0x00020046U);
+    wr32(page + 0x408, 0x00020050U);
     wr32(page + 0x40C, 120U);
-    wr64(page + 0x468, 2ULL);
+    wr64(page + 0x468, has_ird ? 4ULL : 3ULL);
     wr64(page + 0x470, cfgtab_pa);
     /* 0x500: EFI_CONFIGURATION_TABLE[0] = DEVICE_TREE_GUID (b1b621d5-f19c-41a5-830b-d9152c69aae0) */
     static const uint8_t k_dtb_guid[16] = {
@@ -63,36 +67,60 @@ static bool la64_write_efi_boot_page(aerovm_machine_t *machine, uint64_t efi_pag
     };
     memcpy(page + 0x518, k_memmap_guid, 16U);
     wr64(page + 0x528, memmap_pa);
+    /* 0x530: EFI_CONFIGURATION_TABLE[2] = EFI_RT_PROPERTIES_TABLE_GUID (eb66918a-7eef-402a-842e-931d21c38ae9) */
+    static const uint8_t k_rtprop_guid[16] = {
+        0x8a, 0x91, 0x66, 0xeb, 0xef, 0x7e, 0x2a, 0x40,
+        0x84, 0x2e, 0x93, 0x1d, 0x21, 0xc3, 0x8a, 0xe9
+    };
+    memcpy(page + 0x530, k_rtprop_guid, 16U);
+    wr64(page + 0x540, rtprop_pa);
+    if (has_ird) {
+        /* 0x548: EFI_CONFIGURATION_TABLE[3] = LINUX_EFI_INITRD_MEDIA_GUID (5568e427-68fc-4f3d-ac74-ca555231cc68) */
+        static const uint8_t k_initrd_guid[16] = {
+            0x27, 0xe4, 0x68, 0x55, 0xfc, 0x68, 0x3d, 0x4f,
+            0xac, 0x74, 0xca, 0x55, 0x52, 0x31, 0xcc, 0x68
+        };
+        memcpy(page + 0x548, k_initrd_guid, 16U);
+        wr64(page + 0x558, initrd_tbl_pa);
+        wr64(page + 0x590, initrd_start);
+        wr64(page + 0x598, initrd_end - initrd_start);
+    }
+    /* 0x580: efi_rt_properties_table_t { version=1, length=8, runtime_services_supported=0 } */
+    wr32(page + 0x580, 0x00080001U);
+    wr32(page + 0x584, 0x00000000U);
     /* 0x600: linux_efi_memmap header + 1 EFI_CONVENTIONAL_MEMORY (type=7, WB=0x8) descriptor */
     uint64_t ram_base = aerovm_ram_base(machine);
     uint64_t ram_pages = (efi_page_pa > ram_base) ? ((efi_page_pa - ram_base) >> 12) : 0ULL;
     wr64(page + 0x600, 40ULL);              /* map_size = 1 * 40 */
     wr64(page + 0x608, 40ULL);              /* desc_size = 40 */
     wr32(page + 0x610, 1U);                 /* desc_ver = 1 */
-    wr32(page + 0x620 + 0x00, 7U);          /* EFI_CONVENTIONAL_MEMORY */
-    wr64(page + 0x620 + 0x08, ram_base);    /* phys_addr */
-    wr64(page + 0x620 + 0x10, 0ULL);        /* virt_addr */
-    wr64(page + 0x620 + 0x18, ram_pages);   /* num_pages */
-    wr64(page + 0x620 + 0x20, 0x8ULL);      /* EFI_MEMORY_WB */
+    wr64(page + 0x618, 0ULL);               /* map_key = 0 */
+    wr64(page + 0x620, 40ULL);              /* alloc_size = 40 (40-byte linux_efi_memmap hdr) */
+    wr32(page + 0x628 + 0x00, 7U);          /* EFI_CONVENTIONAL_MEMORY */
+    wr64(page + 0x628 + 0x08, ram_base);    /* phys_addr */
+    wr64(page + 0x628 + 0x10, 0ULL);        /* virt_addr */
+    wr64(page + 0x628 + 0x18, ram_pages);   /* num_pages */
+    wr64(page + 0x628 + 0x20, 0x8ULL);      /* EFI_MEMORY_WB */
     if (!aerovm_ram_write(machine, efi_page_pa, page, sizeof(page))) return false;
     *out_cmdline_pa = efi_page_pa;
     *out_systab_pa = systab_pa;
     return true;
 }
 
-bool aerovm_boot_linux_image(aerovm_machine_t *machine, uint32_t hart,
-                              const aerovm_linux_boot_config_t *cfg,
-                              aerovm_linux_boot_result_t *out) {
+static bool aerovm_boot_linux_image_inner(aerovm_machine_t *machine, uint32_t hart,
+                                           const aerovm_linux_boot_config_t *cfg,
+                                           const uint8_t *kernel, size_t kernel_len,
+                                           aerovm_linux_boot_result_t *out) {
     if (out) memset(out, 0, sizeof(*out));
-    if (machine == NULL || cfg == NULL || cfg->kernel == NULL || cfg->kernel_len == 0) return false;
+    if (machine == NULL || cfg == NULL || kernel == NULL || kernel_len == 0) return false;
     uint64_t ram_base = aerovm_ram_base(machine);
     uint64_t ram_size = aerovm_ram_size(machine);
     uint64_t ram_end = ram_base + ram_size;
     if (ram_size == 0) return false;
     if (cfg->clear_ram) aerovm_ram_clear(machine);
-    const uint8_t *kernel = (const uint8_t *)cfg->kernel;
+
     uint64_t entry_pc = 0, kernel_end = 0;
-    bool is_elf = (cfg->kernel_len >= 64 &&
+    bool is_elf = (kernel_len >= 64 &&
                    kernel[0] == 0x7f && kernel[1] == 'E' && kernel[2] == 'L' && kernel[3] == 'F');
     bool detected_la64 = (aerovm_get_arch(machine) == AEROVM_ARCH_LOONGARCH64);
     if (is_elf) {
@@ -112,7 +140,7 @@ bool aerovm_boot_linux_image(aerovm_machine_t *machine, uint32_t hart,
         bool loaded_any = false;
         for (uint16_t i = 0; i < phnum; ++i) {
             uint64_t pos = phoff + (uint64_t)i * phentsize;
-            if (pos > cfg->kernel_len || cfg->kernel_len - pos < 56) return false;
+            if (pos > kernel_len || kernel_len - pos < 56) return false;
             const uint8_t *ph = kernel + pos;
             if (rd32(ph) != 1) continue; /* PT_LOAD */
             uint64_t off = rd64(ph + 8);
@@ -120,7 +148,7 @@ bool aerovm_boot_linux_image(aerovm_machine_t *machine, uint32_t hart,
             uint64_t paddr = rd64(ph + 24);
             uint64_t filesz = rd64(ph + 32);
             uint64_t memsz = rd64(ph + 40);
-            if (memsz < filesz || off > cfg->kernel_len || filesz > cfg->kernel_len - off) return false;
+            if (memsz < filesz || off > kernel_len || filesz > kernel_len - off) return false;
             uint64_t target = paddr != 0 ? paddr : vaddr;
             if (detected_la64 && ((target >> 60) == 0x9ULL || (target >> 60) == 0x8ULL)) {
                 target &= 0x0000FFFFFFFFFFFFULL;
@@ -141,14 +169,14 @@ bool aerovm_boot_linux_image(aerovm_machine_t *machine, uint32_t hart,
             entry_pc = (masked >= ram_base && masked < ram_end) ? masked : e_entry;
         }
     } else {
-        bool magic1 = cfg->kernel_len >= 64 &&
+        bool magic1 = kernel_len >= 64 &&
             memcmp(kernel + 0x30, "RISCV\0\0\0", 8) == 0;
-        bool magic2 = cfg->kernel_len >= 0x3C &&
+        bool magic2 = kernel_len >= 0x3C &&
             memcmp(kernel + 0x38, "RSC\x05", 4) == 0;
         bool la64_pe = false;
-        if (!magic1 && !magic2 && cfg->kernel_len >= 0x40 && kernel[0] == 'M' && kernel[1] == 'Z') {
+        if (!magic1 && !magic2 && kernel_len >= 0x40 && kernel[0] == 'M' && kernel[1] == 'Z') {
             uint32_t pe_off = rd32(kernel + 0x3C);
-            if (pe_off <= cfg->kernel_len - 8U && memcmp(kernel + pe_off, "PE\0\0", 4) == 0 &&
+            if (pe_off <= kernel_len - 8U && memcmp(kernel + pe_off, "PE\0\0", 4) == 0 &&
                 rd16(kernel + pe_off + 4U) == PE_MACHINE_LA64) {
                 la64_pe = true;
             }
@@ -167,12 +195,12 @@ bool aerovm_boot_linux_image(aerovm_machine_t *machine, uint32_t hart,
             } else if (load_off == 0ULL || load_off >= ram_size) {
                 load_off = 0x200000ULL;
             }
-            uint64_t footprint = image_size > cfg->kernel_len ? image_size : cfg->kernel_len;
+            uint64_t footprint = image_size > kernel_len ? image_size : kernel_len;
             uint64_t load_addr = ram_base + load_off;
             if (load_off >= ram_size || footprint > ram_end - load_addr) return false;
-            if (!aerovm_ram_write(machine, load_addr, kernel, (size_t)cfg->kernel_len)) return false;
-            if (footprint > cfg->kernel_len &&
-                !aerovm_ram_zero(machine, load_addr + cfg->kernel_len, (size_t)(footprint - cfg->kernel_len))) return false;
+            if (!aerovm_ram_write(machine, load_addr, kernel, (size_t)kernel_len)) return false;
+            if (footprint > kernel_len &&
+                !aerovm_ram_zero(machine, load_addr + kernel_len, (size_t)(footprint - kernel_len))) return false;
             if (k_entry != 0ULL) {
                 uint64_t ke_pa = k_entry & 0x0000FFFFFFFFFFFFULL;
                 entry_pc = (ke_pa >= ram_base && ke_pa < ram_end) ? (0x9000000000000000ULL | ke_pa)
@@ -187,12 +215,12 @@ bool aerovm_boot_linux_image(aerovm_machine_t *machine, uint32_t hart,
         if (text_offset == 0) text_offset = 0x200000ULL;
         if (text_offset >= ram_size) return false;
         uint64_t image_size = rd64(kernel + 0x10);
-        uint64_t footprint = image_size > cfg->kernel_len ? image_size : cfg->kernel_len;
+        uint64_t footprint = image_size > kernel_len ? image_size : kernel_len;
         uint64_t load_addr = ram_base + text_offset;
         if (footprint > ram_end - load_addr) return false;
-        if (!aerovm_ram_write(machine, load_addr, kernel, (size_t)cfg->kernel_len)) return false;
-        if (footprint > cfg->kernel_len &&
-            !aerovm_ram_zero(machine, load_addr + cfg->kernel_len, (size_t)(footprint - cfg->kernel_len))) return false;
+        if (!aerovm_ram_write(machine, load_addr, kernel, (size_t)kernel_len)) return false;
+        if (footprint > kernel_len &&
+            !aerovm_ram_zero(machine, load_addr + kernel_len, (size_t)(footprint - kernel_len))) return false;
         entry_pc = load_addr;
         kernel_end = load_addr + footprint;
         }
@@ -218,15 +246,17 @@ bool aerovm_boot_linux_image(aerovm_machine_t *machine, uint32_t hart,
     size_t probe_len = 0;
     uint8_t *probe = aerovm_fdt_build_for_machine(machine, &fdt, &probe_len);
     if (probe == NULL) return false;
-    uint64_t dtb_reserve = align_up(probe_len, PAGE_SIZE);
-    uint64_t dtb_addr = align_down(ram_end - dtb_reserve, PAGE_SIZE);
-    uint64_t top_reserved = detected_la64 ? (dtb_addr - PAGE_SIZE) : dtb_addr;
+    uint64_t boot_align = detected_la64 ? 0x10000ULL : PAGE_SIZE;
+    uint64_t dtb_reserve = align_up(probe_len, boot_align);
+    uint64_t dtb_addr = align_down(ram_end - dtb_reserve, boot_align);
+    uint64_t top_reserved = detected_la64 ? (dtb_addr - boot_align) : dtb_addr;
     free(probe);
     uint64_t initrd_start = 0, initrd_end = 0;
     if (has_initrd) {
         uint64_t len = (uint64_t)cfg->initrd_len;
-        if (len > top_reserved - ram_base) return false;
-        initrd_start = align_down(top_reserved - len, PAGE_SIZE);
+        uint64_t padded_len = align_up(len, boot_align);
+        if (padded_len > top_reserved - ram_base) return false;
+        initrd_start = align_down(top_reserved - padded_len, boot_align);
         initrd_end = initrd_start + len;
         if (initrd_start < kernel_end) return false;
         fdt.initrd_start = initrd_start;
@@ -242,7 +272,7 @@ bool aerovm_boot_linux_image(aerovm_machine_t *machine, uint32_t hart,
     aerovm_boot_supervisor(machine, hart, entry_pc, dtb_addr);
     if (detected_la64) {
         uint64_t cmdline_pa = 0ULL, systab_pa = 0ULL;
-        if (!la64_write_efi_boot_page(machine, top_reserved, dtb_addr, cfg->bootargs, &cmdline_pa, &systab_pa)) {
+        if (!la64_write_efi_boot_page(machine, top_reserved, dtb_addr, initrd_start, initrd_end, cfg->bootargs, &cmdline_pa, &systab_pa)) {
             return false;
         }
         /* LoongArch64 New-World Linux entry ABI: a0=1 (efi_boot), a1=cmdline_pa, a2=efi_systab_pa */
@@ -259,6 +289,35 @@ bool aerovm_boot_linux_image(aerovm_machine_t *machine, uint32_t hart,
         out->kernel_end = kernel_end;
     }
     return true;
+}
+
+bool aerovm_boot_linux_image(aerovm_machine_t *machine, uint32_t hart,
+                              const aerovm_linux_boot_config_t *cfg,
+                              aerovm_linux_boot_result_t *out) {
+    if (out) memset(out, 0, sizeof(*out));
+    if (machine == NULL || cfg == NULL || cfg->kernel == NULL || cfg->kernel_len == 0) return false;
+    const uint8_t *kernel = (const uint8_t *)cfg->kernel;
+    size_t kernel_len = cfg->kernel_len;
+    uint8_t *zboot_dec = NULL;
+    if (kernel_len >= 0x28U && kernel[0] == 'M' && kernel[1] == 'Z' &&
+        memcmp(kernel + 4, "zimg", 4) == 0 && memcmp(kernel + 0x18, "gzip", 4) == 0) {
+        uint32_t pay_off = rd32(kernel + 0x08);
+        uint32_t pay_len = rd32(kernel + 0x0C);
+        if (pay_off < kernel_len && pay_len > 0U && pay_len <= kernel_len - pay_off) {
+            size_t dec_len = 0U;
+            zboot_dec = aerovm_gzip_decompress(kernel + pay_off, pay_len, &dec_len);
+            if (zboot_dec != NULL && dec_len >= 64U) {
+                kernel = zboot_dec;
+                kernel_len = dec_len;
+            } else {
+                free(zboot_dec);
+                zboot_dec = NULL;
+            }
+        }
+    }
+    bool ok = aerovm_boot_linux_image_inner(machine, hart, cfg, kernel, kernel_len, out);
+    free(zboot_dec);
+    return ok;
 }
 
 /* Minimal ISO9660 file reader (used by the standalone client to locate /boot/Image). */

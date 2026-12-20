@@ -146,7 +146,12 @@ static void addi(a64_t *b, int d, int a, int64_t v) {
     }
 }
 static void memop(a64_t *b, bool load, int reg, int base, unsigned off, unsigned scale) {
-    assert((off >> scale) < 4096 && (off & ((1u << scale)-1)) == 0);
+    assert((off & ((1u << scale)-1)) == 0);
+    if ((off >> scale) >= 4096u) {
+        addi(b, 16, base, (int64_t)off);
+        base = 16;
+        off = 0u;
+    }
     rr(b, 0x39000000u | (scale << 30) | (load << 22) | ((off >> scale) << 10), reg, base);
 }
 static void ld(a64_t *b, int d, unsigned off) { memop(b, true, d, CTX, off, 3); }

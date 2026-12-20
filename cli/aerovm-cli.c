@@ -1484,6 +1484,43 @@ int main(int argc, char **argv) {
             }
         }
         if (kernel == NULL) return 2;
+        if (kernel_len >= 0x28U && kernel[0] == 'M' && kernel[1] == 'Z' &&
+            memcmp(kernel + 4, "zimg", 4) == 0 && memcmp(kernel + 0x18, "gzip", 4) == 0) {
+            uint32_t pay_off = (uint32_t)kernel[8] | ((uint32_t)kernel[9] << 8) |
+                               ((uint32_t)kernel[10] << 16) | ((uint32_t)kernel[11] << 24);
+            uint32_t pay_len = (uint32_t)kernel[12] | ((uint32_t)kernel[13] << 8) |
+                               ((uint32_t)kernel[14] << 16) | ((uint32_t)kernel[15] << 24);
+            if (pay_off < kernel_len && pay_len > 0U && pay_len <= kernel_len - pay_off) {
+                size_t dec_len = 0U;
+                uint8_t *dec = aerovm_gzip_decompress(kernel + pay_off, pay_len, &dec_len);
+                if (dec != NULL && dec_len >= 64U) {
+                    free(kernel);
+                    kernel = dec;
+                    kernel_len = dec_len;
+                } else {
+                    free(dec);
+                }
+            }
+        }
+        bool is_la64_k = false;
+        if (kernel_len >= 64U && kernel[0] == 0x7fU && kernel[1] == 'E' && kernel[2] == 'L' && kernel[3] == 'F') {
+            uint16_t em = (uint16_t)kernel[18] | ((uint16_t)kernel[19] << 8);
+            if (em == 258U) is_la64_k = true;
+        } else if (kernel_len >= 0x48U && kernel[0] == 'M' && kernel[1] == 'Z') {
+            uint32_t pe_off = (uint32_t)kernel[0x3C] | ((uint32_t)kernel[0x3D] << 8) |
+                              ((uint32_t)kernel[0x3E] << 16) | ((uint32_t)kernel[0x3F] << 24);
+            if (pe_off <= kernel_len - 8U && memcmp(kernel + pe_off, "PE\0\0", 4) == 0) {
+                uint16_t mach = (uint16_t)kernel[pe_off + 4U] | ((uint16_t)kernel[pe_off + 5U] << 8);
+                if (mach == 0x6264U) is_la64_k = true;
+            }
+        }
+        if (is_la64_k) {
+            if (!opts.arch_explicit) opts.arch = AEROVM_ARCH_LOONGARCH64;
+            if (opts.machine_name == NULL && !opts.has_dtb_board) {
+                opts.machine_name = "loongarch-virt";
+                if (!opts.base_explicit) opts.base = 0x00000000ULL;
+            }
+        }
         if (opts.initrd_path != NULL) {
             initrd = read_file(opts.initrd_path, &initrd_len);
             if (initrd == NULL) { free(kernel); return 2; }
@@ -1600,7 +1637,9 @@ int main(int argc, char **argv) {
     }
 
     /* Build pure-C platform devices. */
+    bool la64_low_ram = (aerovm_get_arch(m) == AEROVM_ARCH_LOONGARCH64) && (opts.base < 0x10000000ULL);
     aerovm_plic_t *plic = aerovm_plic_create((int)opts.num_harts);
+    aerovm_liointc_t *liointc = la64_low_ram ? aerovm_liointc_create(plic, AEROVM_LIOINTC_BASE_ADDR) : NULL;
     aerovm_uart_t *uart = aerovm_uart_create(plic, AEROVM_UART_IRQ, opts.uart_base);
     aerovm_clint_dev_t *clint = aerovm_clint_dev_create(opts.num_harts);
     aerovm_syscon_t *syscon = aerovm_syscon_create();
@@ -1647,9 +1686,17 @@ int main(int argc, char **argv) {
         fprintf(stderr, "aerovm: failed to create platform devices\n");
         return 2;
     }
+    if (la64_low_ram) {
+        aerovm_syscon_device(syscon)->base = AEROVM_LA64_SYSCON_BASE_ADDR;
+    }
     aerovm_uart_set_tx_callback(uart, cli_uart_tx, NULL);
     aerovm_machine_add_device(m, aerovm_uart_device(uart));
-    aerovm_machine_add_device(m, aerovm_clint_dev_device(clint));
+    if (liointc != NULL) {
+        aerovm_machine_add_device(m, aerovm_liointc_device(liointc));
+    }
+    if (!la64_low_ram) {
+        aerovm_machine_add_device(m, aerovm_clint_dev_device(clint));
+    }
     aerovm_machine_add_device(m, aerovm_syscon_device(syscon));
 #if !defined(AEROVM_MINIMAL)
     if (opts.fb_enabled) {
@@ -1663,7 +1710,10 @@ int main(int argc, char **argv) {
 #endif
     if (opts.with_rtc) {
         rtc = aerovm_rtc_create(plic, AEROVM_RTC_IRQ, NULL, NULL);
-        if (rtc != NULL) aerovm_machine_add_device(m, aerovm_rtc_device(rtc));
+        if (rtc != NULL) {
+            if (la64_low_ram) aerovm_rtc_device(rtc)->base = AEROVM_LA64_RTC_BASE_ADDR;
+            aerovm_machine_add_device(m, aerovm_rtc_device(rtc));
+        }
     }
     if (opts.with_fwcfg) {
         fwcfg = aerovm_fwcfg_create(m, 3000, !opts.fb_enabled, opts.num_harts);
@@ -1935,7 +1985,7 @@ int main(int argc, char **argv) {
     copts.max_steps = opts.max_steps;
     copts.chunk_steps = AEROVM_CONTROL_DEFAULT_CHUNK;
     copts.enable_uart = false;
-    copts.enable_plic = (board_features & AEROVM_BOARD_FEAT_PLIC) != 0U;
+    copts.enable_plic = !la64_low_ram && ((board_features & AEROVM_BOARD_FEAT_PLIC) != 0U);
     copts.external_clint = clint_params;
     copts.external_clint_dev = clint;
     copts.external_uart = uart;
@@ -2220,6 +2270,7 @@ int main(int argc, char **argv) {
     aerovm_syscon_destroy(syscon);
     aerovm_clint_dev_destroy(clint);
     aerovm_uart_destroy(uart);
+    aerovm_liointc_destroy(liointc);
     aerovm_plic_destroy(plic);
     aerovm_destroy(m);
     return exit_status;

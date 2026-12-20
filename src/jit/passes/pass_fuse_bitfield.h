@@ -18,6 +18,7 @@ static inline uint32_t jit_pass_run_fuse_bitfield(aerovm_jit_opt_ctx_t *ctx, voi
         /* Keep `i + 1U >= count` so a fall-through TB's final instruction is
          * never marked DEAD_SKIP before the TB-end fall-through chain exit. */
         if (andi->ikind != IKIND_INLINE || andi->opcode != 0x13U || andi->f3 != 7U ||
+            andi->jal_link_off > 1U ||
             andi->rd == 0U || andi->rs1 == 0U || !jit_ir_is_unclaimed(plan, i) ||
             i + 1U >= count)
             continue;
@@ -29,7 +30,7 @@ static inline uint32_t jit_pass_run_fuse_bitfield(aerovm_jit_opt_ctx_t *ctx, voi
                  (nx->rs2 == andi->rd && nx->rs1 == 0U)))
                 continue; /* preserve ANDI + BEQ/BNE zero-test flag fusion */
         }
-        int64_t imm = jit_imm_i(andi->insn);
+        int64_t imm = (andi->jal_link_off != 0U) ? (int64_t)((andi->insn >> 20) & 0xFFFU) : jit_imm_i(andi->insn);
         if (imm <= 0 || imm >= 2048) continue;
         unsigned mask = (unsigned)imm;
         if ((mask & (mask + 1U)) != 0U) continue;

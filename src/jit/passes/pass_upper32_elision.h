@@ -26,6 +26,7 @@ static inline uint32_t jit_pass_run_upper32_elision(aerovm_jit_opt_ctx_t *ctx, v
         case 0x03U: case 0x23U:
             if (lazy_traps) {
                 uint32_t src = rs1 ? (1U << rs1) : 0U;
+                if (in->jal_link_off == 2U && in->rs3) src |= 1U << in->rs3;
                 if (in->opcode == 0x23U && in->f3 == 3U && rs2) src |= 1U << rs2;
                 if (in->opcode == 0x03U && rd) need_full &= ~(1U << rd);
                 need_full |= src;
@@ -43,7 +44,7 @@ static inline uint32_t jit_pass_run_upper32_elision(aerovm_jit_opt_ctx_t *ctx, v
             unsigned f3 = in->f3, f7 = in->f7;
             if (!lazy_traps) {
                 if (in->opcode == 0x13U) {
-                    narrow = (f3 == 0U || f3 == 4U || f3 == 6U || f3 == 7U);
+                    narrow = (in->jal_link_off <= 1U) && (f3 == 0U || f3 == 4U || f3 == 6U || f3 == 7U);
                 } else if (f7 == 0U) {
                     narrow = (f3 == 0U || f3 == 4U || f3 == 6U || f3 == 7U);
                 } else if (f7 == 0x20U) {
@@ -52,9 +53,9 @@ static inline uint32_t jit_pass_run_upper32_elision(aerovm_jit_opt_ctx_t *ctx, v
                     narrow = (f3 == 0U);
                 }
             } else {
-                if (in->opcode == 0x13U && f3 == 0U && jit_imm_i(in->insn) == 0) {
+                if (in->opcode == 0x13U && in->jal_link_off == 0U && f3 == 0U && jit_imm_i(in->insn) == 0) {
                     narrow = true;
-                } else if (in->opcode == 0x13U && (f3 == 4U || f3 == 6U || f3 == 7U)) {
+                } else if (in->opcode == 0x13U && in->jal_link_off <= 1U && (f3 == 4U || f3 == 6U || f3 == 7U)) {
                     narrow = (rs1 == 0U) ||
                              (s32_before != NULL && ((s32_before[i] >> rs1) & 1U) != 0U);
                 } else if (in->opcode == 0x33U && f7 == 0U && (f3 == 4U || f3 == 6U || f3 == 7U)) {

@@ -67,8 +67,26 @@ static void indirect(a64_t *b, int ic_slot) {
 /* Permissions and read-only CSR encodings were checked by pass 1. */
 static bool csr_fast(a64_t *b, const jit_insn_t *in, unsigned i) {
     if (in->ikind != IKIND_INLINE || !in->f3) return false;
+    if (in->jal_link_off != 0U) {
+        if (in->f3 == 5U) return false;
+        unsigned coff = (unsigned)offsetof(aerovm_cpu_t, la64) + (unsigned)(in->jal_link_off - 1U);
+        ld(b, 0, coff);
+        if (in->f3 == 1U) {
+            int v = read_gpr(b, in->rs1, 1);
+            st(b, v, coff);
+        } else if (in->f3 == 3U) {
+            int m = read_gpr(b, in->rs1, 1);
+            int v = read_gpr(b, in->rs2, 2);
+            rrr(b, 0x8a000000u, 3, v, m);
+            rrr(b, 0x8a200000u, 4, 0, m);
+            rrr(b, 0xaa000000u, 4, 4, 3);
+            st(b, 4, coff);
+        }
+        write_gpr(b, in->rd, 0);
+        return true;
+    }
     unsigned csr = in->insn >> 20, op = in->f3 & 3, off;
-    bool write = op == 1 || in->rs1;
+    bool write = (in->f3 != 4U) && (op == 1 || in->rs1);
     switch (csr) {
     case RV_CSR_MHARTID:
         memop(b, true, 0, CTX, CPU_OFF(hart_id), 2);
@@ -83,6 +101,10 @@ static bool csr_fast(a64_t *b, const jit_insn_t *in, unsigned i) {
         reload_vpins(b);
         sync_doubles(b, true);
         write_gpr(b, in->rd, 0);
+        if (in->f3 == 4U && in->rs1 != 0U) {
+            ld(b, 1, (unsigned)offsetof(aerovm_cpu_t, la64.tid));
+            write_gpr(b, in->rs1, 1);
+        }
         return true;
     case RV_CSR_FFLAGS: case RV_CSR_FRM: case RV_CSR_FCSR: {
         bool fflags = (csr == RV_CSR_FFLAGS);
@@ -309,6 +331,27 @@ static void pin_doubles(a64_t *b, const jit_insn_t *insns, unsigned count) {
  * invalid NaN boxes and cancellation with directed rounding go through
  * the shared FP helper for canonical NaNs, signed zero and NV/DZ. */
 static void fp_op(a64_t *b, const jit_insn_t *in) {
+    if (in->opcode == 0x53U && (in->f7 == 0x52U || in->f7 == 0x54U)) {
+        sync_doubles(b, false);
+        sync_regs(b);
+        mov(b, 0, CTX);
+        imm(b, 1, in->insn);
+        call(b, (uintptr_t)aerovm_la64_jit_helper_fcmp_d);
+        reload_vpins(b);
+        sync_doubles(b, true);
+        return;
+    }
+    if (in->opcode == 0x53U && in->f7 == 0x56U) {
+        sync_doubles(b, false);
+        sync_regs(b);
+        mov(b, 0, CTX);
+        imm(b, 1, in->insn);
+        call(b, (uintptr_t)aerovm_la64_jit_helper_fp_conv);
+        reload_vpins(b);
+        sync_doubles(b, true);
+        fp_dirty(b);
+        return;
+    }
     bool fused = in->opcode != 0x53;
     unsigned kind = in->f7 & ~1u;
     bool dbl = (in->f7 & 1) != 0;
@@ -323,7 +366,7 @@ static void fp_op(a64_t *b, const jit_insn_t *in) {
                 continue;
             }
             ld(b, j, rv_freg_off(inputs[j]));
-            if (!dbl) {
+            if (!dbl && (b->flags & TB_FLAG_LA64) == 0U) {
                 rr(b, 0xd360fc00, 4, j);
                 rr(b, 0x31000400, ZR, 4);
                 cold[n++] = label(b, NE);
@@ -347,7 +390,7 @@ static void fp_op(a64_t *b, const jit_insn_t *in) {
             cmp(b, 4, ZR);
             cold[n++] = label(b, EQ);
         }
-        if (!dbl) rr(b, 0xb2607c00, 3, 3);
+        if (!dbl && (b->flags & TB_FLAG_LA64) == 0U) rr(b, 0xb2607c00, 3, 3);
         if (b->fp_slot[in->rd]) rr(b, 0x1e604000, b->fp_slot[in->rd], 3);
         else st(b, 3, rv_freg_off(in->rd));
         fp_dirty(b);

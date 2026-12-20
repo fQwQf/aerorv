@@ -26,6 +26,11 @@ struct aerovm_plic {
     uint64_t irq_claimed;
     uint64_t state_version;
     uint64_t last_mip[PLIC_MAX_HARTS];
+    uint32_t liointc_en;
+    uint32_t liointc_pol;
+    uint32_t liointc_edge;
+    uint32_t liointc_bounce;
+    uint8_t  liointc_route[32];
 };
 
 aerovm_plic_t *aerovm_plic_create(int num_harts) {
@@ -70,6 +75,9 @@ uint64_t aerovm_plic_pending_mip_bits(const aerovm_plic_t *plic, int hart) {
     uint64_t bits = 0ULL;
     if (plic_find_highest_pending(plic, hart * 2) != 0) bits |= AEROVM_MIP_MEIP;
     if (plic_find_highest_pending(plic, hart * 2 + 1) != 0) bits |= AEROVM_MIP_SEIP;
+    if (hart == 0 && ((uint32_t)plic->irq_levels & plic->liointc_en) != 0U) {
+        bits |= AEROVM_MIP_MEIP;
+    }
     return bits;
 }
 
@@ -252,6 +260,11 @@ void aerovm_plic_reset(aerovm_plic_t *plic) {
     plic->irq_levels = 0ULL;
     plic->irq_pending = 0ULL;
     plic->irq_claimed = 0ULL;
+    plic->liointc_en = 0U;
+    plic->liointc_pol = 0U;
+    plic->liointc_edge = 0U;
+    plic->liointc_bounce = 0U;
+    memset(plic->liointc_route, 0, sizeof(plic->liointc_route));
     plic->state_version++;
 }
 
@@ -296,3 +309,117 @@ void aerovm_plic_import_state(aerovm_plic_t *plic, const uint32_t priorities[64]
     plic->irq_claimed = claimed & ~1ULL;
     plic->state_version++;
 }
+
+/* ========================================================================== */
+/* Loongson LIOINTC 1.0/2.0 32-source MMIO Interrupt Controller               */
+/* ========================================================================== */
+struct aerovm_liointc {
+    aerovm_device_t dev;
+    aerovm_plic_t *plic;
+};
+
+static uint32_t liointc_read32(aerovm_plic_t *p, uint64_t off) {
+    if (p == NULL) return 0U;
+    if (off < 0x20ULL) {
+        uint32_t base = (uint32_t)(off & ~3ULL);
+        return (uint32_t)p->liointc_route[base] |
+               ((uint32_t)p->liointc_route[base + 1U] << 8) |
+               ((uint32_t)p->liointc_route[base + 2U] << 16) |
+               ((uint32_t)p->liointc_route[base + 3U] << 24);
+    }
+    switch (off & ~3ULL) {
+    case 0x20ULL:
+    case 0x40ULL: return (uint32_t)p->irq_levels & p->liointc_en;
+    case 0x24ULL: return p->liointc_en;
+    case 0x30ULL: return p->liointc_pol;
+    case 0x34ULL: return p->liointc_edge;
+    case 0x38ULL: return p->liointc_bounce;
+    default:      return 0U;
+    }
+}
+
+static uint64_t liointc_mmio_read(void *ctx, uint64_t off, uint32_t width) {
+    aerovm_liointc_t *l = (aerovm_liointc_t *)ctx;
+    if (l == NULL || l->plic == NULL) return 0ULL;
+    if (width == 1U && off < 0x20ULL) return l->plic->liointc_route[off];
+    uint32_t w = liointc_read32(l->plic, off & ~3ULL);
+    uint32_t sh = (uint32_t)(off & 3ULL) * 8U;
+    if (width == 1U) return (w >> sh) & 0xFFU;
+    if (width == 2U) return (w >> sh) & 0xFFFFU;
+    if (width == 8U) return (uint64_t)w | ((uint64_t)liointc_read32(l->plic, (off & ~3ULL) + 4ULL) << 32);
+    return w;
+}
+
+static void liointc_write32(aerovm_plic_t *p, uint64_t off, uint32_t val) {
+    if (p == NULL) return;
+    if (off < 0x20ULL) {
+        uint32_t base = (uint32_t)(off & ~3ULL);
+        p->liointc_route[base + 0U] = (uint8_t)val;
+        p->liointc_route[base + 1U] = (uint8_t)(val >> 8);
+        p->liointc_route[base + 2U] = (uint8_t)(val >> 16);
+        p->liointc_route[base + 3U] = (uint8_t)(val >> 24);
+        return;
+    }
+    switch (off & ~3ULL) {
+    case 0x28ULL: p->liointc_en |= val; p->state_version++; break;
+    case 0x2CULL: p->liointc_en &= ~val; p->state_version++; break;
+    case 0x30ULL: p->liointc_pol = val; break;
+    case 0x34ULL: p->liointc_edge = val; break;
+    case 0x38ULL: p->liointc_bounce = val; break;
+    default: break;
+    }
+}
+
+static void liointc_mmio_write(void *ctx, uint64_t off, uint32_t width, uint64_t value) {
+    aerovm_liointc_t *l = (aerovm_liointc_t *)ctx;
+    if (l == NULL || l->plic == NULL) return;
+    if (width == 1U && off < 0x20ULL) {
+        l->plic->liointc_route[off] = (uint8_t)value;
+        return;
+    }
+    if (width == 4U) {
+        liointc_write32(l->plic, off, (uint32_t)value);
+    } else if (width == 8U) {
+        liointc_write32(l->plic, off, (uint32_t)value);
+        liointc_write32(l->plic, off + 4ULL, (uint32_t)(value >> 32));
+    } else {
+        uint64_t aligned = off & ~3ULL;
+        uint32_t sh = (uint32_t)(off & 3ULL) * 8U;
+        uint32_t mask = (width == 1U ? 0xFFU : 0xFFFFU) << sh;
+        uint32_t cur = liointc_read32(l->plic, aligned);
+        liointc_write32(l->plic, aligned, (cur & ~mask) | (((uint32_t)value << sh) & mask));
+    }
+}
+
+static void liointc_mmio_reset(void *ctx) {
+    aerovm_liointc_t *l = (aerovm_liointc_t *)ctx;
+    if (l != NULL && l->plic != NULL) {
+        l->plic->liointc_en = 0U;
+        l->plic->liointc_pol = 0U;
+        l->plic->liointc_edge = 0U;
+        l->plic->liointc_bounce = 0U;
+        memset(l->plic->liointc_route, 0, sizeof(l->plic->liointc_route));
+    }
+}
+
+static const aerovm_device_ops_t k_liointc_ops = {
+    .read = liointc_mmio_read,
+    .write = liointc_mmio_write,
+    .reset = liointc_mmio_reset,
+    .tick = NULL
+};
+
+aerovm_liointc_t *aerovm_liointc_create(aerovm_plic_t *plic, uint64_t base_addr) {
+    aerovm_liointc_t *l = (aerovm_liointc_t *)calloc(1U, sizeof(*l));
+    if (l == NULL) return NULL;
+    l->plic = plic;
+    l->dev.ops = &k_liointc_ops;
+    l->dev.ctx = l;
+    l->dev.base = base_addr != 0ULL ? base_addr : AEROVM_LIOINTC_BASE_ADDR;
+    l->dev.size = AEROVM_LIOINTC_SIZE;
+    l->dev.name = "loongson-liointc";
+    return l;
+}
+
+void aerovm_liointc_destroy(aerovm_liointc_t *lio) { free(lio); }
+aerovm_device_t *aerovm_liointc_device(aerovm_liointc_t *lio) { return lio ? &lio->dev : NULL; }

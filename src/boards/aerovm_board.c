@@ -129,13 +129,13 @@ static const aerovm_board_desc_t k_aerovm_builtin_boards[] = {
     },
     {
         .name = "loongarch-virt",
-        .description = "LoongArch64 (LA64 v1.10) virt platform (Loongson-3A5000 class, DMW/MTLB/HPTW, 16550A UART, VirtIO/PCIe)",
+        .description = "LoongArch64 (LA64 v1.10) virt platform (Loongson-3A5000 class, low-RAM 0x0, LIOINTC, 16550A UART, VirtIO/PCIe)",
         .default_cpu_profile = "la464",
         .hart_cpu_profiles = { NULL },
         .default_harts = 1U,
-        .ram_base = 0x80000000ULL,
+        .ram_base = 0x00000000ULL,
         .default_ram_size = 256ULL * 1024ULL * 1024ULL,
-        .reset_vector = 0x80000000ULL,
+        .reset_vector = 0x00000000ULL,
         .uart_base = 0x10000000ULL,
         .features = AEROVM_BOARD_FEAT_PLIC | AEROVM_BOARD_FEAT_CLINT |
                     AEROVM_BOARD_FEAT_UART | AEROVM_BOARD_FEAT_SYSCON |

@@ -435,9 +435,13 @@ int64_t rv64_jit_helper_ld_slow(aerovm_cpu_t *ctx, uint64_t insn64, uint64_t ins
     uint32_t rd   = (insn >> 7) & 0x1FU;
     uint32_t f3   = (insn >> 12) & 0x7U;
     uint32_t rs1  = (insn >> 15) & 0x1FU;
-    uint64_t addr = ctx->regs[rs1] + imm_i(insn);
+    uint64_t addr = RV_UNLIKELY((op & 3U) != 3U)
+                        ? (((op & 3U) == 1U)
+                            ? (ctx->regs[rs1] + (uint64_t)(int64_t)(int16_t)(uint16_t)(((((op >> 4) & 3U) << 12) | (insn >> 20)) << 2))
+                            : (ctx->regs[rs1] + ctx->regs[(insn >> 20) & 0x1FU]))
+                        : (ctx->regs[rs1] + imm_i(insn));
     uint64_t next_pc = ctx->pc + insn_len;
-    bool is_fp = (op == 0x07U);
+    bool is_fp = ((op | 1U) == 0x07U);
     int width;
     bool is_signed;
     if (is_fp) {
@@ -496,9 +500,13 @@ int64_t rv64_jit_helper_st_slow(aerovm_cpu_t *ctx, uint64_t insn64, uint64_t ins
     uint32_t f3   = (insn >> 12) & 0x7U;
     uint32_t rs1  = (insn >> 15) & 0x1FU;
     uint32_t rs2  = (insn >> 20) & 0x1FU;
-    uint64_t addr = ctx->regs[rs1] + imm_s(insn);
+    uint64_t addr = RV_UNLIKELY((op & 3U) != 3U)
+                        ? (((op & 3U) == 1U)
+                            ? (ctx->regs[rs1] + (uint64_t)(int64_t)(int16_t)(uint16_t)(((((op >> 4) & 3U) << 12) | (((insn >> 25) & 0x7FU) << 5) | ((insn >> 7) & 0x1FU)) << 2))
+                            : (ctx->regs[rs1] + ctx->regs[((uint32_t)imm_s(insn)) & 0x1FU]))
+                        : (ctx->regs[rs1] + imm_s(insn));
     uint64_t next_pc = ctx->pc + insn_len;
-    bool is_fp = (op == 0x27U);
+    bool is_fp = ((op | 1U) == 0x27U);
     int width = is_fp ? ((f3 == 2U) ? 4 : 8) :
                 ((f3 == 0U) ? 1 : (f3 == 1U) ? 2 : (f3 == 2U) ? 4 : 8);
     uint64_t val = is_fp ? ctx->fregs[rs2] : ctx->regs[rs2];
@@ -655,6 +663,44 @@ int64_t rv64_jit_helper_custom_insn(aerovm_cpu_t *ctx, uint64_t insn64, uint64_t
 int64_t rv64_jit_helper_fp_mid(aerovm_cpu_t *ctx, uint64_t insn64) {
     uint32_t insn = (uint32_t)insn64;
     uint32_t op   = insn & 0x7FU;
+    if (RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64)) {
+        uint32_t f7  = (insn >> 25) & 0x7FU;
+        uint32_t rd  = (insn >> 7) & 0x1FU;
+        uint32_t rs1 = (insn >> 15) & 0x1FU;
+        uint32_t rs2 = (insn >> 20) & 0x1FU;
+        uint32_t rs3 = (insn >> 27) & 0x1FU;
+        if (op == 0x53U && (f7 == 0x52U || f7 == 0x54U)) {
+            return aerovm_la64_jit_helper_fcmp_d(ctx, insn64);
+        }
+        if (op == 0x53U && f7 == 0x56U) {
+            return aerovm_la64_jit_helper_fp_conv(ctx, insn64);
+        }
+        bool in_s = (op != 0x53U) ? (((insn >> 25) & 3U) == 0U)
+                                  : (f7 == 0x00U || f7 == 0x04U || f7 == 0x08U || f7 == 0x0CU ||
+                                     f7 == 0x10U || f7 == 0x14U || f7 == 0x2CU || f7 == 0x21U);
+        bool out_s = (op != 0x53U) ? (((insn >> 25) & 3U) == 0U)
+                                   : (f7 == 0x00U || f7 == 0x04U || f7 == 0x08U || f7 == 0x0CU ||
+                                      f7 == 0x10U || f7 == 0x14U || f7 == 0x2CU || f7 == 0x20U ||
+                                      f7 == 0x68U || f7 == 0x78U);
+        uint64_t sv1 = ctx->fregs[rs1], sv2 = ctx->fregs[rs2], sv3 = ctx->fregs[rs3];
+        if (in_s) {
+            ctx->fregs[rs1] = fp_box_f32_bits((uint32_t)sv1);
+            ctx->fregs[rs2] = fp_box_f32_bits((uint32_t)sv2);
+            if (op != 0x53U) ctx->fregs[rs3] = fp_box_f32_bits((uint32_t)sv3);
+        }
+        uint64_t tc = 0ULL, tv = 0ULL;
+        if (op == 0x53U) (void)execute_op_fp(ctx, insn, &tc, &tv);
+        else             (void)execute_fma(ctx, op, insn, &tc, &tv);
+        if (in_s) {
+            if (rs1 != rd) ctx->fregs[rs1] = sv1;
+            if (rs2 != rd) ctx->fregs[rs2] = sv2;
+            if (op != 0x53U && rs3 != rd) ctx->fregs[rs3] = sv3;
+        }
+        if (out_s) {
+            ctx->fregs[rd] &= 0xFFFFFFFFULL;
+        }
+        return 0;
+    }
     uint64_t tc = 0ULL;
     uint64_t tv = 0ULL;
     if (op == 0x53U) {

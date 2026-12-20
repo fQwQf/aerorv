@@ -9,7 +9,7 @@
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
-#include "ocriscv.h"
+#include "aerorv.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -147,6 +147,7 @@ typedef struct {
 
 static void usage(FILE *out, const char *prog) {
     fprintf(out,
+        "AeroRV " AERORV_VERSION_STRING " — Pure-C11 RV64GCV+Svadu JIT VMM & RISC-V SBI v3.0 SEE\n"
         "Usage: %s [options] <elf-or-bin>\n"
         "       %s --iso A20OS.iso --drive root.img [options]\n"
         "Options:\n"
@@ -596,6 +597,10 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
         else if (strcmp(a, "--supervisor") == 0) { o->supervisor_mode = true; }
         else if (strcmp(a, "-s") == 0) { o->gdb_enabled = true; snprintf(o->gdb_host, sizeof(o->gdb_host), "127.0.0.1"); o->gdb_port = 1234U; }
         else if (strcmp(a, "-S") == 0 || strcmp(a, "--freeze") == 0) { o->gdb_freeze = true; }
+        else if (strcmp(a, "-v") == 0 || strcmp(a, "-V") == 0 || strcmp(a, "--version") == 0) {
+            printf("AeroRV %s (RV64GCV+Svadu Cross-Arch JIT VMM, RISC-V SBI v3.0)\n", AERORV_VERSION_STRING);
+            exit(0);
+        }
         else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) { usage(stdout, argv[0]); exit(0); }
         else if (strcmp(a, "--base") == 0 || strcmp(a, "--entry") == 0 ||
                  strcmp(a, "--ram") == 0 || strcmp(a, "--max-steps") == 0 ||

@@ -1,0 +1,40 @@
+name: AeroRV Pure-C11 CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux-c11-matrix:
+    name: Linux ${{ matrix.arch }} Pure-C11 Build & Conformance
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build all VMM profiles (Full -O3, Full -Os, Minimal -O3, Tiny -Os)
+        run: |
+          make -j"$(nproc)" all full-size minimal minimal-size
+          ls -lh build/aerorv build/aerorv-full-os build/aerorv-minimal build/aerorv-tiny
+
+      - name: Run Core, SBI v3.0, Plugin SDK, QEMU-Parity & CLI Test Suites
+        run: |
+          make test-core
+          make test-minimal
+          make test-jit
+          make check-macos-hal
+
+      - name: Build standalone SoC Plugin SDK example
+        run: |
+          make -C examples/soc_plugin_template test

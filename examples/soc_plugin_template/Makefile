@@ -12,7 +12,11 @@ else
   OCRISCV_INC ?= ../../include
 endif
 
-OCRISCV_CLI ?= ../../build/ocriscv-cli
+ifneq ($(wildcard ../../build/aerorv),)
+  OCRISCV_CLI ?= ../../build/aerorv
+else
+  OCRISCV_CLI ?= ../../build/ocriscv-cli
+endif
 
 UNAME_S := $(shell uname -s 2>/dev/null || echo Unknown)
 ifeq ($(OS),Windows_NT)

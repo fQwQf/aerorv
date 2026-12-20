@@ -1,8 +1,8 @@
 /*
- * OC-RISC-V x86-64 Trampolines (SysV AMD64 & Win64 ABI) & Chain Patching
+ * AeroVM x86-64 Trampolines (SysV AMD64 & Win64 ABI) & Chain Patching
  */
-#ifndef OCRISCV_JIT_X64_TRAMP_H
-#define OCRISCV_JIT_X64_TRAMP_H
+#ifndef AEROVM_JIT_X64_TRAMP_H
+#define AEROVM_JIT_X64_TRAMP_H
 
 /* ============================================================================
  * Trampoline Generation (Both Linux SysV AMD64 & Windows Win64 ABI)
@@ -65,7 +65,7 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     b.cap = jit->code_cap;
     b.overflow = false;
 
-    /* Entry: int64_t enter_fn(rv64_cpu_t *ctx, int64_t budget, void *tb_entry) */
+    /* Entry: int64_t enter_fn(aerovm_cpu_t *ctx, int64_t budget, void *tb_entry) */
 #if defined(_WIN32)
     /* Win64 ABI: rcx=ctx, rdx=budget, r8=tb_entry
      * Callee-saved GPRs: rbx, rbp, rdi, rsi, r12..r15 (8 pushes = 64B)
@@ -86,7 +86,7 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
 
     emit_mov_r64_r64(&b, X64_RBX, X64_RCX); /* ctx */
     emit_mov_r64_r64(&b, X64_R12, X64_RDX); /* budget */
-    emit_mov_r64_m64(&b, X64_R14, X64_RBX, (int32_t)offsetof(rv64_cpu_t, softmmu_w_fast));
+    emit_mov_r64_m64(&b, X64_R14, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, softmmu_w_fast));
     /* jmp r8 */
     emit_rex_opt(&b, 0, 0, X64_R8);
     emit_u8(&b, 0xFFU);
@@ -124,7 +124,7 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
 
     emit_mov_r64_r64(&b, X64_RBX, X64_RDI); /* ctx */
     emit_mov_r64_r64(&b, X64_R12, X64_RSI); /* budget */
-    emit_mov_r64_m64(&b, X64_R14, X64_RBX, (int32_t)offsetof(rv64_cpu_t, softmmu_w_fast));
+    emit_mov_r64_m64(&b, X64_R14, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, softmmu_w_fast));
     /* jmp rdx */
     emit_u8(&b, 0xFFU);
     emit_modrm_reg(&b, 4, X64_RDX);
@@ -150,7 +150,7 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     jit->softmmu_refill_r_off = b.pos;
     {
         uint64_t fn_addr = 0ULL;
-        uint8_t *(*fn_ptr)(rv64_cpu_t *, uint64_t, uint64_t) = rv64_softmmu_fill_r;
+        uint8_t *(*fn_ptr)(aerovm_cpu_t *, uint64_t, uint64_t) = rv64_softmmu_fill_r;
         memcpy(&fn_addr, &fn_ptr, sizeof(fn_addr));
         jit_emit_softmmu_refill_body(&b, fn_addr);
     }
@@ -164,7 +164,7 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     jit->softmmu_refill_w_off = b.pos;
     {
         uint64_t fn_addr = 0ULL;
-        uint8_t *(*fn_ptr)(rv64_cpu_t *, uint64_t, uint64_t) = rv64_softmmu_fill_w;
+        uint8_t *(*fn_ptr)(aerovm_cpu_t *, uint64_t, uint64_t) = rv64_softmmu_fill_w;
         memcpy(&fn_addr, &fn_ptr, sizeof(fn_addr));
         jit_emit_softmmu_refill_body(&b, fn_addr);
     }
@@ -185,7 +185,7 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     emit_test_r32_imm32(&b, X64_RAX, (1U << 21));
     {
         uint32_t jz_ni = emit_jcc_rel32_placeholder(&b, X64_CC_E);
-        emit_mov_m8_imm8(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_need_interp), 1U);
+        emit_mov_m8_imm8(&b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, jit_need_interp), 1U);
         if (JIT_LIKELY(!b.overflow)) {
             patch_rel32(b.buf, jz_ni, b.pos);
         }
@@ -193,14 +193,14 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     emit_test_r32_imm32(&b, X64_RAX, (1U << 22));
     {
         uint32_t jz_irq = emit_jcc_rel32_placeholder(&b, X64_CC_E);
-        emit_mov_m8_imm8(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_check_irq), 1U);
+        emit_mov_m8_imm8(&b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, jit_check_irq), 1U);
         if (JIT_LIKELY(!b.overflow)) {
             patch_rel32(b.buf, jz_irq, b.pos);
         }
     }
     emit_alu_r32_imm(&b, ALU_EXT_AND, X64_RAX, 0x1FFF);
-    emit_alu_r64_m64(&b, 0x03U, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
-    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
+    emit_alu_r64_m64(&b, 0x03U, X64_RAX, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, cur_va_page));
+    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, pc), X64_RAX);
     emit_jmp_to(&b, jit->exit_epilogue_off);
 
     /* Shared Entry Budget Exit Trampoline.
@@ -210,8 +210,8 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
         emit_u8(&b, 0x90U);
     }
     jit->entry_budget_exit_off = b.pos;
-    emit_alu_r64_m64(&b, 0x03U, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
-    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
+    emit_alu_r64_m64(&b, 0x03U, X64_RAX, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, cur_va_page));
+    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, pc), X64_RAX);
     emit_jmp_to(&b, jit->exit_epilogue_off);
 
     /* Shared Same-Page Unpatched Chain Exit Trampoline (invoked via CALL!).
@@ -229,7 +229,7 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     emit_mov_r32_r32(&b, X64_R8, X64_RAX);
     emit_shift_r32_imm(&b, SH_EXT_SHR, X64_R8, 12U);
     emit_alu_r32_imm(&b, ALU_EXT_AND, X64_RAX, 0xFFF);
-    emit_alu_r64_m64(&b, 0x03U, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+    emit_alu_r64_m64(&b, 0x03U, X64_RAX, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, cur_va_page));
     emit_mov_r64_r64(&b, X64_RDX, X64_RAX);
     emit_shift_r64_imm(&b, SH_EXT_SHR, X64_RDX, 1U);
     emit_mov_r64_r64(&b, X64_RCX, X64_RAX);
@@ -238,11 +238,11 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     emit_mov_r64_r64(&b, X64_RCX, X64_RAX);
     emit_shift_r64_imm(&b, SH_EXT_SHR, X64_RCX, 29U);
     emit_alu_r32_r32(&b, 0x33U, X64_RDX, X64_RCX);
-    emit_mov_r64_m64(&b, X64_RCX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_l1_tag));
+    emit_mov_r64_m64(&b, X64_RCX, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, jit_l1_tag));
     emit_alu_r32_r32(&b, 0x33U, X64_RDX, X64_RCX);
     emit_alu_r32_imm(&b, ALU_EXT_AND, X64_RDX, (int32_t)RV_JIT_L1_MASK);
     emit_shift_r64_imm(&b, SH_EXT_SHL, X64_RDX, 5U);
-    emit_alu_r64_m64(&b, 0x03U, X64_RDX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_l1_cache));
+    emit_alu_r64_m64(&b, 0x03U, X64_RDX, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, jit_l1_cache));
     emit_alu_r64_m64(&b, 0x3BU, X64_RCX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, tag));
     uint32_t cs_m1 = emit_jcc_rel32_placeholder(&b, X64_CC_NE);
     emit_alu_r64_m64(&b, 0x3BU, X64_RAX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, va_pc));
@@ -266,11 +266,11 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     }
     emit_mov_r64_imm64(&b, X64_RCX, (uint64_t)(uintptr_t)(jit->code_buf + 19U));
     emit_alu_r64_r64(&b, 0x2BU, X64_R9, X64_RCX);
-    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
-    emit_mov_m32_r32(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_off), X64_R9);
-    emit_mov_m32_r32(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_flags), X64_R8);
-    emit_mov_m32_r32(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_pa_page), X64_R10);
-    emit_mov_m8_imm8(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_is_cross), 0U);
+    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, pc), X64_RAX);
+    emit_mov_m32_r32(&b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, jit_last_patch_off), X64_R9);
+    emit_mov_m32_r32(&b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, jit_last_patch_flags), X64_R8);
+    emit_mov_m32_r32(&b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, jit_last_patch_pa_page), X64_R10);
+    emit_mov_m8_imm8(&b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, jit_last_patch_is_cross), 0U);
     emit_jmp_to(&b, jit->exit_epilogue_off);
 
     /* Shared Cross-Page Unpatched Chain Exit Trampoline (invoked via CALL; cur_va_page ALREADY updated!).
@@ -286,12 +286,12 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     emit_mov_r32_r32(&b, X64_R8, X64_RAX);
     emit_shift_r32_imm(&b, SH_EXT_SHR, X64_R8, 12U);
     emit_alu_r32_imm(&b, ALU_EXT_AND, X64_RAX, 0xFFF);
-    emit_alu_r64_m64(&b, 0x03U, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
-    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
-    emit_mov_m32_r32(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_off), X64_RDX);
-    emit_mov_m32_r32(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_flags), X64_R8);
-    emit_mov_m32_r32(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_pa_page), X64_RCX);
-    emit_mov_m8_imm8(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_last_patch_is_cross), 1U);
+    emit_alu_r64_m64(&b, 0x03U, X64_RAX, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, cur_va_page));
+    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, pc), X64_RAX);
+    emit_mov_m32_r32(&b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, jit_last_patch_off), X64_RDX);
+    emit_mov_m32_r32(&b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, jit_last_patch_flags), X64_R8);
+    emit_mov_m32_r32(&b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, jit_last_patch_pa_page), X64_RCX);
+    emit_mov_m8_imm8(&b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, jit_last_patch_is_cross), 1U);
     emit_jmp_to(&b, jit->exit_epilogue_off);
 
     /* Shared Alias-Safe Cross-Page L1 Trampoline (redirected from CALL chain_exit_cross_off
@@ -306,7 +306,7 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     emit_mov_r32_r32(&b, X64_R8, X64_RAX);
     emit_shift_r32_imm(&b, SH_EXT_SHR, X64_R8, 12U);
     emit_alu_r32_imm(&b, ALU_EXT_AND, X64_RAX, 0xFFF);
-    emit_alu_r64_m64(&b, 0x03U, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
+    emit_alu_r64_m64(&b, 0x03U, X64_RAX, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, cur_va_page));
     chain_l1_jmp_patch = emit_jmp_rel32_placeholder(&b);
 
     /* Shared O(1) SATP-Tagged L1 Virtual-PC Jump Cache dispatcher (updates cur_va_page on hit!).
@@ -328,11 +328,11 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     emit_mov_r64_r64(&b, X64_RCX, X64_RAX);
     emit_shift_r64_imm(&b, SH_EXT_SHR, X64_RCX, 29U);
     emit_alu_r32_r32(&b, 0x33U, X64_RDX, X64_RCX); /* xor edx, ecx (mix bits [43:29]) */
-    emit_mov_r64_m64(&b, X64_RCX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_l1_tag));
+    emit_mov_r64_m64(&b, X64_RCX, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, jit_l1_tag));
     emit_alu_r32_r32(&b, 0x33U, X64_RDX, X64_RCX); /* xor edx, ecx (mix satp_id) */
     emit_alu_r32_imm(&b, ALU_EXT_AND, X64_RDX, (int32_t)RV_JIT_L1_MASK);
     emit_shift_r64_imm(&b, SH_EXT_SHL, X64_RDX, 5U);
-    emit_alu_r64_m64(&b, 0x03U, X64_RDX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_l1_cache));
+    emit_alu_r64_m64(&b, 0x03U, X64_RDX, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, jit_l1_cache));
     emit_alu_r64_m64(&b, 0x3BU, X64_RCX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, tag));
     uint32_t lm1 = emit_jcc_rel32_placeholder(&b, X64_CC_NE);
     emit_alu_r64_m64(&b, 0x3BU, X64_RAX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, va_pc));
@@ -340,14 +340,14 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     emit_alu_r32_m32(&b, 0x3BU, X64_R8, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, flags));
     uint32_t lm3 = emit_jcc_rel32_placeholder(&b, X64_CC_NE);
     emit_alu_r64_imm(&b, ALU_EXT_AND, X64_RAX, -4096);
-    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page), X64_RAX);
+    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, cur_va_page), X64_RAX);
     emit_jmp_m64(&b, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, code));
     if (JIT_LIKELY(!b.overflow)) {
         patch_rel32(b.buf, lm1, b.pos);
         patch_rel32(b.buf, lm2, b.pos);
         patch_rel32(b.buf, lm3, b.pos);
     }
-    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
+    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, pc), X64_RAX);
     emit_jmp_to(&b, jit->exit_epilogue_off);
 
     /* Shared call-site IC miss/fill trampoline (inline JALR call sites jump here with
@@ -367,11 +367,11 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     emit_mov_r64_r64(&b, X64_RCX, X64_RAX);
     emit_shift_r64_imm(&b, SH_EXT_SHR, X64_RCX, 29U);
     emit_alu_r32_r32(&b, 0x33U, X64_RDX, X64_RCX);
-    emit_mov_r64_m64(&b, X64_RCX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_l1_tag));
+    emit_mov_r64_m64(&b, X64_RCX, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, jit_l1_tag));
     emit_alu_r32_r32(&b, 0x33U, X64_RDX, X64_RCX);
     emit_alu_r32_imm(&b, ALU_EXT_AND, X64_RDX, (int32_t)RV_JIT_L1_MASK);
     emit_shift_r64_imm(&b, SH_EXT_SHL, X64_RDX, 5U);
-    emit_alu_r64_m64(&b, 0x03U, X64_RDX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, jit_l1_cache));
+    emit_alu_r64_m64(&b, 0x03U, X64_RDX, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, jit_l1_cache));
     emit_alu_r64_m64(&b, 0x3BU, X64_RCX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, tag));
     uint32_t lic1 = emit_jcc_rel32_placeholder(&b, X64_CC_NE);
     emit_alu_r64_m64(&b, 0x3BU, X64_RAX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, va_pc));
@@ -386,14 +386,14 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     emit_mov_r32_m32(&b, X64_RCX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, flags));
     emit_mov_m32_r32(&b, X64_R9, (int32_t)offsetof(rv64_l1_entry_t, flags), X64_RCX);
     emit_alu_r64_imm(&b, ALU_EXT_AND, X64_RAX, -4096);
-    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page), X64_RAX);
+    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, cur_va_page), X64_RAX);
     emit_jmp_m64(&b, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, code));
     if (JIT_LIKELY(!b.overflow)) {
         patch_rel32(b.buf, lic1, b.pos);
         patch_rel32(b.buf, lic2, b.pos);
         patch_rel32(b.buf, lic3, b.pos);
     }
-    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
+    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, pc), X64_RAX);
     emit_jmp_to(&b, jit->exit_epilogue_off);
 
     /* Shared SysV AMD64 + Win64 ABI-Safe Typed C-Helper Trampoline (<= 4 scalar integer args!).
@@ -449,7 +449,7 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     emit_pop(&b, X64_R10);
     emit_pop(&b, X64_R9);
     /* Reload SoftMMU active banks preserving RAX. */
-    emit_mov_r64_m64(&b, X64_R14, X64_RBX, (int32_t)offsetof(rv64_cpu_t, softmmu_w_fast));
+    emit_mov_r64_m64(&b, X64_R14, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, softmmu_w_fast));
     emit_ret(&b);
 
     /* Shared Cold Slow-Memory Exit Trampoline (Zero Interpreter Fallback!).
@@ -463,8 +463,8 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     emit_mov_r64_r64(&b, X64_RAX, X64_R8);
     emit_shift_r64_imm(&b, SH_EXT_SHR, X64_RAX, 32U);
     emit_alu_r32_imm(&b, ALU_EXT_AND, X64_RAX, 0x1FFF);
-    emit_alu_r64_m64(&b, 0x03U, X64_RAX, X64_RBX, (int32_t)offsetof(rv64_cpu_t, cur_va_page));
-    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(rv64_cpu_t, pc), X64_RAX);
+    emit_alu_r64_m64(&b, 0x03U, X64_RAX, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, cur_va_page));
+    emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, pc), X64_RAX);
 
     emit_mov_r32_r32(&b, X64_RAX, X64_R8); /* arg1 = insn (zero-ext 32->64) */
     emit_mov_r64_r64(&b, X64_RCX, X64_R8);
@@ -481,10 +481,10 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
         uint32_t je_st   = emit_jcc_rel32_placeholder(&b, X64_CC_E);
         uint32_t ja_amo4 = emit_jcc_rel32_placeholder(&b, X64_CC_A);
         uint64_t fn_ld = 0ULL, fn_st = 0ULL, fn_amo = 0ULL, fn_vec = 0ULL;
-        int64_t (*p_ld)(rv64_cpu_t *, uint64_t, uint64_t, uint64_t) = rv64_jit_helper_ld_slow;
-        int64_t (*p_st)(rv64_cpu_t *, uint64_t, uint64_t, uint64_t) = rv64_jit_helper_st_slow;
-        int64_t (*p_amo)(rv64_cpu_t *, uint64_t, uint64_t, uint64_t) = rv64_jit_helper_amo_slow;
-        int64_t (*p_vec)(rv64_cpu_t *, uint64_t, uint64_t, uint64_t) = rv64_jit_helper_vec_slow;
+        int64_t (*p_ld)(aerovm_cpu_t *, uint64_t, uint64_t, uint64_t) = rv64_jit_helper_ld_slow;
+        int64_t (*p_st)(aerovm_cpu_t *, uint64_t, uint64_t, uint64_t) = rv64_jit_helper_st_slow;
+        int64_t (*p_amo)(aerovm_cpu_t *, uint64_t, uint64_t, uint64_t) = rv64_jit_helper_amo_slow;
+        int64_t (*p_vec)(aerovm_cpu_t *, uint64_t, uint64_t, uint64_t) = rv64_jit_helper_vec_slow;
         memcpy(&fn_ld, &p_ld, sizeof(fn_ld));
         memcpy(&fn_st, &p_st, sizeof(fn_st));
         memcpy(&fn_amo, &p_amo, sizeof(fn_amo));
@@ -552,4 +552,4 @@ bool rv64_jit_rel32_alignment_selftest(void) {
     return true;
 }
 
-#endif /* OCRISCV_JIT_X64_TRAMP_H */
+#endif /* AEROVM_JIT_X64_TRAMP_H */

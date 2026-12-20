@@ -1,29 +1,29 @@
-#ifndef OCRISCV_CORE_API_H
-#define OCRISCV_CORE_API_H
+#ifndef AEROVM_CORE_API_H
+#define AEROVM_CORE_API_H
 
 /* ============================================================================
- * Public pure-C core API (native/include/ocriscv.h) — shared by libocriscv
- * and the standalone ocriscv-cli; no JNI/JVM types cross this boundary.
+ * Public pure-C core API (native/include/aerovm.h) — shared by libaerovm
+ * and the standalone aerovm; no JNI/JVM types cross this boundary.
  * ========================================================================== */
 
-void ocriscv_platform_machine_cleanup(ocriscv_machine_t *machine);
+void aerovm_platform_machine_cleanup(aerovm_machine_t *machine);
 
-void *ocriscv_machine_get_platform_bus(const ocriscv_machine_t *machine) {
+void *aerovm_machine_get_platform_bus(const aerovm_machine_t *machine) {
     return machine != NULL ? machine->platform_bus : NULL;
 }
 
-void ocriscv_machine_set_platform_bus(ocriscv_machine_t *machine, void *bus) {
+void aerovm_machine_set_platform_bus(aerovm_machine_t *machine, void *bus) {
     if (machine != NULL) machine->platform_bus = bus;
 }
 
-static rv64_cpu_t *ocriscv_hart_ptr(ocriscv_machine_t *machine, uint32_t hart) {
+static aerovm_cpu_t *aerovm_hart_ptr(aerovm_machine_t *machine, uint32_t hart) {
     if (machine == NULL || machine->m == NULL || hart >= machine->m->num_harts) {
         return NULL;
     }
     return machine->m->harts[hart];
 }
 
-static const rv64_cpu_t *ocriscv_hart_ptr_const(const ocriscv_machine_t *machine, uint32_t hart) {
+static const aerovm_cpu_t *aerovm_hart_ptr_const(const aerovm_machine_t *machine, uint32_t hart) {
     if (machine == NULL || machine->m == NULL || hart >= machine->m->num_harts) {
         return NULL;
     }
@@ -33,7 +33,7 @@ static const rv64_cpu_t *ocriscv_hart_ptr_const(const ocriscv_machine_t *machine
 static bool sbi_v3_snapshot_save(void *user, uint8_t **out_data, size_t *out_len);
 static bool sbi_v3_snapshot_load(void *user, const uint8_t *data, size_t len);
 
-ocriscv_machine_t *ocriscv_create(uint64_t ram_base, uint64_t ram_size, uint32_t num_harts) {
+aerovm_machine_t *aerovm_create(uint64_t ram_base, uint64_t ram_size, uint32_t num_harts) {
     if (ram_size > RV_MAX_NATIVE_RAM_BYTES) {
         return NULL;
     }
@@ -43,58 +43,58 @@ ocriscv_machine_t *ocriscv_create(uint64_t ram_base, uint64_t ram_size, uint32_t
     if (num_harts > RV_MAX_HARTS) {
         num_harts = RV_MAX_HARTS;
     }
-    rv64_machine_t *m = create_machine(ram_base, ram_size, num_harts);
+    aerovm_vm_core_t *m = create_machine(ram_base, ram_size, num_harts);
     if (m == NULL) {
         return NULL;
     }
-    ocriscv_machine_t *handle = (ocriscv_machine_t *)calloc(1U, sizeof(ocriscv_machine_t));
+    aerovm_machine_t *handle = (aerovm_machine_t *)calloc(1U, sizeof(aerovm_machine_t));
     if (handle == NULL) {
         destroy_machine(m);
         return NULL;
     }
     handle->m = m;
     m->public_handle = handle;
-    m->sbi_impl_id = OCRISCV_SBI_IMPL_ID_DEFAULT;
-    m->sbi_impl_version = OCRISCV_SBI_IMPL_VERSION_3_0;
-    (void)ocriscv_snapshot_register(handle, "sbi_v3", handle, sbi_v3_snapshot_save, sbi_v3_snapshot_load);
+    m->sbi_impl_id = AEROVM_SBI_IMPL_ID_DEFAULT;
+    m->sbi_impl_version = AEROVM_SBI_IMPL_VERSION_3_0;
+    (void)aerovm_snapshot_register(handle, "sbi_v3", handle, sbi_v3_snapshot_save, sbi_v3_snapshot_load);
     return handle;
 }
 
-void ocriscv_destroy(ocriscv_machine_t *machine) {
+void aerovm_destroy(aerovm_machine_t *machine) {
     if (machine == NULL) {
         return;
     }
-    ocriscv_snap_codec_t *sc = machine->snap_codecs;
+    aerovm_snap_codec_t *sc = machine->snap_codecs;
     while (sc != NULL) {
-        ocriscv_snap_codec_t *next = sc->next;
+        aerovm_snap_codec_t *next = sc->next;
         free(sc->name);
         free(sc);
         sc = next;
     }
     machine->snap_codecs = NULL;
-    ocriscv_platform_machine_cleanup(machine);
+    aerovm_platform_machine_cleanup(machine);
     destroy_machine(machine->m);
     machine->m = NULL;
     free(machine);
 }
 
-uint32_t ocriscv_num_harts(const ocriscv_machine_t *machine) {
+uint32_t aerovm_num_harts(const aerovm_machine_t *machine) {
     return (machine != NULL && machine->m != NULL) ? machine->m->num_harts : 0U;
 }
 
-void ocriscv_reset(ocriscv_machine_t *machine, uint32_t hart, uint64_t entry_pc) {
-    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+void aerovm_reset(aerovm_machine_t *machine, uint32_t hart, uint64_t entry_pc) {
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx == NULL) {
         return;
     }
     cpu_reset(ctx, entry_pc);
 }
 
-bool ocriscv_ram_read(const ocriscv_machine_t *machine, uint64_t phys_addr, void *dst, size_t len) {
+bool aerovm_ram_read(const aerovm_machine_t *machine, uint64_t phys_addr, void *dst, size_t len) {
     if (machine == NULL || machine->m == NULL || (len > 0U && dst == NULL)) {
         return false;
     }
-    rv64_machine_t *m = machine->m;
+    aerovm_vm_core_t *m = machine->m;
     if (len == 0U) {
         return ram_in_bounds_m(m, phys_addr, 0ULL) || len == 0U;
     }
@@ -127,11 +127,11 @@ bool ocriscv_ram_read(const ocriscv_machine_t *machine, uint64_t phys_addr, void
     return true;
 }
 
-bool ocriscv_ram_write(ocriscv_machine_t *machine, uint64_t phys_addr, const void *src, size_t len) {
+bool aerovm_ram_write(aerovm_machine_t *machine, uint64_t phys_addr, const void *src, size_t len) {
     if (machine == NULL || machine->m == NULL || (len > 0U && src == NULL)) {
         return false;
     }
-    rv64_machine_t *m = machine->m;
+    aerovm_vm_core_t *m = machine->m;
     if (len == 0U) {
         return ram_in_bounds_m(m, phys_addr, 0ULL) || aux_mem_find_const_m(m, phys_addr, 0ULL) != NULL;
     }
@@ -144,7 +144,7 @@ bool ocriscv_ram_write(ocriscv_machine_t *machine, uint64_t phys_addr, const voi
         aux_mem_flush_jit_m(m, asl);
         return true;
     }
-    rv64_cpu_t *single_ctx = (m->num_harts == 1U) ? m->harts[0] : NULL;
+    aerovm_cpu_t *single_ctx = (m->num_harts == 1U) ? m->harts[0] : NULL;
     const uint8_t *in = (const uint8_t *)src;
     uint64_t cur = phys_addr - m->ram_base;
     size_t remaining = len;
@@ -173,11 +173,11 @@ bool ocriscv_ram_write(ocriscv_machine_t *machine, uint64_t phys_addr, const voi
     return true;
 }
 
-bool ocriscv_ram_zero(ocriscv_machine_t *machine, uint64_t phys_addr, size_t len) {
+bool aerovm_ram_zero(aerovm_machine_t *machine, uint64_t phys_addr, size_t len) {
     if (machine == NULL || machine->m == NULL) {
         return false;
     }
-    rv64_machine_t *m = machine->m;
+    aerovm_vm_core_t *m = machine->m;
     if (len == 0U) {
         return ram_in_bounds_m(m, phys_addr, 0ULL) || aux_mem_find_const_m(m, phys_addr, 0ULL) != NULL;
     }
@@ -190,7 +190,7 @@ bool ocriscv_ram_zero(ocriscv_machine_t *machine, uint64_t phys_addr, size_t len
         aux_mem_flush_jit_m(m, asl);
         return true;
     }
-    rv64_cpu_t *single_ctx = (m->num_harts == 1U) ? m->harts[0] : NULL;
+    aerovm_cpu_t *single_ctx = (m->num_harts == 1U) ? m->harts[0] : NULL;
     uint64_t cur = phys_addr - m->ram_base;
     size_t remaining = len;
     while (remaining > 0U) {
@@ -211,42 +211,42 @@ bool ocriscv_ram_zero(ocriscv_machine_t *machine, uint64_t phys_addr, size_t len
     return true;
 }
 
-uint64_t ocriscv_get_reg(const ocriscv_machine_t *machine, uint32_t hart, uint32_t index) {
-    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+uint64_t aerovm_get_reg(const aerovm_machine_t *machine, uint32_t hart, uint32_t index) {
+    const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
     if (ctx == NULL || index >= 32U) {
         return 0ULL;
     }
     return (index == 0U) ? 0ULL : ctx->regs[index];
 }
 
-void ocriscv_set_reg(ocriscv_machine_t *machine, uint32_t hart, uint32_t index, uint64_t value) {
-    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+void aerovm_set_reg(aerovm_machine_t *machine, uint32_t hart, uint32_t index, uint64_t value) {
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx == NULL || index == 0U || index >= 32U) {
         return;
     }
     ctx->regs[index] = value;
 }
 
-uint64_t ocriscv_get_pc(const ocriscv_machine_t *machine, uint32_t hart) {
-    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+uint64_t aerovm_get_pc(const aerovm_machine_t *machine, uint32_t hart) {
+    const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
     return (ctx != NULL) ? ctx->pc : 0ULL;
 }
 
-void ocriscv_set_pc(ocriscv_machine_t *machine, uint32_t hart, uint64_t pc) {
-    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+void aerovm_set_pc(aerovm_machine_t *machine, uint32_t hart, uint64_t pc) {
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx != NULL) {
         ctx->pc = pc;
     }
 }
 
-void ocriscv_set_privilege(ocriscv_machine_t *machine, uint32_t hart, int privilege) {
-    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+void aerovm_set_privilege(aerovm_machine_t *machine, uint32_t hart, int privilege) {
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx != NULL && (privilege == RV_PRIV_U || privilege == RV_PRIV_S || privilege == RV_PRIV_M)) {
         ctx->privilege = (int32_t)privilege;
     }
 }
 
-void ocriscv_set_jit_enabled(ocriscv_machine_t *machine, bool enabled) {
+void aerovm_set_jit_enabled(aerovm_machine_t *machine, bool enabled) {
     if (machine == NULL || machine->m == NULL) {
         return;
     }
@@ -257,29 +257,29 @@ void ocriscv_set_jit_enabled(ocriscv_machine_t *machine, bool enabled) {
     }
 }
 
-bool ocriscv_is_jit_active(const ocriscv_machine_t *machine, uint32_t hart) {
-    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+bool aerovm_is_jit_active(const aerovm_machine_t *machine, uint32_t hart) {
+    const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
     return ctx != NULL && ctx->jit != NULL;
 }
 
-int32_t ocriscv_jit_compiled_blocks(const ocriscv_machine_t *machine, uint32_t hart) {
-    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+int32_t aerovm_jit_compiled_blocks(const aerovm_machine_t *machine, uint32_t hart) {
+    const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
     return (ctx != NULL) ? rv64_jit_compiled_blocks(ctx) : 0;
 }
 
-uint64_t ocriscv_jit_exec_steps(const ocriscv_machine_t *machine, uint32_t hart) {
-    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+uint64_t aerovm_jit_exec_steps(const aerovm_machine_t *machine, uint32_t hart) {
+    const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
     return (ctx != NULL) ? ctx->jit_exec_steps : 0ULL;
 }
 
-int ocriscv_run_slice(ocriscv_machine_t *machine, uint32_t hart, int32_t max_steps,
-                      const ocriscv_clint_t *clint, ocriscv_slice_result_t *out) {
+int aerovm_run_slice(aerovm_machine_t *machine, uint32_t hart, int32_t max_steps,
+                      const aerovm_clint_t *clint, aerovm_slice_result_t *out) {
     if (out != NULL) {
         memset(out, 0, sizeof(*out));
     }
-    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx == NULL) {
-        return OCRISCV_EXIT_BUDGET;
+        return AEROVM_EXIT_BUDGET;
     }
     int64_t cparams[6];
     const int64_t *cp = NULL;
@@ -313,17 +313,17 @@ int ocriscv_run_slice(ocriscv_machine_t *machine, uint32_t hart, int32_t max_ste
     return (int)rc;
 }
 
-bool ocriscv_complete_mmio(ocriscv_machine_t *machine, uint32_t hart, uint64_t read_value,
+bool aerovm_complete_mmio(aerovm_machine_t *machine, uint32_t hart, uint64_t read_value,
                            bool fault, uint64_t fault_cause, uint64_t fault_tval) {
-    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx == NULL) {
         return false;
     }
     return complete_mmio_core(ctx, read_value, fault, fault_cause, fault_tval, false);
 }
 
-void ocriscv_advance_pc_after_ecall(ocriscv_machine_t *machine, uint32_t hart) {
-    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+void aerovm_advance_pc_after_ecall(aerovm_machine_t *machine, uint32_t hart) {
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx == NULL) {
         return;
     }
@@ -333,16 +333,16 @@ void ocriscv_advance_pc_after_ecall(ocriscv_machine_t *machine, uint32_t hart) {
     ctx->clint_insn_accum++;
 }
 
-void ocriscv_set_mip(ocriscv_machine_t *machine, uint32_t hart, uint64_t mip) {
-    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+void aerovm_set_mip(aerovm_machine_t *machine, uint32_t hart, uint64_t mip) {
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx != NULL) {
         __atomic_store_n(&ctx->mip, mip, __ATOMIC_RELEASE);
     }
 }
 
-void ocriscv_update_mip_bits(ocriscv_machine_t *machine, uint32_t hart,
+void aerovm_update_mip_bits(aerovm_machine_t *machine, uint32_t hart,
                              uint64_t set_bits, uint64_t clear_bits) {
-    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx == NULL) {
         return;
     }
@@ -352,33 +352,33 @@ void ocriscv_update_mip_bits(ocriscv_machine_t *machine, uint32_t hart,
     }
 }
 
-uint64_t ocriscv_get_mip(const ocriscv_machine_t *machine, uint32_t hart) {
-    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+uint64_t aerovm_get_mip(const aerovm_machine_t *machine, uint32_t hart) {
+    const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
     return (ctx != NULL) ? rv64_mip_load_atomic(ctx) : 0ULL;
 }
 
-uint64_t ocriscv_ram_base(const ocriscv_machine_t *machine) {
+uint64_t aerovm_ram_base(const aerovm_machine_t *machine) {
     return (machine != NULL && machine->m != NULL) ? machine->m->ram_base : 0ULL;
 }
-uint64_t ocriscv_ram_size(const ocriscv_machine_t *machine) {
+uint64_t aerovm_ram_size(const aerovm_machine_t *machine) {
     return (machine != NULL && machine->m != NULL) ? machine->m->ram_size : 0ULL;
 }
-void ocriscv_ram_clear(ocriscv_machine_t *machine) {
+void aerovm_ram_clear(aerovm_machine_t *machine) {
     if (machine == NULL || machine->m == NULL) return;
     ram_clear_m(machine->m);
     for (uint32_t h = 0; h < machine->m->num_harts; ++h) {
         if (machine->m->harts[h] != NULL) {
-            rv64_cpu_t *ctx = machine->m->harts[h];
+            aerovm_cpu_t *ctx = machine->m->harts[h];
             rv64_softmmu_flush_all(ctx);
         }
     }
 }
 
 /* Pure-C PFlash mirror hooks shared by the standalone PFlash device and JNI. */
-bool ocriscv_machine_pflash_configure(ocriscv_machine_t *machine, int slot, uint64_t base,
+bool aerovm_machine_pflash_configure(aerovm_machine_t *machine, int slot, uint64_t base,
                                       uint64_t size, const uint8_t *fill_per_64k) {
     if (machine == NULL || machine->m == NULL || slot < 0 || slot >= (int)RV_MAX_PFLASH_SLOTS) return false;
-    rv64_machine_t *m = machine->m;
+    aerovm_vm_core_t *m = machine->m;
     uint32_t s = (uint32_t)slot;
     pflash_destroy_slot_m(m, s);
     if (size == 0ULL) return true;
@@ -412,7 +412,7 @@ bool ocriscv_machine_pflash_configure(ocriscv_machine_t *machine, int slot, uint
     machine_flush_softmmu_all_harts(m);
     return true;
 }
-void ocriscv_machine_pflash_set_array(ocriscv_machine_t *machine, int slot, bool array_mode) {
+void aerovm_machine_pflash_set_array(aerovm_machine_t *machine, int slot, bool array_mode) {
     if (machine == NULL || machine->m == NULL || slot < 0 || slot >= (int)RV_MAX_PFLASH_SLOTS) return;
     rv64_pflash_slot_t *pf = &machine->m->pflash[(uint32_t)slot];
     if (pf->size == 0ULL) return;
@@ -424,10 +424,10 @@ void ocriscv_machine_pflash_set_array(ocriscv_machine_t *machine, int slot, bool
         machine_sync_flush_all_harts(machine->m, need_jit);
     }
 }
-void ocriscv_machine_pflash_fill_range(ocriscv_machine_t *machine, int slot, uint64_t offset,
+void aerovm_machine_pflash_fill_range(aerovm_machine_t *machine, int slot, uint64_t offset,
                                        uint64_t len, uint8_t fill_byte) {
     if (machine == NULL || machine->m == NULL || slot < 0 || slot >= (int)RV_MAX_PFLASH_SLOTS || len == 0ULL) return;
-    rv64_machine_t *m = machine->m;
+    aerovm_vm_core_t *m = machine->m;
     rv64_pflash_slot_t *pf = &m->pflash[(uint32_t)slot];
     if (pf->size == 0ULL || pf->chunks_64k == NULL || pf->default_fill == NULL) return;
     if (offset > pf->size || len > pf->size - offset) return;
@@ -461,11 +461,11 @@ void ocriscv_machine_pflash_fill_range(ocriscv_machine_t *machine, int slot, uin
     bool need_jit = (__atomic_load_n(&pf->has_jit_tb, __ATOMIC_ACQUIRE) != 0U);
     if (ptr_changed || need_jit) machine_sync_flush_all_harts(m, need_jit);
 }
-void ocriscv_machine_pflash_patch(ocriscv_machine_t *machine, int slot, uint64_t offset,
+void aerovm_machine_pflash_patch(aerovm_machine_t *machine, int slot, uint64_t offset,
                                   const uint8_t *data, size_t len) {
     if (machine == NULL || machine->m == NULL || slot < 0 || slot >= (int)RV_MAX_PFLASH_SLOTS ||
         data == NULL || len == 0U) return;
-    rv64_machine_t *m = machine->m;
+    aerovm_vm_core_t *m = machine->m;
     rv64_pflash_slot_t *pf = &m->pflash[(uint32_t)slot];
     if (pf->size == 0ULL || pf->chunks_64k == NULL || pf->default_fill == NULL) return;
     if (offset > pf->size || (uint64_t)len > pf->size - offset) return;
@@ -493,7 +493,7 @@ void ocriscv_machine_pflash_patch(ocriscv_machine_t *machine, int slot, uint64_t
 
 /* Platform VRAM hooks (the C framebuffer device currently owns its own linear buffer;
  * these hooks let future shared-VRAM integration drive the native JIT fast path). */
-uint32_t ocriscv_machine_configure_vram(ocriscv_machine_t *machine, uint64_t base_addr,
+uint32_t aerovm_machine_configure_vram(aerovm_machine_t *machine, uint64_t base_addr,
                                         uint32_t width, uint32_t height, uint32_t aperture_bytes,
                                         bool clear_memory) {
     (void)machine; (void)base_addr; (void)width; (void)height;
@@ -501,7 +501,7 @@ uint32_t ocriscv_machine_configure_vram(ocriscv_machine_t *machine, uint64_t bas
     return 0U;
 }
 
-uint32_t *ocriscv_machine_vram_pixels(ocriscv_machine_t *machine, uint32_t *out_width,
+uint32_t *aerovm_machine_vram_pixels(aerovm_machine_t *machine, uint32_t *out_width,
                                       uint32_t *out_height, uint64_t *out_aperture_bytes) {
     (void)machine;
     if (out_width) *out_width = 0;
@@ -510,47 +510,47 @@ uint32_t *ocriscv_machine_vram_pixels(ocriscv_machine_t *machine, uint32_t *out_
     return NULL;
 }
 
-void ocriscv_machine_vram_mark_written(ocriscv_machine_t *machine, bool has_writes) {
+void aerovm_machine_vram_mark_written(aerovm_machine_t *machine, bool has_writes) {
     (void)machine; (void)has_writes;
 }
 
-void ocriscv_flush_tlb(ocriscv_machine_t *machine, uint32_t hart) {
-    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+void aerovm_flush_tlb(aerovm_machine_t *machine, uint32_t hart) {
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx == NULL) return;
     tlb_flush(ctx);
     rv64_softmmu_sync_active(ctx);
 }
-void ocriscv_flush_jit(ocriscv_machine_t *machine, uint32_t hart) {
-    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+void aerovm_flush_jit(aerovm_machine_t *machine, uint32_t hart) {
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx != NULL && ctx->jit != NULL) rv64_jit_flush(ctx);
 }
-void ocriscv_set_hart_state(ocriscv_machine_t *machine, uint32_t hart, int state) {
-    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+void aerovm_set_hart_state(aerovm_machine_t *machine, uint32_t hart, int state) {
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx != NULL) __atomic_store_n(&ctx->hart_state, (uint32_t)state, __ATOMIC_RELEASE);
 }
-int ocriscv_get_hart_state(const ocriscv_machine_t *machine, uint32_t hart) {
-    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+int aerovm_get_hart_state(const aerovm_machine_t *machine, uint32_t hart) {
+    const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
     return ctx != NULL ? (int)__atomic_load_n(&ctx->hart_state, __ATOMIC_ACQUIRE) : -1;
 }
-uint64_t ocriscv_enqueue_rfence(ocriscv_machine_t *machine, uint32_t hart, uint32_t mask,
+uint64_t aerovm_enqueue_rfence(aerovm_machine_t *machine, uint32_t hart, uint32_t mask,
                                 uint64_t va, uint64_t size) {
-    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx == NULL || mask == 0U) return 0ULL;
     return (uint64_t)rv64_enqueue_rfence_hart(ctx, mask, va, size);
 }
-uint64_t ocriscv_rfence_ack_seq(const ocriscv_machine_t *machine, uint32_t hart) {
-    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+uint64_t aerovm_rfence_ack_seq(const aerovm_machine_t *machine, uint32_t hart) {
+    const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
     if (ctx == NULL) return 0ULL;
     return __atomic_load_n(&ctx->rfence_ack_seq, __ATOMIC_ACQUIRE);
 }
-bool ocriscv_poll_hart_async(ocriscv_machine_t *machine, uint32_t hart) {
-    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+bool aerovm_poll_hart_async(aerovm_machine_t *machine, uint32_t hart) {
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx == NULL) return false;
     return rv64_process_async_flags(ctx);
 }
-void ocriscv_set_live_wallclock(ocriscv_machine_t *machine, uint64_t anchor_mtime, bool enabled) {
+void aerovm_set_live_wallclock(aerovm_machine_t *machine, uint64_t anchor_mtime, bool enabled) {
     if (machine == NULL || machine->m == NULL) return;
-    rv64_machine_t *m = machine->m;
+    aerovm_vm_core_t *m = machine->m;
     uint32_t seq = __atomic_load_n(&m->mtime_anchor_seq, __ATOMIC_RELAXED);
     __atomic_store_n(&m->mtime_anchor_seq, (seq + 1U) | 1U, __ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -559,13 +559,13 @@ void ocriscv_set_live_wallclock(ocriscv_machine_t *machine, uint64_t anchor_mtim
     __atomic_store_n(&m->mtime_live_wallclock, enabled ? 1U : 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&m->mtime_anchor_seq, ((seq + 1U) | 1U) + 1U, __ATOMIC_RELEASE);
 }
-bool ocriscv_get_live_mtime(const ocriscv_machine_t *machine, uint64_t *out_mtime) {
+bool aerovm_get_live_mtime(const aerovm_machine_t *machine, uint64_t *out_mtime) {
     if (out_mtime != NULL) *out_mtime = 0ULL;
     if (machine == NULL || machine->m == NULL || out_mtime == NULL) return false;
     return rv_read_machine_live_mtime(machine->m, out_mtime);
 }
 
-void ocriscv_set_host_sbi_enabled(ocriscv_machine_t *machine, bool enabled) {
+void aerovm_set_host_sbi_enabled(aerovm_machine_t *machine, bool enabled) {
     if (machine == NULL || machine->m == NULL) return;
     for (uint32_t h = 0; h < machine->m->num_harts; ++h) {
         if (machine->m->harts[h] != NULL) {
@@ -574,32 +574,32 @@ void ocriscv_set_host_sbi_enabled(ocriscv_machine_t *machine, bool enabled) {
     }
 }
 
-void ocriscv_set_sbi_identity(ocriscv_machine_t *machine, uint64_t impl_id, uint64_t impl_version) {
+void aerovm_set_sbi_identity(aerovm_machine_t *machine, uint64_t impl_id, uint64_t impl_version) {
     if (machine == NULL || machine->m == NULL) return;
     machine->m->sbi_impl_id = impl_id;
     machine->m->sbi_impl_id_set = 1U;
     if (impl_version != 0ULL) machine->m->sbi_impl_version = impl_version;
 }
 
-uint64_t ocriscv_get_sbi_impl_id(const ocriscv_machine_t *machine) {
-    if (machine == NULL || machine->m == NULL) return OCRISCV_SBI_IMPL_ID_DEFAULT;
+uint64_t aerovm_get_sbi_impl_id(const aerovm_machine_t *machine) {
+    if (machine == NULL || machine->m == NULL) return AEROVM_SBI_IMPL_ID_DEFAULT;
     if (machine->m->sbi_impl_id != 0ULL || machine->m->sbi_impl_id_set != 0U) return machine->m->sbi_impl_id;
-    return OCRISCV_SBI_IMPL_ID_DEFAULT;
+    return AEROVM_SBI_IMPL_ID_DEFAULT;
 }
 
-void ocriscv_sbi_stats(const ocriscv_machine_t *machine, uint32_t hart,
+void aerovm_sbi_stats(const aerovm_machine_t *machine, uint32_t hart,
                        uint64_t *out_fastpath_calls, uint64_t *out_slowpath_calls) {
     if (out_fastpath_calls) *out_fastpath_calls = 0ULL;
     if (out_slowpath_calls) *out_slowpath_calls = 0ULL;
-    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+    const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
     if (ctx == NULL) return;
     if (out_fastpath_calls) *out_fastpath_calls = ctx->sbi.fastpath_calls;
     if (out_slowpath_calls) *out_slowpath_calls = ctx->sbi.slowpath_calls;
 }
 
-void ocriscv_boot_supervisor(ocriscv_machine_t *machine, uint32_t hart, uint64_t entry_pc,
+void aerovm_boot_supervisor(aerovm_machine_t *machine, uint32_t hart, uint64_t entry_pc,
                              uint64_t dtb_pa) {
-    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx == NULL) return;
     cpu_reset(ctx, entry_pc);
     ctx->misa = (2ULL << 62) | (1ULL << 0) | (1ULL << 2) | (1ULL << 3) | (1ULL << 5) |
@@ -608,7 +608,7 @@ void ocriscv_boot_supervisor(ocriscv_machine_t *machine, uint32_t hart, uint64_t
     ctx->mideleg = (1ULL << 1) | (1ULL << 5) | (1ULL << 9);
     ctx->mcounteren = 0x7ULL;
     ctx->satp = 0ULL;
-    if ((ctx->isa.priv_mask & OCRISCV_PRIV_S) != 0U) {
+    if ((ctx->isa.priv_mask & AEROVM_PRIV_S) != 0U) {
         ctx->privilege = RV_PRIV_S;
         ctx->host_sbi_enabled = 2;
     } else {
@@ -623,16 +623,16 @@ void ocriscv_boot_supervisor(ocriscv_machine_t *machine, uint32_t hart, uint64_t
 }
 
 
-bool ocriscv_set_hart_isa(ocriscv_machine_t *machine, uint32_t hart, const ocriscv_isa_config_t *cfg) {
-    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+bool aerovm_set_hart_isa(aerovm_machine_t *machine, uint32_t hart, const aerovm_isa_config_t *cfg) {
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx == NULL || cfg == NULL) return false;
-    ocriscv_isa_config_t norm = *cfg;
+    aerovm_isa_config_t norm = *cfg;
     rv64_normalize_isa_config(&norm);
     ctx->isa = norm;
     ctx->isa_customized = 1U;
     ctx->misa = rv64_compute_misa(&ctx->isa);
     csr_set_mstatus(ctx, ctx->mstatus);
-    if ((ctx->isa.priv_mask & OCRISCV_PRIV_S) == 0U) {
+    if ((ctx->isa.priv_mask & AEROVM_PRIV_S) == 0U) {
         if (ctx->privilege == RV_PRIV_S) ctx->privilege = RV_PRIV_M;
         ctx->satp = 0ULL;
     } else if (!rv64_mmu_mode_supported(ctx, (uint32_t)((ctx->satp >> 60) & 0xFULL))) {
@@ -644,20 +644,20 @@ bool ocriscv_set_hart_isa(ocriscv_machine_t *machine, uint32_t hart, const ocris
     return true;
 }
 
-bool ocriscv_get_hart_isa(const ocriscv_machine_t *machine, uint32_t hart, ocriscv_isa_config_t *out_cfg) {
-    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+bool aerovm_get_hart_isa(const aerovm_machine_t *machine, uint32_t hart, aerovm_isa_config_t *out_cfg) {
+    const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
     if (ctx == NULL || out_cfg == NULL) return false;
     *out_cfg = ctx->isa;
     return true;
 }
 
-bool ocriscv_is_hart_isa_customized(const ocriscv_machine_t *machine, uint32_t hart) {
-    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+bool aerovm_is_hart_isa_customized(const aerovm_machine_t *machine, uint32_t hart) {
+    const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
     return ctx != NULL && ctx->isa_customized != 0U;
 }
 
-bool ocriscv_set_hart_profile(ocriscv_machine_t *machine, uint32_t hart, const char *profile_or_isa) {
-    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+bool aerovm_set_hart_profile(aerovm_machine_t *machine, uint32_t hart, const char *profile_or_isa) {
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx == NULL || profile_or_isa == NULL || profile_or_isa[0] == '\0') return false;
 
     /* Extract leading profile name up to ',' / '+' first so hyphenated names
@@ -665,13 +665,13 @@ bool ocriscv_set_hart_profile(ocriscv_machine_t *machine, uint32_t hart, const c
     const char *sep = profile_or_isa;
     while (*sep != '\0' && *sep != ',' && *sep != '+') sep++;
     size_t head_len = (size_t)(sep - profile_or_isa);
-    ocriscv_isa_config_t cfg = ctx->isa;
+    aerovm_isa_config_t cfg = ctx->isa;
     bool matched_profile = false;
     if (head_len > 0U && head_len < 64U) {
         char head[64];
         memcpy(head, profile_or_isa, head_len);
         head[head_len] = '\0';
-        const ocriscv_cpu_profile_t *prof = ocriscv_find_cpu_profile(head);
+        const aerovm_cpu_profile_t *prof = aerovm_find_cpu_profile(head);
         if (prof != NULL) {
             cfg = prof->isa;
             matched_profile = true;
@@ -680,7 +680,7 @@ bool ocriscv_set_hart_profile(ocriscv_machine_t *machine, uint32_t hart, const c
             if (dash != NULL && dash > head) {
                 size_t dlen = (size_t)(dash - head);
                 head[dlen] = '\0';
-                prof = ocriscv_find_cpu_profile(head);
+                prof = aerovm_find_cpu_profile(head);
                 if (prof != NULL) {
                     cfg = prof->isa;
                     sep = profile_or_isa + dlen;
@@ -690,29 +690,29 @@ bool ocriscv_set_hart_profile(ocriscv_machine_t *machine, uint32_t hart, const c
         }
     }
     if (matched_profile) {
-        if (*sep != '\0' && !ocriscv_parse_isa_string(sep, &cfg)) {
+        if (*sep != '\0' && !aerovm_parse_isa_string(sep, &cfg)) {
             return false;
         }
-        return ocriscv_set_hart_isa(machine, hart, &cfg);
+        return aerovm_set_hart_isa(machine, hart, &cfg);
     }
-    if (!ocriscv_parse_isa_string(profile_or_isa, &cfg)) {
+    if (!aerovm_parse_isa_string(profile_or_isa, &cfg)) {
         return false;
     }
-    return ocriscv_set_hart_isa(machine, hart, &cfg);
+    return aerovm_set_hart_isa(machine, hart, &cfg);
 }
 
-bool ocriscv_set_cpu_profile(ocriscv_machine_t *machine, const char *profile_or_isa) {
+bool aerovm_set_cpu_profile(aerovm_machine_t *machine, const char *profile_or_isa) {
     if (machine == NULL || machine->m == NULL || profile_or_isa == NULL) return false;
     for (uint32_t h = 0U; h < machine->m->num_harts; ++h) {
-        if (!ocriscv_set_hart_profile(machine, h, profile_or_isa)) return false;
+        if (!aerovm_set_hart_profile(machine, h, profile_or_isa)) return false;
     }
     return true;
 }
 
-bool ocriscv_register_custom_insn(ocriscv_machine_t *machine, uint32_t custom_slot,
-                                  ocriscv_custom_insn_fn fn, void *user) {
+bool aerovm_register_custom_insn(aerovm_machine_t *machine, uint32_t custom_slot,
+                                  aerovm_custom_insn_fn fn, void *user) {
     if (machine == NULL || machine->m == NULL || custom_slot >= 4U) return false;
-    rv64_machine_t *m = machine->m;
+    aerovm_vm_core_t *m = machine->m;
     m->custom_insn[custom_slot] = fn;
     m->custom_insn_user[custom_slot] = user;
     if (fn != NULL) m->custom_insn_mask |= (uint8_t)(1U << custom_slot);
@@ -725,28 +725,28 @@ bool ocriscv_register_custom_insn(ocriscv_machine_t *machine, uint32_t custom_sl
     return true;
 }
 
-bool ocriscv_register_custom_csr(ocriscv_machine_t *machine,
-                                 ocriscv_custom_csr_read_fn read_fn,
-                                 ocriscv_custom_csr_write_fn write_fn,
+bool aerovm_register_custom_csr(aerovm_machine_t *machine,
+                                 aerovm_custom_csr_read_fn read_fn,
+                                 aerovm_custom_csr_write_fn write_fn,
                                  void *user) {
     if (machine == NULL || machine->m == NULL) return false;
-    rv64_machine_t *m = machine->m;
+    aerovm_vm_core_t *m = machine->m;
     m->custom_csr_read = read_fn;
     m->custom_csr_write = write_fn;
     m->custom_csr_user = user;
     return true;
 }
 
-uint64_t ocriscv_read_csr_debug(const ocriscv_machine_t *machine, uint32_t hart, uint32_t csr) {
-    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+uint64_t aerovm_read_csr_debug(const aerovm_machine_t *machine, uint32_t hart, uint32_t csr) {
+    const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
     if (ctx == NULL) return 0ULL;
     uint64_t val = 0ULL, tc = 0ULL, tv = 0ULL;
     if (csr_read(ctx, (int)(csr & 0xFFFU), RV_PRIV_M, &val, &tc, &tv)) return val;
     return 0ULL;
 }
 
-bool ocriscv_write_csr_debug(ocriscv_machine_t *machine, uint32_t hart, uint32_t csr, uint64_t value) {
-    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+bool aerovm_write_csr_debug(aerovm_machine_t *machine, uint32_t hart, uint32_t csr, uint64_t value) {
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx == NULL) return false;
     uint64_t tc = 0ULL, tv = 0ULL;
     uint32_t c = csr & 0xFFFU;
@@ -758,25 +758,25 @@ bool ocriscv_write_csr_debug(ocriscv_machine_t *machine, uint32_t hart, uint32_t
     return true;
 }
 
-uint64_t ocriscv_get_freg(const ocriscv_machine_t *machine, uint32_t hart, uint32_t index) {
-    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+uint64_t aerovm_get_freg(const aerovm_machine_t *machine, uint32_t hart, uint32_t index) {
+    const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
     return (ctx != NULL && index < 32U) ? ctx->fregs[index] : 0ULL;
 }
 
-void ocriscv_set_freg(ocriscv_machine_t *machine, uint32_t hart, uint32_t index, uint64_t value) {
-    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+void aerovm_set_freg(aerovm_machine_t *machine, uint32_t hart, uint32_t index, uint64_t value) {
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx != NULL && index < 32U) ctx->fregs[index] = value;
 }
 
-int ocriscv_get_privilege(const ocriscv_machine_t *machine, uint32_t hart) {
-    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+int aerovm_get_privilege(const aerovm_machine_t *machine, uint32_t hart) {
+    const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
     return (ctx != NULL) ? (int)ctx->privilege : RV_PRIV_M;
 }
 
-bool ocriscv_debug_translate_va(const ocriscv_machine_t *machine, uint32_t hart,
+bool aerovm_debug_translate_va(const aerovm_machine_t *machine, uint32_t hart,
                                 uint64_t va, uint64_t *out_pa) {
     if (out_pa) *out_pa = 0ULL;
-    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, hart);
+    const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
     if (ctx == NULL || out_pa == NULL) return false;
     int eff_priv = ctx->privilege;
     if (eff_priv == RV_PRIV_M && (ctx->mstatus & RV_MSTATUS_MPRV) != 0ULL) {
@@ -798,7 +798,7 @@ bool ocriscv_debug_translate_va(const ocriscv_machine_t *machine, uint32_t hart,
         uint64_t vpn_part = (va >> (12 + level * 9)) & 0x1FFULL;
         uint64_t pte_addr = table_base + (vpn_part << 3);
         uint8_t pte_bytes[8];
-        if (!ocriscv_ram_read(machine, pte_addr, pte_bytes, 8U)) return false;
+        if (!aerovm_ram_read(machine, pte_addr, pte_bytes, 8U)) return false;
         uint64_t pte = read_le64(pte_bytes);
         if ((pte & RV_PTE_RESERVED_MASK) != 0ULL) return false;
         if ((pte & RV_PTE_V) == 0ULL || ((pte & RV_PTE_R) == 0ULL && (pte & RV_PTE_W) != 0ULL))
@@ -822,25 +822,25 @@ bool ocriscv_debug_translate_va(const ocriscv_machine_t *machine, uint32_t hart,
     return false;
 }
 
-static bool debug_phys_read_one(const ocriscv_machine_t *machine, uint64_t pa, uint8_t *out) {
-    if (ocriscv_ram_read(machine, pa, out, 1U)) return true;
-    const rv64_cpu_t *ctx = ocriscv_hart_ptr_const(machine, 0U);
+static bool debug_phys_read_one(const aerovm_machine_t *machine, uint64_t pa, uint8_t *out) {
+    if (aerovm_ram_read(machine, pa, out, 1U)) return true;
+    const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, 0U);
     if (ctx != NULL) {
         uint64_t pf_val = 0ULL;
-        if (pflash_read_phys((rv64_cpu_t *)ctx, pa, 1, &pf_val)) {
+        if (pflash_read_phys((aerovm_cpu_t *)ctx, pa, 1, &pf_val)) {
             *out = (uint8_t)pf_val;
             return true;
         }
         uint64_t voff = 0ULL;
-        if (vram_resolve_offset((rv64_cpu_t *)ctx, pa, 1ULL, &voff)) {
-            *out = (uint8_t)vram_read((rv64_cpu_t *)ctx, voff, 1);
+        if (vram_resolve_offset((aerovm_cpu_t *)ctx, pa, 1ULL, &voff)) {
+            *out = (uint8_t)vram_read((aerovm_cpu_t *)ctx, voff, 1);
             return true;
         }
     }
     return false;
 }
 
-bool ocriscv_debug_mem_read(const ocriscv_machine_t *machine, uint32_t hart,
+bool aerovm_debug_mem_read(const aerovm_machine_t *machine, uint32_t hart,
                             uint64_t addr, void *dst, size_t len) {
     if (machine == NULL || (len > 0U && dst == NULL)) return false;
     uint8_t *out = (uint8_t *)dst;
@@ -848,10 +848,10 @@ bool ocriscv_debug_mem_read(const ocriscv_machine_t *machine, uint32_t hart,
     while (pos < len) {
         uint64_t cur_va = addr + (uint64_t)pos;
         uint64_t pa = 0ULL;
-        if (!ocriscv_debug_translate_va(machine, hart, cur_va, &pa)) return false;
+        if (!aerovm_debug_translate_va(machine, hart, cur_va, &pa)) return false;
         size_t page_rem = (size_t)(4096ULL - (cur_va & 0xFFFULL));
         size_t chunk = (len - pos) < page_rem ? (len - pos) : page_rem;
-        if (!ocriscv_ram_read(machine, pa, out + pos, chunk)) {
+        if (!aerovm_ram_read(machine, pa, out + pos, chunk)) {
             for (size_t i = 0U; i < chunk; ++i) {
                 if (!debug_phys_read_one(machine, pa + (uint64_t)i, &out[pos + i])) return false;
             }
@@ -861,7 +861,7 @@ bool ocriscv_debug_mem_read(const ocriscv_machine_t *machine, uint32_t hart,
     return true;
 }
 
-bool ocriscv_debug_mem_write(ocriscv_machine_t *machine, uint32_t hart,
+bool aerovm_debug_mem_write(aerovm_machine_t *machine, uint32_t hart,
                              uint64_t addr, const void *src, size_t len) {
     if (machine == NULL || machine->m == NULL || (len > 0U && src == NULL)) return false;
     const uint8_t *in = (const uint8_t *)src;
@@ -869,15 +869,15 @@ bool ocriscv_debug_mem_write(ocriscv_machine_t *machine, uint32_t hart,
     while (pos < len) {
         uint64_t cur_va = addr + (uint64_t)pos;
         uint64_t pa = 0ULL;
-        if (!ocriscv_debug_translate_va(machine, hart, cur_va, &pa)) return false;
+        if (!aerovm_debug_translate_va(machine, hart, cur_va, &pa)) return false;
         size_t page_rem = (size_t)(4096ULL - (cur_va & 0xFFFULL));
         size_t chunk = (len - pos) < page_rem ? (len - pos) : page_rem;
-        if (!ocriscv_ram_write(machine, pa, in + pos, chunk)) {
+        if (!aerovm_ram_write(machine, pa, in + pos, chunk)) {
             bool patched = false;
             for (int s = 0; s < (int)RV_MAX_PFLASH_SLOTS; ++s) {
                 rv64_pflash_slot_t *pf = &machine->m->pflash[s];
                 if (pf->size > 0ULL && pa >= pf->base && chunk <= pf->size && (pa - pf->base) <= pf->size - chunk) {
-                    ocriscv_machine_pflash_patch(machine, s, pa - pf->base, in + pos, chunk);
+                    aerovm_machine_pflash_patch(machine, s, pa - pf->base, in + pos, chunk);
                     patched = true;
                     break;
                 }
@@ -893,9 +893,9 @@ bool ocriscv_debug_mem_write(ocriscv_machine_t *machine, uint32_t hart,
 static bool aux_mem_snapshot_save(void *user, uint8_t **out_data, size_t *out_len) {
     if (out_data) *out_data = NULL;
     if (out_len) *out_len = 0U;
-    ocriscv_machine_t *machine = (ocriscv_machine_t *)user;
+    aerovm_machine_t *machine = (aerovm_machine_t *)user;
     if (machine == NULL || machine->m == NULL) return false;
-    rv64_machine_t *m = machine->m;
+    aerovm_vm_core_t *m = machine->m;
     size_t total = 8U;
     for (uint32_t i = 0U; i < m->aux_mem_count; ++i) {
         total += 8U + 8U + 4U + (size_t)m->aux_mem[i].size;
@@ -919,11 +919,11 @@ static bool aux_mem_snapshot_save(void *user, uint8_t **out_data, size_t *out_le
 }
 
 static bool aux_mem_snapshot_load(void *user, const uint8_t *data, size_t len) {
-    ocriscv_machine_t *machine = (ocriscv_machine_t *)user;
+    aerovm_machine_t *machine = (aerovm_machine_t *)user;
     if (machine == NULL || machine->m == NULL || data == NULL || len < 8U) return false;
     if (read_le32(data + 0U) != 0x4155584DU) return false;
     uint32_t cnt = read_le32(data + 4U);
-    rv64_machine_t *m = machine->m;
+    aerovm_vm_core_t *m = machine->m;
     if (cnt > RV_MAX_AUX_MEM_SLOTS) return false;
     size_t pos = 8U;
     for (uint32_t i = 0U; i < cnt; ++i) {
@@ -942,10 +942,10 @@ static bool aux_mem_snapshot_load(void *user, const uint8_t *data, size_t len) {
     return true;
 }
 
-bool ocriscv_machine_add_memory_region(ocriscv_machine_t *machine, uint64_t base, uint64_t size,
+bool aerovm_machine_add_memory_region(aerovm_machine_t *machine, uint64_t base, uint64_t size,
                                        bool read_only, const char *name) {
     if (machine == NULL || machine->m == NULL) return false;
-    rv64_machine_t *m = machine->m;
+    aerovm_vm_core_t *m = machine->m;
     if (m->aux_mem_count >= RV_MAX_AUX_MEM_SLOTS) return false;
     if (size < 4096ULL || (base & 0xFFFULL) != 0ULL || (size & 0xFFFULL) != 0ULL) return false;
     if (base + size < base || size > (256ULL * 1024ULL * 1024ULL)) return false;
@@ -982,7 +982,7 @@ bool ocriscv_machine_add_memory_region(ocriscv_machine_t *machine, uint64_t base
     m->aux_mem_count = idx + 1U;
 
     if (idx == 0U) {
-        (void)ocriscv_snapshot_register(machine, "core.aux_mem", machine,
+        (void)aerovm_snapshot_register(machine, "core.aux_mem", machine,
                                         aux_mem_snapshot_save, aux_mem_snapshot_load);
     }
     for (uint32_t h = 0U; h < m->num_harts; ++h) {
@@ -993,12 +993,12 @@ bool ocriscv_machine_add_memory_region(ocriscv_machine_t *machine, uint64_t base
     return true;
 }
 
-size_t ocriscv_machine_memory_region_count(const ocriscv_machine_t *machine) {
+size_t aerovm_machine_memory_region_count(const aerovm_machine_t *machine) {
     if (machine == NULL || machine->m == NULL) return 0U;
     return (size_t)machine->m->aux_mem_count;
 }
 
-bool ocriscv_machine_memory_region_at(const ocriscv_machine_t *machine, size_t index,
+bool aerovm_machine_memory_region_at(const aerovm_machine_t *machine, size_t index,
                                       uint64_t *out_base, uint64_t *out_size,
                                       bool *out_read_only, const char **out_name) {
     if (machine == NULL || machine->m == NULL || index >= (size_t)machine->m->aux_mem_count) {
@@ -1017,29 +1017,29 @@ bool ocriscv_machine_memory_region_at(const ocriscv_machine_t *machine, size_t i
  * Internal Cross-TU Bridges & Snapshot Codec for Modular SBI v3.0 Subsystem
  * ========================================================================== */
 
-bool ocriscv_phys_range_valid_internal(const ocriscv_machine_t *machine, uint64_t pa, uint64_t len, bool need_write) {
+bool aerovm_phys_range_valid_internal(const aerovm_machine_t *machine, uint64_t pa, uint64_t len, bool need_write) {
     if (machine == NULL || machine->m == NULL) return false;
     return rv64_sbi_phys_check_range_m(machine->m, pa, len, need_write);
 }
 
-bool ocriscv_phys_read_ro_internal(const ocriscv_machine_t *machine, uint64_t pa, void *dst, size_t len) {
+bool aerovm_phys_read_ro_internal(const aerovm_machine_t *machine, uint64_t pa, void *dst, size_t len) {
     if (machine == NULL || machine->m == NULL || machine->m->harts[0] == NULL) return false;
     return rv64_sbi_phys_read_m(machine->m->harts[0], pa, dst, len);
 }
 
-void ocriscv_sbi_record_pmu_fw_internal(ocriscv_machine_t *machine, uint32_t hart, uint32_t fw_event_code) {
-    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+void aerovm_sbi_record_pmu_fw_internal(aerovm_machine_t *machine, uint32_t hart, uint32_t fw_event_code) {
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx != NULL) rv64_sbi_record_pmu_fw_event(ctx, fw_event_code);
 }
 
-void ocriscv_sbi_count_slowpath_internal(ocriscv_machine_t *machine, uint32_t hart) {
-    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+void aerovm_sbi_count_slowpath_internal(aerovm_machine_t *machine, uint32_t hart) {
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx != NULL) ctx->sbi.slowpath_calls++;
 }
 
-void ocriscv_sbi_resume_non_retentive_internal(ocriscv_machine_t *machine, uint32_t hart,
+void aerovm_sbi_resume_non_retentive_internal(aerovm_machine_t *machine, uint32_t hart,
                                                uint64_t resume_addr, uint64_t opaque) {
-    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx == NULL) return;
     uint8_t saved_mis = ctx->sbi.fwft_misaligned_deleg;
     uint8_t saved_ad = ctx->sbi.fwft_pte_ad_hw;
@@ -1070,31 +1070,31 @@ void ocriscv_sbi_resume_non_retentive_internal(ocriscv_machine_t *machine, uint3
     if (ctx->jit != NULL) rv64_jit_flush(ctx);
 }
 
-void ocriscv_sbi_service_local_internal(ocriscv_machine_t *machine, uint32_t hart,
+void aerovm_sbi_service_local_internal(aerovm_machine_t *machine, uint32_t hart,
                                         uint64_t eid, uint64_t fid,
                                         int64_t *out_err, uint64_t *out_val) {
-    *out_err = OCRISCV_SBI_ERR_NOT_SUPPORTED;
+    *out_err = AEROVM_SBI_ERR_NOT_SUPPORTED;
     *out_val = 0ULL;
-    rv64_cpu_t *ctx = ocriscv_hart_ptr(machine, hart);
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx == NULL) return;
-    if (eid == OCRISCV_SBI_EID_BASE) {
-        const rv64_machine_t *m = ctx->machine;
-        *out_err = OCRISCV_SBI_SUCCESS;
+    if (eid == AEROVM_SBI_EID_BASE) {
+        const aerovm_vm_core_t *m = ctx->machine;
+        *out_err = AEROVM_SBI_SUCCESS;
         switch (fid) {
-            case OCRISCV_SBI_BASE_GET_SPEC_VERSION: *out_val = OCRISCV_SBI_SPEC_VERSION; break;
-            case OCRISCV_SBI_BASE_GET_IMPL_ID:      *out_val = ocriscv_get_sbi_impl_id(machine); break;
-            case OCRISCV_SBI_BASE_GET_IMPL_VERSION: *out_val = (m && m->sbi_impl_version) ? m->sbi_impl_version : OCRISCV_SBI_IMPL_VERSION_3_0; break;
-            case OCRISCV_SBI_BASE_PROBE_EXT:        *out_val = rv64_sbi_probe_ext_m(m, ctx->regs[10]); break;
-            case OCRISCV_SBI_BASE_GET_MVENDORID:    *out_val = ctx->isa.mvendorid; break;
-            case OCRISCV_SBI_BASE_GET_MARCHID:      *out_val = ctx->isa.marchid; break;
-            case OCRISCV_SBI_BASE_GET_MIMPID:       *out_val = ctx->isa.mimpid; break;
-            default: *out_err = OCRISCV_SBI_ERR_NOT_SUPPORTED; break;
+            case AEROVM_SBI_BASE_GET_SPEC_VERSION: *out_val = AEROVM_SBI_SPEC_VERSION; break;
+            case AEROVM_SBI_BASE_GET_IMPL_ID:      *out_val = aerovm_get_sbi_impl_id(machine); break;
+            case AEROVM_SBI_BASE_GET_IMPL_VERSION: *out_val = (m && m->sbi_impl_version) ? m->sbi_impl_version : AEROVM_SBI_IMPL_VERSION_3_0; break;
+            case AEROVM_SBI_BASE_PROBE_EXT:        *out_val = rv64_sbi_probe_ext_m(m, ctx->regs[10]); break;
+            case AEROVM_SBI_BASE_GET_MVENDORID:    *out_val = ctx->isa.mvendorid; break;
+            case AEROVM_SBI_BASE_GET_MARCHID:      *out_val = ctx->isa.marchid; break;
+            case AEROVM_SBI_BASE_GET_MIMPID:       *out_val = ctx->isa.mimpid; break;
+            default: *out_err = AEROVM_SBI_ERR_NOT_SUPPORTED; break;
         }
-    } else if (eid == OCRISCV_SBI_EID_PMU) {
+    } else if (eid == AEROVM_SBI_EID_PMU) {
         rv64_sbi_handle_pmu_fast(ctx, fid, out_err, out_val);
-    } else if (eid == OCRISCV_SBI_EID_FWFT) {
+    } else if (eid == AEROVM_SBI_EID_FWFT) {
         rv64_sbi_handle_fwft_fast(ctx, fid, out_err, out_val);
-    } else if (eid == OCRISCV_SBI_EID_STA) {
+    } else if (eid == AEROVM_SBI_EID_STA) {
         rv64_sbi_handle_sta_fast(ctx, fid, out_err, out_val);
     }
 }
@@ -1102,9 +1102,9 @@ void ocriscv_sbi_service_local_internal(ocriscv_machine_t *machine, uint32_t har
 static bool sbi_v3_snapshot_save(void *user, uint8_t **out_data, size_t *out_len) {
     if (out_data) *out_data = NULL;
     if (out_len) *out_len = 0U;
-    ocriscv_machine_t *machine = (ocriscv_machine_t *)user;
+    aerovm_machine_t *machine = (aerovm_machine_t *)user;
     if (machine == NULL || machine->m == NULL) return false;
-    rv64_machine_t *m = machine->m;
+    aerovm_vm_core_t *m = machine->m;
     size_t hdr = 24U;
     size_t per_hart = sizeof(rv64_sbi_hart_state_t);
     size_t total = hdr + (size_t)m->num_harts * per_hart;
@@ -1125,11 +1125,11 @@ static bool sbi_v3_snapshot_save(void *user, uint8_t **out_data, size_t *out_len
 }
 
 static bool sbi_v3_snapshot_load(void *user, const uint8_t *data, size_t len) {
-    ocriscv_machine_t *machine = (ocriscv_machine_t *)user;
+    aerovm_machine_t *machine = (aerovm_machine_t *)user;
     if (machine == NULL || machine->m == NULL || data == NULL || len < 24U) return false;
     if (read_le32(data + 0U) != 0x53424933U) return false;
     uint32_t nh = read_le32(data + 4U);
-    rv64_machine_t *m = machine->m;
+    aerovm_vm_core_t *m = machine->m;
     if (nh != m->num_harts) return false;
     size_t per_hart = sizeof(rv64_sbi_hart_state_t);
     if (len < 24U + (size_t)nh * per_hart) return false;
@@ -1144,4 +1144,4 @@ static bool sbi_v3_snapshot_load(void *user, const uint8_t *data, size_t len) {
     return true;
 }
 
-#endif /* OCRISCV_CORE_API_H */
+#endif /* AEROVM_CORE_API_H */

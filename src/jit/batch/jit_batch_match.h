@@ -1,21 +1,21 @@
 /*
- * OC-RISC-V Architecture-Neutral Guest Batch-Loop & Crypto Pattern Matchers
+ * AeroVM Architecture-Neutral Guest Batch-Loop & Crypto Pattern Matchers
  *
  * Shared by both x86_64 and AArch64 JIT backends. Recognizes idiomatic RV64GC
  * memset/memcpy loops, strlen/memchr byte-scan loops, and SHA-256 inner loops.
  */
-#ifndef OCRISCV_JIT_BATCH_MATCH_H
-#define OCRISCV_JIT_BATCH_MATCH_H
+#ifndef AEROVM_JIT_BATCH_MATCH_H
+#define AEROVM_JIT_BATCH_MATCH_H
 
 #include "jit_batch.h"
 
-static bool jit_resolve_fetch_page(rv64_cpu_t *ctx, uint64_t va, uint32_t flags,
+static bool jit_resolve_fetch_page(aerovm_cpu_t *ctx, uint64_t va, uint32_t flags,
                                    uint64_t *out_pa, const uint8_t **out_host_page,
                                    uint32_t *out_ram_page_4k, uint32_t *out_limit_4k,
                                    bool *out_is_zero_page,
                                    uint64_t *out_trap_cause, uint64_t *out_trap_tval);
 
-static bool jit_fetch_insn_at(rv64_cpu_t *ctx, uint64_t pc, uint32_t flags,
+static bool jit_fetch_insn_at(aerovm_cpu_t *ctx, uint64_t pc, uint32_t flags,
                               uint32_t *out_insn, uint8_t *out_len) {
     uint64_t pa = 0ULL, tc = 0ULL, tv = 0ULL;
     const uint8_t *hp = NULL;
@@ -217,7 +217,7 @@ static bool jit_match_sha256_schedule_loop(const jit_insn_t *insns, unsigned cou
     return true;
 }
 
-static bool jit_match_sha256_loadswap(rv64_cpu_t *ctx, const jit_insn_t *insns,
+static bool jit_match_sha256_loadswap(aerovm_cpu_t *ctx, const jit_insn_t *insns,
                                       unsigned count, bool loop, uint32_t flags,
                                       uint64_t *exit_pc) {
     if (ctx == NULL || loop || count != 4U) return false;
@@ -262,4 +262,4 @@ static bool jit_match_sha256_loadswap(rv64_cpu_t *ctx, const jit_insn_t *insns,
     return true;
 }
 
-#endif /* OCRISCV_JIT_BATCH_MATCH_H */
+#endif /* AEROVM_JIT_BATCH_MATCH_H */

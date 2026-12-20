@@ -1,15 +1,15 @@
 /*
- * OC-RISC-V JIT Shared Rewritable Micro-Array IR, Target Capabilities & Plan
+ * AeroVM JIT Shared Rewritable Micro-Array IR, Target Capabilities & Plan
  *
  * Bridges Pass-1 frontend decoding/tracing, the pluggable Pass-1.5 optimization
  * pass pipeline (`src/jit/passes/`), the loop idiom registry, and static/dynamic
  * ISA codegen backends (`x86_64`, `aarch64`, and external `.so`/`.dll` plugins).
  */
-#ifndef OCRISCV_JIT_IR_H
-#define OCRISCV_JIT_IR_H
+#ifndef AEROVM_JIT_IR_H
+#define AEROVM_JIT_IR_H
 
-#include "../ocriscv_jit.h"
-#include "ocriscv_plugin.h"
+#include "../aerovm_jit.h"
+#include "aerovm_plugin.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -49,11 +49,11 @@ static inline int32_t rv_reg_off(uint32_t reg) {
 }
 
 static inline int32_t rv_freg_off(uint32_t freg) {
-    return (int32_t)(offsetof(rv64_cpu_t, fregs) + freg * 8U);
+    return (int32_t)(offsetof(aerovm_cpu_t, fregs) + freg * 8U);
 }
 
 static inline int32_t rv_vreg_off(uint32_t v) {
-    return (int32_t)(offsetof(rv64_cpu_t, vregs) + (size_t)v * 16U);
+    return (int32_t)(offsetof(aerovm_cpu_t, vregs) + (size_t)v * 16U);
 }
 
 static inline bool jit_vec_decode_vtype(uint64_t vtype, uint32_t *out_sew_shift,
@@ -109,7 +109,7 @@ static inline bool jit_vec_aligned_group(uint32_t reg, uint32_t nreg) {
 #define TB_FLAG_SINGLE_STEP   (1U << 18)
 #define TB_FLAG_VS_ON         (1U << 19)
 
-static inline uint32_t jit_compute_flags(const rv64_cpu_t *ctx) {
+static inline uint32_t jit_compute_flags(const aerovm_cpu_t *ctx) {
     int priv = ctx->privilege & 3;
     uint32_t f = (uint32_t)priv;
     uint64_t ms = ctx->mstatus;
@@ -154,11 +154,11 @@ static inline uint32_t jit_eff_rm(uint32_t rm_field, uint32_t flags) {
 }
 
 enum {
-    IKIND_INLINE     = OCRISCV_IKIND_INLINE,
-    IKIND_FP_MID     = OCRISCV_IKIND_FP_MID,
-    IKIND_SYS_HELPER = OCRISCV_IKIND_SYS_HELPER,
-    IKIND_ILLEGAL    = OCRISCV_IKIND_ILLEGAL,
-    IKIND_VEC_MID    = OCRISCV_IKIND_VEC_MID,
+    IKIND_INLINE     = AEROVM_IKIND_INLINE,
+    IKIND_FP_MID     = AEROVM_IKIND_FP_MID,
+    IKIND_SYS_HELPER = AEROVM_IKIND_SYS_HELPER,
+    IKIND_ILLEGAL    = AEROVM_IKIND_ILLEGAL,
+    IKIND_VEC_MID    = AEROVM_IKIND_VEC_MID,
 };
 
 enum {
@@ -171,11 +171,11 @@ enum {
 
 #define JIT_MAX_SLOW_STUBS 96
 
-typedef ocriscv_jit_insn_t        jit_insn_t;
-typedef ocriscv_jit_superop_t     jit_superop_t;
-typedef ocriscv_jit_load_burst_t  jit_load_burst_t;
-typedef ocriscv_jit_target_caps_t jit_target_caps_t;
-typedef ocriscv_jit_opt_plan_t    jit_opt_plan_t;
-typedef ocriscv_jit_tb_front_t    jit_tb_front_t;
+typedef aerovm_jit_insn_t        jit_insn_t;
+typedef aerovm_jit_superop_t     jit_superop_t;
+typedef aerovm_jit_load_burst_t  jit_load_burst_t;
+typedef aerovm_jit_target_caps_t jit_target_caps_t;
+typedef aerovm_jit_opt_plan_t    jit_opt_plan_t;
+typedef aerovm_jit_tb_front_t    jit_tb_front_t;
 
-#endif /* OCRISCV_JIT_IR_H */
+#endif /* AEROVM_JIT_IR_H */

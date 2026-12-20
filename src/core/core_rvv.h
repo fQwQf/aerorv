@@ -1,18 +1,18 @@
-#ifndef OCRISCV_CORE_RVV_H
-#define OCRISCV_CORE_RVV_H
+#ifndef AEROVM_CORE_RVV_H
+#define AEROVM_CORE_RVV_H
 
 /* ============================================================================
  * RVV 1.0 Vector Execution Unit (VLEN = 128, ELEN = 64 — Exact VectorUnit.java Parity)
  * ========================================================================== */
 
-RV_INLINE uint8_t vec_read_byte(const rv64_cpu_t *ctx, uint32_t base_reg, uint32_t byte_off) {
+RV_INLINE uint8_t vec_read_byte(const aerovm_cpu_t *ctx, uint32_t base_reg, uint32_t byte_off) {
     uint32_t reg = base_reg + (byte_off >> 4);
     uint32_t off = byte_off & 15U;
     uint64_t w = ctx->vregs[(reg << 1) + (off >> 3)];
     return (uint8_t)((w >> ((off & 7U) << 3)) & 0xFFULL);
 }
 
-RV_INLINE void vec_write_byte(rv64_cpu_t *ctx, uint32_t base_reg, uint32_t byte_off, uint8_t val) {
+RV_INLINE void vec_write_byte(aerovm_cpu_t *ctx, uint32_t base_reg, uint32_t byte_off, uint8_t val) {
     uint32_t reg = base_reg + (byte_off >> 4);
     uint32_t off = byte_off & 15U;
     uint32_t idx = (reg << 1) + (off >> 3);
@@ -20,7 +20,7 @@ RV_INLINE void vec_write_byte(rv64_cpu_t *ctx, uint32_t base_reg, uint32_t byte_
     ctx->vregs[idx] = (ctx->vregs[idx] & ~(0xFFULL << sh)) | ((uint64_t)val << sh);
 }
 
-RV_INLINE uint64_t vec_get_elem_u(const rv64_cpu_t *ctx, uint32_t base_reg, uint32_t elem_idx, uint32_t sew_bytes) {
+RV_INLINE uint64_t vec_get_elem_u(const aerovm_cpu_t *ctx, uint32_t base_reg, uint32_t elem_idx, uint32_t sew_bytes) {
     uint32_t byte_off = elem_idx * sew_bytes;
     uint32_t reg = base_reg + (byte_off >> 4);
     uint32_t off = byte_off & 15U;
@@ -46,11 +46,11 @@ RV_INLINE uint64_t vec_mask_sew(uint64_t val, uint32_t sew_bytes) {
     return val;
 }
 
-RV_INLINE int64_t vec_get_elem_s(const rv64_cpu_t *ctx, uint32_t base_reg, uint32_t elem_idx, uint32_t sew_bytes) {
+RV_INLINE int64_t vec_get_elem_s(const aerovm_cpu_t *ctx, uint32_t base_reg, uint32_t elem_idx, uint32_t sew_bytes) {
     return vec_sign_extend(vec_get_elem_u(ctx, base_reg, elem_idx, sew_bytes), sew_bytes);
 }
 
-RV_INLINE void vec_set_elem(rv64_cpu_t *ctx, uint32_t base_reg, uint32_t elem_idx, uint32_t sew_bytes, uint64_t val) {
+RV_INLINE void vec_set_elem(aerovm_cpu_t *ctx, uint32_t base_reg, uint32_t elem_idx, uint32_t sew_bytes, uint64_t val) {
     uint32_t byte_off = elem_idx * sew_bytes;
     uint32_t reg = base_reg + (byte_off >> 4);
     uint32_t off = byte_off & 15U;
@@ -82,7 +82,7 @@ RV_INLINE void vec_buf_set_elem(uint64_t *buf, uint32_t elem_idx, uint32_t sew_b
     }
 }
 
-RV_INLINE bool vec_get_mask_bit(const rv64_cpu_t *ctx, uint32_t mask_reg, uint32_t elem_idx) {
+RV_INLINE bool vec_get_mask_bit(const aerovm_cpu_t *ctx, uint32_t mask_reg, uint32_t elem_idx) {
     uint64_t w = ctx->vregs[(mask_reg << 1) + (elem_idx >> 6)];
     return ((w >> (elem_idx & 63U)) & 1ULL) != 0ULL;
 }
@@ -134,7 +134,7 @@ RV_INLINE bool vec_ranges_overlap(uint32_t a_start, uint32_t a_len, uint32_t b_s
     return a_start < (b_start + b_len) && b_start < (a_start + a_len);
 }
 
-static bool vec_mem_read(rv64_cpu_t *ctx, uint64_t va, uint32_t width, uint64_t *out_val,
+static bool vec_mem_read(aerovm_cpu_t *ctx, uint64_t va, uint32_t width, uint64_t *out_val,
                          uint64_t *trap_cause, uint64_t *trap_tval) {
     bool xlate = needs_data_translation(ctx);
     uint64_t pa = va;
@@ -211,7 +211,7 @@ static bool vec_mem_read(rv64_cpu_t *ctx, uint64_t va, uint32_t width, uint64_t 
     return false;
 }
 
-static bool vec_mem_write(rv64_cpu_t *ctx, uint64_t va, uint32_t width, uint64_t val,
+static bool vec_mem_write(aerovm_cpu_t *ctx, uint64_t va, uint32_t width, uint64_t val,
                           uint64_t *trap_cause, uint64_t *trap_tval) {
     bool xlate = needs_data_translation(ctx);
     uint64_t pa = va;
@@ -281,7 +281,7 @@ static bool vec_mem_write(rv64_cpu_t *ctx, uint64_t va, uint32_t width, uint64_t
     return false;
 }
 
-static bool vec_try_bulk_read(rv64_cpu_t *ctx, uint64_t va, uint32_t total_bytes, uint8_t *dst) {
+static bool vec_try_bulk_read(aerovm_cpu_t *ctx, uint64_t va, uint32_t total_bytes, uint8_t *dst) {
     if (total_bytes == 0U) {
         return true;
     }
@@ -302,7 +302,7 @@ static bool vec_try_bulk_read(rv64_cpu_t *ctx, uint64_t va, uint32_t total_bytes
             return true;
         }
     }
-    rv64_machine_t *m = ctx->machine;
+    aerovm_vm_core_t *m = ctx->machine;
     if (RV_LIKELY(ram_in_bounds(ctx, pa, (uint64_t)total_bytes))) {
         uint64_t ram_off = pa - m->ram_base;
         if (RV_LIKELY((ram_off & RV_RAM_PAGE_MASK) + (uint64_t)total_bytes <= RV_RAM_PAGE_SIZE)) {
@@ -332,7 +332,7 @@ static bool vec_try_bulk_read(rv64_cpu_t *ctx, uint64_t va, uint32_t total_bytes
     return false;
 }
 
-static bool vec_try_bulk_write(rv64_cpu_t *ctx, uint64_t va, uint32_t total_bytes, const uint8_t *src) {
+static bool vec_try_bulk_write(aerovm_cpu_t *ctx, uint64_t va, uint32_t total_bytes, const uint8_t *src) {
     if (total_bytes == 0U) {
         return true;
     }
@@ -342,7 +342,7 @@ static bool vec_try_bulk_write(rv64_cpu_t *ctx, uint64_t va, uint32_t total_byte
     }
     uint64_t pa = va;
     uint8_t *hp = NULL;
-    rv64_machine_t *m = ctx->machine;
+    aerovm_vm_core_t *m = ctx->machine;
     if (needs_data_translation(ctx)) {
         uint64_t dtc = 0ULL;
         uint64_t dtv = 0ULL;
@@ -385,7 +385,7 @@ static bool vec_try_bulk_write(rv64_cpu_t *ctx, uint64_t va, uint32_t total_byte
     return false;
 }
 
-static bool execute_vector_load(rv64_cpu_t *ctx, uint32_t insn, uint64_t *trap_cause, uint64_t *trap_tval) {
+static bool execute_vector_load(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *trap_cause, uint64_t *trap_tval) {
 #if RV_JIT_A64
     ctx->state_dirty |= RV_STATE_DIRTY_VEC;
 #endif
@@ -545,7 +545,7 @@ illegal:
     return false;
 }
 
-static bool execute_vector_store(rv64_cpu_t *ctx, uint32_t insn, uint64_t *trap_cause, uint64_t *trap_tval) {
+static bool execute_vector_store(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *trap_cause, uint64_t *trap_tval) {
 #if RV_JIT_A64
     ctx->state_dirty |= RV_STATE_DIRTY_VEC;
 #endif
@@ -700,7 +700,7 @@ static bool vec_sub_borrow(uint64_t a_u, uint64_t b_u, uint64_t borrow) {
     return b1 || b2;
 }
 
-static bool execute_vec_muldiv_macc(rv64_cpu_t *ctx, uint32_t insn, bool is_vx, uint32_t f6, bool vm,
+static bool execute_vec_muldiv_macc(aerovm_cpu_t *ctx, uint32_t insn, bool is_vx, uint32_t f6, bool vm,
                                     uint32_t vd, uint32_t rs1, uint32_t vs2, uint32_t sew_bytes,
                                     uint32_t sew_bits, uint32_t nreg, uint32_t vl, uint32_t vstart,
                                     uint64_t *trap_cause, uint64_t *trap_tval) {
@@ -771,7 +771,7 @@ illegal:
     return false;
 }
 
-static bool execute_vec_widening(rv64_cpu_t *ctx, uint32_t insn, bool is_vx, uint32_t f6, bool vm,
+static bool execute_vec_widening(aerovm_cpu_t *ctx, uint32_t insn, bool is_vx, uint32_t f6, bool vm,
                                  uint32_t vd, uint32_t rs1, uint32_t vs2, uint32_t sew_shift,
                                  uint32_t sew_bytes, int32_t lmul_s, uint32_t nreg, uint32_t vl,
                                  uint32_t vstart, uint64_t *trap_cause, uint64_t *trap_tval) {
@@ -846,7 +846,7 @@ RV_INLINE uint64_t vec_vxrm_round_u64(uint64_t v, uint32_t d, uint32_t vxrm) {
     return vec_vxrm_round_bits(vd0, vd1, sticky, vxrm);
 }
 
-static bool execute_vec_avg(rv64_cpu_t *ctx, uint32_t insn, bool is_vx, uint32_t f6, bool vm,
+static bool execute_vec_avg(aerovm_cpu_t *ctx, uint32_t insn, bool is_vx, uint32_t f6, bool vm,
                             uint32_t vd, uint32_t rs1, uint32_t vs2, uint32_t sew_bytes,
                             uint32_t nreg, uint32_t vl, uint32_t vstart,
                             uint64_t *trap_cause, uint64_t *trap_tval) {
@@ -949,7 +949,7 @@ RV_INLINE uint32_t fp_canon_f32_bits(float val) {
     return f32_to_bits(val);
 }
 
-static uint32_t vec_fp_rsqrt7_f32(rv64_cpu_t *ctx, uint32_t bits) {
+static uint32_t vec_fp_rsqrt7_f32(aerovm_cpu_t *ctx, uint32_t bits) {
     uint32_t sign = bits >> 31;
     uint32_t exp_raw = (bits >> 23) & 0xFFU;
     uint32_t frac = bits & 0x7FFFFFU;
@@ -988,7 +988,7 @@ static uint32_t vec_fp_rsqrt7_f32(rv64_cpu_t *ctx, uint32_t bits) {
     return (out_exp << 23) | out_sig;
 }
 
-static uint64_t vec_fp_rsqrt7_f64(rv64_cpu_t *ctx, uint64_t bits) {
+static uint64_t vec_fp_rsqrt7_f64(aerovm_cpu_t *ctx, uint64_t bits) {
     uint64_t sign = bits >> 63;
     uint32_t exp_raw = (uint32_t)((bits >> 52) & 0x7FFULL);
     uint64_t frac = bits & 0x000FFFFFFFFFFFFFULL;
@@ -1027,7 +1027,7 @@ static uint64_t vec_fp_rsqrt7_f64(rv64_cpu_t *ctx, uint64_t bits) {
     return (out_exp << 52) | out_sig;
 }
 
-static uint32_t vec_fp_rec7_f32(rv64_cpu_t *ctx, uint32_t bits, uint32_t rm) {
+static uint32_t vec_fp_rec7_f32(aerovm_cpu_t *ctx, uint32_t bits, uint32_t rm) {
     uint32_t sign = bits >> 31;
     uint32_t exp_raw = (bits >> 23) & 0xFFU;
     uint32_t frac = bits & 0x7FFFFFU;
@@ -1066,7 +1066,7 @@ static uint32_t vec_fp_rec7_f32(rv64_cpu_t *ctx, uint32_t bits, uint32_t rm) {
     return (sign << 31) | ((uint32_t)out_exp << 23) | (t << 16);
 }
 
-static uint64_t vec_fp_rec7_f64(rv64_cpu_t *ctx, uint64_t bits, uint32_t rm) {
+static uint64_t vec_fp_rec7_f64(aerovm_cpu_t *ctx, uint64_t bits, uint32_t rm) {
     uint64_t sign = bits >> 63;
     uint32_t exp_raw = (uint32_t)((bits >> 52) & 0x7FFULL);
     uint64_t frac = bits & 0x000FFFFFFFFFFFFFULL;
@@ -1105,7 +1105,7 @@ static uint64_t vec_fp_rec7_f64(rv64_cpu_t *ctx, uint64_t bits, uint32_t rm) {
     return (sign << 63) | ((uint64_t)out_exp << 52) | (t << 45);
 }
 
-static uint32_t vec_fp_cvt_rod_f64_to_f32(rv64_cpu_t *ctx, uint64_t bits) {
+static uint32_t vec_fp_cvt_rod_f64_to_f32(aerovm_cpu_t *ctx, uint64_t bits) {
     uint32_t sign = (uint32_t)(bits >> 63);
     uint32_t exp_d = (uint32_t)((bits >> 52) & 0x7FFULL);
     uint64_t frac_d = bits & 0x000FFFFFFFFFFFFFULL;
@@ -1152,7 +1152,7 @@ static uint32_t vec_fp_cvt_rod_f64_to_f32(rv64_cpu_t *ctx, uint64_t bits) {
     return (sign << 31) | 1U;
 }
 
-static uint64_t vec_fp_cvt_to_int(rv64_cpu_t *ctx, double v, uint32_t dst_bytes, bool is_signed, uint32_t rm) {
+static uint64_t vec_fp_cvt_to_int(aerovm_cpu_t *ctx, double v, uint32_t dst_bytes, bool is_signed, uint32_t rm) {
     if (dst_bytes == 2U) {
         if (is_signed) {
             if (isnan(v)) { csr_accrue_fflags(ctx, RV_FP_FLAG_NV); return 0x7FFFULL; }
@@ -1201,7 +1201,7 @@ static uint64_t vec_fp_cvt_to_int(rv64_cpu_t *ctx, double v, uint32_t dst_bytes,
     return (uint64_t)r;
 }
 
-static bool execute_op_f(rv64_cpu_t *ctx, uint32_t insn, bool is_vf, uint32_t f6, bool vm,
+static bool execute_op_f(aerovm_cpu_t *ctx, uint32_t insn, bool is_vf, uint32_t f6, bool vm,
                          uint32_t vd, uint32_t rs1, uint32_t vs2, uint32_t sew_shift,
                          uint32_t sew_bytes, int32_t lmul_s, uint32_t nreg, uint32_t vl,
                          uint32_t vstart, uint64_t *trap_cause, uint64_t *trap_tval) {
@@ -1815,7 +1815,7 @@ illegal:
     return false;
 }
 
-static bool execute_op_v(rv64_cpu_t *ctx, uint32_t insn, uint64_t *trap_cause, uint64_t *trap_tval) {
+static bool execute_op_v(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *trap_cause, uint64_t *trap_tval) {
 #if RV_JIT_A64
     ctx->state_dirty |= RV_STATE_DIRTY_VEC | RV_STATE_DIRTY_FP;
 #endif
@@ -2500,11 +2500,11 @@ illegal:
 }
 
 /* Shared by the interpreter and translated privileged-instruction exits. */
-static bool execute_privileged(rv64_cpu_t *ctx, uint32_t insn, uint64_t *next_pc) {
+static bool execute_privileged(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *next_pc) {
     uint32_t f7 = insn >> 25, rd = (insn >> 7) & 31, rs1 = (insn >> 15) & 31;
     uint32_t rs2 = (insn >> 20) & 31;
     if (insn == 0x10200073U) { /* SRET */
-        if ((ctx->isa.priv_mask & OCRISCV_PRIV_S) == 0U || ctx->privilege < RV_PRIV_S) return false;
+        if ((ctx->isa.priv_mask & AEROVM_PRIV_S) == 0U || ctx->privilege < RV_PRIV_S) return false;
         uint64_t mstatus = ctx->mstatus;
         if (ctx->privilege == RV_PRIV_S && (mstatus & RV_MSTATUS_TSR) != 0ULL) return false;
         set_reservation_valid(ctx, 0);
@@ -2530,7 +2530,7 @@ static bool execute_privileged(rv64_cpu_t *ctx, uint32_t insn, uint64_t *next_pc
         ctx->privilege = mpp;
         *next_pc = ctx->mepc;
     } else if (f7 == 0x09U && rd == 0U) { /* SFENCE.VMA */
-        if ((ctx->isa.priv_mask & OCRISCV_PRIV_S) == 0U || ctx->privilege < RV_PRIV_S) return false;
+        if ((ctx->isa.priv_mask & AEROVM_PRIV_S) == 0U || ctx->privilege < RV_PRIV_S) return false;
         if (ctx->privilege == RV_PRIV_S && (ctx->mstatus & RV_MSTATUS_TVM) != 0ULL) return false;
         bool all_asid = (rs2 == 0U);
         uint64_t asid = all_asid ? 0ULL : (ctx->regs[rs2] & 0xFFFFULL);
@@ -2555,7 +2555,7 @@ static bool execute_privileged(rv64_cpu_t *ctx, uint32_t insn, uint64_t *next_pc
     return true;
 }
 #if RV_JIT_A64
-int64_t rv64_jit_helper_priv(rv64_cpu_t *ctx, uint64_t insn, uint64_t len, uint64_t retired) {
+int64_t rv64_jit_helper_priv(aerovm_cpu_t *ctx, uint64_t insn, uint64_t len, uint64_t retired) {
     uint64_t pc = ctx->pc + len;
     if (!execute_privileged(ctx, (uint32_t)insn, &pc))
         return rv64_jit_helper_trap(ctx, RV_CAUSE_ILLEGAL_INSN, insn, retired);
@@ -2571,12 +2571,12 @@ int64_t rv64_jit_helper_priv(rv64_cpu_t *ctx, uint64_t insn, uint64_t len, uint6
  * Uses architectural store permission/translation and SMC notification so
  * zeroed code pages are invalidated just like ordinary stores. Non-RAM
  * targets raise a store access fault (CMOs on device memory are unspecified). */
-static int execute_cbo_zero(rv64_cpu_t *ctx, uint32_t rs1, uint64_t next_pc,
+static int execute_cbo_zero(aerovm_cpu_t *ctx, uint32_t rs1, uint64_t next_pc,
                             uint64_t *trap_cause, uint64_t *trap_tval) {
     (void)next_pc;
     uint64_t base_va = ctx->regs[rs1] & ~(uint64_t)(RV_ZICBOZ_BLOCK_SIZE - 1U);
     bool xlate = needs_data_translation(ctx);
-    rv64_machine_t *m = ctx->machine;
+    aerovm_vm_core_t *m = ctx->machine;
     for (uint32_t off = 0U; off < RV_ZICBOZ_BLOCK_SIZE; off += 8U) {
         uint64_t va = base_va + off;
         uint64_t pa = va;
@@ -2602,7 +2602,7 @@ static int execute_cbo_zero(rv64_cpu_t *ctx, uint32_t rs1, uint64_t next_pc,
     return STEP_OK;
 }
 
-RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
+RV_INLINE int execute_insn32(aerovm_cpu_t *ctx, uint32_t insn, int insn_len,
                              uint64_t *out_next_pc, uint64_t *trap_cause, uint64_t *trap_tval) {
     uint32_t opcode = insn & 0x7FU;
     uint32_t rd = (insn >> 7) & 0x1FU;
@@ -2612,7 +2612,7 @@ RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
     uint32_t f7 = (insn >> 25) & 0x7FU;
 
     uint64_t ext = ctx->isa.ext_mask;
-    uint64_t pc_align_mask = ((ext & OCRISCV_EXT_C) != 0ULL) ? 1ULL : 3ULL;
+    uint64_t pc_align_mask = ((ext & AEROVM_EXT_C) != 0ULL) ? 1ULL : 3ULL;
     uint64_t next_pc = ctx->pc + (uint64_t)(uint32_t)insn_len;
 
     switch (opcode) {
@@ -2700,7 +2700,7 @@ RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
         }
         case 0x07: { /* LOAD-FP (FLW, FLD) + Vector Load (RVV 1.0) */
             if (f3 == 2U || f3 == 3U) {
-                if (!csr_is_fp_enabled(ctx) || (f3 == 3U && (ext & OCRISCV_EXT_D) == 0ULL)) goto illegal;
+                if (!csr_is_fp_enabled(ctx) || (f3 == 3U && (ext & AEROVM_EXT_D) == 0ULL)) goto illegal;
                 uint64_t addr = ctx->regs[rs1] + imm_i(insn);
                 int width = (f3 == 2U) ? 4 : 8;
                 uint64_t raw = 0ULL;
@@ -2712,7 +2712,7 @@ RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
 #endif
                 csr_mark_fp_dirty(ctx);
             } else {
-                if ((ext & OCRISCV_EXT_V) == 0ULL || !execute_vector_load(ctx, insn, trap_cause, trap_tval)) { if ((ext & OCRISCV_EXT_V) == 0ULL) goto illegal; return STEP_TRAP; }
+                if ((ext & AEROVM_EXT_V) == 0ULL || !execute_vector_load(ctx, insn, trap_cause, trap_tval)) { if ((ext & AEROVM_EXT_V) == 0ULL) goto illegal; return STEP_TRAP; }
             }
             break;
         }
@@ -2733,14 +2733,14 @@ RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
         }
         case 0x27: { /* STORE-FP (FSW, FSD) + Vector Store (RVV 1.0) */
             if (f3 == 2U || f3 == 3U) {
-                if (!csr_is_fp_enabled(ctx) || (f3 == 3U && (ext & OCRISCV_EXT_D) == 0ULL)) goto illegal;
+                if (!csr_is_fp_enabled(ctx) || (f3 == 3U && (ext & AEROVM_EXT_D) == 0ULL)) goto illegal;
                 uint64_t addr = ctx->regs[rs1] + imm_s(insn);
                 int width = (f3 == 2U) ? 4 : 8;
                 uint64_t val = ctx->fregs[rs2];
                 int st = guest_store(ctx, addr, width, val, next_pc, trap_cause, trap_tval);
                 if (RV_UNLIKELY(st != STEP_OK)) return st;
             } else {
-                if ((ext & OCRISCV_EXT_V) == 0ULL || !execute_vector_store(ctx, insn, trap_cause, trap_tval)) { if ((ext & OCRISCV_EXT_V) == 0ULL) goto illegal; return STEP_TRAP; }
+                if ((ext & AEROVM_EXT_V) == 0ULL || !execute_vector_store(ctx, insn, trap_cause, trap_tval)) { if ((ext & AEROVM_EXT_V) == 0ULL) goto illegal; return STEP_TRAP; }
             }
             break;
         }
@@ -2748,17 +2748,17 @@ RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
         case 0x47:
         case 0x4B:
         case 0x4F: { /* FMADD / FMSUB / FNMSUB / FNMADD */
-            if ((((insn >> 25) & 3U) == 1U && (ext & OCRISCV_EXT_D) == 0ULL) || (ext & OCRISCV_EXT_F) == 0ULL) goto illegal;
+            if ((((insn >> 25) & 3U) == 1U && (ext & AEROVM_EXT_D) == 0ULL) || (ext & AEROVM_EXT_F) == 0ULL) goto illegal;
             if (!execute_fma(ctx, opcode, insn, trap_cause, trap_tval)) return STEP_TRAP;
             break;
         }
         case 0x53: { /* OP-FP */
-            if ((ext & OCRISCV_EXT_F) == 0ULL || (((f7 & 1U) != 0U || f7 == 0x20U) && (ext & OCRISCV_EXT_D) == 0ULL)) goto illegal;
+            if ((ext & AEROVM_EXT_F) == 0ULL || (((f7 & 1U) != 0U || f7 == 0x20U) && (ext & AEROVM_EXT_D) == 0ULL)) goto illegal;
             if (!execute_op_fp(ctx, insn, trap_cause, trap_tval)) return STEP_TRAP;
             break;
         }
         case 0x57: { /* OP-V (RVV 1.0) */
-            if ((ext & OCRISCV_EXT_V) == 0ULL) goto illegal;
+            if ((ext & AEROVM_EXT_V) == 0ULL) goto illegal;
             if (!execute_op_v(ctx, insn, trap_cause, trap_tval)) return STEP_TRAP;
             break;
         }
@@ -2779,21 +2779,21 @@ RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
                     uint32_t shamt = imm12 & 0x3FU;
                     if (top6 == 0x00U) {
                         res = a << shamt;
-                    } else if (top6 == 0x0AU && (ext & OCRISCV_EXT_ZBS) != 0ULL) { /* BSETI (Zbs) */
+                    } else if (top6 == 0x0AU && (ext & AEROVM_EXT_ZBS) != 0ULL) { /* BSETI (Zbs) */
                         res = a | (1ULL << shamt);
-                    } else if (top6 == 0x12U && (ext & OCRISCV_EXT_ZBS) != 0ULL) { /* BCLRI (Zbs) */
+                    } else if (top6 == 0x12U && (ext & AEROVM_EXT_ZBS) != 0ULL) { /* BCLRI (Zbs) */
                         res = a & ~(1ULL << shamt);
-                    } else if (top6 == 0x1AU && (ext & OCRISCV_EXT_ZBS) != 0ULL) { /* BINVI (Zbs) */
+                    } else if (top6 == 0x1AU && (ext & AEROVM_EXT_ZBS) != 0ULL) { /* BINVI (Zbs) */
                         res = a ^ (1ULL << shamt);
-                    } else if (imm12 == 0x600U && (ext & OCRISCV_EXT_ZBB) != 0ULL) { /* CLZ (Zbb) */
+                    } else if (imm12 == 0x600U && (ext & AEROVM_EXT_ZBB) != 0ULL) { /* CLZ (Zbb) */
                         res = rv_clz64(a);
-                    } else if (imm12 == 0x601U && (ext & OCRISCV_EXT_ZBB) != 0ULL) { /* CTZ (Zbb) */
+                    } else if (imm12 == 0x601U && (ext & AEROVM_EXT_ZBB) != 0ULL) { /* CTZ (Zbb) */
                         res = rv_ctz64(a);
-                    } else if (imm12 == 0x602U && (ext & OCRISCV_EXT_ZBB) != 0ULL) { /* CPOP (Zbb) */
+                    } else if (imm12 == 0x602U && (ext & AEROVM_EXT_ZBB) != 0ULL) { /* CPOP (Zbb) */
                         res = rv_cpop64(a);
-                    } else if (imm12 == 0x604U && (ext & OCRISCV_EXT_ZBB) != 0ULL) { /* SEXT.B (Zbb) */
+                    } else if (imm12 == 0x604U && (ext & AEROVM_EXT_ZBB) != 0ULL) { /* SEXT.B (Zbb) */
                         res = (uint64_t)(int64_t)(int8_t)a;
-                    } else if (imm12 == 0x605U && (ext & OCRISCV_EXT_ZBB) != 0ULL) { /* SEXT.H (Zbb) */
+                    } else if (imm12 == 0x605U && (ext & AEROVM_EXT_ZBB) != 0ULL) { /* SEXT.H (Zbb) */
                         res = (uint64_t)(int64_t)(int16_t)a;
                     } else {
                         goto illegal;
@@ -2808,13 +2808,13 @@ RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
                         res = a >> shamt;
                     } else if (top6 == 0x10U) {
                         res = (uint64_t)((int64_t)a >> shamt);
-                    } else if (top6 == 0x18U && (ext & OCRISCV_EXT_ZBB) != 0ULL) { /* RORI (Zbb) */
+                    } else if (top6 == 0x18U && (ext & AEROVM_EXT_ZBB) != 0ULL) { /* RORI (Zbb) */
                         res = rv_ror64(a, shamt);
-                    } else if (top6 == 0x12U && (ext & OCRISCV_EXT_ZBS) != 0ULL) { /* BEXTI (Zbs) */
+                    } else if (top6 == 0x12U && (ext & AEROVM_EXT_ZBS) != 0ULL) { /* BEXTI (Zbs) */
                         res = (a >> shamt) & 1ULL;
-                    } else if (imm12 == 0x287U && (ext & OCRISCV_EXT_ZBB) != 0ULL) { /* ORC.B (Zbb) */
+                    } else if (imm12 == 0x287U && (ext & AEROVM_EXT_ZBB) != 0ULL) { /* ORC.B (Zbb) */
                         res = rv_orc_b(a);
-                    } else if (imm12 == 0x6B8U && (ext & OCRISCV_EXT_ZBB) != 0ULL) { /* REV8 (Zbb RV64) */
+                    } else if (imm12 == 0x6B8U && (ext & AEROVM_EXT_ZBB) != 0ULL) { /* REV8 (Zbb RV64) */
                         res = __builtin_bswap64(a);
                     } else {
                         goto illegal;
@@ -2838,14 +2838,14 @@ RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
                     uint32_t imm12 = (insn >> 20) & 0xFFFU;
                     if (f7 == 0x00U) { /* SLLIW */
                         res = a << (rs2 & 0x1FU);
-                    } else if (top6 == 0x02U && (ext & OCRISCV_EXT_ZBA) != 0ULL) { /* SLLI.UW (Zba: full 64-bit) */
+                    } else if (top6 == 0x02U && (ext & AEROVM_EXT_ZBA) != 0ULL) { /* SLLI.UW (Zba: full 64-bit) */
                         if (rd != 0U) ctx->regs[rd] = ((uint64_t)a) << (imm12 & 0x3FU);
                         goto op_imm_32_done;
-                    } else if (imm12 == 0x600U && (ext & OCRISCV_EXT_ZBB) != 0ULL) { /* CLZW (Zbb) */
+                    } else if (imm12 == 0x600U && (ext & AEROVM_EXT_ZBB) != 0ULL) { /* CLZW (Zbb) */
                         res = rv_clz32(a);
-                    } else if (imm12 == 0x601U && (ext & OCRISCV_EXT_ZBB) != 0ULL) { /* CTZW (Zbb) */
+                    } else if (imm12 == 0x601U && (ext & AEROVM_EXT_ZBB) != 0ULL) { /* CTZW (Zbb) */
                         res = rv_ctz32(a);
-                    } else if (imm12 == 0x602U && (ext & OCRISCV_EXT_ZBB) != 0ULL) { /* CPOPW (Zbb) */
+                    } else if (imm12 == 0x602U && (ext & AEROVM_EXT_ZBB) != 0ULL) { /* CPOPW (Zbb) */
                         res = rv_cpop32(a);
                     } else {
                         goto illegal;
@@ -2857,7 +2857,7 @@ RV_INLINE int execute_insn32(rv64_cpu_t *ctx, uint32_t insn, int insn_len,
                         res = a >> (rs2 & 0x1FU);
                     } else if (f7 == 0x20U) {
                         res = (uint32_t)((int32_t)a >> (rs2 & 0x1FU));
-                    } else if (f7 == 0x30U && (ext & OCRISCV_EXT_ZBB) != 0ULL) { /* RORIW (Zbb) */
+                    } else if (f7 == 0x30U && (ext & AEROVM_EXT_ZBB) != 0ULL) { /* RORIW (Zbb) */
                         res = rv_ror32(a, rs2 & 0x1FU);
                     } else {
                         goto illegal;
@@ -2874,7 +2874,7 @@ op_imm_32_done:
             uint64_t b = ctx->regs[rs2];
             uint64_t res;
             if (f7 == 0x01U) {
-                if ((ext & OCRISCV_EXT_M) == 0ULL) goto illegal;
+                if ((ext & AEROVM_EXT_M) == 0ULL) goto illegal;
                 switch (f3) {
                     case 0: res = a * b; break;
                     case 1: /* MULH */
@@ -2913,15 +2913,15 @@ op_imm_32_done:
                         break;
                     case 1:
                         if (f7 == 0x00U) res = a << (b & 0x3FU);
-                        else if (f7 == 0x14U && (ext & OCRISCV_EXT_ZBS)) res = a | (1ULL << (b & 0x3FU)); /* BSET */
-                        else if (f7 == 0x24U && (ext & OCRISCV_EXT_ZBS)) res = a & ~(1ULL << (b & 0x3FU)); /* BCLR */
-                        else if (f7 == 0x30U && (ext & OCRISCV_EXT_ZBB)) res = rv_rol64(a, (uint32_t)b); /* ROL */
-                        else if (f7 == 0x34U && (ext & OCRISCV_EXT_ZBS)) res = a ^ (1ULL << (b & 0x3FU)); /* BINV */
+                        else if (f7 == 0x14U && (ext & AEROVM_EXT_ZBS)) res = a | (1ULL << (b & 0x3FU)); /* BSET */
+                        else if (f7 == 0x24U && (ext & AEROVM_EXT_ZBS)) res = a & ~(1ULL << (b & 0x3FU)); /* BCLR */
+                        else if (f7 == 0x30U && (ext & AEROVM_EXT_ZBB)) res = rv_rol64(a, (uint32_t)b); /* ROL */
+                        else if (f7 == 0x34U && (ext & AEROVM_EXT_ZBS)) res = a ^ (1ULL << (b & 0x3FU)); /* BINV */
                         else goto illegal;
                         break;
                     case 2:
                         if (f7 == 0x00U) res = ((int64_t)a < (int64_t)b) ? 1ULL : 0ULL;
-                        else if (f7 == 0x10U && (ext & OCRISCV_EXT_ZBA)) res = (a << 1) + b; /* SH1ADD */
+                        else if (f7 == 0x10U && (ext & AEROVM_EXT_ZBA)) res = (a << 1) + b; /* SH1ADD */
                         else goto illegal;
                         break;
                     case 3:
@@ -2930,32 +2930,32 @@ op_imm_32_done:
                         break;
                     case 4:
                         if (f7 == 0x00U) res = a ^ b;
-                        else if (f7 == 0x05U && (ext & OCRISCV_EXT_ZBB)) res = ((int64_t)a < (int64_t)b) ? a : b; /* MIN */
-                        else if (f7 == 0x10U && (ext & OCRISCV_EXT_ZBA)) res = (a << 2) + b; /* SH2ADD */
-                        else if (f7 == 0x20U && (ext & OCRISCV_EXT_ZBB)) res = ~(a ^ b); /* XNOR */
+                        else if (f7 == 0x05U && (ext & AEROVM_EXT_ZBB)) res = ((int64_t)a < (int64_t)b) ? a : b; /* MIN */
+                        else if (f7 == 0x10U && (ext & AEROVM_EXT_ZBA)) res = (a << 2) + b; /* SH2ADD */
+                        else if (f7 == 0x20U && (ext & AEROVM_EXT_ZBB)) res = ~(a ^ b); /* XNOR */
                         else goto illegal;
                         break;
                     case 5:
                         if (f7 == 0x00U) res = a >> (b & 0x3FU);
-                        else if (f7 == 0x05U && (ext & OCRISCV_EXT_ZBB)) res = (a < b) ? a : b; /* MINU */
-                        else if (f7 == 0x07U && (ext & OCRISCV_EXT_ZICOND)) res = (b == 0ULL) ? 0ULL : a; /* CZERO.EQZ */
+                        else if (f7 == 0x05U && (ext & AEROVM_EXT_ZBB)) res = (a < b) ? a : b; /* MINU */
+                        else if (f7 == 0x07U && (ext & AEROVM_EXT_ZICOND)) res = (b == 0ULL) ? 0ULL : a; /* CZERO.EQZ */
                         else if (f7 == 0x20U) res = (uint64_t)((int64_t)a >> (b & 0x3FU));
-                        else if (f7 == 0x24U && (ext & OCRISCV_EXT_ZBS)) res = (a >> (b & 0x3FU)) & 1ULL; /* BEXT */
-                        else if (f7 == 0x30U && (ext & OCRISCV_EXT_ZBB)) res = rv_ror64(a, (uint32_t)b); /* ROR */
+                        else if (f7 == 0x24U && (ext & AEROVM_EXT_ZBS)) res = (a >> (b & 0x3FU)) & 1ULL; /* BEXT */
+                        else if (f7 == 0x30U && (ext & AEROVM_EXT_ZBB)) res = rv_ror64(a, (uint32_t)b); /* ROR */
                         else goto illegal;
                         break;
                     case 6:
                         if (f7 == 0x00U) res = a | b;
-                        else if (f7 == 0x05U && (ext & OCRISCV_EXT_ZBB)) res = ((int64_t)a > (int64_t)b) ? a : b; /* MAX */
-                        else if (f7 == 0x10U && (ext & OCRISCV_EXT_ZBA)) res = (a << 3) + b; /* SH3ADD */
-                        else if (f7 == 0x20U && (ext & OCRISCV_EXT_ZBB)) res = a | ~b; /* ORN */
+                        else if (f7 == 0x05U && (ext & AEROVM_EXT_ZBB)) res = ((int64_t)a > (int64_t)b) ? a : b; /* MAX */
+                        else if (f7 == 0x10U && (ext & AEROVM_EXT_ZBA)) res = (a << 3) + b; /* SH3ADD */
+                        else if (f7 == 0x20U && (ext & AEROVM_EXT_ZBB)) res = a | ~b; /* ORN */
                         else goto illegal;
                         break;
                     case 7:
                         if (f7 == 0x00U) res = a & b;
-                        else if (f7 == 0x05U && (ext & OCRISCV_EXT_ZBB)) res = (a > b) ? a : b; /* MAXU */
-                        else if (f7 == 0x07U && (ext & OCRISCV_EXT_ZICOND)) res = (b != 0ULL) ? 0ULL : a; /* CZERO.NEZ */
-                        else if (f7 == 0x20U && (ext & OCRISCV_EXT_ZBB)) res = a & ~b; /* ANDN */
+                        else if (f7 == 0x05U && (ext & AEROVM_EXT_ZBB)) res = (a > b) ? a : b; /* MAXU */
+                        else if (f7 == 0x07U && (ext & AEROVM_EXT_ZICOND)) res = (b != 0ULL) ? 0ULL : a; /* CZERO.NEZ */
+                        else if (f7 == 0x20U && (ext & AEROVM_EXT_ZBB)) res = a & ~b; /* ANDN */
                         else goto illegal;
                         break;
                     default: goto illegal;
@@ -2965,16 +2965,16 @@ op_imm_32_done:
             break;
         }
         case 0x3B: { /* OP-32 (RV64I/M word R-type + Zba *.UW + Zbb ZEXT.H/ROLW/RORW) */
-            if (f7 == 0x04U && f3 == 0U && (ext & OCRISCV_EXT_ZBA)) { /* ADD.UW (Zba: full 64-bit) */
+            if (f7 == 0x04U && f3 == 0U && (ext & AEROVM_EXT_ZBA)) { /* ADD.UW (Zba: full 64-bit) */
                 if (rd != 0U) ctx->regs[rd] = ((uint64_t)(uint32_t)ctx->regs[rs1]) + ctx->regs[rs2];
                 break;
             }
-            if (f7 == 0x10U && (f3 == 2U || f3 == 4U || f3 == 6U) && (ext & OCRISCV_EXT_ZBA)) { /* SH{1,2,3}ADD.UW (Zba: full 64-bit) */
+            if (f7 == 0x10U && (f3 == 2U || f3 == 4U || f3 == 6U) && (ext & AEROVM_EXT_ZBA)) { /* SH{1,2,3}ADD.UW (Zba: full 64-bit) */
                 uint32_t sh = f3 >> 1;
                 if (rd != 0U) ctx->regs[rd] = (((uint64_t)(uint32_t)ctx->regs[rs1]) << sh) + ctx->regs[rs2];
                 break;
             }
-            if (f7 == 0x04U && f3 == 4U && rs2 == 0U && (ext & OCRISCV_EXT_ZBB)) { /* ZEXT.H (Zbb RV64) */
+            if (f7 == 0x04U && f3 == 4U && rs2 == 0U && (ext & AEROVM_EXT_ZBB)) { /* ZEXT.H (Zbb RV64) */
                 if (rd != 0U) ctx->regs[rd] = (uint64_t)(uint16_t)ctx->regs[rs1];
                 break;
             }
@@ -2982,7 +2982,7 @@ op_imm_32_done:
             uint32_t b = (uint32_t)ctx->regs[rs2];
             uint32_t res;
             if (f7 == 0x01U) {
-                if ((ext & OCRISCV_EXT_M) == 0ULL) goto illegal;
+                if ((ext & AEROVM_EXT_M) == 0ULL) goto illegal;
                 switch (f3) {
                     case 0: res = a * b; break;
                     case 4: /* DIVW */
@@ -3012,13 +3012,13 @@ op_imm_32_done:
                         break;
                     case 1:
                         if (f7 == 0x00U) res = a << (b & 0x1FU);
-                        else if (f7 == 0x30U && (ext & OCRISCV_EXT_ZBB)) res = rv_rol32(a, b); /* ROLW */
+                        else if (f7 == 0x30U && (ext & AEROVM_EXT_ZBB)) res = rv_rol32(a, b); /* ROLW */
                         else goto illegal;
                         break;
                     case 5:
                         if (f7 == 0x00U) res = a >> (b & 0x1FU);
                         else if (f7 == 0x20U) res = (uint32_t)((int32_t)a >> (b & 0x1FU));
-                        else if (f7 == 0x30U && (ext & OCRISCV_EXT_ZBB)) res = rv_ror32(a, b); /* RORW */
+                        else if (f7 == 0x30U && (ext & AEROVM_EXT_ZBB)) res = rv_ror32(a, b); /* RORW */
                         else goto illegal;
                         break;
                     default: goto illegal;
@@ -3030,7 +3030,7 @@ op_imm_32_done:
         case 0x0F: { /* MISC-MEM (FENCE, FENCE.I, Zicboz cbo.zero) */
             if (f3 == 2U) {
                 /* cbo.zero: funct12=0x004, rd=0, any rs1 */
-                if ((ext & OCRISCV_EXT_ZICBOZ) == 0ULL || (insn >> 20) != 0x004U || rd != 0U) {
+                if ((ext & AEROVM_EXT_ZICBOZ) == 0ULL || (insn >> 20) != 0x004U || rd != 0U) {
                     goto illegal;
                 }
                 int st = execute_cbo_zero(ctx, rs1, next_pc, trap_cause, trap_tval);
@@ -3039,7 +3039,7 @@ op_imm_32_done:
                 }
                 break;
             }
-            if (f3 != 0U && (f3 != 1U || (ext & OCRISCV_EXT_ZIFENCEI) == 0ULL)) {
+            if (f3 != 0U && (f3 != 1U || (ext & AEROVM_EXT_ZIFENCEI) == 0ULL)) {
                 goto illegal;
             }
             if (ctx->num_harts > 1U) {
@@ -3062,7 +3062,7 @@ op_imm_32_done:
             break;
         }
         case 0x2F: { /* AMO (RV64A) */
-            if ((ext & OCRISCV_EXT_A) == 0ULL) goto illegal;
+            if ((ext & AEROVM_EXT_A) == 0ULL) goto illegal;
             if (!execute_atomic(ctx, insn, rd, f3, rs1, rs2, trap_cause, trap_tval)) {
                 return STEP_TRAP;
             }
@@ -3102,7 +3102,7 @@ op_imm_32_done:
                     goto illegal;
                 }
             } else {
-                if ((ext & OCRISCV_EXT_ZICSR) == 0ULL) goto illegal;
+                if ((ext & AEROVM_EXT_ZICSR) == 0ULL) goto illegal;
                 if (!execute_csr(ctx, insn, rd, f3, rs1, trap_cause, trap_tval)) {
                     return STEP_TRAP;
                 }
@@ -3114,7 +3114,7 @@ op_imm_32_done:
         case 0x5B:
         case 0x7B: {
             uint32_t slot = (opcode == 0x0BU) ? 0U : (opcode == 0x2BU) ? 1U : (opcode == 0x5BU) ? 2U : 3U;
-            rv64_machine_t *cm = ctx->machine;
+            aerovm_vm_core_t *cm = ctx->machine;
             if (cm == NULL || cm->custom_insn[slot] == NULL) goto illegal;
             if (!cm->custom_insn[slot](cm->public_handle, ctx->hart_id, insn,
                                        cm->custom_insn_user[slot], &next_pc)) {
@@ -3136,4 +3136,4 @@ illegal:
     return STEP_TRAP;
 }
 
-#endif /* OCRISCV_CORE_RVV_H */
+#endif /* AEROVM_CORE_RVV_H */

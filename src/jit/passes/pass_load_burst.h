@@ -1,12 +1,12 @@
 /*
  * Pass 300 (`coalesce-load-burst`): Same-Base Contiguous Load SoftMMU Coalescing
  */
-#ifndef OCRISCV_JIT_PASS_LOAD_BURST_H
-#define OCRISCV_JIT_PASS_LOAD_BURST_H
+#ifndef AEROVM_JIT_PASS_LOAD_BURST_H
+#define AEROVM_JIT_PASS_LOAD_BURST_H
 
 #include "jit_pass_helpers.h"
 
-static inline uint32_t jit_pass_run_load_burst(ocriscv_jit_opt_ctx_t *ctx, void *user) {
+static inline uint32_t jit_pass_run_load_burst(aerovm_jit_opt_ctx_t *ctx, void *user) {
     (void)user;
     const jit_insn_t *insns = ctx->insns;
     unsigned count = ctx->count;
@@ -20,7 +20,7 @@ static inline uint32_t jit_pass_run_load_burst(ocriscv_jit_opt_ctx_t *ctx, void 
     unsigned i = 0U;
     while (i + 1U < count) {
         const jit_insn_t *h = &insns[i];
-        if (jit_ir_state_at(plan, i) == OCRISCV_JIT_IR_DEAD_SKIP ||
+        if (jit_ir_state_at(plan, i) == AEROVM_JIT_IR_DEAD_SKIP ||
             h->ikind != IKIND_INLINE || h->opcode != 0x03U ||
             h->rs1 == 0U || h->rd == h->rs1) {
             i++;
@@ -36,7 +36,7 @@ static inline uint32_t jit_pass_run_load_burst(ocriscv_jit_opt_ctx_t *ctx, void 
         unsigned len = 1U;
         while (i + len < count && len < 12U) {
             const jit_insn_t *nx = &insns[i + len];
-            if (jit_ir_state_at(plan, i + len) == OCRISCV_JIT_IR_DEAD_SKIP ||
+            if (jit_ir_state_at(plan, i + len) == AEROVM_JIT_IR_DEAD_SKIP ||
                 nx->ikind != IKIND_INLINE ||
                 nx->opcode != 0x03U || nx->rs1 != base) {
                 break;
@@ -74,4 +74,4 @@ static inline uint32_t jit_pass_run_load_burst(ocriscv_jit_opt_ctx_t *ctx, void 
     return bursts;
 }
 
-#endif /* OCRISCV_JIT_PASS_LOAD_BURST_H */
+#endif /* AEROVM_JIT_PASS_LOAD_BURST_H */

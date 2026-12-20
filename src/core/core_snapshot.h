@@ -1,8 +1,8 @@
-#ifndef OCRISCV_CORE_SNAPSHOT_H
-#define OCRISCV_CORE_SNAPSHOT_H
+#ifndef AEROVM_CORE_SNAPSHOT_H
+#define AEROVM_CORE_SNAPSHOT_H
 
 /* ============================================================================
- * Pure-C VM snapshot export/import (OCRSNAP1 binary container)
+ * Pure-C VM snapshot export/import (AEVMSNP1 binary container)
  * ========================================================================== */
 typedef struct snap_buf { uint8_t *data; size_t len, cap; bool fail; } snap_buf_t;
 static void snap_put(snap_buf_t *b, const void *src, size_t n) {
@@ -32,16 +32,16 @@ static uint8_t snap_get_u8(snap_rd_t *r) { uint8_t v=0; snap_get(r,&v,1); return
 static uint32_t snap_get_u32(snap_rd_t *r) { uint8_t x[4]={0}; snap_get(r,x,4); return (uint32_t)x[0]|((uint32_t)x[1]<<8)|((uint32_t)x[2]<<16)|((uint32_t)x[3]<<24); }
 static uint64_t snap_get_u64(snap_rd_t *r) { uint8_t x[8]={0}; snap_get(r,x,8); uint64_t v=0; for(int i=7;i>=0;i--) v=(v<<8)|x[i]; return v; }
 
-bool ocriscv_snapshot_register(ocriscv_machine_t *machine, const char *name, void *user,
-                               ocriscv_snapshot_save_fn save, ocriscv_snapshot_load_fn load) {
+bool aerovm_snapshot_register(aerovm_machine_t *machine, const char *name, void *user,
+                               aerovm_snapshot_save_fn save, aerovm_snapshot_load_fn load) {
     if (machine == NULL || name == NULL || name[0] == '\0' || save == NULL || load == NULL) return false;
-    for (ocriscv_snap_codec_t *c = machine->snap_codecs; c != NULL; c = c->next) {
+    for (aerovm_snap_codec_t *c = machine->snap_codecs; c != NULL; c = c->next) {
         if (strcmp(c->name, name) == 0) {
             c->user = user; c->save = save; c->load = load;
             return true;
         }
     }
-    ocriscv_snap_codec_t *c = (ocriscv_snap_codec_t *)calloc(1U, sizeof(*c));
+    aerovm_snap_codec_t *c = (aerovm_snap_codec_t *)calloc(1U, sizeof(*c));
     if (c == NULL) return false;
     size_t nl = strlen(name) + 1U;
     c->name = (char *)malloc(nl);
@@ -49,17 +49,17 @@ bool ocriscv_snapshot_register(ocriscv_machine_t *machine, const char *name, voi
     memcpy(c->name, name, nl);
     c->user = user; c->save = save; c->load = load;
     c->next = NULL;
-    ocriscv_snap_codec_t **pp = &machine->snap_codecs;
+    aerovm_snap_codec_t **pp = &machine->snap_codecs;
     while (*pp != NULL) pp = &(*pp)->next;
     *pp = c;
     return true;
 }
 
-bool ocriscv_snapshot_unregister(ocriscv_machine_t *machine, const char *name) {
+bool aerovm_snapshot_unregister(aerovm_machine_t *machine, const char *name) {
     if (machine == NULL || name == NULL || name[0] == '\0') return false;
-    ocriscv_snap_codec_t **pp = &machine->snap_codecs;
+    aerovm_snap_codec_t **pp = &machine->snap_codecs;
     while (*pp != NULL) {
-        ocriscv_snap_codec_t *cur = *pp;
+        aerovm_snap_codec_t *cur = *pp;
         if (strcmp(cur->name, name) == 0) {
             *pp = cur->next;
             free(cur->name);
@@ -71,9 +71,9 @@ bool ocriscv_snapshot_unregister(ocriscv_machine_t *machine, const char *name) {
     return false;
 }
 
-static void snap_put_hart_states(snap_buf_t *b, rv64_machine_t *m) {
+static void snap_put_hart_states(snap_buf_t *b, aerovm_vm_core_t *m) {
     for (uint32_t h = 0; h < m->num_harts; ++h) {
-        rv64_cpu_t *c = m->harts[h];
+        aerovm_cpu_t *c = m->harts[h];
         if (c == NULL) { snap_put_u8(b, 0); continue; }
         snap_put_u8(b, 1);
         snap_put_u64(b, c->pc);
@@ -115,11 +115,11 @@ static void snap_put_hart_states(snap_buf_t *b, rv64_machine_t *m) {
         snap_put_u32(b, c->vcsr);
     }
 }
-static bool snap_get_hart_states(snap_rd_t *r, rv64_machine_t *m) {
+static bool snap_get_hart_states(snap_rd_t *r, aerovm_vm_core_t *m) {
     for (uint32_t h = 0; h < m->num_harts; ++h) {
         uint8_t present = snap_get_u8(r);
         if (r->fail) return false;
-        rv64_cpu_t *c = m->harts[h];
+        aerovm_cpu_t *c = m->harts[h];
         if (!present) continue;
         if (!c) return false;
         c->pc = snap_get_u64(r);
@@ -163,11 +163,11 @@ static bool snap_get_hart_states(snap_rd_t *r, rv64_machine_t *m) {
     }
     return !r->fail;
 }
-static bool snap_put_sections(snap_buf_t *b, ocriscv_machine_t *machine) {
+static bool snap_put_sections(snap_buf_t *b, aerovm_machine_t *machine) {
     uint32_t codec_count = 0U;
-    for (ocriscv_snap_codec_t *sc = machine->snap_codecs; sc != NULL; sc = sc->next) codec_count++;
+    for (aerovm_snap_codec_t *sc = machine->snap_codecs; sc != NULL; sc = sc->next) codec_count++;
     snap_put_u32(b, codec_count);
-    for (ocriscv_snap_codec_t *sc = machine->snap_codecs; sc != NULL; sc = sc->next) {
+    for (aerovm_snap_codec_t *sc = machine->snap_codecs; sc != NULL; sc = sc->next) {
         uint8_t *blob = NULL;
         size_t blen = 0U;
         if (!sc->save(sc->user, &blob, &blen) || (blen > 0U && blob == NULL)) {
@@ -185,7 +185,7 @@ static bool snap_put_sections(snap_buf_t *b, ocriscv_machine_t *machine) {
     }
     return !b->fail;
 }
-static bool snap_get_sections(snap_rd_t *r, ocriscv_machine_t *machine) {
+static bool snap_get_sections(snap_rd_t *r, aerovm_machine_t *machine) {
     uint32_t section_count = snap_get_u32(r);
     if (r->fail || section_count > 1024U) return false;
     for (uint32_t si = 0; si < section_count; ++si) {
@@ -204,8 +204,8 @@ static bool snap_get_sections(snap_rd_t *r, ocriscv_machine_t *machine) {
         }
         const uint8_t *payload = r->data + r->pos;
         r->pos += data_len;
-        ocriscv_snap_codec_t *codec = NULL;
-        for (ocriscv_snap_codec_t *sc = machine->snap_codecs; sc != NULL; sc = sc->next) {
+        aerovm_snap_codec_t *codec = NULL;
+        for (aerovm_snap_codec_t *sc = machine->snap_codecs; sc != NULL; sc = sc->next) {
             if (strcmp(sc->name, name) == 0) { codec = sc; break; }
         }
         if (codec != NULL && !codec->load(codec->user, payload, (size_t)data_len)) {
@@ -214,7 +214,7 @@ static bool snap_get_sections(snap_rd_t *r, ocriscv_machine_t *machine) {
     }
     return !r->fail;
 }
-static void snap_flush_restored(rv64_machine_t *m) {
+static void snap_flush_restored(aerovm_vm_core_t *m) {
     for (uint32_t h = 0; h < m->num_harts; ++h) {
         if (!m->harts[h]) continue;
         tlb_flush(m->harts[h]);
@@ -223,12 +223,12 @@ static void snap_flush_restored(rv64_machine_t *m) {
     }
 }
 
-uint8_t *ocriscv_snapshot_export(ocriscv_machine_t *machine, size_t *out_len) {
+uint8_t *aerovm_snapshot_export(aerovm_machine_t *machine, size_t *out_len) {
     if (out_len) *out_len = 0;
     if (machine == NULL || machine->m == NULL) return NULL;
-    rv64_machine_t *m = machine->m;
+    aerovm_vm_core_t *m = machine->m;
     snap_buf_t b; memset(&b, 0, sizeof(b));
-    snap_put(&b, "OCRSNAP1", 8);
+    snap_put(&b, "AEVMSNP1", 8);
     snap_put_u32(&b, 2U);
     snap_put_u64(&b, m->ram_base);
     snap_put_u64(&b, m->ram_size);
@@ -251,12 +251,12 @@ uint8_t *ocriscv_snapshot_export(ocriscv_machine_t *machine, size_t *out_len) {
     if (out_len) *out_len = b.len;
     return b.data;
 }
-bool ocriscv_snapshot_import(ocriscv_machine_t *machine, const uint8_t *data, size_t len) {
+bool aerovm_snapshot_import(aerovm_machine_t *machine, const uint8_t *data, size_t len) {
     if (machine == NULL || machine->m == NULL || data == NULL) return false;
-    rv64_machine_t *m = machine->m;
+    aerovm_vm_core_t *m = machine->m;
     snap_rd_t r; memset(&r, 0, sizeof(r)); r.data = data; r.len = len;
     char magic[8]; snap_get(&r, magic, 8);
-    if (r.fail || memcmp(magic, "OCRSNAP1", 8) != 0) return false;
+    if (r.fail || memcmp(magic, "AEVMSNP1", 8) != 0) return false;
     uint32_t version = snap_get_u32(&r);
     uint64_t ram_base = snap_get_u64(&r), ram_size = snap_get_u64(&r);
     uint32_t num_harts = snap_get_u32(&r);
@@ -265,7 +265,7 @@ bool ocriscv_snapshot_import(ocriscv_machine_t *machine, const uint8_t *data, si
     uint32_t saved_pages = snap_get_u32(&r);
     if (r.fail || saved_pages > m->page_count) return false;
     ram_clear_m(m);
-    rv64_cpu_t *single_ctx = (m->num_harts == 1U) ? m->harts[0] : NULL;
+    aerovm_cpu_t *single_ctx = (m->num_harts == 1U) ? m->harts[0] : NULL;
     for (uint32_t k = 0; k < saved_pages; ++k) {
         uint32_t idx = snap_get_u32(&r), plen = snap_get_u32(&r);
         if (r.fail || idx >= m->page_count || plen > RV_RAM_PAGE_SIZE || plen > r.len - r.pos) { ram_clear_m(m); return false; }
@@ -307,7 +307,7 @@ static void snap_build_v3_header(uint8_t hdr[SNAP_FILE_HDR_SIZE], uint64_t ram_b
                                  uint64_t ram_size, uint32_t num_harts, uint64_t meta_len,
                                  uint64_t ram_offset, uint64_t ram_image_len, uint32_t page_count) {
     memset(hdr, 0, SNAP_FILE_HDR_SIZE);
-    memcpy(hdr, "OCRSNAP1", 8);
+    memcpy(hdr, "AEVMSNP1", 8);
     snap_store_le32(hdr + 8, SNAP_FILE_VERSION);
     snap_store_le32(hdr + 12, SNAP_FILE_HDR_SIZE);
     snap_store_le64(hdr + 16, ram_base);
@@ -320,10 +320,10 @@ static void snap_build_v3_header(uint8_t hdr[SNAP_FILE_HDR_SIZE], uint64_t ram_b
     snap_store_le64(hdr + 64, ram_image_len);
     snap_store_le32(hdr + 72, page_count);
 }
-static bool snap_parse_v3_header(const uint8_t hdr[SNAP_FILE_HDR_SIZE], rv64_machine_t *m,
+static bool snap_parse_v3_header(const uint8_t hdr[SNAP_FILE_HDR_SIZE], aerovm_vm_core_t *m,
                                  uint64_t *out_meta_len, uint64_t *out_ram_offset,
                                  uint64_t *out_ram_image_len) {
-    if (memcmp(hdr, "OCRSNAP1", 8) != 0 || snap_le32(hdr + 8) != SNAP_FILE_VERSION ||
+    if (memcmp(hdr, "AEVMSNP1", 8) != 0 || snap_le32(hdr + 8) != SNAP_FILE_VERSION ||
         snap_le32(hdr + 12) != SNAP_FILE_HDR_SIZE) return false;
     uint64_t ram_base = snap_le64(hdr + 16), ram_size = snap_le64(hdr + 24);
     uint32_t num_harts = snap_le32(hdr + 32);
@@ -380,7 +380,7 @@ static bool snap_fd_read_all(int fd, void *data, size_t len, uint64_t off) {
     return true;
 }
 static bool snap_page_is_zero(const uint8_t *p, uint32_t len) {
-#if defined(OCRISCV_MINIMAL)
+#if defined(AEROVM_MINIMAL)
     uint32_t i = 0U;
     if ((((uintptr_t)p) & 7U) == 0U) {
         const uint64_t *w = (const uint64_t *)(const void *)p;
@@ -399,9 +399,9 @@ static bool snap_page_is_zero(const uint8_t *p, uint32_t len) {
     return memcmp(p, zeros, len) == 0;
 #endif
 }
-static bool snap_save_v3_file(ocriscv_machine_t *machine, const char *path) {
+static bool snap_save_v3_file(aerovm_machine_t *machine, const char *path) {
     if (machine == NULL || machine->m == NULL || path == NULL) return false;
-    rv64_machine_t *m = machine->m;
+    aerovm_vm_core_t *m = machine->m;
     snap_buf_t meta; memset(&meta, 0, sizeof(meta));
     uint32_t saved_pages = 0U;
     if (m->pages != NULL) {
@@ -460,9 +460,9 @@ static bool snap_save_v3_file(ocriscv_machine_t *machine, const char *path) {
     if (!ok) unlink(path);
     return ok;
 }
-static bool snap_load_v3_file(ocriscv_machine_t *machine, const char *path) {
+static bool snap_load_v3_file(aerovm_machine_t *machine, const char *path) {
     if (machine == NULL || machine->m == NULL || path == NULL) return false;
-    rv64_machine_t *m = machine->m;
+    aerovm_vm_core_t *m = machine->m;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return false;
     struct stat st;
@@ -536,13 +536,13 @@ done:
 }
 #endif /* !_WIN32 */
 
-bool ocriscv_snapshot_save_file(ocriscv_machine_t *machine, const char *path) {
+bool aerovm_snapshot_save_file(aerovm_machine_t *machine, const char *path) {
     if (!path) return false;
 #if !defined(_WIN32)
     return snap_save_v3_file(machine, path);
 #else
     size_t len = 0;
-    uint8_t *blob = ocriscv_snapshot_export(machine, &len);
+    uint8_t *blob = aerovm_snapshot_export(machine, &len);
     if (!blob) return false;
     FILE *f = fopen(path, "wb");
     if (!f) { free(blob); return false; }
@@ -553,7 +553,7 @@ bool ocriscv_snapshot_save_file(ocriscv_machine_t *machine, const char *path) {
     return ok;
 #endif
 }
-bool ocriscv_snapshot_load_file(ocriscv_machine_t *machine, const char *path) {
+bool aerovm_snapshot_load_file(aerovm_machine_t *machine, const char *path) {
     if (!path) return false;
 #if !defined(_WIN32)
     {
@@ -562,7 +562,7 @@ bool ocriscv_snapshot_load_file(ocriscv_machine_t *machine, const char *path) {
         uint8_t peek[12];
         bool is_v3 = false;
         if (snap_fd_read_all(fd, peek, sizeof(peek), 0ULL) &&
-            memcmp(peek, "OCRSNAP1", 8) == 0 && snap_le32(peek + 8) == SNAP_FILE_VERSION) {
+            memcmp(peek, "AEVMSNP1", 8) == 0 && snap_le32(peek + 8) == SNAP_FILE_VERSION) {
             is_v3 = true;
         }
         close(fd);
@@ -578,9 +578,9 @@ bool ocriscv_snapshot_load_file(ocriscv_machine_t *machine, const char *path) {
     if (!buf) { fclose(f); return false; }
     bool ok = fread(buf, 1, (size_t)end, f) == (size_t)end;
     fclose(f);
-    if (ok) ok = ocriscv_snapshot_import(machine, buf, (size_t)end);
+    if (ok) ok = aerovm_snapshot_import(machine, buf, (size_t)end);
     free(buf);
     return ok;
 }
 
-#endif /* OCRISCV_CORE_SNAPSHOT_H */
+#endif /* AEROVM_CORE_SNAPSHOT_H */

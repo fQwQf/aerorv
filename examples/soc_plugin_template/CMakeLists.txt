@@ -1,17 +1,17 @@
 cmake_minimum_required(VERSION 3.16)
-project(ocriscv_vendor_soc_plugin C)
+project(aerovm_vendor_soc_plugin C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/include/ocriscv_plugin.h")
-    set(OCRISCV_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include" CACHE PATH "Path to ocriscv_plugin.h")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/include/aerovm_plugin.h")
+    set(AEROVM_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include" CACHE PATH "Path to aerovm_plugin.h")
 else()
-    set(OCRISCV_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../include" CACHE PATH "Path to ocriscv_plugin.h")
+    set(AEROVM_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../include" CACHE PATH "Path to aerovm_plugin.h")
 endif()
 
 add_library(vendor_soc_plugin MODULE src/vendor_soc_plugin.c)
-target_include_directories(vendor_soc_plugin PRIVATE "${OCRISCV_INCLUDE_DIR}")
+target_include_directories(vendor_soc_plugin PRIVATE "${AEROVM_INCLUDE_DIR}")
 set_target_properties(vendor_soc_plugin PROPERTIES PREFIX "")
 
 if(MSVC)

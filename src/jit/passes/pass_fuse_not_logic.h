@@ -1,12 +1,12 @@
 /*
  * Pass 210 (`fuse-not-logic`): `XORI -1` + `AND/OR/XOR` -> `JIT_SOP_NOT_LOGIC`
  */
-#ifndef OCRISCV_JIT_PASS_FUSE_NOT_LOGIC_H
-#define OCRISCV_JIT_PASS_FUSE_NOT_LOGIC_H
+#ifndef AEROVM_JIT_PASS_FUSE_NOT_LOGIC_H
+#define AEROVM_JIT_PASS_FUSE_NOT_LOGIC_H
 
 #include "jit_pass_helpers.h"
 
-static inline uint32_t jit_pass_run_fuse_not_logic(ocriscv_jit_opt_ctx_t *ctx, void *user) {
+static inline uint32_t jit_pass_run_fuse_not_logic(aerovm_jit_opt_ctx_t *ctx, void *user) {
     (void)user;
     uint8_t mask = ctx->caps->not_combine_mask;
     if (mask == 0U) return 0U;
@@ -39,7 +39,7 @@ static inline uint32_t jit_pass_run_fuse_not_logic(ocriscv_jit_opt_ctx_t *ctx, v
 
             bool ok = true;
             for (unsigned t = i + 1U; t < k && ok; ++t) {
-                if (jit_ir_state_at(plan, t) == OCRISCV_JIT_IR_DEAD_SKIP) continue;
+                if (jit_ir_state_at(plan, t) == AEROVM_JIT_IR_DEAD_SKIP) continue;
                 const jit_insn_t *mid = &insns[t];
                 if (!jit_pure_alu(mid)) { ok = false; break; }
                 if (jit_ir_reads_gpr(insns, plan, t, temp) ||
@@ -51,9 +51,9 @@ static inline uint32_t jit_pass_run_fuse_not_logic(ocriscv_jit_opt_ctx_t *ctx, v
             }
             if (!ok) continue;
 
-            ocriscv_jit_opt_ensure_state(ctx);
-            plan->state[i] = OCRISCV_JIT_IR_DEAD_SKIP;
-            ocriscv_jit_opt_emit_superop(ctx, k, OCRISCV_JIT_SOP_NOT_LOGIC,
+            aerovm_jit_opt_ensure_state(ctx);
+            plan->state[i] = AEROVM_JIT_IR_DEAD_SKIP;
+            aerovm_jit_opt_emit_superop(ctx, k, AEROVM_JIT_SOP_NOT_LOGIC,
                                          cb->rd, ni->rs1, (uint8_t)other, 0U,
                                          cb->f3, 0U, 0U, 0);
             hits++;
@@ -63,4 +63,4 @@ static inline uint32_t jit_pass_run_fuse_not_logic(ocriscv_jit_opt_ctx_t *ctx, v
     return hits;
 }
 
-#endif /* OCRISCV_JIT_PASS_FUSE_NOT_LOGIC_H */
+#endif /* AEROVM_JIT_PASS_FUSE_NOT_LOGIC_H */

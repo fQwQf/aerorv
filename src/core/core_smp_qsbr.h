@@ -1,15 +1,15 @@
-#ifndef OCRISCV_CORE_SMP_QSBR_H
-#define OCRISCV_CORE_SMP_QSBR_H
+#ifndef AEROVM_CORE_SMP_QSBR_H
+#define AEROVM_CORE_SMP_QSBR_H
 
 /* ============================================================================
  * QEMU MTTCG Cross-Hart Atomic MIP, SMC Ring, RFENCE & Async Flag Engine
  * ========================================================================== */
 
-uint64_t rv64_mip_load_atomic(const rv64_cpu_t *ctx) {
+uint64_t rv64_mip_load_atomic(const aerovm_cpu_t *ctx) {
     return __atomic_load_n(&ctx->mip, __ATOMIC_ACQUIRE);
 }
 
-void rv64_mip_update_atomic(rv64_cpu_t *ctx, uint64_t set_bits, uint64_t clear_bits) {
+void rv64_mip_update_atomic(aerovm_cpu_t *ctx, uint64_t set_bits, uint64_t clear_bits) {
     if (ctx == NULL || (set_bits == 0ULL && clear_bits == 0ULL)) {
         return;
     }
@@ -25,7 +25,7 @@ void rv64_mip_update_atomic(rv64_cpu_t *ctx, uint64_t set_bits, uint64_t clear_b
     }
 }
 
-static void rv64_smc_enqueue_hart(rv64_cpu_t *target, uint32_t page_entry) {
+static void rv64_smc_enqueue_hart(aerovm_cpu_t *target, uint32_t page_entry) {
     if (target == NULL) {
         return;
     }
@@ -69,7 +69,7 @@ static void rv64_smc_enqueue_hart(rv64_cpu_t *target, uint32_t page_entry) {
     __atomic_fetch_or(&target->async_exit_flags, RV_EXIT_FLAG_SMC, __ATOMIC_SEQ_CST);
 }
 
-void rv64_smc_notify_write_page(rv64_cpu_t *writer_ctx, rv64_machine_t *m, uint32_t page_4k) {
+void rv64_smc_notify_write_page(aerovm_cpu_t *writer_ctx, aerovm_vm_core_t *m, uint32_t page_4k) {
     if (m == NULL || m->smc_code_page_4k == NULL || page_4k >= m->smc_code_page_4k_len) {
         return;
     }
@@ -105,11 +105,11 @@ void rv64_smc_notify_write_page(rv64_cpu_t *writer_ctx, rv64_machine_t *m, uint3
     }
 }
 
-void rv64_smc_notify_code_page_cross_hart(rv64_cpu_t *compiler_ctx, uint32_t page_4k) {
+void rv64_smc_notify_code_page_cross_hart(aerovm_cpu_t *compiler_ctx, uint32_t page_4k) {
     if (compiler_ctx == NULL || compiler_ctx->machine == NULL) {
         return;
     }
-    rv64_machine_t *m = compiler_ctx->machine;
+    aerovm_vm_core_t *m = compiler_ctx->machine;
     if (m->num_harts <= 1U) {
         return;
     }
@@ -126,7 +126,7 @@ void rv64_smc_notify_code_page_cross_hart(rv64_cpu_t *compiler_ctx, uint32_t pag
     }
 }
 
-static uint64_t rv64_enqueue_rfence_hart(rv64_cpu_t *target, uint32_t rmask, uint64_t va, uint64_t size) {
+static uint64_t rv64_enqueue_rfence_hart(aerovm_cpu_t *target, uint32_t rmask, uint64_t va, uint64_t size) {
     if (target == NULL) {
         return 0ULL;
     }
@@ -150,7 +150,7 @@ static uint64_t rv64_enqueue_rfence_hart(rv64_cpu_t *target, uint32_t rmask, uin
     return seq;
 }
 
-static void rv64_drain_smc_ring(rv64_cpu_t *ctx) {
+static void rv64_drain_smc_ring(aerovm_cpu_t *ctx) {
     __atomic_fetch_and(&ctx->async_exit_flags, ~RV_EXIT_FLAG_SMC, __ATOMIC_SEQ_CST);
     uint32_t local_ring[RV_SMC_RING_SIZE];
     uint32_t local_cnt = 0U;
@@ -204,19 +204,19 @@ static void rv64_drain_smc_ring(rv64_cpu_t *ctx) {
  * flags/active gate afterwards so readers resume.
  * ========================================================================== */
 
-static void rv64_jit_qsbr_report(rv64_cpu_t *ctx, uint64_t epoch) {
-    rv64_machine_t *m = ctx->machine;
+static void rv64_jit_qsbr_report(aerovm_cpu_t *ctx, uint64_t epoch) {
+    aerovm_vm_core_t *m = ctx->machine;
     if (m == NULL || ctx->hart_id >= RV_MAX_HARTS) {
         return;
     }
     __atomic_store_n(&m->jit_qs_epoch[ctx->hart_id], epoch, __ATOMIC_RELEASE);
 }
 
-void rv64_jit_qsbr_enter(rv64_cpu_t *ctx) {
+void rv64_jit_qsbr_enter(aerovm_cpu_t *ctx) {
     if (ctx == NULL || ctx->machine == NULL || ctx->machine->num_harts <= 1U) {
         return;
     }
-    rv64_machine_t *m = ctx->machine;
+    aerovm_vm_core_t *m = ctx->machine;
     if (__atomic_load_n(&m->jit_qsbr_active, __ATOMIC_ACQUIRE) == 0U) {
         return;
     }
@@ -234,11 +234,11 @@ void rv64_jit_qsbr_enter(rv64_cpu_t *ctx) {
     }
 }
 
-void rv64_jit_qsbr_begin(rv64_cpu_t *ctx) {
+void rv64_jit_qsbr_begin(aerovm_cpu_t *ctx) {
     if (ctx == NULL || ctx->machine == NULL || ctx->machine->num_harts <= 1U) {
         return;
     }
-    rv64_machine_t *m = ctx->machine;
+    aerovm_vm_core_t *m = ctx->machine;
     uint32_t spins = 0U;
     /* Wait for any concurrent reclaim (reporting our quiescent epoch if it is
      * waiting on a hart that happens to be at a dispatcher boundary). */
@@ -264,14 +264,14 @@ void rv64_jit_qsbr_begin(rv64_cpu_t *ctx) {
     __atomic_store_n(&m->jit_qsbr_epoch, epoch, __ATOMIC_RELEASE);
     __atomic_store_n(&m->jit_qsbr_active, 1U, __ATOMIC_RELEASE);
     for (uint32_t h = 0U; h < m->num_harts; ++h) {
-        rv64_cpu_t *hc = m->harts[h];
+        aerovm_cpu_t *hc = m->harts[h];
         if (hc == NULL || h == ctx->hart_id) {
             continue;
         }
         __atomic_fetch_or(&hc->async_exit_flags, RV_EXIT_FLAG_JIT_QSBR, __ATOMIC_SEQ_CST);
     }
     for (uint32_t h = 0U; h < m->num_harts; ++h) {
-        rv64_cpu_t *hc = m->harts[h];
+        aerovm_cpu_t *hc = m->harts[h];
         if (hc == NULL || h == ctx->hart_id) {
             continue;
         }
@@ -291,13 +291,13 @@ void rv64_jit_qsbr_begin(rv64_cpu_t *ctx) {
     }
 }
 
-void rv64_jit_qsbr_end(rv64_cpu_t *ctx) {
+void rv64_jit_qsbr_end(aerovm_cpu_t *ctx) {
     if (ctx == NULL || ctx->machine == NULL || ctx->machine->num_harts <= 1U) {
         return;
     }
-    rv64_machine_t *m = ctx->machine;
+    aerovm_vm_core_t *m = ctx->machine;
     for (uint32_t h = 0U; h < m->num_harts; ++h) {
-        rv64_cpu_t *hc = m->harts[h];
+        aerovm_cpu_t *hc = m->harts[h];
         if (hc != NULL) {
             __atomic_fetch_and(&hc->async_exit_flags, ~RV_EXIT_FLAG_JIT_QSBR, __ATOMIC_SEQ_CST);
         }
@@ -306,7 +306,7 @@ void rv64_jit_qsbr_end(rv64_cpu_t *ctx) {
     __atomic_store_n(&m->jit_qsbr_lock, 0U, __ATOMIC_RELEASE);
 }
 
-bool rv64_process_async_flags(rv64_cpu_t *ctx) {
+bool rv64_process_async_flags(aerovm_cpu_t *ctx) {
     if (ctx == NULL) {
         return false;
     }
@@ -390,16 +390,16 @@ bool rv64_process_async_flags(rv64_cpu_t *ctx) {
     return (flags & (RV_EXIT_FLAG_PAUSE | RV_EXIT_FLAG_STOP)) != 0U;
 }
 
-static void tlb_flush(rv64_cpu_t *ctx) {
+static void tlb_flush(aerovm_cpu_t *ctx) {
     tlb_flush_c_only(ctx);
     rv64_softmmu_flush_all(ctx);
 }
 
-void rv64_tlb_flush_all(rv64_cpu_t *ctx) {
+void rv64_tlb_flush_all(aerovm_cpu_t *ctx) {
     tlb_flush(ctx);
 }
 
-bool rv64_tlb_flush_va(rv64_cpu_t *ctx, uint64_t va) {
+bool rv64_tlb_flush_va(aerovm_cpu_t *ctx, uint64_t va) {
     uint64_t vpn = va >> 12;
     uint32_t scnt = ctx->tlb_super_cnt;
     if (scnt > RV_TLB_MAX_SUPER) {
@@ -447,7 +447,7 @@ RV_INLINE uint32_t smc_page_count_for_size(uint64_t size_bytes) {
     return (uint32_t)p;
 }
 
-RV_INLINE uint32_t ram_page_length_m(const rv64_machine_t *m, uint32_t page_idx) {
+RV_INLINE uint32_t ram_page_length_m(const aerovm_vm_core_t *m, uint32_t page_idx) {
     uint64_t page_base = ((uint64_t)page_idx) << RV_RAM_PAGE_SHIFT;
     if (page_base >= m->ram_size) {
         return 0U;
@@ -456,7 +456,7 @@ RV_INLINE uint32_t ram_page_length_m(const rv64_machine_t *m, uint32_t page_idx)
     return remaining < (uint64_t)RV_RAM_PAGE_SIZE ? (uint32_t)remaining : RV_RAM_PAGE_SIZE;
 }
 
-RV_INLINE bool ram_in_bounds_m(const rv64_machine_t *m, uint64_t phys_addr, uint64_t width) {
+RV_INLINE bool ram_in_bounds_m(const aerovm_vm_core_t *m, uint64_t phys_addr, uint64_t width) {
     if (RV_UNLIKELY(m->ram_size == 0ULL || width > m->ram_size)) {
         return false;
     }
@@ -464,8 +464,8 @@ RV_INLINE bool ram_in_bounds_m(const rv64_machine_t *m, uint64_t phys_addr, uint
     return offset <= m->ram_size - width;
 }
 
-RV_INLINE bool ram_in_bounds(const rv64_cpu_t *ctx, uint64_t phys_addr, uint64_t width) {
+RV_INLINE bool ram_in_bounds(const aerovm_cpu_t *ctx, uint64_t phys_addr, uint64_t width) {
     return ram_in_bounds_m(ctx->machine, phys_addr, width);
 }
 
-#endif /* OCRISCV_CORE_SMP_QSBR_H */
+#endif /* AEROVM_CORE_SMP_QSBR_H */

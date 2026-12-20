@@ -1,8 +1,8 @@
 /*
- * OC-RISC-V x86-64 SHA-NI + SSSE3 SIMD Batch Kernels
+ * AeroVM x86-64 SHA-NI + SSSE3 SIMD Batch Kernels
  */
-#ifndef OCRISCV_JIT_SIMD_X64_H
-#define OCRISCV_JIT_SIMD_X64_H
+#ifndef AEROVM_JIT_SIMD_X64_H
+#define AEROVM_JIT_SIMD_X64_H
 
 #if defined(__x86_64__) && defined(__linux__)
 #include <immintrin.h>
@@ -72,4 +72,4 @@ static void rv64_sha256_schedule_vector4(uint32_t *W, uint32_t chunks) {
 }
 #endif /* __x86_64__ && __linux__ */
 
-#endif /* OCRISCV_JIT_SIMD_X64_H */
+#endif /* AEROVM_JIT_SIMD_X64_H */

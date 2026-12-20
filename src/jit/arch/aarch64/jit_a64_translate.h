@@ -549,13 +549,13 @@ static unsigned a64_try_fuse_alu(a64_t *b, const jit_insn_t *insns, unsigned i,
 
 static inline jit_target_caps_t a64_target_caps(void) {
     jit_target_caps_t caps;
-    caps.cap_mask = OCRISCV_JIT_CAP_ROR |
-                    OCRISCV_JIT_CAP_NOT_COMBINE |
-                    OCRISCV_JIT_CAP_ADDR_ZEXT |
-                    OCRISCV_JIT_CAP_BITFIELD_EXT |
-                    OCRISCV_JIT_CAP_WIDTH_EXT |
-                    OCRISCV_JIT_CAP_INT_MADD |
-                    OCRISCV_JIT_CAP_ALU_IMM32;
+    caps.cap_mask = AEROVM_JIT_CAP_ROR |
+                    AEROVM_JIT_CAP_NOT_COMBINE |
+                    AEROVM_JIT_CAP_ADDR_ZEXT |
+                    AEROVM_JIT_CAP_BITFIELD_EXT |
+                    AEROVM_JIT_CAP_WIDTH_EXT |
+                    AEROVM_JIT_CAP_INT_MADD |
+                    AEROVM_JIT_CAP_ALU_IMM32;
     caps.ext_zero_mask = ~1ULL; /* UBFX supports widths 1..63 */
     caps.ext_sign_mask = ~1ULL; /* SBFX supports widths 1..63 */
     caps.not_combine_mask = (uint8_t)((1U << 4) | (1U << 6) | (1U << 7)); /* EON / ORN / BIC */
@@ -563,7 +563,7 @@ static inline jit_target_caps_t a64_target_caps(void) {
     return caps;
 }
 
-static void a64_emit_loop_idiom_accel(a64_t *b, const ocriscv_jit_idiom_match_t *im) {
+static void a64_emit_loop_idiom_accel(a64_t *b, const aerovm_jit_idiom_match_t *im) {
     if (!b->jit->is_smp) {
         memop(b, true, 4, CTX, CPU_OFF(async_exit_flags), 2);
     } else {
@@ -593,7 +593,7 @@ static void a64_emit_loop_idiom_accel(a64_t *b, const ocriscv_jit_idiom_match_t 
     bind(b, skip_br);
 }
 
-static void a64_emit_nonloop_idiom_accel(a64_t *b, const ocriscv_jit_idiom_match_t *im) {
+static void a64_emit_nonloop_idiom_accel(a64_t *b, const aerovm_jit_idiom_match_t *im) {
     mov(b, 0, CTX);
     mov(b, 1, BUD);
     imm(b, 2, im->meta);
@@ -606,7 +606,7 @@ static void a64_emit_nonloop_idiom_accel(a64_t *b, const ocriscv_jit_idiom_match
     bind(b, fail_br);
 }
 
-static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx,
+static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
                             const jit_tb_front_t *front,
                             uint32_t start, uint32_t cap, bool tier0) {
     const jit_insn_t *insns = front->insns;
@@ -622,7 +622,7 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx,
     a64_t code = {.jit=jit, .pos=start, .cap=cap, .start=insns->pc, .flags=flags,
                   .page=page, .unlinked=unlinked, .partial=partial, .s32_before=NULL};
     a64_t *b = &code;
-    ocriscv_jit_idiom_match_t idiom_match = {0};
+    aerovm_jit_idiom_match_t idiom_match = {0};
     bool has_idiom = jit_match_registered_idiom(ctx, insns, count, loop, flags,
                                                 insns->pc, jit->host_caps, jit->is_smp,
                                                 &idiom_match);
@@ -781,13 +781,13 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx,
     for (unsigned i = 0; i < count; ++i) {
         const jit_insn_t *in = &insns[i];
         uint8_t istate = state_arr[i];
-        if (istate == OCRISCV_JIT_IR_DEAD_SKIP) continue;
+        if (istate == AEROVM_JIT_IR_DEAD_SKIP) continue;
         b->omit_sxtw = omit_ext[i] != 0;
         uint64_t next = in->pc + in->len;
-        if (istate == OCRISCV_JIT_IR_SUPEROP_HEAD) {
+        if (istate == AEROVM_JIT_IR_SUPEROP_HEAD) {
             const jit_superop_t *s = &plan_ptr->sop[i];
             switch (s->kind) {
-            case OCRISCV_JIT_SOP_ROR: {
+            case AEROVM_JIT_SOP_ROR: {
                 int d = b->slot[s->dst] ? b->slot[s->dst] : 0;
                 int n = read_gpr(b, s->src0, 1);
                 bool is_w = (s->flags & 1U) != 0U;
@@ -796,7 +796,7 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx,
                 write_gpr(b, s->dst, d);
                 break;
             }
-            case OCRISCV_JIT_SOP_NOT_LOGIC: {
+            case AEROVM_JIT_SOP_NOT_LOGIC: {
                 int d = b->slot[s->dst] ? b->slot[s->dst] : 0;
                 int rn = read_gpr(b, s->src1, 1);
                 int rm = read_gpr(b, s->src0, 2);
@@ -806,7 +806,7 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx,
                 write_gpr(b, s->dst, d);
                 break;
             }
-            case OCRISCV_JIT_SOP_SCALED_ADDR_UW: {
+            case AEROVM_JIT_SOP_SCALED_ADDR_UW: {
                 int d = b->slot[s->dst] ? b->slot[s->dst] : 0;
                 int rn;
                 if (s->src0 == 0u) {
@@ -825,7 +825,7 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx,
                 write_gpr(b, s->dst, d);
                 break;
             }
-            case OCRISCV_JIT_SOP_BITFIELD_EXT: {
+            case AEROVM_JIT_SOP_BITFIELD_EXT: {
                 int d = b->slot[s->dst] ? b->slot[s->dst] : 0;
                 int n = read_gpr(b, s->src0, 1);
                 uint32_t base = (s->flags & 1U) ? 0x53000000u : 0xd3400000u;
@@ -835,7 +835,7 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx,
                 write_gpr(b, s->dst, d);
                 break;
             }
-            case OCRISCV_JIT_SOP_WIDTH_EXT: {
+            case AEROVM_JIT_SOP_WIDTH_EXT: {
                 int d = b->slot[s->dst] ? b->slot[s->dst] : 0;
                 int n = read_gpr(b, s->src0, 1);
                 uint32_t base = (s->flags & 1U) ? 0x93400000u : 0xd3400000u;
@@ -844,7 +844,7 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx,
                 write_gpr(b, s->dst, d);
                 break;
             }
-            case OCRISCV_JIT_SOP_INT_MADD: {
+            case AEROVM_JIT_SOP_INT_MADD: {
                 int d = b->slot[s->dst] ? b->slot[s->dst] : 0;
                 int rn = read_gpr(b, s->src0, 1);
                 int rm = read_gpr(b, s->src1, 2);
@@ -857,7 +857,7 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx,
                 write_gpr(b, s->dst, d);
                 break;
             }
-            case OCRISCV_JIT_SOP_ALU_IMM32: {
+            case AEROVM_JIT_SOP_ALU_IMM32: {
                 if (s->dst != 0U) {
                     int d = b->slot[s->dst] ? b->slot[s->dst] : 0;
                     int rn = read_gpr(b, s->src0, 1);
@@ -889,7 +889,7 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx,
          * directly. For a single-bit mask emit a TBZ/TBNZ on the source (still
          * materializing rd for architectural liveness); for other encodable
          * masks use ANDS flags + conditional branch, eliminating the compare. */
-        if (i + 1u < count && state_arr[i] == OCRISCV_JIT_IR_NORMAL && state_arr[i + 1u] == OCRISCV_JIT_IR_NORMAL &&
+        if (i + 1u < count && state_arr[i] == AEROVM_JIT_IR_NORMAL && state_arr[i + 1u] == AEROVM_JIT_IR_NORMAL &&
             in->ikind == IKIND_INLINE && in->opcode == 0x13 && in->f3 == 7 &&
             in->rd != 0u && in->rs1 != 0u &&
             insns[i + 1u].ikind == IKIND_INLINE && insns[i + 1u].opcode == 0x63 &&
@@ -937,7 +937,7 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, rv64_cpu_t *ctx,
             }
         }
         /* Peephole fusions before generic per-op lowering. */
-        unsigned fused = (state_arr[i] == OCRISCV_JIT_IR_NORMAL)
+        unsigned fused = (state_arr[i] == AEROVM_JIT_IR_NORMAL)
             ? a64_try_fuse_alu(b, insns, i, count, plan_ptr) : 0u;
         if (fused) {
             i += fused - 1;
@@ -1283,11 +1283,11 @@ done:
     return b->pos;
 }
 
-static bool a64_backend_init_hart(const ocriscv_jit_code_arena_t *arena,
-                                  const ocriscv_jit_core_abi_t *core_abi,
+static bool a64_backend_init_hart(const aerovm_jit_code_arena_t *arena,
+                                  const aerovm_jit_core_abi_t *core_abi,
                                   void *backend_user,
                                   uint32_t *out_trampoline_end,
-                                  ocriscv_jit_enter_fn *out_enter_fn,
+                                  aerovm_jit_enter_fn *out_enter_fn,
                                   void **out_hart_priv) {
     (void)core_abi;
     (void)backend_user;
@@ -1299,21 +1299,21 @@ static bool a64_backend_init_hart(const ocriscv_jit_code_arena_t *arena,
     return true;
 }
 
-static uint32_t a64_backend_compile_tb(const ocriscv_jit_code_arena_t *arena,
+static uint32_t a64_backend_compile_tb(const aerovm_jit_code_arena_t *arena,
                                        void *hart_priv,
                                        void *cpu_ctx,
-                                       const ocriscv_jit_tb_front_t *front,
+                                       const aerovm_jit_tb_front_t *front,
                                        uint32_t tb_start_off,
                                        uint32_t tb_buf_cap,
                                        bool is_tier0,
                                        void *backend_user) {
     (void)arena;
     (void)backend_user;
-    return a64_compile((rv64_jit_state_t *)hart_priv, (rv64_cpu_t *)cpu_ctx,
+    return a64_compile((rv64_jit_state_t *)hart_priv, (aerovm_cpu_t *)cpu_ctx,
                        front, tb_start_off, tb_buf_cap, is_tier0);
 }
 
-static void a64_backend_patch_chain(const ocriscv_jit_code_arena_t *arena,
+static void a64_backend_patch_chain(const aerovm_jit_code_arena_t *arena,
                                     void *hart_priv,
                                     uint32_t patch_off,
                                     uint32_t target_off,
@@ -1323,7 +1323,7 @@ static void a64_backend_patch_chain(const ocriscv_jit_code_arena_t *arena,
     jit_set_chain((rv64_jit_state_t *)hart_priv, patch_off, target_off);
 }
 
-static const ocriscv_jit_backend_t k_ocriscv_jit_backend_aarch64 = {
+static const aerovm_jit_backend_t k_aerovm_jit_backend_aarch64 = {
     .name                     = "aarch64",
     .host_arch                = "aarch64",
     .description              = "Built-in AAPCS64 Tier-0/Tier-1 optimizing DBT (NEON + ARMv8-SHA2 + 19-GPR pinning)",

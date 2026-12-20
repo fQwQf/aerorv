@@ -1,5 +1,5 @@
-#ifndef OCRISCV_CORE_FP_H
-#define OCRISCV_CORE_FP_H
+#ifndef AEROVM_CORE_FP_H
+#define AEROVM_CORE_FP_H
 
 /* ============================================================================
  * RV64C Compressed Instruction Expander (Exact CompressedDecoder.java Parity)
@@ -305,7 +305,7 @@ RV_INLINE bool fp_is_snan_d(uint64_t bits) {
            (bits & 0x0007FFFFFFFFFFFFULL) != 0ULL;
 }
 
-static bool fp_resolve_rm(const rv64_cpu_t *ctx, uint32_t rm, uint32_t insn,
+static bool fp_resolve_rm(const aerovm_cpu_t *ctx, uint32_t rm, uint32_t insn,
                           uint32_t *out_rm, uint64_t *trap_cause, uint64_t *trap_tval) {
     uint32_t eff = (rm == 7U) ? ((ctx->fcsr >> 5) & 0x7U) : rm;
     if (eff > 4U) {
@@ -349,7 +349,7 @@ static double fp_add_f64(double a, double b, uint32_t rm) {
     return res;
 }
 
-static void fp_check_addsub_flags_f(rv64_cpu_t *ctx, uint32_t a_bits, uint32_t b_bits,
+static void fp_check_addsub_flags_f(aerovm_cpu_t *ctx, uint32_t a_bits, uint32_t b_bits,
                                     float a, float b, bool is_sub) {
     if (fp_is_snan_f(a_bits) || fp_is_snan_f(b_bits)) {
         csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
@@ -363,7 +363,7 @@ static void fp_check_addsub_flags_f(rv64_cpu_t *ctx, uint32_t a_bits, uint32_t b
     }
 }
 
-static void fp_check_addsub_flags_d(rv64_cpu_t *ctx, uint64_t a_bits, uint64_t b_bits,
+static void fp_check_addsub_flags_d(aerovm_cpu_t *ctx, uint64_t a_bits, uint64_t b_bits,
                                     double a, double b, bool is_sub) {
     if (fp_is_snan_d(a_bits) || fp_is_snan_d(b_bits)) {
         csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
@@ -377,7 +377,7 @@ static void fp_check_addsub_flags_d(rv64_cpu_t *ctx, uint64_t a_bits, uint64_t b
     }
 }
 
-static float fp_fma_f32(rv64_cpu_t *ctx, float a, float b, float c, uint32_t rm) {
+static float fp_fma_f32(aerovm_cpu_t *ctx, float a, float b, float c, uint32_t rm) {
     if (isnan(a) || isnan(b) || isnan(c)) {
         return bits_to_f32(RV_CANONICAL_NAN_F);
     }
@@ -406,7 +406,7 @@ static float fp_fma_f32(rv64_cpu_t *ctx, float a, float b, float c, uint32_t rm)
     return res;
 }
 
-static double fp_fma_f64(rv64_cpu_t *ctx, double a, double b, double c, uint32_t rm) {
+static double fp_fma_f64(aerovm_cpu_t *ctx, double a, double b, double c, uint32_t rm) {
     if (isnan(a) || isnan(b) || isnan(c)) {
         return bits_to_f64(RV_CANONICAL_NAN_D);
     }
@@ -438,7 +438,7 @@ static double fp_fma_f64(rv64_cpu_t *ctx, double a, double b, double c, uint32_t
     return res;
 }
 
-static uint32_t fp_minmax_f32(rv64_cpu_t *ctx, uint32_t a_bits, uint32_t b_bits, bool is_max) {
+static uint32_t fp_minmax_f32(aerovm_cpu_t *ctx, uint32_t a_bits, uint32_t b_bits, bool is_max) {
     if (fp_is_snan_f(a_bits) || fp_is_snan_f(b_bits)) {
         csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
     }
@@ -461,7 +461,7 @@ static uint32_t fp_minmax_f32(rv64_cpu_t *ctx, uint32_t a_bits, uint32_t b_bits,
     return (a < b) ? a_bits : b_bits;
 }
 
-static uint64_t fp_minmax_f64(rv64_cpu_t *ctx, uint64_t a_bits, uint64_t b_bits, bool is_max) {
+static uint64_t fp_minmax_f64(aerovm_cpu_t *ctx, uint64_t a_bits, uint64_t b_bits, bool is_max) {
     if (fp_is_snan_d(a_bits) || fp_is_snan_d(b_bits)) {
         csr_accrue_fflags(ctx, RV_FP_FLAG_NV);
     }
@@ -524,7 +524,7 @@ static double fp_round_to_integral(double v, uint32_t rm) {
     }
 }
 
-static bool fp_convert_to_int(rv64_cpu_t *ctx, double v, uint32_t rs2, uint32_t rm, uint32_t insn,
+static bool fp_convert_to_int(aerovm_cpu_t *ctx, double v, uint32_t rs2, uint32_t rm, uint32_t insn,
                               uint64_t *out_val, uint64_t *trap_cause, uint64_t *trap_tval) {
     switch (rs2) {
         case 0: { /* W: signed 32-bit, sign-extended to 64 */
@@ -658,7 +658,7 @@ static uint64_t fp_classify_f64(uint64_t bits) {
     return neg ? (1ULL << 1) : (1ULL << 6);
 }
 
-static bool execute_fma(rv64_cpu_t *ctx, uint32_t opcode, uint32_t insn,
+static bool execute_fma(aerovm_cpu_t *ctx, uint32_t opcode, uint32_t insn,
                         uint64_t *trap_cause, uint64_t *trap_tval) {
     if (!csr_is_fp_enabled(ctx)) {
         *trap_cause = RV_CAUSE_ILLEGAL_INSN;
@@ -717,7 +717,7 @@ static bool execute_fma(rv64_cpu_t *ctx, uint32_t opcode, uint32_t insn,
     return false;
 }
 
-static bool execute_op_fp(rv64_cpu_t *ctx, uint32_t insn,
+static bool execute_op_fp(aerovm_cpu_t *ctx, uint32_t insn,
                           uint64_t *trap_cause, uint64_t *trap_tval) {
     if (!csr_is_fp_enabled(ctx)) {
         *trap_cause = RV_CAUSE_ILLEGAL_INSN;
@@ -1062,4 +1062,4 @@ illegal:
     return false;
 }
 
-#endif /* OCRISCV_CORE_FP_H */
+#endif /* AEROVM_CORE_FP_H */

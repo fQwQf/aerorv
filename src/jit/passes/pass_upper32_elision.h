@@ -1,15 +1,15 @@
 /*
  * Pass 110 (`upper32-elision`): Backward 32-Bit Liveness & Sign-Extension Elision
  */
-#ifndef OCRISCV_JIT_PASS_UPPER32_ELISION_H
-#define OCRISCV_JIT_PASS_UPPER32_ELISION_H
+#ifndef AEROVM_JIT_PASS_UPPER32_ELISION_H
+#define AEROVM_JIT_PASS_UPPER32_ELISION_H
 
 #include "jit_pass_helpers.h"
 
-static inline uint32_t jit_pass_run_upper32_elision(ocriscv_jit_opt_ctx_t *ctx, void *user) {
+static inline uint32_t jit_pass_run_upper32_elision(aerovm_jit_opt_ctx_t *ctx, void *user) {
     (void)user;
     if (ctx->count == 0U) return 0U;
-    ocriscv_jit_opt_ensure_omit_ext(ctx);
+    aerovm_jit_opt_ensure_omit_ext(ctx);
 
     const jit_insn_t *insns = ctx->insns;
     unsigned count = ctx->count;
@@ -120,4 +120,4 @@ static inline uint32_t jit_pass_run_upper32_elision(ocriscv_jit_opt_ctx_t *ctx, 
     return elided;
 }
 
-#endif /* OCRISCV_JIT_PASS_UPPER32_ELISION_H */
+#endif /* AEROVM_JIT_PASS_UPPER32_ELISION_H */

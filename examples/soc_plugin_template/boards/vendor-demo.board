@@ -1,6 +1,6 @@
 # Declarative Board Manifest for the Vendor SoC Plugin Template
 # Usage:
-#   ocriscv-cli --plugin ./build/vendor_soc_plugin.so -M ./boards/vendor-demo.board ...
+#   aerovm --plugin ./build/vendor_soc_plugin.so -M ./boards/vendor-demo.board ...
 
 name = vendor-demo
 description = Vendor Demo RV64GCV SoC (128 KiB TCM SRAM + IEEE CRC32/Timer Engine)

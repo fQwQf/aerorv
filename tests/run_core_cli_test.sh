@@ -52,19 +52,19 @@ set +e
 savrc=$?
 out=$("$cli" --snapshot-load "$tmp/snap.bin" --max-steps 10000 2>/dev/null)
 loadrc=$?
-if [ "${OCRISCV_TEST_MINIMAL:-0}" = "1" ]; then
+if [ "${AEROVM_TEST_MINIMAL:-0}" = "1" ]; then
   out2=$("$cli" --raw --base 0x80000000 --pflash "$tmp/pf.bin" --rtc --fwcfg --virtio-console --virtio-net --drive "$tmp/raw.img" --dma "$tmp/smoke.bin")
   allrc=$?
   "$cli" --raw --virtio-gpu "$tmp/smoke.bin" >/dev/null 2>&1
   if [ "$?" -ne 2 ]; then echo "Expected minimal build to reject --virtio-gpu" >&2; exit 1; fi
 else
-  out2=$("$cli" --raw --base 0x80000000 --pflash "$tmp/pf.bin" --rtc --fwcfg --virtio-console --virtio-net --virtio-gpu --virtio-input --virtio-sound --virtio-scsi --scsi-drive "$tmp/raw.img" --oc-bridge --gfx --pci --bochs-display --xhci --ac97 --hda --sb16 "$tmp/smoke.bin")
+  out2=$("$cli" --raw --base 0x80000000 --pflash "$tmp/pf.bin" --rtc --fwcfg --virtio-console --virtio-net --virtio-gpu --virtio-input --virtio-sound --virtio-scsi --scsi-drive "$tmp/raw.img" --ipc-bridge --gfx --pci --bochs-display --xhci --ac97 --hda --sb16 "$tmp/smoke.bin")
   allrc=$?
 fi
 set -e
 [ "$savrc" -eq 7 ] && [ "$loadrc" -eq 7 ] && [ "$allrc" -eq 7 ] || { echo "CLI snapshot/device rc: $savrc/$loadrc/$allrc" >&2; exit 1; }
 printf '%s' "$out2" | grep -q '^CLI-OK$' || { echo "CLI all-device output mismatch: $out2" >&2; exit 1; }
-# Verify the pure-C FDT builder path exposed by ocriscv-cli.
+# Verify the pure-C FDT builder path exposed by aerovm.
 "$cli" --dtb "$tmp/control.dtb" --harts 4 --virtio-blk 2 --bootargs "console=ttyS0" --fdt-flags 0x3fff
 python3 - "$tmp/control.dtb" <<'PY'
 import struct, sys
@@ -75,7 +75,7 @@ assert total == len(b) and total % 8 == 0
 assert off_mem == 40 and off_struct == 56 and ver == 17 and last == 16
 assert off_strings == off_struct + structsz
 strings = b[off_strings:off_strings + strsz]
-for needle in (b'riscv-virtio,ocriscv', b'riscv,cboz-block-size', b'pci@30000000', b'cpu@3', b'riscv,isa'):
+for needle in (b'riscv-virtio,aerovm', b'riscv,cboz-block-size', b'pci@30000000', b'cpu@3', b'riscv,isa'):
     assert needle in b, needle
 assert b'_zicboz' in b
 print('CLI_DTB_TEST_OK')
@@ -143,9 +143,9 @@ PY2
 # Optional real TianoCore EDK II firmware banner smoke (uses bundled stripped .fd.gz assets).
 edk2_code="$tmp/../__missing__"
 for base in ".." "."; do
-  if [ -f "$base/src/main/resources/assets/ocriscv/roms/edk2/RISCV_VIRT_CODE.fd.gz" ]; then
-    edk2_code="$base/src/main/resources/assets/ocriscv/roms/edk2/RISCV_VIRT_CODE.fd.gz"
-    edk2_vars="$base/src/main/resources/assets/ocriscv/roms/edk2/RISCV_VIRT_VARS.fd.gz"
+  if [ -f "$base/src/main/resources/assets/aerovm/roms/edk2/RISCV_VIRT_CODE.fd.gz" ]; then
+    edk2_code="$base/src/main/resources/assets/aerovm/roms/edk2/RISCV_VIRT_CODE.fd.gz"
+    edk2_vars="$base/src/main/resources/assets/aerovm/roms/edk2/RISCV_VIRT_VARS.fd.gz"
     if [ -f "$edk2_vars" ]; then
       out=$("$cli" --edk2 --pflash0 "$edk2_code" --pflash1 "$edk2_vars" --max-steps 500000000 2>/dev/null || true)
       printf '%s' "$out" | grep -q 'RISC-V EDK2 firmware version' || { echo "CLI EDK2 firmware banner missing" >&2; exit 1; }
@@ -214,5 +214,5 @@ sout=$("$cli" --sbi-impl-id=12 --plugin "$tmp/cli_jit_ext.so" --jit-stats --supe
 [ "$sout" = "*" ] || { echo "CLI SBI v3.0 output mismatch: $sout" >&2; exit 1; }
 grep -q "tier1_zero_exit=2 tier2_platform=3" "$tmp/sbi_stats.txt" || { echo "CLI SBI fastpath stat mismatch" >&2; cat "$tmp/sbi_stats.txt" >&2; exit 1; }
 echo "CLI_SBI_V3_CONFORMANCE_OK"
-make -s -C examples/soc_plugin_template test clean OCRISCV_CLI="$(cd "$(dirname "$cli")" && pwd)/$(basename "$cli")"
+make -s -C examples/soc_plugin_template test clean AEROVM_CLI="$(cd "$(dirname "$cli")" && pwd)/$(basename "$cli")"
 echo "CLI_SMOKE_TEST_OK"

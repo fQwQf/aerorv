@@ -1,11 +1,11 @@
 /*
- * OC-RISC-V Unified JIT Batch-Loop Descriptors & Metadata Packing
+ * AeroVM Unified JIT Batch-Loop Descriptors & Metadata Packing
  *
  * Shared across frontend loop matchers (jit_batch_match.h), architecture
  * backends (x86_64 & AArch64), and runtime execution kernels (jit_batch_exec.h).
  */
-#ifndef OCRISCV_JIT_BATCH_H
-#define OCRISCV_JIT_BATCH_H
+#ifndef AEROVM_JIT_BATCH_H
+#define AEROVM_JIT_BATCH_H
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -57,4 +57,4 @@ static inline uint64_t jit_scan_loop_meta(const jit_scan_loop_t *sl, uint32_t tb
            ((uint64_t)bias_u32 << 32);
 }
 
-#endif /* OCRISCV_JIT_BATCH_H */
+#endif /* AEROVM_JIT_BATCH_H */

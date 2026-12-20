@@ -43,8 +43,8 @@ static void atomic_mem(a64_t *b, const jit_insn_t *in, unsigned i) {
     rr(b, 0x92402c00, 1, 1);
     rrr(b, 0xaa000000, 6, 6, 1);
     ld(b, 5, CPU_OFF(machine));
-    memop(b, true, 1, 5, offsetof(rv64_machine_t, ram_base), 3);
-    memop(b, true, 2, 5, offsetof(rv64_machine_t, ram_size), 3);
+    memop(b, true, 1, 5, offsetof(aerovm_vm_core_t, ram_base), 3);
+    memop(b, true, 2, 5, offsetof(aerovm_vm_core_t, ram_size), 3);
     rrr(b, 0xcb000000, 1, 6, 1);
     cmp(b, 1, 2);
     uint32_t ram = label(b, LO);

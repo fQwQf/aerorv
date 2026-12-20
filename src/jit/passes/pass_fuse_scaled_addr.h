@@ -1,12 +1,12 @@
 /*
  * Pass 220 (`fuse-scaled-addr`): `SLLI 32 + SRLI (32-k) + ADD` -> `JIT_SOP_SCALED_ADDR_UW`
  */
-#ifndef OCRISCV_JIT_PASS_FUSE_SCALED_ADDR_H
-#define OCRISCV_JIT_PASS_FUSE_SCALED_ADDR_H
+#ifndef AEROVM_JIT_PASS_FUSE_SCALED_ADDR_H
+#define AEROVM_JIT_PASS_FUSE_SCALED_ADDR_H
 
 #include "jit_pass_helpers.h"
 
-static inline uint32_t jit_pass_run_fuse_scaled_addr(ocriscv_jit_opt_ctx_t *ctx, void *user) {
+static inline uint32_t jit_pass_run_fuse_scaled_addr(aerovm_jit_opt_ctx_t *ctx, void *user) {
     (void)user;
     uint8_t max_shift = ctx->caps->max_addr_zext_shift;
     unsigned min_srli = (max_shift <= 32U) ? (32U - (unsigned)max_shift) : 32U;
@@ -26,7 +26,7 @@ static inline uint32_t jit_pass_run_fuse_scaled_addr(ocriscv_jit_opt_ctx_t *ctx,
             if (sdst == 0U || sdst == base) continue;
             int sj = -1;
             for (int k = (int)i - 1; k >= 0 && (unsigned)((unsigned)i - (unsigned)k) <= 8U; --k) {
-                if (jit_ir_state_at(plan, (unsigned)k) == OCRISCV_JIT_IR_DEAD_SKIP) continue;
+                if (jit_ir_state_at(plan, (unsigned)k) == AEROVM_JIT_IR_DEAD_SKIP) continue;
                 const jit_insn_t *in = &insns[k];
                 if (in->ikind != IKIND_INLINE) break;
                 if (jit_ir_writes_gpr(insns, plan, (unsigned)k, sdst)) {
@@ -48,7 +48,7 @@ static inline uint32_t jit_pass_run_fuse_scaled_addr(ocriscv_jit_opt_ctx_t *ctx,
 
             int p = -1;
             for (int k = sj - 1; k >= 0 && (unsigned)((unsigned)sj - (unsigned)k) <= 8U; --k) {
-                if (jit_ir_state_at(plan, (unsigned)k) == OCRISCV_JIT_IR_DEAD_SKIP) continue;
+                if (jit_ir_state_at(plan, (unsigned)k) == AEROVM_JIT_IR_DEAD_SKIP) continue;
                 const jit_insn_t *in = &insns[k];
                 if (in->ikind != IKIND_INLINE) break;
                 if (jit_ir_writes_gpr(insns, plan, (unsigned)k, tmp)) {
@@ -68,7 +68,7 @@ static inline uint32_t jit_pass_run_fuse_scaled_addr(ocriscv_jit_opt_ctx_t *ctx,
 
             bool ok = true;
             for (unsigned t = (unsigned)p + 1U; t < (unsigned)sj; ++t) {
-                if (jit_ir_state_at(plan, t) == OCRISCV_JIT_IR_DEAD_SKIP) continue;
+                if (jit_ir_state_at(plan, t) == AEROVM_JIT_IR_DEAD_SKIP) continue;
                 const jit_insn_t *mid = &insns[t];
                 if (jit_ir_reads_gpr(insns, plan, t, tmp) ||
                     jit_state_observing(mid) || !jit_pure_alu(mid)) {
@@ -79,7 +79,7 @@ static inline uint32_t jit_pass_run_fuse_scaled_addr(ocriscv_jit_opt_ctx_t *ctx,
             if (!ok) continue;
             for (unsigned t = (unsigned)p + 1U; t < i; ++t) {
                 if (t == (unsigned)sj) continue;
-                if (jit_ir_state_at(plan, t) == OCRISCV_JIT_IR_DEAD_SKIP) continue;
+                if (jit_ir_state_at(plan, t) == AEROVM_JIT_IR_DEAD_SKIP) continue;
                 const jit_insn_t *mid = &insns[t];
                 if (jit_state_observing(mid) || !jit_pure_alu(mid)) { ok = false; break; }
                 if (jit_ir_writes_gpr(insns, plan, t, idx) && t != (unsigned)sj) {
@@ -101,16 +101,16 @@ static inline uint32_t jit_pass_run_fuse_scaled_addr(ocriscv_jit_opt_ctx_t *ctx,
             bool skip_slli = skip_srli &&
                              jit_ir_reg_dead_after(insns, plan, count, (unsigned)sj + 1U, tmp);
 
-            ocriscv_jit_opt_ensure_state(ctx);
-            plan->state[p] = skip_slli ? OCRISCV_JIT_IR_DEAD_SKIP : OCRISCV_JIT_IR_LIVE_TEMP;
-            plan->state[sj] = skip_srli ? OCRISCV_JIT_IR_DEAD_SKIP : OCRISCV_JIT_IR_LIVE_TEMP;
-            ocriscv_jit_opt_emit_superop(ctx, i, OCRISCV_JIT_SOP_SCALED_ADDR_UW,
+            aerovm_jit_opt_ensure_state(ctx);
+            plan->state[p] = skip_slli ? AEROVM_JIT_IR_DEAD_SKIP : AEROVM_JIT_IR_LIVE_TEMP;
+            plan->state[sj] = skip_srli ? AEROVM_JIT_IR_DEAD_SKIP : AEROVM_JIT_IR_LIVE_TEMP;
+            aerovm_jit_opt_emit_superop(ctx, i, AEROVM_JIT_SOP_SCALED_ADDR_UW,
                                          add->rd, (uint8_t)base, (uint8_t)idx, 0U,
                                          (uint8_t)kshift, 0U, 0U, 0);
 
             int pi = -1;
             for (int k = p - 1; k >= 0 && (unsigned)((unsigned)p - (unsigned)k) <= 8U; --k) {
-                if (jit_ir_state_at(plan, (unsigned)k) == OCRISCV_JIT_IR_DEAD_SKIP) continue;
+                if (jit_ir_state_at(plan, (unsigned)k) == AEROVM_JIT_IR_DEAD_SKIP) continue;
                 const jit_insn_t *in = &insns[k];
                 if (in->ikind != IKIND_INLINE) break;
                 if (jit_ir_writes_gpr(insns, plan, (unsigned)k, idx)) {
@@ -126,7 +126,7 @@ static inline uint32_t jit_pass_run_fuse_scaled_addr(ocriscv_jit_opt_ctx_t *ctx,
                 bool only_low = true;
                 for (unsigned t = (unsigned)pi + 1U; t < i; ++t) {
                     if (t == (unsigned)p || t == (unsigned)sj) continue;
-                    if (jit_ir_state_at(plan, t) == OCRISCV_JIT_IR_DEAD_SKIP) continue;
+                    if (jit_ir_state_at(plan, t) == AEROVM_JIT_IR_DEAD_SKIP) continue;
                     if (jit_ir_reads_gpr(insns, plan, t, idx) ||
                         jit_ir_writes_gpr(insns, plan, t, idx)) {
                         only_low = false;
@@ -134,7 +134,7 @@ static inline uint32_t jit_pass_run_fuse_scaled_addr(ocriscv_jit_opt_ctx_t *ctx,
                     }
                 }
                 if (only_low) {
-                    ocriscv_jit_opt_ensure_omit_ext(ctx);
+                    aerovm_jit_opt_ensure_omit_ext(ctx);
                     plan->omit_ext[pi] = 1U;
                 }
             }
@@ -145,4 +145,4 @@ static inline uint32_t jit_pass_run_fuse_scaled_addr(ocriscv_jit_opt_ctx_t *ctx,
     return hits;
 }
 
-#endif /* OCRISCV_JIT_PASS_FUSE_SCALED_ADDR_H */
+#endif /* AEROVM_JIT_PASS_FUSE_SCALED_ADDR_H */

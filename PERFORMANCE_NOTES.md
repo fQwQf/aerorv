@@ -6,19 +6,19 @@ x86-64 changes are also verified under `qemu-x86_64`.
 
 ## Landed
 
-## Non-Intrusive Headless Linux Server VMM Profile (`-DOCRISCV_MINIMAL`, `0014`)
+## Non-Intrusive Headless Linux Server VMM Profile (`-DAEROVM_MINIMAL`, `0014`)
 
 Optional size-trimmed server VMM targets (`make minimal` & `make minimal-size`, `0014`):
 - **Zero Impact on Default Full Build**: `make all`, `make core`, `make cli`, `make test-core`,
-  `make test-jit`, and `make check-macos-hal` remain 100% unchanged (`ocriscv-cli` stripped =
-  `1,260,576` B / `1,231.0 KiB`, `libocriscv.so` stripped = `1,602,888` B / `1,565.3 KiB`).
-- **Clean Peripheral & Codec Pruning (`MINIMAL_PLATFORM_SRC` + `-DOCRISCV_MINIMAL`)**:
+  `make test-jit`, and `make check-macos-hal` remain 100% unchanged (`aerovm` stripped =
+  `1,260,576` B / `1,231.0 KiB`, `libaerovm.so` stripped = `1,602,888` B / `1,565.3 KiB`).
+- **Clean Peripheral & Codec Pruning (`MINIMAL_PLATFORM_SRC` + `-DAEROVM_MINIMAL`)**:
   - Excludes 25 optional multimedia/GUI/PCI/audio/OC source & header files (`19,435` SLOC):
-    built-in H.264 & Opus codecs (`ocriscv_h264.c`, `ocriscv_opus.c`, `h264_neon.h`), OpenComputers
-    bridge/GUI (`devices/oc/*`), PCIe/USB/Bochs/AC97/HDA (`bus/ocriscv_pci.c`, `devices/pci/*`),
+    built-in H.264 & Opus codecs (`aerovm_h264.c`, `aerovm_opus.c`, `h264_neon.h`), OpenComputers
+    bridge/GUI (`devices/ipc/*`), PCIe/USB/Bochs/AC97/HDA (`bus/aerovm_pci.c`, `devices/pci/*`),
     desktop VirtIO (`virtio_gpu`, `virtio_input`, `virtio_sound`, `virtio_scsi`), `framebuffer`,
     `sb16`, `audio_channel`, and `optical_archive`; also replaces the 64 KiB `.rodata` zero page in
-    `snap_page_is_zero` under `OCRISCV_MINIMAL` with an alignment-safe 64-bit word scan.
+    `snap_page_is_zero` under `AEROVM_MINIMAL` with an alignment-safe 64-bit word scan.
   - Preserves 100% of headless Linux Server VMM capabilities (`81` C/H files, `45,121` SLOC):
     full `RV64IMAFDCV` + `Zba/Zbb/Zbs/Zicond/Zicbom/Zicboz` CPU + `Sv39/48/57` + hardware `Svadu`,
     full Native Host JIT (`x86_64`/`AArch64` + 9 Pass-1.5 passes + 5 idioms + dynamic backend ABI),
@@ -28,12 +28,12 @@ Optional size-trimmed server VMM targets (`make minimal` & `make minimal-size`, 
     auto-discovery, `.so`/`.dll` plugin SDK, and VM snapshot save/load.
 - **Measured x86-64 Binary Footprint & Linux 6.12.120 Benchmark Parity**:
   - `make minimal` (`-O3`, contiguous core/JIT `.text` + `--gc-sections` on platform TUs):
-    `ocriscv-cli-minimal` = `962,648` B raw / `916,448` B stripped (`895.0 KiB` / `0.87 MiB`, `-27.3%`);
-    `libocriscv-minimal.so` = `987,400` B stripped (`964.3 KiB`, `-38.4%`); 4-round ABBA Linux 6.12
+    `aerovm-minimal` = `962,648` B raw / `916,448` B stripped (`895.0 KiB` / `0.87 MiB`, `-27.3%`);
+    `libaerovm-minimal.so` = `987,400` B stripped (`964.3 KiB`, `-38.4%`); 4-round ABBA Linux 6.12
     `ALL_BENCH` = `-1.15%` faster than Full (`3042.20 ms` vs `3077.51 ms`), clean `-j4` build `15.67 s`.
   - `make minimal-size` (`-Os -ffunction-sections -fdata-sections -fno-unwind-tables` + `-Wl,--gc-sections`):
-    `ocriscv-cli-tiny` = `552,128` B raw / `498,672` B stripped (`487.0 KiB` / `0.48 MiB`, `-60.4%`,
-    **`30.6x` smaller** than `qemu-system-riscv64`'s `14,922.4 KiB`); `libocriscv-tiny.so` = `540,944` B
+    `aerovm-tiny` = `552,128` B raw / `498,672` B stripped (`487.0 KiB` / `0.48 MiB`, `-60.4%`,
+    **`30.6x` smaller** than `qemu-system-riscv64`'s `14,922.4 KiB`); `libaerovm-tiny.so` = `540,944` B
     stripped (`528.3 KiB`, `-66.3%`); steady-state JIT compute on Linux 6.12 (`PY_1M`, `SHA256_50`,
     `DISK_32M`, `C_INT_MEM`, `C_FP64`) matches `-O3` within `-3.1%..+0.0%` (`ALL_BENCH` `+3.09%`),
     clean `-j4` build `10.65 s`.
@@ -42,10 +42,10 @@ Optional size-trimmed server VMM targets (`make minimal` & `make minimal-size`, 
 
 Architecture & ratified RISC-V SBI v3.0 compliance (`0013`):
 - **Eliminated 3-Way SBI Fragmentation into Dedicated `native/src/sbi/` Subsystem**: Replaced the
-  215-line monolithic SBI block in `native/src/boards/ocriscv_control.c` and partial C fast-path in
+  215-line monolithic SBI block in `native/src/boards/aerovm_control.c` and partial C fast-path in
   `native/src/core/core_jit_helpers.h` with a cohesive two-tier pure-C11 architecture:
   - `native/src/sbi/sbi_spec.h`: Ratified RISC-V SBI v3.0 (`0x03000000`) constants, all 15 standard
-    error codes (`0..-14`), and per-hart `rv64_sbi_hart_state_t` appended at the tail of `rv64_cpu_t`
+    error codes (`0..-14`), and per-hart `rv64_sbi_hart_state_t` appended at the tail of `aerovm_cpu_t`
     (preserving all hot JIT offsets).
   - `native/src/sbi/sbi_fastpath.h`: Unified **Tier-1 Hart-Local Zero-VM-Exit** inline fast-path
     (`rv64_sbi_try_fast_ecall`) shared identically by Native Host JIT (`x86_64` / `aarch64`) and
@@ -55,11 +55,11 @@ Architecture & ratified RISC-V SBI v3.0 compliance (`0013`):
     MISALIGNED_EXC_DELEG, hardware Svadu PTE_AD_HW_UPDATING, and LOCK)`, and `STA (0x00535441, 64B
     aligned struct sbi_sta_struct)` completely in-place without VM-exit loop unwinds, MTTCG mutex
     acquisitions, or JNI transitions.
-  - `native/src/sbi/ocriscv_sbi.h` & `ocriscv_sbi.c`: Decoupled **Tier-2 Platform/Cross-Hart**
-    dispatcher via `ocriscv_sbi_platform_ops_t` covering `sPI`, `RFNC (FID 0..6)`, `HSM (FID 0..3 incl.
+  - `native/src/sbi/aerovm_sbi.h` & `aerovm_sbi.c`: Decoupled **Tier-2 Platform/Cross-Hart**
+    dispatcher via `aerovm_sbi_platform_ops_t` covering `sPI`, `RFNC (FID 0..6)`, `HSM (FID 0..3 incl.
     retentive & non-retentive suspend preserving FWFT state/locks)`, `SRST`, `DBCN (FID 0..2 across
     DDR RAM, SRAM, BootROM & PFlash)`, `SUSP (SUSPEND_TO_RAM)`, Legacy `0x00..0x0F`, and dynamic
-    plugin custom SBI extensions (`host->register_sbi_extension` / `ocriscv_register_sbi_extension`).
+    plugin custom SBI extensions (`host->register_sbi_extension` / `aerovm_register_sbi_extension`).
 - **Hardware `Svadu` (`PTE_AD_HW_UPDATING`) & Conformance Bug Fixes**:
   - Wired `ctx->sbi.fwft_pte_ad_hw` into `mmu_walk_paged` slow path (`native/src/core/core_mmu.h`,
     zero cost on TLB/SoftMMU hit) to atomically update leaf `PTE.A` / `PTE.D` bits in physical RAM.
@@ -81,11 +81,11 @@ Architecture & ratified RISC-V SBI v3.0 compliance (`0013`):
 ## Zero-Overhead Pluggable JIT Pipeline, Unified Rewritable Micro-IR & Dynamic Host Backend ABI (`0012`)
 
 Architecture & software-engineering separation (`0012`):
-- **Unified In-Place Rewritable Micro-IR (`ocriscv_jit_superop_t` + `state[]`)**: Replaced 6 disjoint
+- **Unified In-Place Rewritable Micro-IR (`aerovm_jit_superop_t` + `state[]`)**: Replaced 6 disjoint
   parallel Super-Op side arrays (`rot[]`, `notf[]`, `af[]`, `bf[]`, `extf[]`, `madd[]`) and triangular
   cross-pass pointer arguments (`rot_view`, `not_view`, `af_view`, `bf_view`) with a single 1-byte
   per-instruction state array (`NORMAL=0`, `DEAD_SKIP=1`, `LIVE_TEMP=2`, `SUPEROP_HEAD=3`) and a
-  unified 16-byte `ocriscv_jit_superop_t sop[]` slot (`ROR`, `NOT_LOGIC`, `ADDR_ZEXT`, `BITFIELD_EXT`,
+  unified 16-byte `aerovm_jit_superop_t sop[]` slot (`ROR`, `NOT_LOGIC`, `ADDR_ZEXT`, `BITFIELD_EXT`,
   `WIDTH_EXT`, `INT_MADD`, `ALU_IMM32`), allocated once per hart in L1-hot `jit->scratch_plan` (zero
   `6.7 KiB` per-TB stack frame probing and zero `sop[]` `memset`).
 - **Trait-Gated Pluggable Pass-1.5 Pipeline (`native/src/jit/passes/`)**: Split monolithic
@@ -105,9 +105,9 @@ Architecture & software-engineering separation (`0012`):
   `--jit-disable-idiom` / `--jit-enable-idiom`, and external plugin idiom registration
   (`host->register_jit_idiom`, `host->jit_cpu_regs`, `host->jit_cpu_translate_ram`).
 - **OS Executable-Memory HAL & Dynamic Host JIT Backend Plugin ABI (`native/src/jit/jit_os_mem.h` +
-  `ocriscv_jit_backend_t`)**: Isolated Win32 `VirtualAlloc`, macOS Apple Silicon `MAP_JIT` + W^X
+  `aerovm_jit_backend_t`)**: Isolated Win32 `VirtualAlloc`, macOS Apple Silicon `MAP_JIT` + W^X
   `pthread_jit_write_protect_np` + `sys_icache_invalidate`, Linux AArch64 dual `memfd` RW/RX aliases,
-  and POSIX `mmap` into `jit_os_mem.h`, and exposed `ocriscv_jit_backend_t` + `ocriscv_jit_core_abi_t`
+  and POSIX `mmap` into `jit_os_mem.h`, and exposed `aerovm_jit_backend_t` + `aerovm_jit_core_abi_t`
   (`--jit-list-backends`, `--jit-backend=NAME|PATH.so[:NAME]`, `host->register_jit_backend`) with
   direct devirtualized calls on built-in backends and zero `rv64_jit_run` hot-path overhead.
 - **Verification & Empirical Zero-Regression Benchmarks**:
@@ -137,30 +137,30 @@ Architecture & software-engineering separation (`0012`):
 ## Zero-Recompile Open-Closed Extensibility (`0010`)
 
 Architecture & runtime extension surfaces (`0010`):
-- Single-header ABI-versioned (`OCRISCV_PLUGIN_ABI_VERSION = 1`) dynamic plugin SDK
-  (`native/include/ocriscv_plugin.h`) loaded via `dlopen`/`dlsym` on POSIX and
-  `LoadLibraryA`/`GetProcAddress` on Win32 (`ocriscv_plugin_load`, `ocriscv_plugin_load_dir`,
-  CLI `--plugin PATH[:ARGS]`, `--plugin-dir DIR`, and `OCRISCV_PLUGIN_PATH`). Plugins compile as
-  standalone C11 shared libraries with zero link dependency on `libocriscv` and interact strictly
-  through the `const ocriscv_host_api_t *host` vtable (registering `compatible` device driver
+- Single-header ABI-versioned (`AEROVM_PLUGIN_ABI_VERSION = 1`) dynamic plugin SDK
+  (`native/include/aerovm_plugin.h`) loaded via `dlopen`/`dlsym` on POSIX and
+  `LoadLibraryA`/`GetProcAddress` on Win32 (`aerovm_plugin_load`, `aerovm_plugin_load_dir`,
+  CLI `--plugin PATH[:ARGS]`, `--plugin-dir DIR`, and `AEROVM_PLUGIN_PATH`). Plugins compile as
+  standalone C11 shared libraries with zero link dependency on `libaerovm` and interact strictly
+  through the `const aerovm_host_api_t *host` vtable (registering `compatible` device driver
   factories, board presets, CPU ISA profiles, machine-init hooks, custom `0x0B/0x2B/0x5B/0x7B`
   instruction handlers, custom CSR handlers, owned MMIO peripherals, auxiliary physical memory
   regions, DMA physical memory accesses, PLIC IRQ levels, and FDT node property readers/writers).
-- Runtime dynamic registries (`ocriscv_register_cpu_profile`, `ocriscv_register_board`,
-  `ocriscv_register_driver`, `ocriscv_register_machine_init`) plus declarative `.board` manifest
-  files (`ocriscv_load_board_manifest`, `ocriscv_load_board_file`, `ocriscv_load_board_dir`,
+- Runtime dynamic registries (`aerovm_register_cpu_profile`, `aerovm_register_board`,
+  `aerovm_register_driver`, `aerovm_register_machine_init`) plus declarative `.board` manifest
+  files (`aerovm_load_board_manifest`, `aerovm_load_board_file`, `aerovm_load_board_dir`,
   external presets `native/boards/starfive-jh7110.board` and `native/boards/spacemit-k1.board`,
-  direct `-M path/to/custom.board`, and lazy `OCRISCV_BOARD_PATH` / `boards/` auto-discovery that
+  direct `-M path/to/custom.board`, and lazy `AEROVM_BOARD_PATH` / `boards/` auto-discovery that
   adds zero filesystem syscalls on built-in `-M virt` lookups).
-- Bounds-checked FDT v17 `.dtb` reverse machine builder (`ocriscv_fdt_inspect_dtb`,
-  `ocriscv_machine_apply_dtb_topology`, `ocriscv_machine_apply_dtb_devices`,
-  `ocriscv_create_from_dtb`, CLI `--board-dtb PATH` and `-M foo.dtb`): parses hierarchical parent
+- Bounds-checked FDT v17 `.dtb` reverse machine builder (`aerovm_fdt_inspect_dtb`,
+  `aerovm_machine_apply_dtb_topology`, `aerovm_machine_apply_dtb_devices`,
+  `aerovm_create_from_dtb`, CLI `--board-dtb PATH` and `-M foo.dtb`): parses hierarchical parent
   `#address-cells`/`#size-cells`, `/cpus/cpu@*` (`riscv,isa` with unknown vendor/hint token
   tolerance, `riscv,isa-extensions`, `mmu-type`), `/memory@*`, `mmio-sram`, `mtd-rom`, `/chosen`
   `bootargs`, `interrupts`/`interrupts-extended`, and NUL-separated `compatible` stringlists to
   instantiate multi-hart heterogeneous cores, RAM/SRAM/BootROM regions, and built-in or
   plugin-supplied `/soc` peripherals directly from a compiled Linux `.dtb` without recompiling.
-- Zero hot-path performance tax verification (`ocriscv_jit.c`, `native/src/jit/**`,
+- Zero hot-path performance tax verification (`aerovm_jit.c`, `native/src/jit/**`,
   `core_softmmu.h`, `core_mmu.h`, `execute_insn32`, and `bus_find_device_locked` untouched):
   - 6-round ABBA head-to-head medians (`Commit 9 [555ec3c]` -> `Commit 10 [Zero-Recompile OCP]`):
     `SHA256_1` 18.42 ms -> 18.46 ms (+0.19%), `PY_1M` 552.25 ms -> 555.46 ms (+0.58%),
@@ -178,12 +178,12 @@ Architecture & runtime extension surfaces (`0010`):
 
 Subsystem modularization & hardware extensibility (`0005..0008`):
 - Reorganized `native/src/` into layered subsystems (`core/` with 10 modular `core_*.h` units
-  reducing `ocriscv_native.c` from 10,497 to ~1,045 LOC, `jit/`, `bus/`, `boards/`,
+  reducing `aerovm_core.c` from 10,497 to ~1,045 LOC, `jit/`, `bus/`, `boards/`,
   `devices/{virtio,pci,soc,oc}/`, `backends/`, and `jni/`).
 - Replaced the global spinlocked platform list with a per-VM `O(log N)` interval-pruned MMIO bus
   (`prefix_max_end` + LIFO overlay scanning), added `.emit_fdt`/`.save_state`/`.load_state` hooks
-  on `ocriscv_device_ops_t`, `ocriscv_host_region_t`, and the `ocriscv_soc_dma` peripheral.
-- Added runtime `ocriscv_isa_config_t` & 7 CPU profiles (`rv64gcv`, `max`, `sifive-u74`,
+  on `aerovm_device_ops_t`, `aerovm_host_region_t`, and the `aerovm_soc_dma` peripheral.
+- Added runtime `aerovm_isa_config_t` & 7 CPU profiles (`rv64gcv`, `max`, `sifive-u74`,
   `thead-c906`, `thead-c910`, `rv64imac`, `mcu-m`) with zero-overhead Pass-1 JIT gating, `Zicond`
   (`czero.eqz`/`czero.nez` in interpreter + x86-64/AArch64 JIT), generalized `Sv39`/`Sv48`/`Sv57`
   page-table walking, `Sstc` `stimecmp`, T-Head vendor CSRs, custom `0x0B/0x2B/0x5B/0x7B` ops/CSRs,
@@ -223,13 +223,13 @@ Targeted JIT & dispatcher bottleneck elimination (`0009`):
 ## Modular JIT Refactoring & Cross-ISA Optimization Unification
 
 Architecture & software-engineering layout:
-- Decoupled Minecraft/Forge JNI bindings (`native/src/jni/ocriscv_jni_{cpu,platform}.h`)
-  from the pure-C11 core (`native/src/ocriscv_native.c`, 15,877 -> 10,497 LOC) and
+- Decoupled Minecraft/Forge JNI bindings (`native/src/jni/aerovm_jni_{cpu,platform}.h`)
+  from the pure-C11 core (`native/src/aerovm_core.c`, 15,877 -> 10,497 LOC) and
   restored freestanding `arm64-apple-macos11` `MAP_JIT` HAL stubs (`native/tests/macos_stub_include/`).
 - Unified dual-backend Batch/SIMD loop pattern matchers (`native/src/jit/batch/jit_batch_match.h`),
   page-safe execution kernels (`jit_batch_exec.h`), and vector abstractions (`simd_x64.h`, `simd_a64.h`),
   adding uniform-byte `memset` fast paths and a dual-backend `strlen`/`memchr` byte-scan accelerator.
-- Split `native/src/ocriscv_jit.c` (9,744 -> ~2,510 LOC) into shared Pass-1 frontend + dispatcher,
+- Split `native/src/aerovm_jit.c` (9,744 -> ~2,510 LOC) into shared Pass-1 frontend + dispatcher,
   capability-driven Pass-1.5 optimizer (`native/src/jit/jit_ir.h`, `jit_opt_common.h` with single-pass
   instruction trait gating), and isolated ISA backends (`native/src/jit/arch/x86_64/` and `aarch64/`).
 - Bridged previously AArch64-only optimizations onto x86-64 and enhanced codegen:
@@ -342,22 +342,22 @@ x86-64 (verified on a real AMD Ryzen 7 7840H host and under `qemu-x86_64`):
 
 Core / tooling architecture:
 - Pure-C full platform device foundation and standalone Linux boot client:
-  - Added `ocriscv_device_t` MMIO device-bus API to `libocriscv`
-    (`native/src/ocriscv_platform.c`) with device registration, reset/tick
+  - Added `aerovm_device_t` MMIO device-bus API to `libaerovm`
+    (`native/src/aerovm_platform.c`) with device registration, reset/tick
     fan-out and MMIO dispatch integrated into the pure-C control loop.
   - Added pure-C implementations and public APIs for UART16550
-    (`ocriscv_uart.c`, FIFO/IRQ/loopback/query tracking), SiFive Syscon,
-    CLINT, Goldfish RTC (`ocriscv_basic_dev.c`), QEMU fw_cfg MMIO/DMA,
+    (`aerovm_uart.c`, FIFO/IRQ/loopback/query tracking), SiFive Syscon,
+    CLINT, Goldfish RTC (`aerovm_basic_dev.c`), QEMU fw_cfg MMIO/DMA,
     linear 32bpp framebuffer with dirty tiles/present callback
-    (`ocriscv_framebuffer.c`), and VirtIO-MMIO v2 block device with file/memory
-    backends (`ocriscv_virtio_block.c`).
+    (`aerovm_framebuffer.c`), and VirtIO-MMIO v2 block device with file/memory
+    backends (`aerovm_virtio_block.c`).
   - Extended the control loop with device-bus dispatch, full single-hart Host
     SBI handling (legacy console/timer/IPI/fence/shutdown, BASE/TIME/sPI/RFNC/
     HSM/SRST/DBCN/PMU probes), WFI timer-advance wait, and Syscon shutdown/reboot.
-  - Added pure-C Linux/A20OS boot loader (`ocriscv_boot.c`): raw RISC-V Image
+  - Added pure-C Linux/A20OS boot loader (`aerovm_boot.c`): raw RISC-V Image
     and ELF64 loading, initrd placement, FDT generation at top-of-RAM, RV64GCV
     supervisor CSR setup and ISO9660 `/boot/Image` extraction.
-  - `ocriscv-cli` now creates the same platform device set with `--iso/--kernel/
+  - `aerovm` now creates the same platform device set with `--iso/--kernel/
     --initrd/--drive/--fb/--rtc/--fwcfg`, boots A20OS directly from
     `A20OS-Disk.iso` + `A20OS.img` with no JVM, reaches the A20OS shell prompt
     (`a20os:~#`), mounts the ext4 root via VirtIO block, and can dump
@@ -368,29 +368,29 @@ Core / tooling architecture:
     pass.
 
 - FDT construction, PLIC dispatch and the main control loop are now pure C in
-  `libocriscv`:
-  - `native/src/ocriscv_fdt.c` implements the complete QEMU-virt FDT v17
+  `libaerovm`:
+  - `native/src/aerovm_fdt.c` implements the complete QEMU-virt FDT v17
     builder (all legacy/EDK2/PCI/VirtIO/Sound/SB16/framebuffer/CPU-map nodes,
     64-byte rng-seed, ISA string including `_zicboz`, coherent
-    `riscv,cboz-block-size=64`) behind `ocriscv_fdt_build()`; `ocriscv-cli
+    `riscv,cboz-block-size=64`) behind `aerovm_fdt_build()`; `aerovm
     --dtb PATH` emits it directly. Java `DeviceTreeBuilder.build(Config)`
     delegates to the thin `NativeCpuBridge.buildFdt` binding when the native
     library is available (pure-Java builder retained as fallback). Fixed-seed
     C and Java outputs are byte-length/header identical and tree-identical
     ignoring only `rng-seed`.
-  - `native/src/ocriscv_plic.c` implements the full 63-source, 2-context-per-hart
+  - `native/src/aerovm_plic.c` implements the full 63-source, 2-context-per-hart
     QEMU-virt PLIC core (priorities/enables/thresholds, unsigned priority
     arbitration, pending/claimed/level semantics, byte/word/dword MMIO,
     claim/complete re-assert, state version, export/import/NBT-compatible
-    snapshot, reset) behind `ocriscv_plic_*` APIs. Java `PlicDevice` is a thin
+    snapshot, reset) behind `aerovm_plic_*` APIs. Java `PlicDevice` is a thin
     JNI binding that only synchronizes `MEIP`/`SEIP` into attached `CsrFile`s
     and invokes `HartWakeListener`s, with the pure-Java implementation retained
     as fallback when no native library is loaded.
-  - `native/src/ocriscv_control.c` provides the pure C platform control loop
-    (`ocriscv_control_create/reset/run`) covering reset initialization, sparse
+  - `native/src/aerovm_control.c` provides the pure C platform control loop
+    (`aerovm_control_create/reset/run`) covering reset initialization, sparse
     CLINT time, UART16550 MMIO/TX callback, PLIC MMIO and pending-MIP dispatch,
     Syscon finisher shutdown, SBI console/legacy timer ecalls, M-mode ECALL exit
-    codes and unhandled-trap reporting. `ocriscv-cli` now parses/loads ELF/flat
+    codes and unhandled-trap reporting. `aerovm` now parses/loads ELF/flat
     images and then runs entirely through this C control loop, with no duplicate
     loop/device logic in the CLI.
   - Tests: `make test-core` (`core_api_test.c` + `run_core_cli_test.sh`) covers
@@ -409,20 +409,20 @@ Core / tooling architecture:
     py1m 804.9ms -> 806.7ms. Workloads are within host noise (control-plane
     changes run outside guest JIT loops); boot did not regress.
   - macOS MAP_JIT compile verification: `make check-macos-hal` actually
-    cross-compiles `src/ocriscv_jit.c` and `src/ocriscv_native.c`
-    (`-DOCRISCV_NO_JNI`) with `clang --target=arm64-apple-macos11` against
+    cross-compiles `src/aerovm_jit.c` and `src/aerovm_core.c`
+    (``) with `clang --target=arm64-apple-macos11` against
     minimal system-header stubs (`tests/macos_stub_include`) into Mach-O arm64
     objects, and asserts the emitted undefined symbols include `_mmap`,
     `_pthread_jit_write_protect_np`, `_sys_icache_invalidate`, `_sysctlbyname`,
     defined `_rv64_host_has_sha2`, and no Linux `_memfd_create`. Runtime
     execution on physical Apple Silicon remains dependent on macOS/CI hardware,
     but the actual Apple compile path is now build-verified.
-- Pure C core library split (`make core` builds `native/build/libocriscv.a` and
-  `libocriscv.so` with `-DOCRISCV_NO_JNI`; no JVM/JNI dependency, verified zero
-  `Java_*` exports) and a standalone `ocriscv-cli` (`make cli`) that loads
+- Pure C core library split (`make core` builds `native/build/libaerovm.a` and
+  `libaerovm.so` with ``; no JVM/JNI dependency, verified zero
+  `Java_*` exports) and a standalone `aerovm` (`make cli`) that loads
   flat binaries or ELF64 RISC-V PT_LOAD segments, runs with the optimizing JIT
   by default (`--no-jit` for the C interpreter), maps UART16550 MMIO for console
-  output, and handles M-mode ECALL exit codes. `native/include/ocriscv.h`
+  output, and handles M-mode ECALL exit codes. `native/include/aerovm.h`
   exposes lifecycle, sparse RAM, register/PC/privilege, CLINT/slice execution,
   MMIO completion and JIT controls as a stable C API. `make test-core` runs a
   C API loop/MMIO test plus raw/ELF and JIT/interpreter CLI smoke tests; passes
@@ -433,7 +433,7 @@ Core / tooling architecture:
 JNI / Java session:
 - Lightweight Java state views: `NativeExecutionSession` now binds each hart's
   `RiscVCpu`, `FpUnit`, `VectorUnit`, and `CsrFile` directly to the native
-  `rv64_cpu_t` register/FPR/vector arrays and contiguous `jni_csrs` shadow via
+  `aerovm_cpu_t` register/FPR/vector arrays and contiguous `jni_csrs` shadow via
   `LongBuffer` views. Register/FP/vector getters/setters (`getReg`, `setReg`,
   `FpUnit.getRawReg`, `VectorUnit.getRawLong`, etc.) and CSR readers/writers
   operate on native memory in direct mode; boot-only initial attach copies Java
@@ -452,7 +452,7 @@ JNI / Java session:
   loop50 1053.7 -> 1033.0ms, true50 161.0 -> 155.9ms, py1m 804.6 -> 803.6ms.
   A64/x86 parity, core/CLI, and 50 JUnit tests pass on both hosts.
 - Zero-copy DirectByteBuffer state and slice handoff: native hart state is the
-  single source of truth (`rv64_cpu_t.regs/fregs/vregs` plus a contiguous
+  single source of truth (`aerovm_cpu_t.regs/fregs/vregs` plus a contiguous
   `jni_csrs[33]` CSR mirror). `NativeExecutionSession` binds DirectByteBuffers
   to those native arrays and the CSR mirror, writes register/vector/CSR state
   directly into native memory before a slice, and reads native memory directly
@@ -539,7 +539,7 @@ AArch64:
   loop50 1088.0ms -> 1092.3ms, true50 246.5ms -> 232.7ms, py1m 807.6ms ->
   801.2ms; hot paths are neutral within host noise with no regression, so
   Tier-0 is limited to actually-truncated cold windows rather than all TBs.
-- Multi-context SoftMMU + SATP ASID support (in `rv64_cpu_t` / `CsrFile` /
+- Multi-context SoftMMU + SATP ASID support (in `aerovm_cpu_t` / `CsrFile` /
   x86 SATP inline): preserve the 16-bit satp.ASID field, cache 4 recent satp
   contexts x 3 privilege/SUM banks, and issue ASID-targeted SFENCE.VMA
   invalidation. Instrumented DiskBoot workload: SoftMMU fills fell from
@@ -887,7 +887,7 @@ Remaining deferred architectural notes (not required for this criterion pass):
 
 ## Pure-C platform/host-services parity pass
 
-The pure-C `libocriscv` core now implements the Minecraft mod's device and host-service
+The pure-C `libaerovm` core now implements the Minecraft mod's device and host-service
 surface independently of the JVM and Minecraft:
 
 - Devices: UART16550, Syscon, CLINT, Goldfish RTC, fw_cfg, framebuffer, PFlash CFI01
@@ -901,11 +901,11 @@ surface independently of the JVM and Minecraft:
   UEFI PE32+ relocation loader, FAT12/16/32 ESP reader with VFAT LFN, GPT/MBR/El Torito
   scanner, UEFI NVRAM sparse tri-state snapshot codec; ARP/IPv4/ICMP/DHCP/DNS + UDP/TCP
   forwarding-hook user-mode network stack; RAM/CPU snapshot export/import/file APIs.
-- Standalone client: `native/build/ocriscv-cli` exposes every device (`--pflash`,
+- Standalone client: `native/build/aerovm` exposes every device (`--pflash`,
   `--virtio-*`, `--pci`, `--bochs-display`, `--xhci`, `--ac97`, `--hda`, `--sb16`, ...),
   auto-detects all disk image formats on `--drive`/`--scsi-drive`/`--virtio-pci-blk`,
   supports `--snapshot-save/--snapshot-load`, `--disk-info`, and `--iso-list`.
-- Java integration: `com.ocriscv.platform.NativePlatformBridge` exposes the C host services
+- Java integration: `com.aerovm.platform.NativePlatformBridge` exposes the C host services
   through JNI (19 platform entry points + Syscon device) with graceful Java fallback;
   `ImaAdpcmCodec`, `VirtualDiskImageFactory`/`NativeDiskImageReader` and `SysconDevice` route
   through the native core when the library is loaded.
@@ -920,14 +920,14 @@ Verification (no JIT translation or hot-path code changed in this pass):
 
 ### Additional pure-C parity additions (second pass)
 
-- **ScreenT4 Stream V3**: pure-C tile codec (`ocriscv_screen_stream_encode/decode/validate`) with
+- **ScreenT4 Stream V3**: pure-C tile codec (`aerovm_screen_stream_encode/decode/validate`) with
   zlib-wrapped 32x32 tile ops (COPY_RECT, SOLID, PALETTE4/8, XOR delta, raw RGB24, RGB565) and
   chunk slicing; tested on keyframes, P-frames, all six ops, malformed streams and pixel equality.
-- **GPT repair**: pure-C `ocriscv_gpt_repair_after_download()` with CRC32 validation, primary/backup
+- **GPT repair**: pure-C `aerovm_gpt_repair_after_download()` with CRC32 validation, primary/backup
   GPT relocation and protective-MBR update/synthesis; tested including primary recovery from backup.
 - **Network host backend**: POSIX socket backend for the pure-C user-mode stack (getaddrinfo DNS,
   UDP NAT sockets, TCP proxy with handshake/data/ACK); tested with localhost UDP echo, DNS and TCP
-  connections; `ocriscv-cli --virtio-net` attaches it by default.
+  connections; `aerovm --virtio-net` attaches it by default.
 - **USB HID**: pure-C boot keyboard and absolute tablet (descriptors, HID class requests, LED state,
   report queues, coalesced tablet moves); xHCI now exposes default keyboard/tablet on ports 1/2.
 - **Java native routing**: `GoldfishRtcDevice` (external-time RTC core + state/NBT bridge),
@@ -955,13 +955,13 @@ Verification (no JIT translation or hot-path code changed in this pass):
 
 ### Fourth parity pass (pure-C DEFLATE compressor + UEFI NVRAM Java routing)
 
-- Added `ocriscv_zlib_compress()`: a pure-C fixed-Huffman LZ77 DEFLATE compressor
+- Added `aerovm_zlib_compress()`: a pure-C fixed-Huffman LZ77 DEFLATE compressor
   (hash-chain matcher, lazy stored-block fallback for incompressible payloads), paired
-  with the existing stored/fixed/dynamic RFC1951 inflater. `ocriscv_zlib_compress_stored()`
+  with the existing stored/fixed/dynamic RFC1951 inflater. `aerovm_zlib_compress_stored()`
   remains unchanged for callers/tests that expect raw stored streams.
-- Added `ocriscv_uefi_nvram_encode_sparse()` / `ocriscv_uefi_nvram_decode_sparse()` so
+- Added `aerovm_uefi_nvram_encode_sparse()` / `aerovm_uefi_nvram_decode_sparse()` so
   independent C clients and JNI share the exact tri-state sparse NVRAM format without
-  materializing a 32 MiB flash image. `ocriscv_uefi_nvram_encode()` now uses the pure-C
+  materializing a 32 MiB flash image. `aerovm_uefi_nvram_encode()` now uses the pure-C
   compressed encoder; decode validates header/geometry/CRC32/DEFLATE/sentinel/`_FVH`
   before atomically loading pages.
 - Added JNI `nativeNvramEncode`/`nativeNvramDecode` in `NativePlatformBridge`.
@@ -981,7 +981,7 @@ Verification (no JIT translation or hot-path code changed in this pass):
 ### Fifth parity pass (pure-C Linux Image/ELF/initrd/FDT boot routing)
 
 - Added JNI `nativeBootLinux` in `NativePlatformBridge`, exposing the pure-C
-  `ocriscv_boot_linux_image()` core to the Java mod. The C loader validates RISC-V
+  `aerovm_boot_linux_image()` core to the Java mod. The C loader validates RISC-V
   ELF64 machine/segments (now rejecting non-RV64 ELF and out-of-RAM PT_LOAD segments),
   loads Linux `Image` or ELF64 kernels, places optional initrd and generated FDT,
   applies an optional 64-byte `/chosen/rng-seed`, and resets hart 0 into Supervisor
@@ -1004,7 +1004,7 @@ Verification (no JIT translation or hot-path code changed in this pass):
 ### Sixth parity pass (GPT repair Mode A Java routing)
 
 - Added JNI `nativeGptRepairBackend` with a synchronous Java `BlockBackend` callback
-  adapter invoking the pure-C `ocriscv_gpt_repair_after_download()` core directly on
+  adapter invoking the pure-C `aerovm_gpt_repair_after_download()` core directly on
   the live backend (no full-disk copy), and a `NativePlatformBridge.gptRepairBackend()`
   wrapper. C GPT parsing now also rejects oversized partition-entry tables before
   unsigned LBA subtraction.
@@ -1025,7 +1025,7 @@ Verification (no JIT translation or hot-path code changed in this pass):
 
 ### GPT repair Mode B extension
 
-- Added pure-C `ocriscv_gpt_auto_heal_on_open()` implementing the non-destructive open-time
+- Added pure-C `aerovm_gpt_auto_heal_on_open()` implementing the non-destructive open-time
   guard: O(1) healthy fast path, power-of-two backup probing, pre-write all-zero check on
   `[newBackupTblLba .. diskLastLba]`, primary-only repair preserving a valid smaller Backup
   `LastUsableLBA`, and protective-MBR update/synthesis. Added JNI
@@ -1042,10 +1042,10 @@ Verification (no JIT translation or hot-path code changed in this pass):
 
 - Fixed pure-C FAT parity gaps: FAT32 root directory cluster lookup, VFAT LFN
   UTF-8/surrogate decoding and sequence clearing, NTRes short-name lowercase flags,
-  and added public `ocriscv_fat_stat()`.
+  and added public `aerovm_fat_stat()`.
 - Added callback-backed JNI FAT APIs (`nativeFatProbeBackend`, `nativeFatStatBackend`,
   `nativeFatListBackend`, `nativeFatReadFileBackend`) that open the live Java
-  `BlockBackend` transiently through the pure-C `ocriscv_fat_*` core with no native
+  `BlockBackend` transiently through the pure-C `aerovm_fat_*` core with no native
   handle leak. `FatEspReader.open/exists/listDirectory/readFile` route through C when
   available and preserve the exact Java limit/error/fallback behavior.
 - Fixed pure-C firmware scanner parity: bounds-checked El Torito FAT size probe,
@@ -1065,7 +1065,7 @@ Verification (no JIT translation or hot-path code changed in this pass):
 
 - Extended the pure-C Bochs display core for standalone (bus/framebuffer-optional)
   use with public MMIO read/write, preferred-resolution update, reset, EDID copy, and
-  full register-state export/import APIs (`ocriscv_bochs_state_t`), preserving the
+  full register-state export/import APIs (`aerovm_bochs_state_t`), preserving the
   attached PCI-bus/framebuffer behavior used by the CLI.
 - Added JNI Bochs APIs in `NativePlatformBridge`; `BochsDisplayPciDevice` now delegates
   its EDID/DISPI/VGA/QEXT BAR2 register state, mode-set detection, EDID generation,
@@ -1080,7 +1080,7 @@ Verification (no JIT translation or hot-path code changed in this pass):
 ### Ninth parity pass (PFlash CFI01 Java device routing)
 
 - Extended pure-C PFlash core with observer callbacks (`on_mode`/`on_bytes`/`on_fill`),
-  full CFI state export/import (`ocriscv_pflash_state_t`), sparse page import, dirty
+  full CFI state export/import (`aerovm_pflash_state_t`), sparse page import, dirty
   generation helpers, raw byte read, and page classification; write-buffer commits coalesce
   contiguous entries exactly like the Java listener contract.
 - Added JNI PFlash APIs and routed `PFlashCfi01Device` read/write CFI01 state machine,
@@ -1123,7 +1123,7 @@ Verification (no JIT translation or hot-path code changed in this pass):
     variant was measured ~1.8% slower on the list loop and was replaced.
   - Added `check_load_page_cache` covering zero-page allocation, store-driven
     invalidation, repeated same-page hits and budget-tail TBs.
-- P2 state-machine branches / short TB overhead (`ocriscv_jit.c`,
+- P2 state-machine branches / short TB overhead (`aerovm_jit.c`,
   `jit_a64_emit.h`, `jit_a64_translate.h`):
   - Forward conditional branches during Pass 1 now continue tracing their
     fall-through path in the same TB; the taken path is an out-of-line
@@ -1144,7 +1144,7 @@ Verification (no JIT translation or hot-path code changed in this pass):
     boot marker measured ~0.311 s vs ~0.293 s pre-optimization on this host
     (the uncapped trace was ~0.333 s); CoreMark/Dhrystone/hot-loop gains below
     remain.
-- P3 ASID TLB flush (`ocriscv_native.h`, `ocriscv_native.c`):
+- P3 ASID TLB flush (`aerovm_core.h`, `aerovm_core.c`):
   - Added per-hart `tlb_asid_gen[65536]`, an `asid_gen` stamp on each TLB
     entry, and 8 KiB per-ASID superpage presence bits. TLB hits, superpage
     prefills and fetch superpage recording validate the stamp; `SFENCE.VMA x0,asid`
@@ -1226,7 +1226,7 @@ throughput gains are +30.5% CoreMark and +14.4% Dhrystone.)
 
 ### x86_64 follow-up pass
 
-- Shift-pair extension fusion (`x64_find_ext_fuses` in `ocriscv_jit.c`):
+- Shift-pair extension fusion (`x64_find_ext_fuses` in `aerovm_jit.c`):
   - The x86_64 backend now fuses `SLLI/SLLIW k` followed by matching
     `SRLI/SRLIW/SRAI/SRAIW k` into a single `MOVSX/MOVZX/MOVSXD/MOV` for
     common 8/16/32-bit widths, including interleaved pure-ALU instructions and

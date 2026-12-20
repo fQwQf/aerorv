@@ -1,6 +1,6 @@
-# OC-RISC-V External SoC Peripheral & Custom ISA Plugin Template
+# AeroVM External SoC Peripheral & Custom ISA Plugin Template
 
-This directory is a self-contained, zero-link C11 scaffold for building external hardware & ISA plugins against `ocriscv_plugin.h` (ABI v1) without modifying or recompiling `libocriscv` / `ocriscv-cli`.
+This directory is a self-contained, zero-link C11 scaffold for building external hardware & ISA plugins against `aerovm_plugin.h` (ABI v1) without modifying or recompiling `libaerovm` / `aerovm`.
 
 ## Included Components
 
@@ -18,6 +18,6 @@ This directory is a self-contained, zero-link C11 scaffold for building external
 # Build the standalone shared library (.so / .dylib / .dll)
 make
 
-# Run end-to-end verification against ocriscv-cli (tests both .board and dtc .dtb modes)
-make test OCRISCV_CLI=/path/to/ocriscv-cli
+# Run end-to-end verification against aerovm (tests both .board and dtc .dtb modes)
+make test AEROVM_CLI=/path/to/aerovm
 ```

@@ -1,11 +1,11 @@
-#ifndef OCRISCV_CORE_JIT_HELPERS_H
-#define OCRISCV_CORE_JIT_HELPERS_H
+#ifndef AEROVM_CORE_JIT_HELPERS_H
+#define AEROVM_CORE_JIT_HELPERS_H
 
 /* ============================================================================
  * Instruction Fetch (Fast Bare & Fast Sv39 TLB Paths + Exact Slow Path)
  * ========================================================================== */
 
-RV_INLINE bool fetch16_phys(const rv64_cpu_t *ctx, uint64_t pa, uint16_t *out_half,
+RV_INLINE bool fetch16_phys(const aerovm_cpu_t *ctx, uint64_t pa, uint16_t *out_half,
                             uint64_t *trap_cause, uint64_t *trap_tval) {
     if (RV_LIKELY(ram_in_bounds(ctx, pa, 2ULL))) {
         *out_half = ram_read_u16_off(ctx, pa - ctx->machine->ram_base);
@@ -26,10 +26,10 @@ RV_INLINE bool fetch16_phys(const rv64_cpu_t *ctx, uint64_t pa, uint16_t *out_ha
     return false;
 }
 
-RV_INLINE bool fetch_insn(rv64_cpu_t *ctx, uint32_t *out_insn, int *out_len,
+RV_INLINE bool fetch_insn(aerovm_cpu_t *ctx, uint32_t *out_insn, int *out_len,
                           uint64_t *trap_cause, uint64_t *trap_tval) {
     uint64_t pc = ctx->pc;
-    bool has_c = (ctx->isa.ext_mask & OCRISCV_EXT_C) != 0ULL;
+    bool has_c = (ctx->isa.ext_mask & AEROVM_EXT_C) != 0ULL;
     if (RV_UNLIKELY((pc & (has_c ? 1ULL : 3ULL)) != 0ULL)) {
         *trap_cause = RV_CAUSE_INSN_MISALIGNED;
         *trap_tval = pc;
@@ -39,7 +39,7 @@ RV_INLINE bool fetch_insn(rv64_cpu_t *ctx, uint32_t *out_insn, int *out_len,
     uint16_t low16;
     if (ctx->privilege == RV_PRIV_M || ctx->satp == 0ULL) {
         /* Ultra-fast M-mode / Bare RAM fetch path */
-        const rv64_machine_t *m = ctx->machine;
+        const aerovm_vm_core_t *m = ctx->machine;
         uint64_t off = pc - m->ram_base;
         if (RV_LIKELY(m->ram_size >= 4ULL && off <= m->ram_size - 4ULL &&
                       (off & RV_RAM_PAGE_MASK) <= RV_RAM_PAGE_SIZE - 4U)) {
@@ -177,7 +177,7 @@ RV_INLINE bool fetch_insn(rv64_cpu_t *ctx, uint32_t *out_insn, int *out_len,
  * CLINT Sync Helper
  * ========================================================================== */
 
-RV_INLINE void clint_sync_to_cpu(rv64_cpu_t *ctx, uint64_t mtime, uint64_t mtimecmp,
+RV_INLINE void clint_sync_to_cpu(aerovm_cpu_t *ctx, uint64_t mtime, uint64_t mtimecmp,
                                  uint64_t stimecmp, bool sbi_timer_armed, int msip) {
     ctx->time_value = mtime;
     uint64_t set_bits = 0ULL;
@@ -206,7 +206,7 @@ RV_INLINE void clint_sync_to_cpu(rv64_cpu_t *ctx, uint64_t mtime, uint64_t mtime
  * TCG Zero-Fallback Typed C Runtime Helpers (100% Interpreter Parity!)
  * ========================================================================== */
 
-void rv64_clint_flush_steps(rv64_cpu_t *ctx, int64_t current_r12) {
+void rv64_clint_flush_steps(aerovm_cpu_t *ctx, int64_t current_r12) {
     rv64_clint_live_t *clint = ctx->jit_clint_live;
     if (clint == NULL) {
         return;
@@ -230,7 +230,7 @@ void rv64_clint_flush_steps(rv64_cpu_t *ctx, int64_t current_r12) {
     }
 }
 
-int rv64_jit_handle_trap_raw(rv64_cpu_t *ctx, uint64_t cause, uint64_t tval) {
+int rv64_jit_handle_trap_raw(aerovm_cpu_t *ctx, uint64_t cause, uint64_t tval) {
     return handle_trap(ctx, cause, tval);
 }
 
@@ -285,10 +285,10 @@ bool rv64_host_has_sha2(void) {
 
 static uint8_t s_jit_plugin_zero_page[4096];
 
-uint8_t *rv64_jit_translate_ram(rv64_cpu_t *ctx, uint64_t guest_va, bool is_write, uint32_t *out_page_rem) {
+uint8_t *rv64_jit_translate_ram(aerovm_cpu_t *ctx, uint64_t guest_va, bool is_write, uint32_t *out_page_rem) {
     if (out_page_rem != NULL) *out_page_rem = 0U;
     if (ctx == NULL || ctx->machine == NULL) return NULL;
-    rv64_machine_t *m = ctx->machine;
+    aerovm_vm_core_t *m = ctx->machine;
     if (ctx->privilege == RV_PRIV_M && (ctx->mstatus & RV_MSTATUS_MPRV) != 0ULL) return NULL;
 
     uint64_t pa = guest_va;
@@ -321,7 +321,7 @@ uint8_t *rv64_jit_translate_ram(rv64_cpu_t *ctx, uint64_t guest_va, bool is_writ
     }
 }
 
-int rv64_jit_step_guest_insn(rv64_cpu_t *ctx, uint32_t insn, uint64_t pc, uint8_t len) {
+int rv64_jit_step_guest_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t pc, uint8_t len) {
     if (ctx == NULL) return 0;
     ctx->pc = pc;
     uint64_t seq_next = pc + (uint64_t)len;
@@ -385,7 +385,7 @@ int rv64_jit_step_guest_insn(rv64_cpu_t *ctx, uint32_t insn, uint64_t pc, uint8_
     return 0;
 }
 
-int64_t rv64_jit_helper_trap(rv64_cpu_t *ctx, uint64_t cause, uint64_t tval, uint64_t retired_before) {
+int64_t rv64_jit_helper_trap(aerovm_cpu_t *ctx, uint64_t cause, uint64_t tval, uint64_t retired_before) {
     int tres = handle_trap(ctx, cause, tval);
     if (tres == RV_EXIT_UNHANDLED_TRAP) {
         ctx->jit_exit_code = RV_EXIT_UNHANDLED_TRAP;
@@ -398,7 +398,7 @@ int64_t rv64_jit_helper_trap(rv64_cpu_t *ctx, uint64_t cause, uint64_t tval, uin
     return (int64_t)(retired_before + 1ULL);
 }
 
-int64_t rv64_jit_helper_ld_slow(rv64_cpu_t *ctx, uint64_t insn64, uint64_t insn_len, uint64_t retired_before) {
+int64_t rv64_jit_helper_ld_slow(aerovm_cpu_t *ctx, uint64_t insn64, uint64_t insn_len, uint64_t retired_before) {
     if (ctx->softmmu_fault_pending != 0U) {
         ctx->softmmu_fault_pending = 0U;
         return rv64_jit_helper_trap(ctx, ctx->softmmu_fault_cause, ctx->softmmu_fault_tval, retired_before);
@@ -455,7 +455,7 @@ int64_t rv64_jit_helper_ld_slow(rv64_cpu_t *ctx, uint64_t insn64, uint64_t insn_
     return (int64_t)retired_before;
 }
 
-int64_t rv64_jit_helper_st_slow(rv64_cpu_t *ctx, uint64_t insn64, uint64_t insn_len, uint64_t retired_before) {
+int64_t rv64_jit_helper_st_slow(aerovm_cpu_t *ctx, uint64_t insn64, uint64_t insn_len, uint64_t retired_before) {
     if (ctx->softmmu_fault_pending != 0U) {
         ctx->softmmu_fault_pending = 0U;
         return rv64_jit_helper_trap(ctx, ctx->softmmu_fault_cause, ctx->softmmu_fault_tval, retired_before);
@@ -489,7 +489,7 @@ int64_t rv64_jit_helper_st_slow(rv64_cpu_t *ctx, uint64_t insn64, uint64_t insn_
     return (int64_t)retired_before;
 }
 
-int64_t rv64_jit_helper_amo_slow(rv64_cpu_t *ctx, uint64_t insn64, uint64_t insn_len, uint64_t retired_before) {
+int64_t rv64_jit_helper_amo_slow(aerovm_cpu_t *ctx, uint64_t insn64, uint64_t insn_len, uint64_t retired_before) {
     if (ctx->softmmu_fault_pending != 0U) {
         ctx->softmmu_fault_pending = 0U;
         return rv64_jit_helper_trap(ctx, ctx->softmmu_fault_cause, ctx->softmmu_fault_tval, retired_before);
@@ -509,11 +509,11 @@ int64_t rv64_jit_helper_amo_slow(rv64_cpu_t *ctx, uint64_t insn64, uint64_t insn
     return (int64_t)(retired_before + 1ULL);
 }
 
-static uint64_t rv64_clint_live_refresh_time(rv64_cpu_t *ctx, rv64_clint_live_t *clint);
+static uint64_t rv64_clint_live_refresh_time(aerovm_cpu_t *ctx, rv64_clint_live_t *clint);
 
 #include "../sbi/sbi_fastpath.h"
 
-int64_t rv64_jit_helper_ecall(rv64_cpu_t *ctx, uint64_t insn_len, uint64_t retired_before,
+int64_t rv64_jit_helper_ecall(aerovm_cpu_t *ctx, uint64_t insn_len, uint64_t retired_before,
                              uint64_t r12_tb_start) {
     if (ctx->privilege == RV_PRIV_U) {
         return rv64_jit_helper_trap(ctx, RV_CAUSE_ECALL_U, 0ULL, retired_before);
@@ -537,7 +537,7 @@ int64_t rv64_jit_helper_ecall(rv64_cpu_t *ctx, uint64_t insn_len, uint64_t retir
     return (int64_t)retired_before;
 }
 
-int64_t rv64_jit_helper_wfi(rv64_cpu_t *ctx, uint64_t insn_len, uint64_t retired_before, uint64_t r12_tb_start) {
+int64_t rv64_jit_helper_wfi(aerovm_cpu_t *ctx, uint64_t insn_len, uint64_t retired_before, uint64_t r12_tb_start) {
     if (ctx->privilege == RV_PRIV_U ||
         (ctx->privilege == RV_PRIV_S && (ctx->mstatus & RV_MSTATUS_TW) != 0ULL)) {
         return rv64_jit_helper_trap(ctx, RV_CAUSE_ILLEGAL_INSN, 0x10500073ULL, retired_before);
@@ -554,7 +554,7 @@ int64_t rv64_jit_helper_wfi(rv64_cpu_t *ctx, uint64_t insn_len, uint64_t retired
     return (int64_t)(retired_before + 1ULL);
 }
 
-int64_t rv64_jit_helper_csr(rv64_cpu_t *ctx, uint64_t insn64, uint64_t packed_len_ret, uint64_t r12_tb_start) {
+int64_t rv64_jit_helper_csr(aerovm_cpu_t *ctx, uint64_t insn64, uint64_t packed_len_ret, uint64_t r12_tb_start) {
     uint32_t insn = (uint32_t)insn64;
     uint32_t insn_len = (uint32_t)(packed_len_ret & 0xFFULL);
     uint64_t retired_before = packed_len_ret >> 8;
@@ -581,7 +581,7 @@ int64_t rv64_jit_helper_csr(rv64_cpu_t *ctx, uint64_t insn64, uint64_t packed_le
     return (int64_t)(retired_before + 1ULL);
 }
 
-int64_t rv64_jit_helper_cbo_zero(rv64_cpu_t *ctx, uint64_t insn64, uint64_t packed_len_ret,
+int64_t rv64_jit_helper_cbo_zero(aerovm_cpu_t *ctx, uint64_t insn64, uint64_t packed_len_ret,
                                  uint64_t r12_tb_start) {
     uint32_t insn = (uint32_t)insn64;
     uint32_t insn_len = (uint32_t)(packed_len_ret & 0xFFULL);
@@ -599,7 +599,7 @@ int64_t rv64_jit_helper_cbo_zero(rv64_cpu_t *ctx, uint64_t insn64, uint64_t pack
     return (int64_t)(retired_before + 1ULL);
 }
 
-int64_t rv64_jit_helper_custom_insn(rv64_cpu_t *ctx, uint64_t insn64, uint64_t packed_len_ret,
+int64_t rv64_jit_helper_custom_insn(aerovm_cpu_t *ctx, uint64_t insn64, uint64_t packed_len_ret,
                                     uint64_t r12_tb_start) {
     uint32_t insn = (uint32_t)insn64;
     uint32_t insn_len = (uint32_t)(packed_len_ret & 0xFFULL);
@@ -608,7 +608,7 @@ int64_t rv64_jit_helper_custom_insn(rv64_cpu_t *ctx, uint64_t insn64, uint64_t p
     rv64_clint_flush_steps(ctx, r12_at_insn);
     uint32_t op = insn & 0x7FU;
     uint32_t slot = (op == 0x0BU) ? 0U : (op == 0x2BU) ? 1U : (op == 0x5BU) ? 2U : 3U;
-    rv64_machine_t *m = ctx->machine;
+    aerovm_vm_core_t *m = ctx->machine;
     uint64_t next_pc = ctx->pc + (uint64_t)insn_len;
     if (m == NULL || m->custom_insn[slot] == NULL ||
         !m->custom_insn[slot](m->public_handle, ctx->hart_id, insn, m->custom_insn_user[slot], &next_pc)) {
@@ -619,7 +619,7 @@ int64_t rv64_jit_helper_custom_insn(rv64_cpu_t *ctx, uint64_t insn64, uint64_t p
     return (int64_t)(retired_before + 1ULL);
 }
 
-int64_t rv64_jit_helper_fp_mid(rv64_cpu_t *ctx, uint64_t insn64) {
+int64_t rv64_jit_helper_fp_mid(aerovm_cpu_t *ctx, uint64_t insn64) {
     uint32_t insn = (uint32_t)insn64;
     uint32_t op   = insn & 0x7FU;
     uint64_t tc = 0ULL;
@@ -632,7 +632,7 @@ int64_t rv64_jit_helper_fp_mid(rv64_cpu_t *ctx, uint64_t insn64) {
     return 0;
 }
 
-int64_t rv64_jit_helper_vec(rv64_cpu_t *ctx, uint64_t insn64, uint64_t packed_len_ret, uint64_t r12_tb_start) {
+int64_t rv64_jit_helper_vec(aerovm_cpu_t *ctx, uint64_t insn64, uint64_t packed_len_ret, uint64_t r12_tb_start) {
     (void)r12_tb_start;
     uint32_t insn = (uint32_t)insn64;
     uint32_t op   = insn & 0x7FU;
@@ -655,7 +655,7 @@ int64_t rv64_jit_helper_vec(rv64_cpu_t *ctx, uint64_t insn64, uint64_t packed_le
     return (int64_t)(retired_before + 1ULL);
 }
 
-int64_t rv64_jit_helper_vec_slow(rv64_cpu_t *ctx, uint64_t insn64, uint64_t insn_len, uint64_t retired_before) {
+int64_t rv64_jit_helper_vec_slow(aerovm_cpu_t *ctx, uint64_t insn64, uint64_t insn_len, uint64_t retired_before) {
     if (ctx->softmmu_fault_pending != 0U) {
         ctx->softmmu_fault_pending = 0U;
         return rv64_jit_helper_trap(ctx, ctx->softmmu_fault_cause, ctx->softmmu_fault_tval, retired_before);
@@ -679,7 +679,7 @@ int64_t rv64_jit_helper_vec_slow(rv64_cpu_t *ctx, uint64_t insn64, uint64_t insn
     return (int64_t)(retired_before + 1ULL);
 }
 
-int64_t rv64_jit_helper_vec_mid(rv64_cpu_t *ctx, uint64_t insn64) {
+int64_t rv64_jit_helper_vec_mid(aerovm_cpu_t *ctx, uint64_t insn64) {
     uint32_t insn = (uint32_t)insn64;
     uint32_t op   = insn & 0x7FU;
     uint64_t tc = 0ULL;
@@ -705,7 +705,7 @@ int64_t rv64_jit_helper_vec_mid(rv64_cpu_t *ctx, uint64_t insn64) {
     return 0;
 }
 
-static uint64_t rv64_clint_live_refresh_time(rv64_cpu_t *ctx, rv64_clint_live_t *clint) {
+static uint64_t rv64_clint_live_refresh_time(aerovm_cpu_t *ctx, rv64_clint_live_t *clint) {
     uint64_t live = 0ULL;
     if (clint != NULL && clint->has_clint) {
         if (RV_LIKELY(rv_read_machine_live_mtime(ctx->machine, &live))) {
@@ -729,7 +729,7 @@ static uint64_t rv64_clint_live_refresh_time(rv64_cpu_t *ctx, rv64_clint_live_t 
     return ctx->time_value;
 }
 
-uint64_t rv64_jit_helper_rdtime(rv64_cpu_t *ctx) {
+uint64_t rv64_jit_helper_rdtime(aerovm_cpu_t *ctx) {
     rv64_clint_live_t *clint = ctx->jit_clint_live;
     if (RV_LIKELY(clint != NULL && clint->has_clint)) {
         uint64_t t = rv64_clint_live_refresh_time(ctx, clint);
@@ -742,17 +742,17 @@ uint64_t rv64_jit_helper_rdtime(rv64_cpu_t *ctx) {
     return rv64_clint_live_refresh_time(ctx, clint);
 }
 
-uint64_t rv64_jit_helper_rdtime_at(rv64_cpu_t *ctx, uint64_t r12_at_insn) {
+uint64_t rv64_jit_helper_rdtime_at(aerovm_cpu_t *ctx, uint64_t r12_at_insn) {
     rv64_clint_flush_steps(ctx, (int64_t)r12_at_insn);
     return rv64_jit_helper_rdtime(ctx);
 }
 
-static void destroy_machine(rv64_machine_t *m) {
+static void destroy_machine(aerovm_vm_core_t *m) {
     if (m == NULL) {
         return;
     }
     for (uint32_t h = 0U; h < m->num_harts; h++) {
-        rv64_cpu_t *hart = m->harts[h];
+        aerovm_cpu_t *hart = m->harts[h];
         if (hart != NULL) {
             rv64_jit_destroy(hart);
             softmmu_destroy(hart);
@@ -773,7 +773,7 @@ static void destroy_machine(rv64_machine_t *m) {
     free(m);
 }
 
-static rv64_machine_t *create_machine(uint64_t ramBase, uint64_t ramSize, uint32_t numHarts) {
+static aerovm_vm_core_t *create_machine(uint64_t ramBase, uint64_t ramSize, uint32_t numHarts) {
     if (ramSize > RV_MAX_NATIVE_RAM_BYTES) {
         return NULL;
     }
@@ -783,7 +783,7 @@ static rv64_machine_t *create_machine(uint64_t ramBase, uint64_t ramSize, uint32
     if (numHarts > RV_MAX_HARTS) {
         numHarts = RV_MAX_HARTS;
     }
-    rv64_machine_t *m = (rv64_machine_t *)calloc(1U, sizeof(rv64_machine_t));
+    aerovm_vm_core_t *m = (aerovm_vm_core_t *)calloc(1U, sizeof(aerovm_vm_core_t));
     if (m == NULL) {
         return NULL;
     }
@@ -807,7 +807,7 @@ static rv64_machine_t *create_machine(uint64_t ramBase, uint64_t ramSize, uint32
     for (uint32_t h = 0U; h < numHarts; h++) {
         m->clint_mtimecmp[h] = UINT64_MAX;
         m->clint_stimecmp[h] = UINT64_MAX;
-        rv64_cpu_t *hart = (rv64_cpu_t *)calloc(1U, sizeof(rv64_cpu_t));
+        aerovm_cpu_t *hart = (aerovm_cpu_t *)calloc(1U, sizeof(aerovm_cpu_t));
         if (hart == NULL) {
             destroy_machine(m);
             return NULL;
@@ -822,7 +822,7 @@ static rv64_machine_t *create_machine(uint64_t ramBase, uint64_t ramSize, uint32
             destroy_machine(m);
             return NULL;
         }
-        hart->isa = k_ocriscv_cpu_profiles[0].isa;
+        hart->isa = k_aerovm_cpu_profiles[0].isa;
         hart->isa_customized = 0U;
         hart->tlb_epoch = 1U;
         hart->time_value = 0ULL;
@@ -833,7 +833,7 @@ static rv64_machine_t *create_machine(uint64_t ramBase, uint64_t ramSize, uint32
     return m;
 }
 
-static inline int64_t slice_state_dirty_out(const rv64_cpu_t *ctx) {
+static inline int64_t slice_state_dirty_out(const aerovm_cpu_t *ctx) {
 #if RV_JIT_A64
     return (int64_t)(ctx->state_dirty | RV_STATE_DIRTY_VALID);
 #else
@@ -843,7 +843,7 @@ static inline int64_t slice_state_dirty_out(const rv64_cpu_t *ctx) {
 }
 
 static int32_t run_hart_slice_core_raw(
-    rv64_cpu_t *ctx, int32_t maxSteps, const int64_t *cparams, int64_t out[14]) {
+    aerovm_cpu_t *ctx, int32_t maxSteps, const int64_t *cparams, int64_t out[14]) {
     if (out == NULL) {
         return RV_EXIT_BUDGET;
     }
@@ -855,7 +855,7 @@ static int32_t run_hart_slice_core_raw(
         return RV_EXIT_BUDGET;
     }
 
-    rv64_machine_t *m = ctx->machine;
+    aerovm_vm_core_t *m = ctx->machine;
     bool has_clint = (cparams != NULL);
     bool live_wallclock = false;
     uint64_t mtime = ctx->time_value;
@@ -1284,7 +1284,7 @@ static int32_t run_hart_slice_core_raw(
     return (int32_t)exit_code;
 }
 
-static bool complete_mmio_core(rv64_cpu_t *ctx, uint64_t readValue, bool fault,
+static bool complete_mmio_core(aerovm_cpu_t *ctx, uint64_t readValue, bool fault,
                                uint64_t faultCause, uint64_t faultTval, bool clearUnhandledFlag) {
     if (ctx == NULL || ctx->mmio_pending == 0) {
         return false;
@@ -1295,11 +1295,9 @@ static bool complete_mmio_core(rv64_cpu_t *ctx, uint64_t readValue, bool fault,
         int tres = handle_trap(ctx, faultCause, faultTval);
         if (tres == RV_EXIT_UNHANDLED_TRAP) {
             ctx->unhandled_trap_pending = clearUnhandledFlag ? 0 : 1;
-            jni_views_pack_csrs(ctx);
             return true;
         }
         ctx->clint_insn_accum++;
-        jni_views_pack_csrs(ctx);
         return false;
     }
 
@@ -1339,8 +1337,7 @@ static bool complete_mmio_core(rv64_cpu_t *ctx, uint64_t readValue, bool fault,
     ctx->mcycle++;
     ctx->minstret++;
     ctx->clint_insn_accum++;
-    jni_views_pack_csrs(ctx);
     return false;
 }
 
-#endif /* OCRISCV_CORE_JIT_HELPERS_H */
+#endif /* AEROVM_CORE_JIT_HELPERS_H */

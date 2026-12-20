@@ -1,8 +1,8 @@
 /*
- * OC-RISC-V ARMv8 Crypto Extension (SHA2 / NEON) SIMD Batch Kernels
+ * AeroVM ARMv8 Crypto Extension (SHA2 / NEON) SIMD Batch Kernels
  */
-#ifndef OCRISCV_JIT_SIMD_A64_H
-#define OCRISCV_JIT_SIMD_A64_H
+#ifndef AEROVM_JIT_SIMD_A64_H
+#define AEROVM_JIT_SIMD_A64_H
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -70,4 +70,4 @@ static void rv64_sha256_schedule_vector4(uint32_t *W, uint32_t chunks) {
 }
 #endif /* __aarch64__ */
 
-#endif /* OCRISCV_JIT_SIMD_A64_H */
+#endif /* AEROVM_JIT_SIMD_A64_H */

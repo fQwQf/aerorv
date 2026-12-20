@@ -2,7 +2,7 @@
  * Standalone Third-Party Hardware & ISA Extension Plugin (`sample_acme_plugin.c`)
  *
  * Compiled independently as a shared library (.so / .dylib / .dll) WITHOUT
- * linking against libocriscv:
+ * linking against libaerovm:
  *   cc -O2 -Wall -Wextra -std=c11 -shared -fPIC -Inative/include \
  *      native/tests/sample_acme_plugin.c -o acme_plugin.so
  *
@@ -14,7 +14,7 @@
  *   3. Custom RISC-V opcode `custom-0` (0x0B): `rd = bswap32(rs1_lo32) ^ rs2 ^ seed`
  *      and custom CSR `0x808` (`ACME_SEED_CSR`), fully functional under JIT!
  */
-#include "ocriscv_plugin.h"
+#include "aerovm_plugin.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -34,7 +34,7 @@
 #define ACME_REG_XFER_CNT     0x24U
 
 typedef struct {
-    const ocriscv_host_api_t *host;
+    const aerovm_host_api_t *host;
     uint64_t plugin_seed;
     uint64_t csr_808;
 } acme_global_t;
@@ -42,9 +42,9 @@ typedef struct {
 static acme_global_t g_acme;
 
 typedef struct {
-    const ocriscv_host_api_t *host;
-    ocriscv_machine_t *machine;
-    ocriscv_plic_t *plic;
+    const aerovm_host_api_t *host;
+    aerovm_machine_t *machine;
+    aerovm_plic_t *plic;
     int irq;
     uint32_t xor_key;
     uint64_t src_addr;
@@ -53,7 +53,7 @@ typedef struct {
     uint32_t status;
     uint32_t xfer_cnt;
     char name_buf[64];
-    ocriscv_device_t dev;
+    aerovm_device_t dev;
 } acme_xor_dma_t;
 
 static uint32_t bswap32_u(uint32_t x) {
@@ -171,7 +171,7 @@ static void acme_reset(void *ctx) {
     }
 }
 
-static void acme_emit_fdt(void *ctx, const ocriscv_device_t *dev, ocriscv_fdt_writer_t *w) {
+static void acme_emit_fdt(void *ctx, const aerovm_device_t *dev, aerovm_fdt_writer_t *w) {
     acme_xor_dma_t *d = (acme_xor_dma_t *)ctx;
     char node[64];
     snprintf(node, sizeof(node), "xor-dma@%" PRIx64, dev->base);
@@ -221,7 +221,7 @@ static bool acme_load_state(void *ctx, const uint8_t *data, size_t len) {
     return true;
 }
 
-static const ocriscv_device_ops_t k_acme_ops = {
+static const aerovm_device_ops_t k_acme_ops = {
     .read = acme_mmio_read,
     .write = acme_mmio_write,
     .reset = acme_reset,
@@ -235,7 +235,7 @@ static void acme_destroy_owned(void *owner) {
     free(owner);
 }
 
-static bool acme_driver_probe(const ocriscv_driver_probe_ctx_t *ctx, void *user) {
+static bool acme_driver_probe(const aerovm_driver_probe_ctx_t *ctx, void *user) {
     acme_global_t *g = (acme_global_t *)user;
     acme_xor_dma_t *d = (acme_xor_dma_t *)calloc(1U, sizeof(*d));
     if (d == NULL) return false;
@@ -270,7 +270,7 @@ static bool acme_driver_probe(const ocriscv_driver_probe_ctx_t *ctx, void *user)
 }
 
 /* Custom-0 (0x0B) R-type instruction: rd = (uint64_t)bswap32((uint32_t)rs1) ^ rs2 ^ csr_808 */
-static bool acme_custom0_insn(ocriscv_machine_t *m, uint32_t hart, uint32_t insn,
+static bool acme_custom0_insn(aerovm_machine_t *m, uint32_t hart, uint32_t insn,
                               void *user, uint64_t *io_next_pc) {
     (void)io_next_pc;
     acme_global_t *g = (acme_global_t *)user;
@@ -286,7 +286,7 @@ static bool acme_custom0_insn(ocriscv_machine_t *m, uint32_t hart, uint32_t insn
     return true;
 }
 
-static bool acme_csr_read(ocriscv_machine_t *m, uint32_t hart, uint32_t csr,
+static bool acme_csr_read(aerovm_machine_t *m, uint32_t hart, uint32_t csr,
                           int priv, void *user, uint64_t *out_value) {
     (void)m; (void)hart; (void)priv;
     acme_global_t *g = (acme_global_t *)user;
@@ -295,7 +295,7 @@ static bool acme_csr_read(ocriscv_machine_t *m, uint32_t hart, uint32_t csr,
     return true;
 }
 
-static bool acme_csr_write(ocriscv_machine_t *m, uint32_t hart, uint32_t csr,
+static bool acme_csr_write(aerovm_machine_t *m, uint32_t hart, uint32_t csr,
                            int priv, uint64_t value, void *user) {
     (void)m; (void)hart; (void)priv;
     acme_global_t *g = (acme_global_t *)user;
@@ -304,15 +304,15 @@ static bool acme_csr_write(ocriscv_machine_t *m, uint32_t hart, uint32_t csr,
     return true;
 }
 
-static bool acme_on_machine_init(ocriscv_machine_t *m, ocriscv_plic_t *plic, void *user) {
+static bool acme_on_machine_init(aerovm_machine_t *m, aerovm_plic_t *plic, void *user) {
     (void)plic;
     acme_global_t *g = (acme_global_t *)user;
     return g->host->register_custom_insn(m, 0U, acme_custom0_insn, g) &&
            g->host->register_custom_csr(m, acme_csr_read, acme_csr_write, g);
 }
 
-OCRISCV_PLUGIN_EXPORT bool ocriscv_plugin_init(const ocriscv_host_api_t *host, const char *plugin_args) {
-    if (host == NULL || host->abi_version != OCRISCV_PLUGIN_ABI_VERSION) return false;
+AEROVM_PLUGIN_EXPORT bool aerovm_plugin_init(const aerovm_host_api_t *host, const char *plugin_args) {
+    if (host == NULL || host->abi_version != AEROVM_PLUGIN_ABI_VERSION) return false;
     g_acme.host = host;
     g_acme.plugin_seed = 0x13572468ULL;
     if (plugin_args != NULL) {
@@ -321,13 +321,13 @@ OCRISCV_PLUGIN_EXPORT bool ocriscv_plugin_init(const ocriscv_host_api_t *host, c
     }
     g_acme.csr_808 = g_acme.plugin_seed;
 
-    ocriscv_cpu_profile_t prof;
+    aerovm_cpu_profile_t prof;
     memset(&prof, 0, sizeof(prof));
     prof.name = "acme-x1";
     prof.description = "ACME X1 custom RV64GCV + Zicond/Bitmanip AI processor core";
-    prof.isa.ext_mask = OCRISCV_EXT_RV64GCV_DEFAULT | OCRISCV_EXT_SSTC;
-    prof.isa.priv_mask = OCRISCV_PRIV_MSU;
-    prof.isa.mmu_modes = OCRISCV_MMU_BARE | OCRISCV_MMU_SV39 | OCRISCV_MMU_SV48;
+    prof.isa.ext_mask = AEROVM_EXT_RV64GCV_DEFAULT | AEROVM_EXT_SSTC;
+    prof.isa.priv_mask = AEROVM_PRIV_MSU;
+    prof.isa.mmu_modes = AEROVM_MMU_BARE | AEROVM_MMU_SV39 | AEROVM_MMU_SV48;
     prof.isa.vlen_bits = 128U;
     prof.isa.cbom_bytes = 64U;
     prof.isa.mvendorid = 0xAC1EULL;

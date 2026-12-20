@@ -28,7 +28,7 @@ static void jit_set_chain(rv64_jit_state_t *jit, uint32_t off, uint32_t target) 
  * x0..x17 and v0..v7 are volatile. The dispatcher owns the frame. */
 enum { CTX = 19, BUD = 20, PC = 21, ZR = 31 };
 enum { EQ = 0, NE = 1, HS = 2, LO = 3, GE = 10, LT = 11 };
-#define CPU_OFF(field) ((uint32_t)offsetof(rv64_cpu_t, field))
+#define CPU_OFF(field) ((uint32_t)offsetof(aerovm_cpu_t, field))
 
 typedef struct {
     uint32_t branch_off;
@@ -202,8 +202,8 @@ static void leave(a64_t *b) { jump(b, b->jit->exit_epilogue_off); }
 static void jit_detect_cpu_features(rv64_jit_state_t *jit) {
     jit->has_fma3 = true; /* fused multiply-add is baseline on arm64 */
     jit->has_sha2 = rv64_host_has_sha2();
-    jit->host_caps = OCRISCV_HOST_CAP_FMA3 | OCRISCV_HOST_CAP_SIMD128 |
-                     (jit->has_sha2 ? OCRISCV_HOST_CAP_SHA2 : 0ULL);
+    jit->host_caps = AEROVM_HOST_CAP_FMA3 | AEROVM_HOST_CAP_SIMD128 |
+                     (jit->has_sha2 ? AEROVM_HOST_CAP_SHA2 : 0ULL);
 }
 static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     a64_t code = {.jit = jit, .cap = jit->code_cap};

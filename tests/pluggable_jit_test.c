@@ -1,5 +1,5 @@
 /*
- * Comprehensive Verification Suite for OC-RISC-V Pluggable JIT Architecture:
+ * Comprehensive Verification Suite for AeroVM Pluggable JIT Architecture:
  *   1. Pass-1.5 Optimization Pipeline Introspection, Toggle & Pass-Subset
  *      Differential Parity (every individual pass, "none", subsets, and "all"
  *      bit-for-bit identical against the C interpreter across Super-Op workloads).
@@ -14,7 +14,7 @@
  *      Pass-1.5 Super-Ops, direct TB chaining, memory ops, and MMIO UART TX,
  *      verifies bit-for-bit parity, and switches back to the built-in backend.
  */
-#include "ocriscv.h"
+#include "aerovm.h"
 
 #include <assert.h>
 #include <inttypes.h>
@@ -54,25 +54,25 @@ static uint32_t enc_u(uint32_t imm20, uint8_t rd, uint8_t op) {
     return (imm20 & 0xFFFFF000U) | ((uint32_t)rd << 7) | (uint32_t)op;
 }
 
-static void write_prog(ocriscv_machine_t *m, uint64_t addr, const uint32_t *code, size_t n) {
-    bool ok = ocriscv_ram_write(m, addr, code, n * sizeof(uint32_t));
+static void write_prog(aerovm_machine_t *m, uint64_t addr, const uint32_t *code, size_t n) {
+    bool ok = aerovm_ram_write(m, addr, code, n * sizeof(uint32_t));
     assert(ok);
 }
 
-static void run_until_ecall(ocriscv_machine_t *m, int32_t max_slices) {
-    ocriscv_slice_result_t res;
+static void run_until_ecall(aerovm_machine_t *m, int32_t max_slices) {
+    aerovm_slice_result_t res;
     for (int32_t s = 0; s < max_slices; ++s) {
-        int rc = ocriscv_run_slice(m, 0U, 200000, NULL, &res);
-        if (rc == OCRISCV_EXIT_ECALL) return;
-        if (rc == OCRISCV_EXIT_MMIO_WRITE) {
-            bool handled = ocriscv_machine_mmio_write(m, res.mmio_phys_addr, (uint32_t)res.mmio_width, (uint64_t)res.mmio_write_val);
+        int rc = aerovm_run_slice(m, 0U, 200000, NULL, &res);
+        if (rc == AEROVM_EXIT_ECALL) return;
+        if (rc == AEROVM_EXIT_MMIO_WRITE) {
+            bool handled = aerovm_machine_mmio_write(m, res.mmio_phys_addr, (uint32_t)res.mmio_width, (uint64_t)res.mmio_write_val);
             assert(handled);
-            assert(!ocriscv_complete_mmio(m, 0U, 0ULL, false, 0ULL, 0ULL));
+            assert(!aerovm_complete_mmio(m, 0U, 0ULL, false, 0ULL, 0ULL));
             continue;
         }
-        if (rc != OCRISCV_EXIT_BUDGET) {
+        if (rc != AEROVM_EXIT_BUDGET) {
             fprintf(stderr, "unexpected rc=%d pc=0x%llx cause=%lld tval=0x%llx\n",
-                    rc, (unsigned long long)ocriscv_get_pc(m, 0U),
+                    rc, (unsigned long long)aerovm_get_pc(m, 0U),
                     (long long)res.trap_cause, (unsigned long long)res.trap_tval);
             abort();
         }
@@ -86,16 +86,16 @@ static void run_until_ecall(ocriscv_machine_t *m, int32_t max_slices) {
  * fuse-scaled-addr, fuse-bitfield, fuse-width-ext, fuse-int-madd,
  * coalesce-load-burst) plus chained immediate ALU ops (`ext-fold-alu-imm`). */
 static void run_superop_workload(bool use_jit, uint64_t out_regs[32]) {
-    ocriscv_machine_t *m = ocriscv_create(TEST_RAM_BASE, TEST_RAM_SIZE, 1U);
+    aerovm_machine_t *m = aerovm_create(TEST_RAM_BASE, TEST_RAM_SIZE, 1U);
     assert(m != NULL);
-    ocriscv_set_jit_enabled(m, use_jit);
+    aerovm_set_jit_enabled(m, use_jit);
 
     /* Populate data table at 0x80010000 (64 x uint64_t) */
     uint64_t table[64];
     for (uint32_t i = 0U; i < 64U; ++i) {
         table[i] = 0x9E3779B97F4A7C15ULL * (uint64_t)(i + 1U) ^ ((uint64_t)i << 21);
     }
-    assert(ocriscv_ram_write(m, TEST_RAM_BASE + 0x10000ULL, table, sizeof(table)));
+    assert(aerovm_ram_write(m, TEST_RAM_BASE + 0x10000ULL, table, sizeof(table)));
 
     /* Registers:
      *   a0 (x10) = table base (0x80010000)
@@ -160,23 +160,23 @@ static void run_superop_workload(bool use_jit, uint64_t out_regs[32]) {
     prog[p++] = enc_b(back_off, 12, 11, 1U); /* bne a1, a2, loop */
     prog[p++] = 0x00000073U;                 /* ecall */
 
-    ocriscv_reset(m, 0U, TEST_RAM_BASE);
+    aerovm_reset(m, 0U, TEST_RAM_BASE);
     write_prog(m, TEST_RAM_BASE, prog, p);
-    ocriscv_set_reg(m, 0U, 10U, TEST_RAM_BASE + 0x10000ULL);
-    ocriscv_set_reg(m, 0U, 11U, 0ULL);
-    ocriscv_set_reg(m, 0U, 12U, 128ULL);
-    ocriscv_set_reg(m, 0U, 13U, 0x123456789ABCDEF0ULL);
-    ocriscv_set_reg(m, 0U, 14U, 0x0000000077777777ULL);
+    aerovm_set_reg(m, 0U, 10U, TEST_RAM_BASE + 0x10000ULL);
+    aerovm_set_reg(m, 0U, 11U, 0ULL);
+    aerovm_set_reg(m, 0U, 12U, 128ULL);
+    aerovm_set_reg(m, 0U, 13U, 0x123456789ABCDEF0ULL);
+    aerovm_set_reg(m, 0U, 14U, 0x0000000077777777ULL);
 
     run_until_ecall(m, 64);
     for (uint32_t r = 0U; r < 32U; ++r) {
-        out_regs[r] = ocriscv_get_reg(m, 0U, r);
+        out_regs[r] = aerovm_get_reg(m, 0U, r);
     }
     if (use_jit) {
-        assert(ocriscv_jit_compiled_blocks(m, 0U) > 0);
-        assert(ocriscv_jit_exec_steps(m, 0U) > 1000ULL);
+        assert(aerovm_jit_compiled_blocks(m, 0U) > 0);
+        assert(aerovm_jit_exec_steps(m, 0U) > 1000ULL);
     }
-    ocriscv_destroy(m);
+    aerovm_destroy(m);
 }
 
 static void assert_regs_eq(const uint64_t ref[32], const uint64_t got[32], const char *label) {
@@ -194,29 +194,29 @@ static void test_pass_subset_differential_parity(void) {
     run_superop_workload(false, ref);
 
     /* 1. All passes enabled */
-    assert(ocriscv_jit_opt_pass_set_enabled("all", true));
-    ocriscv_jit_opt_pass_reset_stats();
+    assert(aerovm_jit_opt_pass_set_enabled("all", true));
+    aerovm_jit_opt_pass_reset_stats();
     run_superop_workload(true, got);
     assert_regs_eq(ref, got, "all-passes-on");
 
     /* 2. Zero passes enabled ("none") */
-    assert(ocriscv_jit_opt_pass_set_only_csv("none"));
-    ocriscv_jit_opt_pass_reset_stats();
+    assert(aerovm_jit_opt_pass_set_only_csv("none"));
+    aerovm_jit_opt_pass_reset_stats();
     run_superop_workload(true, got);
     assert_regs_eq(ref, got, "no-passes");
-    for (size_t i = 0U; i < ocriscv_jit_opt_pass_count(); ++i) {
+    for (size_t i = 0U; i < aerovm_jit_opt_pass_count(); ++i) {
         uint64_t inv = 0ULL, hits = 0ULL;
-        ocriscv_jit_opt_pass_stats(i, &inv, &hits);
+        aerovm_jit_opt_pass_stats(i, &inv, &hits);
         assert(inv == 0ULL && hits == 0ULL);
     }
 
     /* 3. Each individual pass enabled in isolation */
-    size_t np = ocriscv_jit_opt_pass_count();
+    size_t np = aerovm_jit_opt_pass_count();
     assert(np >= 9U);
     for (size_t i = 0U; i < np; ++i) {
-        const ocriscv_jit_opt_pass_t *p = ocriscv_jit_opt_pass_at(i);
+        const aerovm_jit_opt_pass_t *p = aerovm_jit_opt_pass_at(i);
         assert(p != NULL && p->name != NULL);
-        assert(ocriscv_jit_opt_pass_set_only_csv(p->name));
+        assert(aerovm_jit_opt_pass_set_only_csv(p->name));
         run_superop_workload(true, got);
         assert_regs_eq(ref, got, p->name);
     }
@@ -224,12 +224,12 @@ static void test_pass_subset_differential_parity(void) {
     /* 4. Pseudo-random subsets of passes */
     uint32_t rng = 0xC0FFEE42U;
     for (int trial = 0; trial < 8; ++trial) {
-        assert(ocriscv_jit_opt_pass_set_only_csv("none"));
+        assert(aerovm_jit_opt_pass_set_only_csv("none"));
         for (size_t i = 0U; i < np; ++i) {
             rng = rng * 1664525U + 1013904223U;
             if (rng & 0x80000000U) {
-                const ocriscv_jit_opt_pass_t *p = ocriscv_jit_opt_pass_at(i);
-                assert(ocriscv_jit_opt_pass_set_enabled(p->name, true));
+                const aerovm_jit_opt_pass_t *p = aerovm_jit_opt_pass_at(i);
+                assert(aerovm_jit_opt_pass_set_enabled(p->name, true));
             }
         }
         run_superop_workload(true, got);
@@ -237,22 +237,22 @@ static void test_pass_subset_differential_parity(void) {
     }
 
     /* Restore all passes ON */
-    assert(ocriscv_jit_opt_pass_set_enabled("all", true));
+    assert(aerovm_jit_opt_pass_set_enabled("all", true));
 }
 
 static int find_pass_idx(const char *name) {
-    size_t n = ocriscv_jit_opt_pass_count();
+    size_t n = aerovm_jit_opt_pass_count();
     for (size_t i = 0U; i < n; ++i) {
-        const ocriscv_jit_opt_pass_t *p = ocriscv_jit_opt_pass_at(i);
+        const aerovm_jit_opt_pass_t *p = aerovm_jit_opt_pass_at(i);
         if (p != NULL && strcmp(p->name, name) == 0) return (int)i;
     }
     return -1;
 }
 
 static int find_idiom_idx(const char *name) {
-    size_t n = ocriscv_jit_idiom_count();
+    size_t n = aerovm_jit_idiom_count();
     for (size_t i = 0U; i < n; ++i) {
-        const ocriscv_jit_idiom_t *id = ocriscv_jit_idiom_at(i);
+        const aerovm_jit_idiom_t *id = aerovm_jit_idiom_at(i);
         if (id != NULL && strcmp(id->name, name) == 0) return (int)i;
     }
     return -1;
@@ -260,9 +260,9 @@ static int find_idiom_idx(const char *name) {
 
 static void run_xor32_reduce_kernel(bool use_jit, uint64_t *out_acc,
                                     uint64_t *out_ptr, uint64_t *out_last) {
-    ocriscv_machine_t *m = ocriscv_create(TEST_RAM_BASE, TEST_RAM_SIZE, 1U);
+    aerovm_machine_t *m = aerovm_create(TEST_RAM_BASE, TEST_RAM_SIZE, 1U);
     assert(m != NULL);
-    ocriscv_set_jit_enabled(m, use_jit);
+    aerovm_set_jit_enabled(m, use_jit);
 
     /* 3,000 uint32_t words = 12,000 bytes (crosses three 4 KiB page boundaries!) */
     const uint32_t nwords = 3000U;
@@ -272,7 +272,7 @@ static void run_xor32_reduce_kernel(bool use_jit, uint64_t *out_acc,
         arr[i] = 0xA5A50000U ^ (i * 2654435761U) ^ (i >> 3);
     }
     uint64_t buf_addr = TEST_RAM_BASE + 0x2080ULL; /* unaligned to page start on purpose */
-    assert(ocriscv_ram_write(m, buf_addr, arr, nwords * sizeof(uint32_t)));
+    assert(aerovm_ram_write(m, buf_addr, arr, nwords * sizeof(uint32_t)));
     free(arr);
 
     /* Exact 4-insn loop at TEST_RAM_BASE:
@@ -291,18 +291,18 @@ static void run_xor32_reduce_kernel(bool use_jit, uint64_t *out_acc,
     prog[4] = enc_i(77, 12, 0, 12, 0x13U);
     prog[5] = 0x00000073U;
 
-    ocriscv_reset(m, 0U, TEST_RAM_BASE);
+    aerovm_reset(m, 0U, TEST_RAM_BASE);
     write_prog(m, TEST_RAM_BASE, prog, 6U);
-    ocriscv_set_reg(m, 0U, 10U, buf_addr);
-    ocriscv_set_reg(m, 0U, 11U, buf_addr + (uint64_t)nwords * 4ULL);
-    ocriscv_set_reg(m, 0U, 12U, 0x13579BDF2468ACE0ULL);
-    ocriscv_set_reg(m, 0U, 5U,  0ULL);
+    aerovm_set_reg(m, 0U, 10U, buf_addr);
+    aerovm_set_reg(m, 0U, 11U, buf_addr + (uint64_t)nwords * 4ULL);
+    aerovm_set_reg(m, 0U, 12U, 0x13579BDF2468ACE0ULL);
+    aerovm_set_reg(m, 0U, 5U,  0ULL);
 
     run_until_ecall(m, 64);
-    *out_ptr  = ocriscv_get_reg(m, 0U, 10U);
-    *out_acc  = ocriscv_get_reg(m, 0U, 12U);
-    *out_last = ocriscv_get_reg(m, 0U, 5U);
-    ocriscv_destroy(m);
+    *out_ptr  = aerovm_get_reg(m, 0U, 10U);
+    *out_acc  = aerovm_get_reg(m, 0U, 12U);
+    *out_last = aerovm_get_reg(m, 0U, 5U);
+    aerovm_destroy(m);
 }
 
 typedef struct {
@@ -319,74 +319,74 @@ static void uart_tx_cb(void *user, uint8_t ch) {
 }
 
 static void test_external_jit_plugin(const char *plugin_so_path) {
-    assert(ocriscv_plugin_load(plugin_so_path, ""));
+    assert(aerovm_plugin_load(plugin_so_path, ""));
 
     /* A. Verify `ext-fold-alu-imm` registered at phase 205 (sorted between 200 and 210!) */
     int pidx = find_pass_idx("ext-fold-alu-imm");
     assert(pidx >= 0);
-    const ocriscv_jit_opt_pass_t *ext_pass = ocriscv_jit_opt_pass_at((size_t)pidx);
+    const aerovm_jit_opt_pass_t *ext_pass = aerovm_jit_opt_pass_at((size_t)pidx);
     assert(ext_pass->phase_order == 205U);
     if (pidx > 0) {
-        assert(ocriscv_jit_opt_pass_at((size_t)(pidx - 1))->phase_order <= 205U);
+        assert(aerovm_jit_opt_pass_at((size_t)(pidx - 1))->phase_order <= 205U);
     }
-    if ((size_t)(pidx + 1) < ocriscv_jit_opt_pass_count()) {
-        assert(ocriscv_jit_opt_pass_at((size_t)(pidx + 1))->phase_order >= 205U);
+    if ((size_t)(pidx + 1) < aerovm_jit_opt_pass_count()) {
+        assert(aerovm_jit_opt_pass_at((size_t)(pidx + 1))->phase_order >= 205U);
     }
 
     uint64_t ref[32], got[32];
     run_superop_workload(false, ref);
-    ocriscv_jit_opt_pass_reset_stats();
+    aerovm_jit_opt_pass_reset_stats();
     run_superop_workload(true, got);
     assert_regs_eq(ref, got, "with-ext-fold-alu-imm");
     uint64_t inv = 0ULL, hits = 0ULL;
-    ocriscv_jit_opt_pass_stats((size_t)pidx, &inv, &hits);
+    aerovm_jit_opt_pass_stats((size_t)pidx, &inv, &hits);
     assert(inv > 0ULL && hits >= 2ULL);
 
     /* B. Verify `ext-xor32-reduce-loop` matches & accelerates 3,000-word multi-page XOR loop */
     int iidx = find_idiom_idx("ext-xor32-reduce-loop");
     assert(iidx >= 0);
-    ocriscv_jit_idiom_reset_stats();
+    aerovm_jit_idiom_reset_stats();
 
     uint64_t ref_acc = 0, ref_ptr = 0, ref_last = 0;
     uint64_t jit_acc = 0, jit_ptr = 0, jit_last = 0;
     run_xor32_reduce_kernel(false, &ref_acc, &ref_ptr, &ref_last);
     run_xor32_reduce_kernel(true,  &jit_acc, &jit_ptr, &jit_last);
     assert(ref_acc == jit_acc && ref_ptr == jit_ptr && ref_last == jit_last);
-    assert(ocriscv_jit_idiom_matches((size_t)iidx) >= 1ULL);
+    assert(aerovm_jit_idiom_matches((size_t)iidx) >= 1ULL);
 
     /* Disable idiom dynamically and verify scalar JIT loop produces exact same values */
-    assert(ocriscv_jit_idiom_set_enabled("ext-xor32-reduce-loop", false));
-    ocriscv_jit_idiom_reset_stats();
+    assert(aerovm_jit_idiom_set_enabled("ext-xor32-reduce-loop", false));
+    aerovm_jit_idiom_reset_stats();
     uint64_t off_acc = 0, off_ptr = 0, off_last = 0;
     run_xor32_reduce_kernel(true, &off_acc, &off_ptr, &off_last);
     assert(ref_acc == off_acc && ref_ptr == off_ptr && ref_last == off_last);
-    assert(ocriscv_jit_idiom_matches((size_t)iidx) == 0ULL);
-    assert(ocriscv_jit_idiom_set_enabled("ext-xor32-reduce-loop", true));
+    assert(aerovm_jit_idiom_matches((size_t)iidx) == 0ULL);
+    assert(aerovm_jit_idiom_set_enabled("ext-xor32-reduce-loop", true));
 
     /* C. Verify External Native-Codegen Host JIT Backend (`mini-native-jit`)! */
-    assert(ocriscv_jit_backend_count() >= 2U);
-    assert(ocriscv_select_jit_backend("mini-native-jit"));
-    const ocriscv_jit_backend_t *act = ocriscv_jit_active_backend();
+    assert(aerovm_jit_backend_count() >= 2U);
+    assert(aerovm_select_jit_backend("mini-native-jit"));
+    const aerovm_jit_backend_t *act = aerovm_jit_active_backend();
     assert(act != NULL && strcmp(act->name, "mini-native-jit") == 0);
 
     /* C1. Run the full 128-iteration Super-Op + memory + branch workload on `mini-native-jit`! */
-    ocriscv_jit_opt_pass_reset_stats();
+    aerovm_jit_opt_pass_reset_stats();
     run_superop_workload(true, got);
     assert_regs_eq(ref, got, "external-mini-native-jit-backend");
-    ocriscv_jit_opt_pass_stats((size_t)pidx, &inv, &hits);
+    aerovm_jit_opt_pass_stats((size_t)pidx, &inv, &hits);
     assert(hits >= 2ULL); /* mini-native-jit ran Pass-1.5 and lowered SOP_ALU_IMM32 natively! */
 
     /* C2. Run multi-TB direct chaining + MMIO UART16550 TX on `mini-native-jit`! */
     {
-        ocriscv_machine_t *m = ocriscv_create(TEST_RAM_BASE, TEST_RAM_SIZE, 1U);
-        ocriscv_plic_t *plic = ocriscv_plic_create(1);
-        ocriscv_uart_t *uart = ocriscv_uart_create(plic, OCRISCV_UART_IRQ, OCRISCV_UART_BASE_ADDR);
+        aerovm_machine_t *m = aerovm_create(TEST_RAM_BASE, TEST_RAM_SIZE, 1U);
+        aerovm_plic_t *plic = aerovm_plic_create(1);
+        aerovm_uart_t *uart = aerovm_uart_create(plic, AEROVM_UART_IRQ, AEROVM_UART_BASE_ADDR);
         assert(m && plic && uart);
-        assert(ocriscv_machine_add_device(m, ocriscv_uart_device(uart)));
+        assert(aerovm_machine_add_device(m, aerovm_uart_device(uart)));
         uart_capture_t cap;
         memset(&cap, 0, sizeof(cap));
-        ocriscv_uart_set_tx_callback(uart, uart_tx_cb, &cap);
-        ocriscv_set_jit_enabled(m, true);
+        aerovm_uart_set_tx_callback(uart, uart_tx_cb, &cap);
+        aerovm_set_jit_enabled(m, true);
 
         /* Write "JIT!\n" via MMIO UART16550 THR (0x10000000) across multiple chained TBs */
         uint32_t uprog[] = {
@@ -411,23 +411,23 @@ static void test_external_jit_plugin(const char *plugin_so_path) {
             enc_i(42,  12, 0, 12, 0x13U),
             0x00000073U                    /* ecall */
         };
-        ocriscv_reset(m, 0U, TEST_RAM_BASE);
+        aerovm_reset(m, 0U, TEST_RAM_BASE);
         write_prog(m, TEST_RAM_BASE, uprog, sizeof(uprog) / sizeof(uprog[0]));
         run_until_ecall(m, 32);
 
         assert(strcmp(cap.buf, "JIT!") == 0);
-        assert(ocriscv_get_reg(m, 0U, 12U) == 3042ULL);
-        assert(ocriscv_jit_compiled_blocks(m, 0U) >= 2);
-        assert(ocriscv_jit_exec_steps(m, 0U) >= 40ULL);
+        assert(aerovm_get_reg(m, 0U, 12U) == 3042ULL);
+        assert(aerovm_jit_compiled_blocks(m, 0U) >= 2);
+        assert(aerovm_jit_exec_steps(m, 0U) >= 40ULL);
 
-        ocriscv_uart_destroy(uart);
-        ocriscv_plic_destroy(plic);
-        ocriscv_destroy(m);
+        aerovm_uart_destroy(uart);
+        aerovm_plic_destroy(plic);
+        aerovm_destroy(m);
     }
 
     /* Switch back to default built-in backend and verify */
-    assert(ocriscv_select_jit_backend("auto"));
-    act = ocriscv_jit_active_backend();
+    assert(aerovm_select_jit_backend("auto"));
+    act = aerovm_jit_active_backend();
     assert(act != NULL && strcmp(act->name, "mini-native-jit") != 0);
     run_superop_workload(true, got);
     assert_regs_eq(ref, got, "restored-builtin-backend");

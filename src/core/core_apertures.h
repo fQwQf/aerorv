@@ -1,5 +1,5 @@
-#ifndef OCRISCV_CORE_APERTURES_H
-#define OCRISCV_CORE_APERTURES_H
+#ifndef AEROVM_CORE_APERTURES_H
+#define AEROVM_CORE_APERTURES_H
 
 /* ============================================================================
  * Native Linear 32bpp VRAM Aperture (Zero JNI VM-Exit, 32x32 Dirty Tiles,
@@ -19,11 +19,11 @@ RV_INLINE uint64_t vram_compute_recip(uint32_t w) {
     return ((1ULL << 40) + (uint64_t)w - 1ULL) / (uint64_t)w;
 }
 
-RV_INLINE uint32_t vram_div_w_m(const rv64_machine_t *m, uint32_t pixel_idx) {
+RV_INLINE uint32_t vram_div_w_m(const aerovm_vm_core_t *m, uint32_t pixel_idx) {
     return (uint32_t)(((uint64_t)pixel_idx * m->vram_w_recip_mul) >> 40);
 }
 
-RV_INLINE bool vram_resolve_offset_m(const rv64_machine_t *m, uint64_t phys_addr, uint64_t width, uint64_t *out_off) {
+RV_INLINE bool vram_resolve_offset_m(const aerovm_vm_core_t *m, uint64_t phys_addr, uint64_t width, uint64_t *out_off) {
     uint64_t vsz = __atomic_load_n(&m->vram_size, __ATOMIC_ACQUIRE);
     if (RV_UNLIKELY(vsz == 0ULL || width > vsz || m->vram_pixels == NULL)) {
         return false;
@@ -46,16 +46,16 @@ RV_INLINE bool vram_resolve_offset_m(const rv64_machine_t *m, uint64_t phys_addr
     return false;
 }
 
-RV_INLINE bool vram_resolve_offset(const rv64_cpu_t *ctx, uint64_t phys_addr, uint64_t width, uint64_t *out_off) {
+RV_INLINE bool vram_resolve_offset(const aerovm_cpu_t *ctx, uint64_t phys_addr, uint64_t width, uint64_t *out_off) {
     return vram_resolve_offset_m(ctx->machine, phys_addr, width, out_off);
 }
 
-RV_INLINE bool vram_in_bounds(const rv64_cpu_t *ctx, uint64_t phys_addr, uint64_t width) {
+RV_INLINE bool vram_in_bounds(const aerovm_cpu_t *ctx, uint64_t phys_addr, uint64_t width) {
     uint64_t off = 0ULL;
     return vram_resolve_offset_m(ctx->machine, phys_addr, width, &off);
 }
 
-RV_INLINE void vram_or_tile_bit_m(rv64_machine_t *m, uint32_t tile_idx) {
+RV_INLINE void vram_or_tile_bit_m(aerovm_vm_core_t *m, uint32_t tile_idx) {
     uint32_t word_idx = tile_idx >> 6;
     if (RV_LIKELY(word_idx < 64U)) {
         uint64_t mask = 1ULL << (tile_idx & 63U);
@@ -65,7 +65,7 @@ RV_INLINE void vram_or_tile_bit_m(rv64_machine_t *m, uint32_t tile_idx) {
     }
 }
 
-RV_INLINE void vram_or_tile_range_m(rv64_machine_t *m, uint32_t tile_start, uint32_t tile_end_incl) {
+RV_INLINE void vram_or_tile_range_m(aerovm_vm_core_t *m, uint32_t tile_start, uint32_t tile_end_incl) {
     uint32_t w_lo = tile_start >> 6;
     uint32_t w_hi = tile_end_incl >> 6;
     if (w_hi >= 64U) {
@@ -82,8 +82,8 @@ RV_INLINE void vram_or_tile_range_m(rv64_machine_t *m, uint32_t tile_start, uint
     }
 }
 
-RV_INLINE void vram_mark_pixel_dirty(rv64_cpu_t *ctx, uint32_t pixel_idx) {
-    rv64_machine_t *m = ctx->machine;
+RV_INLINE void vram_mark_pixel_dirty(aerovm_cpu_t *ctx, uint32_t pixel_idx) {
+    aerovm_vm_core_t *m = ctx->machine;
     if (pixel_idx >= m->vram_scanout_pixels) {
         return;
     }
@@ -99,7 +99,7 @@ RV_INLINE void vram_mark_pixel_dirty(rv64_cpu_t *ctx, uint32_t pixel_idx) {
 
 /* Marks all 32x32 tiles intersecting a 4 KiB VRAM page (1,024 pixels = 1..2 scanlines) with
  * ZERO integer division and minimal (often 0!) atomic operations. */
-static void vram_mark_page_dirty_tiles_m(rv64_machine_t *m, uint32_t vpage_4k) {
+static void vram_mark_page_dirty_tiles_m(aerovm_vm_core_t *m, uint32_t vpage_4k) {
     uint32_t scanout = m->vram_scanout_pixels;
     uint32_t p_start = vpage_4k << 10;
     if (p_start >= scanout || m->vram_w == 0U || m->vram_tiles_x == 0U) {
@@ -149,11 +149,11 @@ static void vram_mark_page_dirty_tiles_m(rv64_machine_t *m, uint32_t vpage_4k) {
 
 /* Atomically invalidates only VRAM entries cached in softmmu_w across all 3 banks (< 2 us)
  * so the next frame's stores re-trigger QEMU dirty-page tracking cleanly without racing JIT! */
-void rv64_softmmu_invalidate_vram_w(rv64_cpu_t *ctx) {
+void rv64_softmmu_invalidate_vram_w(aerovm_cpu_t *ctx) {
     if (RV_UNLIKELY(ctx == NULL || ctx->machine == NULL || !ctx->softmmu_initialized)) {
         return;
     }
-    rv64_machine_t *m = ctx->machine;
+    aerovm_vm_core_t *m = ctx->machine;
     uint64_t vb1 = m->vram_base;
     uint64_t vb2 = m->vram_alias_base;
     uint64_t vsz = m->vram_size;
@@ -202,12 +202,12 @@ void rv64_softmmu_invalidate_vram_w(rv64_cpu_t *ctx) {
  * run_hart_slice_core (in_slice == 0, guaranteeing flush on next entry) or has already drained
  * our target sequence number (smc_ack_seq >= target_seq).
  */
-static void machine_sync_flush_all_harts(rv64_machine_t *m, bool flush_jit) {
+static void machine_sync_flush_all_harts(aerovm_vm_core_t *m, bool flush_jit) {
     if (m == NULL) {
         return;
     }
     if (m->num_harts <= 1U) {
-        rv64_cpu_t *h0 = m->harts[0];
+        aerovm_cpu_t *h0 = m->harts[0];
         if (h0 != NULL && __atomic_load_n(&h0->in_slice, __ATOMIC_SEQ_CST) == 0U) {
             if (flush_jit) {
                 rv64_jit_flush(h0);
@@ -219,7 +219,7 @@ static void machine_sync_flush_all_harts(rv64_machine_t *m, bool flush_jit) {
     uint64_t target_seq[RV_MAX_HARTS];
     uint8_t flag_bit = flush_jit ? 1U : 2U;
     for (uint32_t h = 0U; h < m->num_harts; h++) {
-        rv64_cpu_t *hart = m->harts[h];
+        aerovm_cpu_t *hart = m->harts[h];
         target_seq[h] = 0ULL;
         if (hart == NULL) {
             continue;
@@ -236,7 +236,7 @@ static void machine_sync_flush_all_harts(rv64_machine_t *m, bool flush_jit) {
         __atomic_fetch_or(&hart->async_exit_flags, RV_EXIT_FLAG_SMC, __ATOMIC_SEQ_CST);
     }
     for (uint32_t h = 0U; h < m->num_harts; h++) {
-        rv64_cpu_t *hart = m->harts[h];
+        aerovm_cpu_t *hart = m->harts[h];
         if (hart == NULL || target_seq[h] == 0ULL) {
             continue;
         }
@@ -250,11 +250,11 @@ static void machine_sync_flush_all_harts(rv64_machine_t *m, bool flush_jit) {
     }
 }
 
-static void machine_flush_softmmu_all_harts(rv64_machine_t *m) {
+static void machine_flush_softmmu_all_harts(aerovm_vm_core_t *m) {
     machine_sync_flush_all_harts(m, false);
 }
 
-RV_INLINE uint64_t vram_read(const rv64_cpu_t *ctx, uint64_t off, int width) {
+RV_INLINE uint64_t vram_read(const aerovm_cpu_t *ctx, uint64_t off, int width) {
     const uint8_t *base = ((const uint8_t *)ctx->machine->vram_pixels) + off;
     switch (width) {
         case 1: return (uint64_t)base[0];
@@ -264,8 +264,8 @@ RV_INLINE uint64_t vram_read(const rv64_cpu_t *ctx, uint64_t off, int width) {
     }
 }
 
-RV_INLINE void vram_write(rv64_cpu_t *ctx, uint64_t off, int width, uint64_t val) {
-    rv64_machine_t *m = ctx->machine;
+RV_INLINE void vram_write(aerovm_cpu_t *ctx, uint64_t off, int width, uint64_t val) {
+    aerovm_vm_core_t *m = ctx->machine;
     uint8_t first_write = (__atomic_load_n(&m->vram_has_writes, __ATOMIC_RELAXED) == 0U) ? 1U : 0U;
     uint32_t scanout = m->vram_scanout_pixels;
     if (width == 4 && (off & 3ULL) == 0ULL) {
@@ -334,7 +334,7 @@ RV_INLINE void vram_write(rv64_cpu_t *ctx, uint64_t off, int width, uint64_t val
     }
 }
 
-static void vram_destroy_m(rv64_machine_t *m) {
+static void vram_destroy_m(aerovm_vm_core_t *m) {
     if (m == NULL) {
         return;
     }
@@ -364,7 +364,7 @@ static void vram_destroy_m(rv64_machine_t *m) {
  * Sparse 64 KiB PFlash0/PFlash1 Read-Array Mirror (Zero VM-Exit Read & XIP)
  * ========================================================================== */
 
-static void pflash_destroy_slot_m(rv64_machine_t *m, uint32_t slot) {
+static void pflash_destroy_slot_m(aerovm_vm_core_t *m, uint32_t slot) {
     if (m == NULL || slot >= RV_MAX_PFLASH_SLOTS) {
         return;
     }
@@ -390,7 +390,7 @@ static void pflash_destroy_slot_m(rv64_machine_t *m, uint32_t slot) {
     pf->has_jit_tb = 0U;
 }
 
-static void pflash_destroy_all_m(rv64_machine_t *m) {
+static void pflash_destroy_all_m(aerovm_vm_core_t *m) {
     if (m == NULL) {
         return;
     }
@@ -399,9 +399,9 @@ static void pflash_destroy_all_m(rv64_machine_t *m) {
     }
 }
 
-const uint8_t *rv64_pflash_resolve_read_page(const rv64_cpu_t *ctx, uint64_t pa_page,
+const uint8_t *rv64_pflash_resolve_read_page(const aerovm_cpu_t *ctx, uint64_t pa_page,
                                              uint32_t *out_slot, uint32_t *out_page_4k) {
-    const rv64_machine_t *m = ctx->machine;
+    const aerovm_vm_core_t *m = ctx->machine;
     pa_page &= ~0xFFFULL;
     for (uint32_t s = 0U; s < RV_MAX_PFLASH_SLOTS; s++) {
         const rv64_pflash_slot_t *pf = &m->pflash[s];
@@ -432,12 +432,12 @@ const uint8_t *rv64_pflash_resolve_read_page(const rv64_cpu_t *ctx, uint64_t pa_
     return NULL;
 }
 
-RV_INLINE const uint8_t *pflash_resolve_read_page(const rv64_cpu_t *ctx, uint64_t pa_page) {
+RV_INLINE const uint8_t *pflash_resolve_read_page(const aerovm_cpu_t *ctx, uint64_t pa_page) {
     return rv64_pflash_resolve_read_page(ctx, pa_page, NULL, NULL);
 }
 
-RV_INLINE bool pflash_read_phys(const rv64_cpu_t *ctx, uint64_t pa, int width, uint64_t *out_val) {
-    const rv64_machine_t *m = ctx->machine;
+RV_INLINE bool pflash_read_phys(const aerovm_cpu_t *ctx, uint64_t pa, int width, uint64_t *out_val) {
+    const aerovm_vm_core_t *m = ctx->machine;
     uint64_t uwidth = (uint64_t)(uint32_t)width;
     for (uint32_t s = 0U; s < RV_MAX_PFLASH_SLOTS; s++) {
         const rv64_pflash_slot_t *pf = &m->pflash[s];
@@ -478,7 +478,7 @@ RV_INLINE bool pflash_read_phys(const rv64_cpu_t *ctx, uint64_t pa, int width, u
     return false;
 }
 
-RV_INLINE uint8_t *ram_get_or_alloc_page_m(rv64_machine_t *m, rv64_cpu_t *ctx, uint32_t page_idx) {
+RV_INLINE uint8_t *ram_get_or_alloc_page_m(aerovm_vm_core_t *m, aerovm_cpu_t *ctx, uint32_t page_idx) {
     uint8_t *page = __atomic_load_n(&m->pages[page_idx], __ATOMIC_ACQUIRE);
     if (RV_UNLIKELY(page == NULL)) {
         uint8_t *fresh = (uint8_t *)calloc(1U, RV_RAM_PAGE_SIZE);
@@ -500,20 +500,20 @@ RV_INLINE uint8_t *ram_get_or_alloc_page_m(rv64_machine_t *m, rv64_cpu_t *ctx, u
     return page;
 }
 
-RV_INLINE uint8_t *ram_get_or_alloc_page(rv64_cpu_t *ctx, uint32_t page_idx) {
+RV_INLINE uint8_t *ram_get_or_alloc_page(aerovm_cpu_t *ctx, uint32_t page_idx) {
     return ram_get_or_alloc_page_m(ctx->machine, ctx, page_idx);
 }
 
-RV_INLINE uint8_t ram_read_u8_off_m(const rv64_machine_t *m, uint64_t off) {
+RV_INLINE uint8_t ram_read_u8_off_m(const aerovm_vm_core_t *m, uint64_t off) {
     const uint8_t *page = __atomic_load_n(&m->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)], __ATOMIC_ACQUIRE);
     return page ? page[off & RV_RAM_PAGE_MASK] : 0U;
 }
 
-RV_INLINE uint8_t ram_read_u8_off(const rv64_cpu_t *ctx, uint64_t off) {
+RV_INLINE uint8_t ram_read_u8_off(const aerovm_cpu_t *ctx, uint64_t off) {
     return ram_read_u8_off_m(ctx->machine, off);
 }
 
-RV_INLINE void ram_write_u8_off(rv64_cpu_t *ctx, uint64_t off, uint8_t val) {
+RV_INLINE void ram_write_u8_off(aerovm_cpu_t *ctx, uint64_t off, uint8_t val) {
     uint8_t *page = ram_get_or_alloc_page(ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
     if (RV_LIKELY(page != NULL)) {
         page[off & RV_RAM_PAGE_MASK] = val;
@@ -521,7 +521,7 @@ RV_INLINE void ram_write_u8_off(rv64_cpu_t *ctx, uint64_t off, uint8_t val) {
     }
 }
 
-RV_INLINE uint16_t ram_read_u16_off_m(const rv64_machine_t *m, uint64_t off) {
+RV_INLINE uint16_t ram_read_u16_off_m(const aerovm_vm_core_t *m, uint64_t off) {
     uint32_t page_off = (uint32_t)(off & RV_RAM_PAGE_MASK);
     if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 2U)) {
         const uint8_t *page = __atomic_load_n(&m->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)], __ATOMIC_ACQUIRE);
@@ -531,11 +531,11 @@ RV_INLINE uint16_t ram_read_u16_off_m(const rv64_machine_t *m, uint64_t off) {
                       ((uint16_t)ram_read_u8_off_m(m, off + 1ULL) << 8));
 }
 
-RV_INLINE uint16_t ram_read_u16_off(const rv64_cpu_t *ctx, uint64_t off) {
+RV_INLINE uint16_t ram_read_u16_off(const aerovm_cpu_t *ctx, uint64_t off) {
     return ram_read_u16_off_m(ctx->machine, off);
 }
 
-RV_INLINE uint32_t ram_read_u32_off_m(const rv64_machine_t *m, uint64_t off) {
+RV_INLINE uint32_t ram_read_u32_off_m(const aerovm_vm_core_t *m, uint64_t off) {
     uint32_t page_off = (uint32_t)(off & RV_RAM_PAGE_MASK);
     if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 4U)) {
         const uint8_t *page = __atomic_load_n(&m->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)], __ATOMIC_ACQUIRE);
@@ -547,11 +547,11 @@ RV_INLINE uint32_t ram_read_u32_off_m(const rv64_machine_t *m, uint64_t off) {
            ((uint32_t)ram_read_u8_off_m(m, off + 3ULL) << 24);
 }
 
-RV_INLINE uint32_t ram_read_u32_off(const rv64_cpu_t *ctx, uint64_t off) {
+RV_INLINE uint32_t ram_read_u32_off(const aerovm_cpu_t *ctx, uint64_t off) {
     return ram_read_u32_off_m(ctx->machine, off);
 }
 
-RV_INLINE uint64_t ram_read_u64_off_m(const rv64_machine_t *m, uint64_t off) {
+RV_INLINE uint64_t ram_read_u64_off_m(const aerovm_vm_core_t *m, uint64_t off) {
     uint32_t page_off = (uint32_t)(off & RV_RAM_PAGE_MASK);
     if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 8U)) {
         const uint8_t *page = __atomic_load_n(&m->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)], __ATOMIC_ACQUIRE);
@@ -564,11 +564,11 @@ RV_INLINE uint64_t ram_read_u64_off_m(const rv64_machine_t *m, uint64_t off) {
     return r;
 }
 
-RV_INLINE uint64_t ram_read_u64_off(const rv64_cpu_t *ctx, uint64_t off) {
+RV_INLINE uint64_t ram_read_u64_off(const aerovm_cpu_t *ctx, uint64_t off) {
     return ram_read_u64_off_m(ctx->machine, off);
 }
 
-RV_INLINE void ram_write_u16_off(rv64_cpu_t *ctx, uint64_t off, uint16_t val) {
+RV_INLINE void ram_write_u16_off(aerovm_cpu_t *ctx, uint64_t off, uint16_t val) {
     uint32_t page_off = (uint32_t)(off & RV_RAM_PAGE_MASK);
     if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 2U)) {
         uint8_t *page = ram_get_or_alloc_page(ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
@@ -582,7 +582,7 @@ RV_INLINE void ram_write_u16_off(rv64_cpu_t *ctx, uint64_t off, uint16_t val) {
     ram_write_u8_off(ctx, off + 1ULL, (uint8_t)(val >> 8));
 }
 
-RV_INLINE void ram_write_u32_off(rv64_cpu_t *ctx, uint64_t off, uint32_t val) {
+RV_INLINE void ram_write_u32_off(aerovm_cpu_t *ctx, uint64_t off, uint32_t val) {
     uint32_t page_off = (uint32_t)(off & RV_RAM_PAGE_MASK);
     if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 4U)) {
         uint8_t *page = ram_get_or_alloc_page(ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
@@ -598,7 +598,7 @@ RV_INLINE void ram_write_u32_off(rv64_cpu_t *ctx, uint64_t off, uint32_t val) {
     ram_write_u8_off(ctx, off + 3ULL, (uint8_t)((val >> 24) & 0xFFU));
 }
 
-RV_INLINE void ram_write_u64_off(rv64_cpu_t *ctx, uint64_t off, uint64_t val) {
+RV_INLINE void ram_write_u64_off(aerovm_cpu_t *ctx, uint64_t off, uint64_t val) {
     uint32_t page_off = (uint32_t)(off & RV_RAM_PAGE_MASK);
     if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 8U)) {
         uint8_t *page = ram_get_or_alloc_page(ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
@@ -613,7 +613,7 @@ RV_INLINE void ram_write_u64_off(rv64_cpu_t *ctx, uint64_t off, uint64_t val) {
     }
 }
 
-RV_INLINE void ram_write_u8_off_m(rv64_machine_t *m, uint64_t off, uint8_t val) {
+RV_INLINE void ram_write_u8_off_m(aerovm_vm_core_t *m, uint64_t off, uint8_t val) {
     uint8_t *page = ram_get_or_alloc_page_m(m, (m->num_harts == 1U) ? m->harts[0] : NULL,
                                             (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
     if (RV_LIKELY(page != NULL)) {
@@ -622,7 +622,7 @@ RV_INLINE void ram_write_u8_off_m(rv64_machine_t *m, uint64_t off, uint8_t val) 
     }
 }
 
-RV_INLINE void ram_write_u16_off_m(rv64_machine_t *m, uint64_t off, uint16_t val) {
+RV_INLINE void ram_write_u16_off_m(aerovm_vm_core_t *m, uint64_t off, uint16_t val) {
     uint32_t page_off = (uint32_t)(off & RV_RAM_PAGE_MASK);
     if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 2U)) {
         uint8_t *page = ram_get_or_alloc_page_m(m, (m->num_harts == 1U) ? m->harts[0] : NULL,
@@ -637,7 +637,7 @@ RV_INLINE void ram_write_u16_off_m(rv64_machine_t *m, uint64_t off, uint16_t val
     ram_write_u8_off_m(m, off + 1ULL, (uint8_t)(val >> 8));
 }
 
-RV_INLINE void ram_write_u32_off_m(rv64_machine_t *m, uint64_t off, uint32_t val) {
+RV_INLINE void ram_write_u32_off_m(aerovm_vm_core_t *m, uint64_t off, uint32_t val) {
     uint32_t page_off = (uint32_t)(off & RV_RAM_PAGE_MASK);
     if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 4U)) {
         uint8_t *page = ram_get_or_alloc_page_m(m, (m->num_harts == 1U) ? m->harts[0] : NULL,
@@ -654,7 +654,7 @@ RV_INLINE void ram_write_u32_off_m(rv64_machine_t *m, uint64_t off, uint32_t val
     ram_write_u8_off_m(m, off + 3ULL, (uint8_t)((val >> 24) & 0xFFU));
 }
 
-RV_INLINE void ram_write_u64_off_m(rv64_machine_t *m, uint64_t off, uint64_t val) {
+RV_INLINE void ram_write_u64_off_m(aerovm_vm_core_t *m, uint64_t off, uint64_t val) {
     uint32_t page_off = (uint32_t)(off & RV_RAM_PAGE_MASK);
     if (RV_LIKELY(page_off <= RV_RAM_PAGE_SIZE - 8U)) {
         uint8_t *page = ram_get_or_alloc_page_m(m, (m->num_harts == 1U) ? m->harts[0] : NULL,
@@ -670,7 +670,7 @@ RV_INLINE void ram_write_u64_off_m(rv64_machine_t *m, uint64_t off, uint64_t val
     }
 }
 
-RV_INLINE bool ram_page_in_cow_m(const rv64_machine_t *m, const uint8_t *page) {
+RV_INLINE bool ram_page_in_cow_m(const aerovm_vm_core_t *m, const uint8_t *page) {
     if (m == NULL || m->ram_cow_base == NULL || page == NULL) {
         return false;
     }
@@ -679,7 +679,7 @@ RV_INLINE bool ram_page_in_cow_m(const rv64_machine_t *m, const uint8_t *page) {
     return p >= base && p - base < (uintptr_t)m->ram_cow_len;
 }
 
-static void ram_cow_release_m(rv64_machine_t *m) {
+static void ram_cow_release_m(aerovm_vm_core_t *m) {
 #if !defined(_WIN32)
     if (m != NULL && m->ram_cow_base != NULL) {
         munmap(m->ram_cow_base, m->ram_cow_len);
@@ -691,7 +691,7 @@ static void ram_cow_release_m(rv64_machine_t *m) {
     }
 }
 
-static void ram_clear_m(rv64_machine_t *m) {
+static void ram_clear_m(aerovm_vm_core_t *m) {
     if (m == NULL) {
         return;
     }
@@ -723,7 +723,7 @@ static void ram_clear_m(rv64_machine_t *m) {
  * Auxiliary Physical Memory Slots (BootROM / SRAM / L2-LIM)
  * ========================================================================== */
 
-static inline rv64_aux_mem_slot_t *aux_mem_find_m(rv64_machine_t *m, uint64_t phys_addr, uint64_t len) {
+static inline rv64_aux_mem_slot_t *aux_mem_find_m(aerovm_vm_core_t *m, uint64_t phys_addr, uint64_t len) {
     if (RV_LIKELY(m == NULL || m->aux_mem_count == 0U)) {
         return NULL;
     }
@@ -737,7 +737,7 @@ static inline rv64_aux_mem_slot_t *aux_mem_find_m(rv64_machine_t *m, uint64_t ph
     return NULL;
 }
 
-static inline const rv64_aux_mem_slot_t *aux_mem_find_const_m(const rv64_machine_t *m, uint64_t phys_addr, uint64_t len) {
+static inline const rv64_aux_mem_slot_t *aux_mem_find_const_m(const aerovm_vm_core_t *m, uint64_t phys_addr, uint64_t len) {
     if (RV_LIKELY(m == NULL || m->aux_mem_count == 0U)) {
         return NULL;
     }
@@ -751,7 +751,7 @@ static inline const rv64_aux_mem_slot_t *aux_mem_find_const_m(const rv64_machine
     return NULL;
 }
 
-static inline uint8_t *aux_mem_resolve_page_m(rv64_machine_t *m, uint64_t pa_page_base, bool for_write) {
+static inline uint8_t *aux_mem_resolve_page_m(aerovm_vm_core_t *m, uint64_t pa_page_base, bool for_write) {
     rv64_aux_mem_slot_t *sl = aux_mem_find_m(m, pa_page_base, 4096ULL);
     if (sl == NULL) {
         return NULL;
@@ -764,7 +764,7 @@ static inline uint8_t *aux_mem_resolve_page_m(rv64_machine_t *m, uint64_t pa_pag
     return sl->data + (pa_page_base - sl->base);
 }
 
-static inline void aux_mem_flush_jit_m(rv64_machine_t *m, rv64_aux_mem_slot_t *sl) {
+static inline void aux_mem_flush_jit_m(aerovm_vm_core_t *m, rv64_aux_mem_slot_t *sl) {
     uint8_t mask = __atomic_load_n(&sl->has_jit_tb, __ATOMIC_ACQUIRE);
     if (mask == 0U || m == NULL) {
         return;
@@ -776,12 +776,12 @@ static inline void aux_mem_flush_jit_m(rv64_machine_t *m, rv64_aux_mem_slot_t *s
     }
 }
 
-const uint8_t *rv64_aux_mem_resolve_exec_page(rv64_cpu_t *ctx, uint64_t pa_page_base,
+const uint8_t *rv64_aux_mem_resolve_exec_page(aerovm_cpu_t *ctx, uint64_t pa_page_base,
                                               uint32_t *out_slot, uint32_t *out_page_4k) {
     if (ctx == NULL || ctx->machine == NULL || ctx->machine->aux_mem_count == 0U) {
         return NULL;
     }
-    rv64_machine_t *m = ctx->machine;
+    aerovm_vm_core_t *m = ctx->machine;
     for (uint32_t i = 0U; i < m->aux_mem_count; ++i) {
         rv64_aux_mem_slot_t *sl = &m->aux_mem[i];
         if (sl->data != NULL && sl->size >= 4096ULL &&
@@ -805,7 +805,7 @@ const uint8_t *rv64_aux_mem_resolve_exec_page(rv64_cpu_t *ctx, uint64_t pa_page_
     return NULL;
 }
 
-static void aux_mem_destroy_all_m(rv64_machine_t *m) {
+static void aux_mem_destroy_all_m(aerovm_vm_core_t *m) {
     if (m == NULL) return;
     for (uint32_t i = 0U; i < RV_MAX_AUX_MEM_SLOTS; ++i) {
         free(m->aux_mem[i].data);
@@ -814,4 +814,4 @@ static void aux_mem_destroy_all_m(rv64_machine_t *m) {
     m->aux_mem_count = 0U;
 }
 
-#endif /* OCRISCV_CORE_APERTURES_H */
+#endif /* AEROVM_CORE_APERTURES_H */

@@ -1,9 +1,9 @@
 /*
  * Shared Stateless Instruction Trait & Post-Rewrite IR Dataflow Helpers
- * for OC-RISC-V Pluggable Pass-1.5 Optimization Passes.
+ * for AeroVM Pluggable Pass-1.5 Optimization Passes.
  */
-#ifndef OCRISCV_JIT_PASS_HELPERS_H
-#define OCRISCV_JIT_PASS_HELPERS_H
+#ifndef AEROVM_JIT_PASS_HELPERS_H
+#define AEROVM_JIT_PASS_HELPERS_H
 
 #include "../jit_ir.h"
 #include <string.h>
@@ -15,29 +15,29 @@ typedef struct {
     unsigned sh;
 } jit_shift_desc_t;
 
-static inline void ocriscv_jit_opt_ensure_state(ocriscv_jit_opt_ctx_t *ctx) {
+static inline void aerovm_jit_opt_ensure_state(aerovm_jit_opt_ctx_t *ctx) {
     if (!ctx->plan->has_state) {
         memset(ctx->plan->state, 0, ctx->count);
         ctx->plan->has_state = true;
     }
 }
 
-static inline void ocriscv_jit_opt_ensure_omit_ext(ocriscv_jit_opt_ctx_t *ctx) {
+static inline void aerovm_jit_opt_ensure_omit_ext(aerovm_jit_opt_ctx_t *ctx) {
     if (!ctx->plan->has_omit_ext) {
         memset(ctx->plan->omit_ext, 0, ctx->count);
         ctx->plan->has_omit_ext = true;
     }
 }
 
-static inline void ocriscv_jit_opt_emit_superop(ocriscv_jit_opt_ctx_t *ctx,
+static inline void aerovm_jit_opt_emit_superop(aerovm_jit_opt_ctx_t *ctx,
                                                 unsigned idx,
                                                 uint8_t kind, uint8_t dst,
                                                 uint8_t src0, uint8_t src1, uint8_t src2,
                                                 uint8_t imm0, uint8_t imm1, uint8_t flags,
                                                 int32_t simm32) {
-    ocriscv_jit_opt_ensure_state(ctx);
-    ctx->plan->state[idx] = OCRISCV_JIT_IR_SUPEROP_HEAD;
-    ocriscv_jit_superop_t *s = &ctx->plan->sop[idx];
+    aerovm_jit_opt_ensure_state(ctx);
+    ctx->plan->state[idx] = AEROVM_JIT_IR_SUPEROP_HEAD;
+    aerovm_jit_superop_t *s = &ctx->plan->sop[idx];
     s->kind = kind;
     s->dst = dst;
     s->src0 = src0;
@@ -51,15 +51,15 @@ static inline void ocriscv_jit_opt_emit_superop(ocriscv_jit_opt_ctx_t *ctx,
 }
 
 static inline uint8_t jit_ir_state_at(const jit_opt_plan_t *plan, unsigned idx) {
-    return plan->has_state ? plan->state[idx] : OCRISCV_JIT_IR_NORMAL;
+    return plan->has_state ? plan->state[idx] : AEROVM_JIT_IR_NORMAL;
 }
 
 static inline bool jit_ir_is_unclaimed(const jit_opt_plan_t *plan, unsigned idx) {
-    return !plan->has_state || plan->state[idx] == OCRISCV_JIT_IR_NORMAL;
+    return !plan->has_state || plan->state[idx] == AEROVM_JIT_IR_NORMAL;
 }
 
 static inline bool jit_opt_insn_has_superop(const jit_opt_plan_t *plan, unsigned idx) {
-    return plan->has_state && plan->state[idx] != OCRISCV_JIT_IR_NORMAL;
+    return plan->has_state && plan->state[idx] != AEROVM_JIT_IR_NORMAL;
 }
 
 static inline bool jit_decode_shift(const jit_insn_t *in, jit_shift_desc_t *out) {
@@ -151,8 +151,8 @@ static inline bool jit_ir_reads_gpr(const jit_insn_t *insns, const jit_opt_plan_
     if (g == 0U) return false;
     if (plan != NULL && plan->has_state) {
         uint8_t st = plan->state[idx];
-        if (st == OCRISCV_JIT_IR_DEAD_SKIP) return false;
-        if (st == OCRISCV_JIT_IR_SUPEROP_HEAD) {
+        if (st == AEROVM_JIT_IR_DEAD_SKIP) return false;
+        if (st == AEROVM_JIT_IR_SUPEROP_HEAD) {
             const jit_superop_t *s = &plan->sop[idx];
             return s->src0 == g || s->src1 == g || s->src2 == g;
         }
@@ -165,8 +165,8 @@ static inline bool jit_ir_writes_gpr(const jit_insn_t *insns, const jit_opt_plan
     if (g == 0U) return false;
     if (plan != NULL && plan->has_state) {
         uint8_t st = plan->state[idx];
-        if (st == OCRISCV_JIT_IR_DEAD_SKIP) return false;
-        if (st == OCRISCV_JIT_IR_SUPEROP_HEAD) {
+        if (st == AEROVM_JIT_IR_DEAD_SKIP) return false;
+        if (st == AEROVM_JIT_IR_SUPEROP_HEAD) {
             return plan->sop[idx].dst == g;
         }
     }
@@ -192,7 +192,7 @@ static inline bool jit_ir_reg_dead_after(const jit_insn_t *insns, const jit_opt_
                                          unsigned count, unsigned start, unsigned g) {
     if (g == 0U) return true;
     for (unsigned k = start; k < count; ++k) {
-        if (plan != NULL && plan->has_state && plan->state[k] == OCRISCV_JIT_IR_DEAD_SKIP) {
+        if (plan != NULL && plan->has_state && plan->state[k] == AEROVM_JIT_IR_DEAD_SKIP) {
             continue;
         }
         const jit_insn_t *in = &insns[k];
@@ -206,4 +206,4 @@ static inline bool jit_ir_reg_dead_after(const jit_insn_t *insns, const jit_opt_
     return false;
 }
 
-#endif /* OCRISCV_JIT_PASS_HELPERS_H */
+#endif /* AEROVM_JIT_PASS_HELPERS_H */

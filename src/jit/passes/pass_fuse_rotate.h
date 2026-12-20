@@ -1,12 +1,12 @@
 /*
  * Pass 200 (`fuse-rotate`): Windowed Non-Adjacent 2-Shift + Combine -> `JIT_SOP_ROR`
  */
-#ifndef OCRISCV_JIT_PASS_FUSE_ROTATE_H
-#define OCRISCV_JIT_PASS_FUSE_ROTATE_H
+#ifndef AEROVM_JIT_PASS_FUSE_ROTATE_H
+#define AEROVM_JIT_PASS_FUSE_ROTATE_H
 
 #include "jit_pass_helpers.h"
 
-static inline uint32_t jit_pass_run_fuse_rotate(ocriscv_jit_opt_ctx_t *ctx, void *user) {
+static inline uint32_t jit_pass_run_fuse_rotate(aerovm_jit_opt_ctx_t *ctx, void *user) {
     (void)user;
     const jit_insn_t *insns = ctx->insns;
     unsigned count = ctx->count;
@@ -60,7 +60,7 @@ static inline uint32_t jit_pass_run_fuse_rotate(ocriscv_jit_opt_ctx_t *ctx, void
                 bool ok = true;
                 for (unsigned t = i + 1U; t < k && ok; ++t) {
                     if (t == j) continue;
-                    if (jit_ir_state_at(plan, t) == OCRISCV_JIT_IR_DEAD_SKIP) continue;
+                    if (jit_ir_state_at(plan, t) == AEROVM_JIT_IR_DEAD_SKIP) continue;
                     const jit_insn_t *mid = &insns[t];
                     if (!jit_pure_alu(mid)) { ok = false; break; }
                     if (jit_ir_reads_gpr(insns, plan, t, sh1->rd) ||
@@ -74,10 +74,10 @@ static inline uint32_t jit_pass_run_fuse_rotate(ocriscv_jit_opt_ctx_t *ctx, void
                 }
                 if (!ok) continue;
 
-                ocriscv_jit_opt_ensure_state(ctx);
-                plan->state[i] = skip1 ? OCRISCV_JIT_IR_DEAD_SKIP : OCRISCV_JIT_IR_LIVE_TEMP;
-                plan->state[j] = skip2 ? OCRISCV_JIT_IR_DEAD_SKIP : OCRISCV_JIT_IR_LIVE_TEMP;
-                ocriscv_jit_opt_emit_superop(ctx, k, OCRISCV_JIT_SOP_ROR,
+                aerovm_jit_opt_ensure_state(ctx);
+                plan->state[i] = skip1 ? AEROVM_JIT_IR_DEAD_SKIP : AEROVM_JIT_IR_LIVE_TEMP;
+                plan->state[j] = skip2 ? AEROVM_JIT_IR_DEAD_SKIP : AEROVM_JIT_IR_LIVE_TEMP;
+                aerovm_jit_opt_emit_superop(ctx, k, AEROVM_JIT_SOP_ROR,
                                              cb->rd, sh1->rs1, 0U, 0U,
                                              (uint8_t)(s1.left ? s2.sh : s1.sh), 0U,
                                              s1.w ? 1U : 0U, 0);
@@ -90,4 +90,4 @@ static inline uint32_t jit_pass_run_fuse_rotate(ocriscv_jit_opt_ctx_t *ctx, void
     return hits;
 }
 
-#endif /* OCRISCV_JIT_PASS_FUSE_ROTATE_H */
+#endif /* AEROVM_JIT_PASS_FUSE_ROTATE_H */

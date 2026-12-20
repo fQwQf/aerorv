@@ -1,5 +1,5 @@
 /*
- * OC-RISC-V External SoC Peripheral & Custom ISA Plugin Template (ABI v1)
+ * AeroVM External SoC Peripheral & Custom ISA Plugin Template (ABI v1)
  *
  * Zero-link standalone C11 shared library (.so / .dylib / .dll):
  *   cc -std=c11 -O3 -Wall -Wextra -fPIC -shared -I./include \
@@ -18,7 +18,7 @@
  *   4. Custom RISC-V CSR (`0x810`, `CSR_VENDOR_KEY`): per-hart or SoC key register
  */
 
-#include "ocriscv_plugin.h"
+#include "aerovm_plugin.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -62,7 +62,7 @@
 #define VENDOR_DMA_MAX_BYTES    (4U * 1024U * 1024U)
 
 typedef struct {
-    const ocriscv_host_api_t *host;
+    const aerovm_host_api_t *host;
     uint64_t default_csr_key;
     uint64_t csr_key[8];
 } vendor_plugin_global_t;
@@ -70,9 +70,9 @@ typedef struct {
 static vendor_plugin_global_t g_vendor;
 
 typedef struct {
-    const ocriscv_host_api_t *host;
-    ocriscv_machine_t *machine;
-    ocriscv_plic_t *plic;
+    const aerovm_host_api_t *host;
+    aerovm_machine_t *machine;
+    aerovm_plic_t *plic;
     int irq;
 
     uint32_t seed;
@@ -88,7 +88,7 @@ typedef struct {
     uint64_t timer_deadline_ns;
 
     char name_buf[64];
-    ocriscv_device_t dev;
+    aerovm_device_t dev;
 } vendor_crc_timer_t;
 
 /* ============================================================================
@@ -261,7 +261,7 @@ static void vendor_tick(void *ctx, uint64_t now_ns) {
     }
 }
 
-static void vendor_emit_fdt(void *ctx, const ocriscv_device_t *dev, ocriscv_fdt_writer_t *w) {
+static void vendor_emit_fdt(void *ctx, const aerovm_device_t *dev, aerovm_fdt_writer_t *w) {
     vendor_crc_timer_t *d = (vendor_crc_timer_t *)ctx;
     char node_name[64];
     snprintf(node_name, sizeof(node_name), "crc-timer@%" PRIx64, dev->base);
@@ -334,7 +334,7 @@ static bool vendor_load_state(void *ctx, const uint8_t *data, size_t len) {
     return true;
 }
 
-static const ocriscv_device_ops_t k_vendor_crc_timer_ops = {
+static const aerovm_device_ops_t k_vendor_crc_timer_ops = {
     .read = vendor_mmio_read,
     .write = vendor_mmio_write,
     .reset = vendor_reset,
@@ -352,7 +352,7 @@ static void vendor_destroy_owned(void *owner) {
  * 4. FDT / `.board` Driver Probe Factory
  * ========================================================================== */
 
-static bool vendor_crc_timer_probe(const ocriscv_driver_probe_ctx_t *ctx, void *driver_user) {
+static bool vendor_crc_timer_probe(const aerovm_driver_probe_ctx_t *ctx, void *driver_user) {
     vendor_plugin_global_t *g = (vendor_plugin_global_t *)driver_user;
     vendor_crc_timer_t *d = (vendor_crc_timer_t *)calloc(1U, sizeof(*d));
     if (d == NULL) return false;
@@ -393,7 +393,7 @@ static bool vendor_crc_timer_probe(const ocriscv_driver_probe_ctx_t *ctx, void *
  * 5. Custom Instruction (`custom-0` / `0x0B`) & Custom CSR (`0x810`)
  * ========================================================================== */
 
-static bool vendor_custom0_insn(ocriscv_machine_t *m, uint32_t hart, uint32_t insn,
+static bool vendor_custom0_insn(aerovm_machine_t *m, uint32_t hart, uint32_t insn,
                                 void *user, uint64_t *io_next_pc) {
     (void)io_next_pc;
     vendor_plugin_global_t *g = (vendor_plugin_global_t *)user;
@@ -417,7 +417,7 @@ static bool vendor_custom0_insn(ocriscv_machine_t *m, uint32_t hart, uint32_t in
     return true;
 }
 
-static bool vendor_csr_read(ocriscv_machine_t *m, uint32_t hart, uint32_t csr,
+static bool vendor_csr_read(aerovm_machine_t *m, uint32_t hart, uint32_t csr,
                             int priv, void *user, uint64_t *out_value) {
     (void)m;
     (void)priv;
@@ -427,7 +427,7 @@ static bool vendor_csr_read(ocriscv_machine_t *m, uint32_t hart, uint32_t csr,
     return true;
 }
 
-static bool vendor_csr_write(ocriscv_machine_t *m, uint32_t hart, uint32_t csr,
+static bool vendor_csr_write(aerovm_machine_t *m, uint32_t hart, uint32_t csr,
                              int priv, uint64_t value, void *user) {
     (void)m;
     (void)priv;
@@ -437,7 +437,7 @@ static bool vendor_csr_write(ocriscv_machine_t *m, uint32_t hart, uint32_t csr,
     return true;
 }
 
-static bool vendor_on_machine_init(ocriscv_machine_t *m, ocriscv_plic_t *plic, void *user) {
+static bool vendor_on_machine_init(aerovm_machine_t *m, aerovm_plic_t *plic, void *user) {
     (void)plic;
     vendor_plugin_global_t *g = (vendor_plugin_global_t *)user;
     for (unsigned h = 0U; h < 8U; ++h) {
@@ -448,12 +448,12 @@ static bool vendor_on_machine_init(ocriscv_machine_t *m, ocriscv_plic_t *plic, v
 }
 
 /* ============================================================================
- * 6. Plugin Entry Point (`ocriscv_plugin_init`)
+ * 6. Plugin Entry Point (`aerovm_plugin_init`)
  * ========================================================================== */
 
-OCRISCV_PLUGIN_EXPORT bool ocriscv_plugin_init(const ocriscv_host_api_t *host,
+AEROVM_PLUGIN_EXPORT bool aerovm_plugin_init(const aerovm_host_api_t *host,
                                                const char *plugin_args) {
-    if (host == NULL || host->abi_version != OCRISCV_PLUGIN_ABI_VERSION) {
+    if (host == NULL || host->abi_version != AEROVM_PLUGIN_ABI_VERSION) {
         return false;
     }
 
@@ -468,13 +468,13 @@ OCRISCV_PLUGIN_EXPORT bool ocriscv_plugin_init(const ocriscv_host_api_t *host,
         }
     }
 
-    ocriscv_cpu_profile_t prof;
+    aerovm_cpu_profile_t prof;
     memset(&prof, 0, sizeof(prof));
     prof.name = "vendor-rv64-core";
     prof.description = "Vendor custom RV64GCV + Zba/Zbb/Zbs + Zicond + Sstc SoC core";
-    prof.isa.ext_mask = OCRISCV_EXT_RV64GCV_DEFAULT | OCRISCV_EXT_SSTC;
-    prof.isa.priv_mask = OCRISCV_PRIV_MSU;
-    prof.isa.mmu_modes = OCRISCV_MMU_BARE | OCRISCV_MMU_SV39 | OCRISCV_MMU_SV48;
+    prof.isa.ext_mask = AEROVM_EXT_RV64GCV_DEFAULT | AEROVM_EXT_SSTC;
+    prof.isa.priv_mask = AEROVM_PRIV_MSU;
+    prof.isa.mmu_modes = AEROVM_MMU_BARE | AEROVM_MMU_SV39 | AEROVM_MMU_SV48;
     prof.isa.vlen_bits = 128U;
     prof.isa.cbom_bytes = 64U;
     prof.isa.mvendorid = 0x050CULL;

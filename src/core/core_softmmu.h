@@ -1,5 +1,5 @@
-#ifndef OCRISCV_CORE_SOFTMMU_H
-#define OCRISCV_CORE_SOFTMMU_H
+#ifndef AEROVM_CORE_SOFTMMU_H
+#define AEROVM_CORE_SOFTMMU_H
 
 /* ============================================================================
  * SoftMMU (3-Bank 16B Direct-Mapped TLB) & Epoch-Tagged Sv39 TLB Management
@@ -40,7 +40,7 @@ static void ensure_softmmu_empty_init(void) {
     }
 }
 
-RV_INLINE int softmmu_bank_index(const rv64_cpu_t *ctx) {
+RV_INLINE int softmmu_bank_index(const aerovm_cpu_t *ctx) {
     uint32_t satp_mode = (uint32_t)((ctx->satp >> 60) & 0xFULL);
     if (ctx->privilege == RV_PRIV_M || !rv64_satp_mode_is_paged(satp_mode)) {
         return 1; /* Bare / M-mode */
@@ -51,7 +51,7 @@ RV_INLINE int softmmu_bank_index(const rv64_cpu_t *ctx) {
     return ((ctx->mstatus & RV_MSTATUS_SUM) != 0ULL) ? 2 : 1; /* S-mode Sv39 */
 }
 
-static void softmmu_flush_bank_r(rv64_cpu_t *ctx, uint32_t c, int b) {
+static void softmmu_flush_bank_r(aerovm_cpu_t *ctx, uint32_t c, int b) {
     rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
     uint64_t mask = sc->r_dirty[b];
     if (mask == 0ULL) {
@@ -71,7 +71,7 @@ static void softmmu_flush_bank_r(rv64_cpu_t *ctx, uint32_t c, int b) {
     sc->r_has_zero[b] = 0U;
 }
 
-static void softmmu_flush_bank_w(rv64_cpu_t *ctx, uint32_t c, int b) {
+static void softmmu_flush_bank_w(aerovm_cpu_t *ctx, uint32_t c, int b) {
     rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
     uint64_t mask = sc->w_dirty[b];
     if (mask == 0ULL) {
@@ -97,7 +97,7 @@ static void softmmu_ctx_invalidate_meta(rv64_softmmu_ctx_t *sc) {
     }
 }
 
-static void softmmu_ctx_flush_all(rv64_cpu_t *ctx, uint32_t c) {
+static void softmmu_ctx_flush_all(aerovm_cpu_t *ctx, uint32_t c) {
     for (uint32_t b = 0U; b < RV_SOFTMMU_BANKS; b++) {
         softmmu_flush_bank_r(ctx, c, (int)b);
         softmmu_flush_bank_w(ctx, c, (int)b);
@@ -105,7 +105,7 @@ static void softmmu_ctx_flush_all(rv64_cpu_t *ctx, uint32_t c) {
     softmmu_ctx_invalidate_meta(&ctx->softmmu_ctx[c]);
 }
 
-static bool softmmu_init(rv64_cpu_t *ctx) {
+static bool softmmu_init(aerovm_cpu_t *ctx) {
     ensure_softmmu_empty_init();
     ctx->softmmu_empty = k_softmmu_empty;
     for (uint32_t c = 0U; c < RV_SOFTMMU_CONTEXTS; c++) {
@@ -145,7 +145,7 @@ static bool softmmu_init(rv64_cpu_t *ctx) {
     return true;
 }
 
-static void softmmu_destroy(rv64_cpu_t *ctx) {
+static void softmmu_destroy(aerovm_cpu_t *ctx) {
     for (uint32_t c = 0U; c < RV_SOFTMMU_CONTEXTS; c++) {
         rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
         for (uint32_t b = 0U; b < RV_SOFTMMU_BANKS; b++) {
@@ -168,7 +168,7 @@ static void softmmu_destroy(rv64_cpu_t *ctx) {
     ctx->softmmu_w_pa_active = NULL;
 }
 
-void rv64_softmmu_flush_all(rv64_cpu_t *ctx) {
+void rv64_softmmu_flush_all(aerovm_cpu_t *ctx) {
     if (RV_UNLIKELY(!ctx->softmmu_initialized)) {
         return;
     }
@@ -183,7 +183,7 @@ void rv64_softmmu_flush_all(rv64_cpu_t *ctx) {
     rv64_softmmu_sync_active(ctx);
 }
 
-static void tlb_flush_c_only(rv64_cpu_t *ctx) {
+static void tlb_flush_c_only(aerovm_cpu_t *ctx) {
     ctx->tlb_epoch++;
     if (RV_UNLIKELY(ctx->tlb_epoch == 0U)) {
         for (int i = 0; i < RV_TLB_SIZE; i++) {
@@ -194,7 +194,7 @@ static void tlb_flush_c_only(rv64_cpu_t *ctx) {
     ctx->tlb_super_cnt = 0U;
 }
 
-void rv64_softmmu_on_satp_change(rv64_cpu_t *ctx) {
+void rv64_softmmu_on_satp_change(aerovm_cpu_t *ctx) {
     /* TLB entries and SoftMMU context tables are keyed by the full satp
      * (including ASID) and survive switches; SFENCE.VMA invalidates them
      * explicitly on page-table updates. This matches the Java Mmu and lets
@@ -202,7 +202,7 @@ void rv64_softmmu_on_satp_change(rv64_cpu_t *ctx) {
     (void)ctx;
 }
 
-static void softmmu_on_zero_page_alloc(rv64_cpu_t *ctx) {
+static void softmmu_on_zero_page_alloc(aerovm_cpu_t *ctx) {
     if (RV_UNLIKELY(!ctx->softmmu_initialized)) {
         return;
     }
@@ -217,7 +217,7 @@ static void softmmu_on_zero_page_alloc(rv64_cpu_t *ctx) {
     }
 }
 
-static uint32_t softmmu_select_context(rv64_cpu_t *ctx, uint64_t want_satp) {
+static uint32_t softmmu_select_context(aerovm_cpu_t *ctx, uint64_t want_satp) {
     uint64_t seq = ++ctx->softmmu_ctx_lru;
     for (uint32_t c = 0U; c < RV_SOFTMMU_CONTEXTS; c++) {
         rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
@@ -247,7 +247,7 @@ static uint32_t softmmu_select_context(rv64_cpu_t *ctx, uint64_t want_satp) {
     return victim;
 }
 
-void rv64_softmmu_sync_active(rv64_cpu_t *ctx) {
+void rv64_softmmu_sync_active(aerovm_cpu_t *ctx) {
     if (RV_UNLIKELY(!ctx->softmmu_initialized)) {
         return;
     }
@@ -280,7 +280,7 @@ void rv64_softmmu_sync_active(rv64_cpu_t *ctx) {
     ctx->softmmu_w_pa_active = sc->w_pa[b];
 }
 
-static void tlb_flush(rv64_cpu_t *ctx);
+static void tlb_flush(aerovm_cpu_t *ctx);
 
 static inline bool satp_asid_matches(uint64_t satp, uint64_t asid) {
     return ((satp & RV_SATP_ASID_MASK) >> 44) == (asid & 0xFFFFULL);
@@ -288,12 +288,12 @@ static inline bool satp_asid_matches(uint64_t satp, uint64_t asid) {
 static inline uint32_t tlb_asid_index(uint64_t satp) {
     return (uint32_t)((satp >> 44) & 0xFFFFULL);
 }
-static inline bool tlb_entry_current(const rv64_cpu_t *ctx, const rv64_tlb_entry_t *ent,
+static inline bool tlb_entry_current(const aerovm_cpu_t *ctx, const rv64_tlb_entry_t *ent,
                                      uint64_t vpn, uint64_t satp) {
     return ent->epoch == ctx->tlb_epoch && ent->vpn == vpn && ent->satp == satp &&
            ent->asid_gen == ctx->tlb_asid_gen[tlb_asid_index(satp)];
 }
-static inline bool tlb_super_asid_test_clear(rv64_cpu_t *ctx, uint32_t asid) {
+static inline bool tlb_super_asid_test_clear(aerovm_cpu_t *ctx, uint32_t asid) {
     uint32_t byte = asid >> 3;
     uint8_t mask = (uint8_t)(1U << (asid & 7U));
     if ((ctx->tlb_super_asid_bits[byte] & mask) == 0U) return false;
@@ -302,7 +302,7 @@ static inline bool tlb_super_asid_test_clear(rv64_cpu_t *ctx, uint32_t asid) {
 }
 
 /* Invalidate translations for a single ASID (SFENCE.VMA zero, asid). */
-void rv64_tlb_flush_asid(rv64_cpu_t *ctx, uint64_t asid) {
+void rv64_tlb_flush_asid(aerovm_cpu_t *ctx, uint64_t asid) {
     uint32_t a = (uint32_t)(asid & 0xFFFFULL);
     if (RV_UNLIKELY(ctx->tlb_super_cnt > RV_TLB_MAX_SUPER)) {
         (void)tlb_super_asid_test_clear(ctx, a);
@@ -338,7 +338,7 @@ void rv64_tlb_flush_asid(rv64_cpu_t *ctx, uint64_t asid) {
 }
 
 /* Invalidate one VA for a single ASID (SFENCE.VMA va, asid). */
-bool rv64_tlb_flush_va_asid(rv64_cpu_t *ctx, uint64_t va, uint64_t asid) {
+bool rv64_tlb_flush_va_asid(aerovm_cpu_t *ctx, uint64_t va, uint64_t asid) {
     uint64_t vpn = va >> 12;
     uint32_t scnt = ctx->tlb_super_cnt;
     if (scnt > RV_TLB_MAX_SUPER) {
@@ -370,7 +370,7 @@ bool rv64_tlb_flush_va_asid(rv64_cpu_t *ctx, uint64_t va, uint64_t asid) {
     return false;
 }
 
-void rv64_softmmu_mark_code_page(rv64_cpu_t *ctx, uint32_t ram_page_4k) {
+void rv64_softmmu_mark_code_page(aerovm_cpu_t *ctx, uint32_t ram_page_4k) {
     if (RV_UNLIKELY(ctx == NULL || ctx->machine == NULL || !ctx->softmmu_initialized ||
                     (ram_page_4k & RV_JIT_ROM_PAGE_FLAG) != 0U)) {
         return;
@@ -404,4 +404,4 @@ void rv64_softmmu_mark_code_page(rv64_cpu_t *ctx, uint32_t ram_page_4k) {
     }
 }
 
-#endif /* OCRISCV_CORE_SOFTMMU_H */
+#endif /* AEROVM_CORE_SOFTMMU_H */

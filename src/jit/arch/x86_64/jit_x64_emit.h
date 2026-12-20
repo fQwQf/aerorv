@@ -1,8 +1,8 @@
 /*
- * OC-RISC-V x86-64 Host Register Layout, CPUID Detection & Micro-Assembler
+ * AeroVM x86-64 Host Register Layout, CPUID Detection & Micro-Assembler
  */
-#ifndef OCRISCV_JIT_X64_EMIT_H
-#define OCRISCV_JIT_X64_EMIT_H
+#ifndef AEROVM_JIT_X64_EMIT_H
+#define AEROVM_JIT_X64_EMIT_H
 
 /* ============================================================================
  * x86_64 Register Numbers, Condition Codes & Host Register Assignments
@@ -28,7 +28,7 @@ enum {
 };
 
 /* Pinned host GPRs across all TBs (TCG-JIT v4 SoftMMU layout):
- *   RBX = rv64_cpu_t *ctx
+ *   RBX = aerovm_cpu_t *ctx
  *   R12 = int64_t budget (remaining instructions)
  *   R14 = rv64_softmmu_entry_t *softmmu_w_fast (active write bank or empty view)
  *
@@ -214,14 +214,14 @@ static void jit_detect_cpu_features(rv64_jit_state_t *jit) {
     jit->has_lzcnt  = has_lzcnt_bit;
     jit->has_tzcnt  = has_tzcnt_bit;
     jit->has_sha2   = rv64_host_has_sha2();
-    jit->host_caps  = OCRISCV_HOST_CAP_SIMD128 |
-                      (jit->has_bmi2   ? OCRISCV_HOST_CAP_BMI2   : 0ULL) |
-                      (jit->has_avx    ? OCRISCV_HOST_CAP_AVX    : 0ULL) |
-                      (jit->has_fma3   ? OCRISCV_HOST_CAP_FMA3   : 0ULL) |
-                      (jit->has_sha2   ? OCRISCV_HOST_CAP_SHA2   : 0ULL) |
-                      (jit->has_popcnt ? OCRISCV_HOST_CAP_POPCNT : 0ULL) |
-                      (jit->has_lzcnt  ? OCRISCV_HOST_CAP_LZCNT  : 0ULL) |
-                      (jit->has_tzcnt  ? OCRISCV_HOST_CAP_TZCNT  : 0ULL);
+    jit->host_caps  = AEROVM_HOST_CAP_SIMD128 |
+                      (jit->has_bmi2   ? AEROVM_HOST_CAP_BMI2   : 0ULL) |
+                      (jit->has_avx    ? AEROVM_HOST_CAP_AVX    : 0ULL) |
+                      (jit->has_fma3   ? AEROVM_HOST_CAP_FMA3   : 0ULL) |
+                      (jit->has_sha2   ? AEROVM_HOST_CAP_SHA2   : 0ULL) |
+                      (jit->has_popcnt ? AEROVM_HOST_CAP_POPCNT : 0ULL) |
+                      (jit->has_lzcnt  ? AEROVM_HOST_CAP_LZCNT  : 0ULL) |
+                      (jit->has_tzcnt  ? AEROVM_HOST_CAP_TZCNT  : 0ULL);
 }
 
 /* ============================================================================
@@ -1612,4 +1612,4 @@ static void jit_emit_orc_b(jit_buf_t *b) {
 }
 
 
-#endif /* OCRISCV_JIT_X64_EMIT_H */
+#endif /* AEROVM_JIT_X64_EMIT_H */

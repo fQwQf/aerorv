@@ -1,6 +1,6 @@
 /* Deterministic differential test. Include the C execution core to use its
  * private machine constructor and instruction oracle without a JVM. */
-#include "../src/ocriscv_native.c"
+#include "../src/aerovm_core.c"
 #include <stdio.h>
 #include <inttypes.h>
 #include <assert.h>
@@ -50,8 +50,8 @@ static uint32_t enc_a(uint32_t funct5, uint32_t f3, uint32_t rd, uint32_t rs1, u
     return ((funct5 & 0x1fu) << 27) | ((rs2 & 0x1fu) << 20) | (rs1 << 15) |
            ((f3 & 0x7u) << 12) | (rd << 7) | ((aqrl & 0x3u) << 25) | 0x2fu;
 }
-static void check_directed(rv64_machine_t *m, const char *name, const uint32_t *body, unsigned n) {
-    rv64_cpu_t *ref = m->harts[0], *jit = m->harts[1];
+static void check_directed(aerovm_vm_core_t *m, const char *name, const uint32_t *body, unsigned n) {
+    aerovm_cpu_t *ref = m->harts[0], *jit = m->harts[1];
     uint32_t prog[96];
     for (unsigned i = 0; i < 96; ++i) prog[i] = i < n ? body[i] : 0x00000013u; /* NOP */
     static const unsigned budgets[] = {1, 2, 3, 5, 7, 11, 97};
@@ -97,9 +97,9 @@ static void check_directed(rv64_machine_t *m, const char *name, const uint32_t *
         }
     }
 }
-static void check_control_program(rv64_machine_t *m, const char *name,
+static void check_control_program(aerovm_vm_core_t *m, const char *name,
                                   const uint32_t *prog, unsigned n, unsigned steps) {
-    rv64_cpu_t *ref = m->harts[0], *jit = m->harts[1];
+    aerovm_cpu_t *ref = m->harts[0], *jit = m->harts[1];
     for (unsigned g = 0; g < 32; ++g) {
         if (g) ref->regs[g] = jit->regs[g] = random64();
         ref->fregs[g] = jit->fregs[g] = random64();
@@ -131,10 +131,10 @@ static void check_control_program(rv64_machine_t *m, const char *name,
  * hart and the JIT hart because ordinary stores mutate memory. */
 static void check_atomic_reservation(void) {
     const uint64_t base = 0x80000000ULL, size = 1ULL << 20;
-    rv64_machine_t *rm = create_machine(base, size, 1U);
-    rv64_machine_t *jm = create_machine(base, size, 2U);
+    aerovm_vm_core_t *rm = create_machine(base, size, 1U);
+    aerovm_vm_core_t *jm = create_machine(base, size, 2U);
     assert(rm && jm);
-    rv64_cpu_t *ref = rm->harts[0], *jit = jm->harts[1];
+    aerovm_cpu_t *ref = rm->harts[0], *jit = jm->harts[1];
     const uint32_t prog[21] = {
         enc_u(0x17, 5, 0),
         t_enc_i(0x13, 5, 0, 5, 0x400),
@@ -220,9 +220,9 @@ static uint32_t t_enc_csr(uint32_t f3, uint32_t rd, uint32_t csr, uint32_t rs1) 
  * exact WARL/SD recomputation), FFLAGS/FRM/FCSR, and SATP ASID preservation. */
 static void check_csr_forms(void) {
     const uint64_t base = 0x80000000ULL, size = 1ULL << 20;
-    rv64_machine_t *m = create_machine(base, size, 2U);
+    aerovm_vm_core_t *m = create_machine(base, size, 2U);
     assert(m);
-    rv64_cpu_t *ref = m->harts[0], *jit = m->harts[1];
+    aerovm_cpu_t *ref = m->harts[0], *jit = m->harts[1];
     (void)ref; (void)jit;
     uint32_t prog[64];
     unsigned n = 0;
@@ -319,9 +319,9 @@ static void check_csr_forms(void) {
  * reservation flag was not cleared by the writer. */
 static void check_cross_hart_reservation(void) {
     const uint64_t base = 0x80000000ULL, size = 1ULL << 20;
-    rv64_machine_t *m = create_machine(base, size, 2U);
+    aerovm_vm_core_t *m = create_machine(base, size, 2U);
     assert(m != NULL);
-    rv64_cpu_t *h0 = m->harts[0], *h1 = m->harts[1];
+    aerovm_cpu_t *h0 = m->harts[0], *h1 = m->harts[1];
     const uint32_t lr = enc_a(0x02, 2, 5, 6, 0, 0);      /* lr.w x5,(x6) */
     const uint32_t sc = enc_a(0x03, 2, 7, 6, 8, 0);      /* sc.w x7,x8,(x6) */
     const uint32_t sw = enc_s(0x23, 2, 6, 9, 0);         /* sw x9,0(x6) */
@@ -362,10 +362,10 @@ static void check_cross_hart_reservation(void) {
 static int run_dynamic_call_trial(unsigned chunk) {
     const uint64_t base = 0x80000000ULL;
     const uint32_t funA = 0x80U, funB = 0x90U;
-    rv64_machine_t *rm = create_machine(base, 1ULL << 20, 1U);
-    rv64_machine_t *jm = create_machine(base, 1ULL << 20, 1U);
+    aerovm_vm_core_t *rm = create_machine(base, 1ULL << 20, 1U);
+    aerovm_vm_core_t *jm = create_machine(base, 1ULL << 20, 1U);
     if (rm == NULL || jm == NULL) return 1;
-    rv64_cpu_t *ref = rm->harts[0], *jit = jm->harts[0];
+    aerovm_cpu_t *ref = rm->harts[0], *jit = jm->harts[0];
     uint32_t prog[0x40 / 4];
     memset(prog, 0, sizeof(prog));
     prog[0x00 / 4] = enc_u(0x17, 20, 0);                  /* auipc x20,0 */
@@ -468,9 +468,9 @@ static uint32_t enc_vsetivli(uint32_t rd, uint32_t avl, uint32_t vtype) {
     return 0xC0000000U | ((vtype & 0x3FFU) << 20) | ((avl & 0x1FU) << 15) |
            (7U << 12) | (rd << 7) | 0x57U;
 }
-static void check_rvv_directed(rv64_machine_t *m, const char *name,
+static void check_rvv_directed(aerovm_vm_core_t *m, const char *name,
                                const uint32_t *body, unsigned n) {
-    rv64_cpu_t *ref = m->harts[0], *jit = m->harts[1];
+    aerovm_cpu_t *ref = m->harts[0], *jit = m->harts[1];
     uint32_t prog[64];
     for (unsigned i = 0; i < 64; ++i) prog[i] = i < n ? body[i] : 0x00000013u;
     static const unsigned budgets[] = {1, 2, 3, 4, 5, 7, 11};
@@ -539,7 +539,7 @@ static void check_rvv_directed(rv64_machine_t *m, const char *name,
         }
     }
 }
-static void rvv_directed_tests(rv64_machine_t *m) {
+static void rvv_directed_tests(aerovm_vm_core_t *m) {
     uint32_t mask8[] = {
         enc_vsetivli(0, 16, 0x00),                 /* e8, m1, vl=16 */
         enc_v(0x19, true, 4, 0, 8, 9),             /* vmsne.vv v4, v8, v9 */
@@ -579,7 +579,7 @@ static void rvv_directed_tests(rv64_machine_t *m) {
 }
 #endif
 
-static void directed_tests(rv64_machine_t *m) {
+static void directed_tests(aerovm_vm_core_t *m) {
 #if RV_JIT_A64 || defined(__x86_64__) || defined(_M_X64)
     rvv_directed_tests(m);
 #endif
@@ -912,7 +912,7 @@ static void directed_tests(rv64_machine_t *m) {
     check_control_program(m, "fence_variants", fence_variants, sizeof(fence_variants)/4, 11);
 }
 
-static void setup_sv39_superpage(rv64_cpu_t *ctx) {
+static void setup_sv39_superpage(aerovm_cpu_t *ctx) {
     /* Map VA 0x40000000..0x401fffff (2 MiB leaf at level 1) linearly to
      * PA 0x80000000..0x801fffff; code lives at VA 0x40000000. */
     const uint64_t root_pa = 0x80200000ULL;
@@ -931,10 +931,10 @@ static void setup_sv39_superpage(rv64_cpu_t *ctx) {
 static void check_lazy_memory_loops(void) {
     const uint64_t base = 0x80000000ULL, size = 1ULL << 20;
     for (unsigned mode = 0; mode < 5; ++mode) {
-        rv64_machine_t *rm = create_machine(base, size, 1U);
-        rv64_machine_t *jm = create_machine(base, size, 1U);
+        aerovm_vm_core_t *rm = create_machine(base, size, 1U);
+        aerovm_vm_core_t *jm = create_machine(base, size, 1U);
         assert(rm && jm);
-        rv64_cpu_t *ref = rm->harts[0], *jit = jm->harts[0];
+        aerovm_cpu_t *ref = rm->harts[0], *jit = jm->harts[0];
         uint32_t prog[96];
         unsigned n = 0;
         if (mode == 0) {
@@ -1051,9 +1051,9 @@ static void check_lazy_memory_loops(void) {
 /* Linux reuses a single fixmap VA for writes to different physical code pages.
  * Keep both fences in one slice so a new dispatch cannot hide a stale bank. */
 static void check_sfence_fixmap_remap(unsigned rs2, bool split) {
-    rv64_machine_t *m = create_machine(0x80000000ULL, 4ULL << 20, 1U);
+    aerovm_vm_core_t *m = create_machine(0x80000000ULL, 4ULL << 20, 1U);
     assert(m);
-    rv64_cpu_t *ctx = m->harts[0];
+    aerovm_cpu_t *ctx = m->harts[0];
     setup_sv39_superpage(ctx);
     ctx->satp |= 7ULL << 44;
     /* Adjacent to the code superpage, map 0x40200000 via a level-0 PTE.
@@ -1084,11 +1084,11 @@ static void check_sfence_fixmap_remap(unsigned rs2, bool split) {
     ctx->jit_enabled = 1;
     if (split) {
         int32_t first = run_hart_slice_core_raw(ctx, 6, NULL, raw);
-        assert(first == OCRISCV_EXIT_BUDGET && ctx->jit_sfence_pending == 0);
+        assert(first == AEROVM_EXIT_BUDGET && ctx->jit_sfence_pending == 0);
         assert(ctx->pc == 0x40000018ULL);
     }
     int32_t rc = run_hart_slice_core_raw(ctx, 256, NULL, raw);
-    assert(rc == OCRISCV_EXIT_BUDGET && ctx->jit != NULL);
+    assert(rc == AEROVM_EXIT_BUDGET && ctx->jit != NULL);
     assert(ctx->regs[7] == 0x111 && ctx->regs[10] == 0x222);
     assert(ram_read_u32_off(ctx, 0x210000) == 0x111);
     assert(ram_read_u32_off(ctx, 0x220000) == 0x333);
@@ -1099,9 +1099,9 @@ static void check_sfence_fixmap_remap(unsigned rs2, bool split) {
  * per-VA invalidation and the superpage full-flush fallback. */
 static void check_asid_generation(void) {
     const uint64_t ram = 0x80000000ULL;
-    rv64_machine_t *m = create_machine(ram, 4ULL << 20, 1U);
+    aerovm_vm_core_t *m = create_machine(ram, 4ULL << 20, 1U);
     assert(m);
-    rv64_cpu_t *ctx = m->harts[0];
+    aerovm_cpu_t *ctx = m->harts[0];
     const uint64_t root_pa = ram + 0x300000ULL;
     const uint64_t l1_pa   = ram + 0x301000ULL;
     const uint64_t l0_pa   = ram + 0x302000ULL;
@@ -1176,11 +1176,11 @@ static void check_asid_generation(void) {
 static void check_superpage_refill(uint32_t num_harts) {
     const uint64_t base = 0x80000000ULL;
     const uint64_t size = 4ULL << 20;
-    rv64_machine_t *rm = create_machine(base, size, 1U);
-    rv64_machine_t *jm = create_machine(base, size, num_harts);
+    aerovm_vm_core_t *rm = create_machine(base, size, 1U);
+    aerovm_vm_core_t *jm = create_machine(base, size, num_harts);
     assert(rm && jm);
-    rv64_cpu_t *ref = rm->harts[0];
-    rv64_cpu_t *jit = jm->harts[num_harts - 1U];
+    aerovm_cpu_t *ref = rm->harts[0];
+    aerovm_cpu_t *jit = jm->harts[num_harts - 1U];
     /* Write/read 4 KiB pages inside one 2 MiB superpage, crossing two
      * independent 64 KiB host slots. The later pages must use the
      * superpage cold-refill cache rather than falling back for each page. */
@@ -1267,10 +1267,10 @@ static void check_superpage_refill(uint32_t num_harts) {
  * store invalidation and repeated same-page load hits against the interpreter. */
 static void check_load_page_cache(void) {
     const uint64_t base = 0x80000000ULL, size = 4ULL << 20;
-    rv64_machine_t *rm = create_machine(base, size, 1U);
-    rv64_machine_t *jm = create_machine(base, size, 1U);
+    aerovm_vm_core_t *rm = create_machine(base, size, 1U);
+    aerovm_vm_core_t *jm = create_machine(base, size, 1U);
     assert(rm && jm);
-    rv64_cpu_t *ref = rm->harts[0], *jit = jm->harts[0];
+    aerovm_cpu_t *ref = rm->harts[0], *jit = jm->harts[0];
     uint32_t prog[64];
     for (unsigned i = 0; i < 64; ++i) prog[i] = t_enc_i(0x13, 0, 0, 0, 0);
     prog[0] = t_enc_i(0x03, 9, 3, 6, 0);           /* ld x9,0(x6): zero page */
@@ -1324,11 +1324,11 @@ static void check_load_page_cache(void) {
 static void check_mem_widths(void) {
     const uint64_t base = 0x80000000ULL;
     const uint64_t size = 1ULL << 20;
-    rv64_machine_t *rm = create_machine(base, size, 1U);
-    rv64_machine_t *jm = create_machine(base, size, 1U);
+    aerovm_vm_core_t *rm = create_machine(base, size, 1U);
+    aerovm_vm_core_t *jm = create_machine(base, size, 1U);
     assert(rm && jm);
-    rv64_cpu_t *ref = rm->harts[0];
-    rv64_cpu_t *jit = jm->harts[0];
+    aerovm_cpu_t *ref = rm->harts[0];
+    aerovm_cpu_t *jit = jm->harts[0];
     const uint32_t prog[] = {
         enc_u(0x17, 5, 0),                      /* auipc x5,0 */
         enc_i(0x13, 5, 0, 5, 0x100),            /* data = base + 0x100 */
@@ -1392,9 +1392,9 @@ static uint32_t sha_test_rnd(void) {
 static void check_sha_test_round(uint64_t Woff, uint64_t Koff, unsigned rounds,
                                  unsigned budget, int noncanon, int unaligned) {
     const uint64_t base = 0x80000000ULL;
-    rv64_machine_t *m = create_machine(base, 1ULL << 20, 1U);
+    aerovm_vm_core_t *m = create_machine(base, 1ULL << 20, 1U);
     assert(m != NULL);
-    rv64_cpu_t *c = m->harts[0];
+    aerovm_cpu_t *c = m->harts[0];
     uint64_t W = base + Woff, K = base + Koff;
     uint64_t kptr = K - 4ULL, endp = kptr + 8ULL * rounds;
     uint32_t init[64], kinit[64];
@@ -1448,9 +1448,9 @@ static void check_sha_test_round(uint64_t Woff, uint64_t Koff, unsigned rounds,
 }
 static void check_sha_test_sched(uint64_t voff, unsigned rounds, unsigned budget, int cross) {
     const uint64_t base = 0x80000000ULL;
-    rv64_machine_t *m = create_machine(base, 1ULL << 20, 1U);
+    aerovm_vm_core_t *m = create_machine(base, 1ULL << 20, 1U);
     assert(m != NULL);
-    rv64_cpu_t *c = m->harts[0];
+    aerovm_cpu_t *c = m->harts[0];
     uint64_t p = base + voff;
     uint32_t init[64];
     for (int i = 0; i < 64; ++i) {
@@ -1498,9 +1498,9 @@ static void check_sha_test_sched(uint64_t voff, unsigned rounds, unsigned budget
 }
 static void check_sha_test_loadswap(uint64_t inoff, uint64_t woff, unsigned words, unsigned budget) {
     const uint64_t base = 0x80000000ULL;
-    rv64_machine_t *m = create_machine(base, 1ULL << 20, 1U);
+    aerovm_vm_core_t *m = create_machine(base, 1ULL << 20, 1U);
     assert(m != NULL);
-    rv64_cpu_t *c = m->harts[0];
+    aerovm_cpu_t *c = m->harts[0];
     uint32_t in[16];
     for (unsigned i = 0; i < words; ++i) {
         in[i] = sha_test_rnd();
@@ -1571,9 +1571,9 @@ static void check_sha_helpers(void) {
  * corrupting chained execution or budget accounting. */
 static void check_tier_upgrade(void) {
     const uint64_t base = 0x80000000ULL;
-    rv64_machine_t *m = create_machine(base, 1ULL << 20, 2U);
+    aerovm_vm_core_t *m = create_machine(base, 1ULL << 20, 2U);
     assert(m);
-    rv64_cpu_t *jit = m->harts[1];
+    aerovm_cpu_t *jit = m->harts[1];
     uint32_t prog[64];
     unsigned n = 0;
     for (unsigned i = 0; i < 60; ++i)
@@ -1616,10 +1616,10 @@ static void check_tier_upgrade(void) {
 
 static void check_byte_scan_accel(void) {
     const uint64_t base = 0x80000000ULL;
-    rv64_machine_t *rm = create_machine(base, 1ULL << 20, 1U);
-    rv64_machine_t *jm = create_machine(base, 1ULL << 20, 1U);
+    aerovm_vm_core_t *rm = create_machine(base, 1ULL << 20, 1U);
+    aerovm_vm_core_t *jm = create_machine(base, 1ULL << 20, 1U);
     assert(rm != NULL && jm != NULL);
-    rv64_cpu_t *ref = rm->harts[0], *jit = jm->harts[0];
+    aerovm_cpu_t *ref = rm->harts[0], *jit = jm->harts[0];
 
     /* Populate a 9000-byte non-zero buffer crossing 3 x 4 KiB pages at +0x10f80 */
     const uint32_t str_off = 0x10f80U;
@@ -1703,9 +1703,9 @@ static void check_byte_scan_accel(void) {
 
 static void check_mem_loop_accel(void) {
     const uint64_t base = 0x80000000ULL;
-    rv64_machine_t *m = create_machine(base, 1ULL << 20, 2U);
+    aerovm_vm_core_t *m = create_machine(base, 1ULL << 20, 2U);
     assert(m != NULL);
-    rv64_cpu_t *c = m->harts[1];
+    aerovm_cpu_t *c = m->harts[1];
     for (uint32_t off = 0; off < 4096U; ++off) {
         ram_write_u8_off(c, 0x4000U + off, (uint8_t)(off * 37U + 11U));
         ram_write_u8_off(c, 0x5000U + off, 0u);
@@ -1781,9 +1781,9 @@ static void check_mem_loop_accel(void) {
 
 static void check_cbo_zero(void) {
     const uint64_t base = 0x80000000ULL;
-    rv64_machine_t *m = create_machine(base, 1ULL << 20, 2U);
+    aerovm_vm_core_t *m = create_machine(base, 1ULL << 20, 2U);
     assert(m != NULL);
-    rv64_cpu_t *c = m->harts[1];
+    aerovm_cpu_t *c = m->harts[1];
     const uint64_t mem_off = 0x2000ULL;
     for (uint32_t off = 0x1F00U; off < 0x2100U; off += 4U) {
         ram_write_u32_off(c, off, 0xAAAAAAAAu);
@@ -1814,7 +1814,7 @@ static void check_cbo_zero(void) {
 }
 
 typedef struct {
-    rv64_cpu_t *hart;
+    aerovm_cpu_t *hart;
     int64_t budget;
     int done;
     int64_t ret;
@@ -1835,9 +1835,9 @@ static void *qsbr_jit_worker(void *arg) {
  * and clear the request. Also exercises the TB-pool-full eviction path. */
 static void check_qsbr_reclaim(void) {
     const uint64_t base = 0x80000000ULL;
-    rv64_machine_t *m = create_machine(base, 1ULL << 20, 2U);
+    aerovm_vm_core_t *m = create_machine(base, 1ULL << 20, 2U);
     assert(m != NULL);
-    rv64_cpu_t *h0 = m->harts[0], *h1 = m->harts[1];
+    aerovm_cpu_t *h0 = m->harts[0], *h1 = m->harts[1];
 
     /* h1: tight self-loop incrementing x1 and publishing it to RAM so the
      * parent can observe active execution while x1 stays JIT-pinned. */
@@ -1851,7 +1851,7 @@ static void check_qsbr_reclaim(void) {
     ram_write_u32_off(h0, 0x008U, 0x00000013u);
 
     for (uint32_t h = 0U; h < 2U; ++h) {
-        rv64_cpu_t *c = m->harts[h];
+        aerovm_cpu_t *c = m->harts[h];
         c->pc = base + (h == 1U ? 0x100ULL : 0ULL);
         c->privilege = RV_PRIV_M;
         c->satp = 0ULL;
@@ -1967,10 +1967,10 @@ static void check_commit4_tracing_and_loads(void) {
     /* (1) Traced 2-condition FP64 loop: iter-0 exit (mode=0), mid-TB exit (mode=1),
      *     and back-edge exit (mode=2), pinning 8 Double-FP registers f8..f15. */
     for (unsigned mode = 0; mode < 3; ++mode) {
-        rv64_machine_t *rm = create_machine(base, size, 1U);
-        rv64_machine_t *jm = create_machine(base, size, 1U);
+        aerovm_vm_core_t *rm = create_machine(base, size, 1U);
+        aerovm_vm_core_t *jm = create_machine(base, size, 1U);
         assert(rm && jm);
-        rv64_cpu_t *ref = rm->harts[0], *jit = jm->harts[0];
+        aerovm_cpu_t *ref = rm->harts[0], *jit = jm->harts[0];
         /* fadd.d rd, rs1, rs2 (rm=RNE=000): funct7=0x01, opcode=0x53 */
         /* fmul.d rd, rs1, rs2 (rm=RNE=000): funct7=0x09, opcode=0x53 */
         const uint32_t prog[] = {
@@ -2055,10 +2055,10 @@ static void check_commit4_tracing_and_loads(void) {
     /* (2) Coalesced same-base multi-load burst + cross-page straddling struct +
      *     hot-loop per-site SoftMMU page cache (3 strided bases across page boundaries). */
     {
-        rv64_machine_t *rm = create_machine(base, size, 1U);
-        rv64_machine_t *jm = create_machine(base, size, 1U);
+        aerovm_vm_core_t *rm = create_machine(base, size, 1U);
+        aerovm_vm_core_t *jm = create_machine(base, size, 1U);
         assert(rm && jm);
-        rv64_cpu_t *ref = rm->harts[0], *jit = jm->harts[0];
+        aerovm_cpu_t *ref = rm->harts[0], *jit = jm->harts[0];
 
         /* Populate 4 pages (0x1000..0x4FFF) with deterministic non-zero bytes */
         for (unsigned off = 0x1000; off < 0x5000; ++off) {
@@ -2145,7 +2145,7 @@ static void check_commit4_tracing_and_loads(void) {
     }
 }
 
-static void check_pass15_superops(rv64_machine_t *m) {
+static void check_pass15_superops(aerovm_vm_core_t *m) {
     /* 1. Non-adjacent 32/64-bit rotates (both dead-temp skip=1 and live-temp skip=2),
      *    plus SRAI+SLLI anti-rotate guard (must NOT falsely fold SRAI into ROR!). */
     const uint32_t prog_rot[] = {
@@ -2243,7 +2243,7 @@ static void check_pass15_superops(rv64_machine_t *m) {
 }
 
 
-static bool test_custom0_handler(ocriscv_machine_t *vm, uint32_t hart_id,
+static bool test_custom0_handler(aerovm_machine_t *vm, uint32_t hart_id,
                                  uint32_t insn, void *user, uint64_t *io_next_pc) {
     (void)io_next_pc;
     uint32_t *calls = (uint32_t *)user;
@@ -2253,7 +2253,7 @@ static bool test_custom0_handler(ocriscv_machine_t *vm, uint32_t hart_id,
     uint32_t rs1 = (insn >> 15) & 0x1FU;
     uint32_t rs2 = (insn >> 20) & 0x1FU;
     if (f3 != 0U) return false;
-    rv64_cpu_t *c = vm->m->harts[hart_id];
+    aerovm_cpu_t *c = vm->m->harts[hart_id];
     uint64_t a = c->regs[rs1];
     uint64_t b = c->regs[rs2];
     if (rd != 0U) {
@@ -2262,7 +2262,7 @@ static bool test_custom0_handler(ocriscv_machine_t *vm, uint32_t hart_id,
     return true;
 }
 
-static bool test_custom_csr_read(ocriscv_machine_t *vm, uint32_t hart_id,
+static bool test_custom_csr_read(aerovm_machine_t *vm, uint32_t hart_id,
                                  uint32_t csr, int priv, void *user, uint64_t *out_value) {
     (void)vm;
     (void)hart_id;
@@ -2273,7 +2273,7 @@ static bool test_custom_csr_read(ocriscv_machine_t *vm, uint32_t hart_id,
     return true;
 }
 
-static bool test_custom_csr_write(ocriscv_machine_t *vm, uint32_t hart_id,
+static bool test_custom_csr_write(aerovm_machine_t *vm, uint32_t hart_id,
                                   uint32_t csr, int priv, uint64_t value, void *user) {
     (void)vm;
     (void)hart_id;
@@ -2287,10 +2287,10 @@ static bool test_custom_csr_write(ocriscv_machine_t *vm, uint32_t hart_id,
 
 static void check_commit9_bottleneck_optimizations(void) {
     const uint64_t base = 0x80000000ULL;
-    rv64_machine_t *rm = create_machine(base, 4ULL << 20, 1U);
-    rv64_machine_t *jm = create_machine(base, 4ULL << 20, 1U);
+    aerovm_vm_core_t *rm = create_machine(base, 4ULL << 20, 1U);
+    aerovm_vm_core_t *jm = create_machine(base, 4ULL << 20, 1U);
     assert(rm != NULL && jm != NULL);
-    rv64_cpu_t *ref = rm->harts[0], *jit = jm->harts[0];
+    aerovm_cpu_t *ref = rm->harts[0], *jit = jm->harts[0];
     assert(rv64_jit_is_active(jit));
 
     /* (A) In-place 32-bit word (0x1B / 0x3B) GPR aliasing & bit-31-zero omit_ext parity:
@@ -2514,23 +2514,23 @@ static void check_commit9_bottleneck_optimizations(void) {
 
 static void check_isa_zicond_and_custom_parity(void) {
     const uint64_t base = 0x80000000ULL;
-    ocriscv_machine_t *vm = ocriscv_create(base, 1ULL << 20, 2U);
+    aerovm_machine_t *vm = aerovm_create(base, 1ULL << 20, 2U);
     assert(vm != NULL);
-    rv64_machine_t *m = vm->m;
-    rv64_cpu_t *ref = m->harts[0];
-    rv64_cpu_t *jit = m->harts[1];
+    aerovm_vm_core_t *m = vm->m;
+    aerovm_cpu_t *ref = m->harts[0];
+    aerovm_cpu_t *jit = m->harts[1];
     ref->jit_enabled = 0;
     jit->jit_enabled = 1;
     assert(rv64_jit_is_active(jit));
 
-    ocriscv_clint_t clint_api;
+    aerovm_clint_t clint_api;
     memset(&clint_api, 0, sizeof(clint_api));
     clint_api.mtimecmp = ~0ULL;
     clint_api.stimecmp = ~0ULL;
-    ocriscv_slice_result_t sr_ref, sr_jit;
+    aerovm_slice_result_t sr_ref, sr_jit;
 
     /* 1. Zicond (czero.eqz / czero.nez) differential parity */
-    assert(ocriscv_set_cpu_profile(vm, "max"));
+    assert(aerovm_set_cpu_profile(vm, "max"));
     ref->jit_enabled = 0;
     jit->jit_enabled = 1;
 
@@ -2565,8 +2565,8 @@ static void check_isa_zicond_and_custom_parity(void) {
         }
         rv64_jit_flush(jit);
 
-        assert(ocriscv_run_slice(vm, 0U, (int32_t)zn, &clint_api, &sr_ref) == OCRISCV_EXIT_BUDGET);
-        assert(ocriscv_run_slice(vm, 1U, (int32_t)zn, &clint_api, &sr_jit) == OCRISCV_EXIT_BUDGET);
+        assert(aerovm_run_slice(vm, 0U, (int32_t)zn, &clint_api, &sr_ref) == AEROVM_EXIT_BUDGET);
+        assert(aerovm_run_slice(vm, 1U, (int32_t)zn, &clint_api, &sr_jit) == AEROVM_EXIT_BUDGET);
         assert(sr_ref.steps_executed == (int64_t)zn && sr_jit.steps_executed == (int64_t)zn);
         assert(ref->pc == jit->pc);
         assert(memcmp(ref->regs, jit->regs, sizeof(ref->regs)) == 0);
@@ -2587,7 +2587,7 @@ static void check_isa_zicond_and_custom_parity(void) {
         { "rv64ima",     0x00130285U                   }, /* c.addi x5, 1 */
     };
     for (unsigned ci = 0; ci < sizeof(gate_cases) / sizeof(gate_cases[0]); ++ci) {
-        assert(ocriscv_set_cpu_profile(vm, gate_cases[ci].isa_str));
+        assert(aerovm_set_cpu_profile(vm, gate_cases[ci].isa_str));
         ref->jit_enabled = 0;
         jit->jit_enabled = 1;
         ref->mtvec = jit->mtvec = trap_vec;
@@ -2602,8 +2602,8 @@ static void check_isa_zicond_and_custom_parity(void) {
         ram_write_u32_off(jit, 0x400U, gate_cases[ci].insn_word);
         rv64_jit_flush(jit);
 
-        assert(ocriscv_run_slice(vm, 0U, 1, &clint_api, &sr_ref) == OCRISCV_EXIT_BUDGET);
-        assert(ocriscv_run_slice(vm, 1U, 1, &clint_api, &sr_jit) == OCRISCV_EXIT_BUDGET);
+        assert(aerovm_run_slice(vm, 0U, 1, &clint_api, &sr_ref) == AEROVM_EXIT_BUDGET);
+        assert(aerovm_run_slice(vm, 1U, 1, &clint_api, &sr_jit) == AEROVM_EXIT_BUDGET);
 
         assert(ref->mcause == RV_CAUSE_ILLEGAL_INSN);
         assert(jit->mcause == ref->mcause);
@@ -2613,13 +2613,13 @@ static void check_isa_zicond_and_custom_parity(void) {
     }
 
     /* 3. Custom opcode (0x0B) & Custom CSR (0x800) differential parity */
-    assert(ocriscv_set_cpu_profile(vm, "rv64gcv"));
+    assert(aerovm_set_cpu_profile(vm, "rv64gcv"));
     ref->jit_enabled = 0;
     jit->jit_enabled = 1;
     uint32_t cust_calls = 0U;
     uint64_t cust_csr_val = 0x12345678ULL;
-    assert(ocriscv_register_custom_insn(vm, 0U, test_custom0_handler, &cust_calls));
-    assert(ocriscv_register_custom_csr(vm, test_custom_csr_read, test_custom_csr_write, &cust_csr_val));
+    assert(aerovm_register_custom_insn(vm, 0U, test_custom0_handler, &cust_calls));
+    assert(aerovm_register_custom_csr(vm, test_custom_csr_read, test_custom_csr_write, &cust_csr_val));
 
     const uint32_t cust_prog[] = {
         t_enc_i(0x13, 5, 0, 0, 42),                  /* li x5, 42 */
@@ -2637,25 +2637,25 @@ static void check_isa_zicond_and_custom_parity(void) {
     cust_csr_val = 0x12345678ULL;
     memset(ref->regs, 0, sizeof(ref->regs));
     ref->pc = base + 0x800ULL;
-    assert(ocriscv_run_slice(vm, 0U, (int32_t)cn, &clint_api, &sr_ref) == OCRISCV_EXIT_BUDGET);
+    assert(aerovm_run_slice(vm, 0U, (int32_t)cn, &clint_api, &sr_ref) == AEROVM_EXIT_BUDGET);
 
     cust_csr_val = 0x12345678ULL;
     memset(jit->regs, 0, sizeof(jit->regs));
     jit->pc = base + 0x800ULL;
-    assert(ocriscv_run_slice(vm, 1U, (int32_t)cn, &clint_api, &sr_jit) == OCRISCV_EXIT_BUDGET);
+    assert(aerovm_run_slice(vm, 1U, (int32_t)cn, &clint_api, &sr_jit) == AEROVM_EXIT_BUDGET);
 
     assert(ref->pc == jit->pc);
     assert(memcmp(ref->regs, jit->regs, sizeof(ref->regs)) == 0);
     assert(cust_calls == 2U);
 
-    ocriscv_destroy(vm);
+    aerovm_destroy(vm);
 }
 
 int main(void) {
     const uint64_t base = 0x80000000;
-    rv64_machine_t *m = create_machine(base, 1u << 20, 2);
+    aerovm_vm_core_t *m = create_machine(base, 1u << 20, 2);
     assert(m);
-    rv64_cpu_t *ref = m->harts[0], *jit = m->harts[1];
+    aerovm_cpu_t *ref = m->harts[0], *jit = m->harts[1];
     assert(rv64_jit_is_active(jit));
     for (unsigned trial = 0; trial < 2048; ++trial) {
         uint32_t program[96];

@@ -1,5 +1,5 @@
 /*
- * Automated integration test suite for OC-RISC-V's QEMU-replacement feature set:
+ * Automated integration test suite for AeroVM's QEMU-replacement feature set:
  *   1. Host directory passthrough: In-process VirtIO-FS (ID 26, FUSE 7.31) &
  *      VirtIO-9P (ID 9, 9P2000.L), including FDT emission & path-traversal sandboxing.
  *   2. Inbound TCP & UDP host port forwarding (hostfwd) through VirtIO-Net.
@@ -7,13 +7,13 @@
  *      read/write, virtual/physical memory read/write + JIT SMC invalidation,
  *      Z0 breakpoints, exact 1-instruction single-step with JIT enabled, and continue.
  *   4. Built-in RFB 3.8 VNC display/input server + dynamic dlopen SDL2 frontend
- *      (when built without -DOCRISCV_MINIMAL).
+ *      (when built without -DAEROVM_MINIMAL).
  */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "ocriscv.h"
+#include "aerovm.h"
 
 #include <arpa/inet.h>
 #include <assert.h>
@@ -49,58 +49,58 @@ static uint32_t rd32_be(const uint8_t *p) {
 }
 
 /* Helper to drive a VirtIO-MMIO v2 split virtqueue request/response in guest RAM */
-static void vq_init_mmio(ocriscv_machine_t *m, uint64_t mmio_base, uint32_t qidx,
+static void vq_init_mmio(aerovm_machine_t *m, uint64_t mmio_base, uint32_t qidx,
                          uint64_t desc_pa, uint64_t avail_pa, uint64_t used_pa) {
-    ocriscv_ram_zero(m, desc_pa, 0x3000U);
-    ocriscv_machine_mmio_write(m, mmio_base + 0x070, 4, 0);
-    ocriscv_machine_mmio_write(m, mmio_base + 0x070, 4, 1 | 2);
-    ocriscv_machine_mmio_write(m, mmio_base + 0x014, 4, 1);
-    ocriscv_machine_mmio_write(m, mmio_base + 0x024, 4, 1);
-    ocriscv_machine_mmio_write(m, mmio_base + 0x020, 4, 1);
-    ocriscv_machine_mmio_write(m, mmio_base + 0x070, 4, 1 | 2 | 8);
-    ocriscv_machine_mmio_write(m, mmio_base + 0x030, 4, qidx);
-    ocriscv_machine_mmio_write(m, mmio_base + 0x038, 4, 16);
-    ocriscv_machine_mmio_write(m, mmio_base + 0x080, 4, (uint32_t)desc_pa);
-    ocriscv_machine_mmio_write(m, mmio_base + 0x084, 4, (uint32_t)(desc_pa >> 32));
-    ocriscv_machine_mmio_write(m, mmio_base + 0x090, 4, (uint32_t)avail_pa);
-    ocriscv_machine_mmio_write(m, mmio_base + 0x094, 4, (uint32_t)(avail_pa >> 32));
-    ocriscv_machine_mmio_write(m, mmio_base + 0x0A0, 4, (uint32_t)used_pa);
-    ocriscv_machine_mmio_write(m, mmio_base + 0x0A4, 4, (uint32_t)(used_pa >> 32));
-    ocriscv_machine_mmio_write(m, mmio_base + 0x044, 4, 1);
-    ocriscv_machine_mmio_write(m, mmio_base + 0x070, 4, 1 | 2 | 4 | 8);
+    aerovm_ram_zero(m, desc_pa, 0x3000U);
+    aerovm_machine_mmio_write(m, mmio_base + 0x070, 4, 0);
+    aerovm_machine_mmio_write(m, mmio_base + 0x070, 4, 1 | 2);
+    aerovm_machine_mmio_write(m, mmio_base + 0x014, 4, 1);
+    aerovm_machine_mmio_write(m, mmio_base + 0x024, 4, 1);
+    aerovm_machine_mmio_write(m, mmio_base + 0x020, 4, 1);
+    aerovm_machine_mmio_write(m, mmio_base + 0x070, 4, 1 | 2 | 8);
+    aerovm_machine_mmio_write(m, mmio_base + 0x030, 4, qidx);
+    aerovm_machine_mmio_write(m, mmio_base + 0x038, 4, 16);
+    aerovm_machine_mmio_write(m, mmio_base + 0x080, 4, (uint32_t)desc_pa);
+    aerovm_machine_mmio_write(m, mmio_base + 0x084, 4, (uint32_t)(desc_pa >> 32));
+    aerovm_machine_mmio_write(m, mmio_base + 0x090, 4, (uint32_t)avail_pa);
+    aerovm_machine_mmio_write(m, mmio_base + 0x094, 4, (uint32_t)(avail_pa >> 32));
+    aerovm_machine_mmio_write(m, mmio_base + 0x0A0, 4, (uint32_t)used_pa);
+    aerovm_machine_mmio_write(m, mmio_base + 0x0A4, 4, (uint32_t)(used_pa >> 32));
+    aerovm_machine_mmio_write(m, mmio_base + 0x044, 4, 1);
+    aerovm_machine_mmio_write(m, mmio_base + 0x070, 4, 1 | 2 | 4 | 8);
 }
 
-static uint32_t vq_submit_sync(ocriscv_machine_t *m, uint64_t mmio_base, uint32_t qidx,
+static uint32_t vq_submit_sync(aerovm_machine_t *m, uint64_t mmio_base, uint32_t qidx,
                                uint64_t desc_pa, uint64_t avail_pa, uint64_t used_pa,
                                uint16_t *io_avail_idx,
                                const void *req, uint32_t req_len,
                                void *resp, uint32_t resp_cap) {
     uint64_t req_pa = desc_pa + 0x4000ULL;
     uint64_t resp_pa = desc_pa + 0x8000ULL;
-    ocriscv_ram_write(m, req_pa, req, req_len);
-    ocriscv_ram_zero(m, resp_pa, resp_cap);
+    aerovm_ram_write(m, req_pa, req, req_len);
+    aerovm_ram_zero(m, resp_pa, resp_cap);
 
     uint8_t d0[16], d1[16];
     wr64_le(d0 + 0, req_pa);  wr32_le(d0 + 8, req_len);  wr16_le(d0 + 12, 1U); wr16_le(d0 + 14, 1U);
     wr64_le(d1 + 0, resp_pa); wr32_le(d1 + 8, resp_cap); wr16_le(d1 + 12, 2U); wr16_le(d1 + 14, 0U);
-    ocriscv_ram_write(m, desc_pa + 0, d0, 16);
-    ocriscv_ram_write(m, desc_pa + 16, d1, 16);
+    aerovm_ram_write(m, desc_pa + 0, d0, 16);
+    aerovm_ram_write(m, desc_pa + 16, d1, 16);
 
     uint16_t slot = (*io_avail_idx) % 16U;
     uint8_t head_b[2], idx_b[2];
     wr16_le(head_b, 0U);
-    ocriscv_ram_write(m, avail_pa + 4ULL + (uint64_t)slot * 2ULL, head_b, 2);
+    aerovm_ram_write(m, avail_pa + 4ULL + (uint64_t)slot * 2ULL, head_b, 2);
     (*io_avail_idx)++;
     wr16_le(idx_b, *io_avail_idx);
-    ocriscv_ram_write(m, avail_pa + 2ULL, idx_b, 2);
+    aerovm_ram_write(m, avail_pa + 2ULL, idx_b, 2);
 
-    ocriscv_machine_mmio_write(m, mmio_base + 0x050, 4, qidx);
+    aerovm_machine_mmio_write(m, mmio_base + 0x050, 4, qidx);
 
     uint8_t u_elem[8];
-    ocriscv_ram_read(m, used_pa + 4ULL + (uint64_t)slot * 8ULL, u_elem, 8);
+    aerovm_ram_read(m, used_pa + 4ULL + (uint64_t)slot * 8ULL, u_elem, 8);
     uint32_t wlen = rd32_le(u_elem + 4);
     if (wlen > resp_cap) wlen = resp_cap;
-    ocriscv_ram_read(m, resp_pa, resp, wlen);
+    aerovm_ram_read(m, resp_pa, resp, wlen);
     return wlen;
 }
 
@@ -108,7 +108,7 @@ static uint32_t vq_submit_sync(ocriscv_machine_t *m, uint64_t mmio_base, uint32_
  * 1. Test In-Process VirtIO-FS (FUSE 7.31) & VirtIO-9P (9P2000.L) + Sandbox
  * ========================================================================== */
 static void test_virtio_fs_and_9p(void) {
-    char dir_tmpl[] = "/tmp/ocriscv_fs_test_XXXXXX";
+    char dir_tmpl[] = "/tmp/aerovm_fs_test_XXXXXX";
     char *dir = mkdtemp(dir_tmpl);
     assert(dir != NULL);
 
@@ -119,26 +119,26 @@ static void test_virtio_fs_and_9p(void) {
     fwrite("Host-to-Guest-OK!", 1, 17, sf);
     fclose(sf);
 
-    ocriscv_machine_t *m = ocriscv_create(0x80000000ULL, 16ULL * 1024ULL * 1024ULL, 1U);
-    ocriscv_plic_t *plic = ocriscv_plic_create(1);
+    aerovm_machine_t *m = aerovm_create(0x80000000ULL, 16ULL * 1024ULL * 1024ULL, 1U);
+    aerovm_plic_t *plic = aerovm_plic_create(1);
     assert(m && plic);
 
-    ocriscv_virtio_fs_t *vfs = ocriscv_virtio_fs_create(
-        m, plic, OCRISCV_VIRTIO_FS_BASE_IRQ, OCRISCV_VIRTIO_FS_BASE_ADDR, dir, "myfs", false);
-    ocriscv_virtio_9p_t *p9 = ocriscv_virtio_9p_create(
-        m, plic, OCRISCV_VIRTIO_9P_BASE_IRQ, OCRISCV_VIRTIO_9P_BASE_ADDR, dir, "my9p", false);
+    aerovm_virtio_fs_t *vfs = aerovm_virtio_fs_create(
+        m, plic, AEROVM_VIRTIO_FS_BASE_IRQ, AEROVM_VIRTIO_FS_BASE_ADDR, dir, "myfs", false);
+    aerovm_virtio_9p_t *p9 = aerovm_virtio_9p_create(
+        m, plic, AEROVM_VIRTIO_9P_BASE_IRQ, AEROVM_VIRTIO_9P_BASE_ADDR, dir, "my9p", false);
     assert(vfs && p9);
-    assert(ocriscv_machine_add_device(m, ocriscv_virtio_fs_device(vfs)));
-    assert(ocriscv_machine_add_device(m, ocriscv_virtio_9p_device(p9)));
+    assert(aerovm_machine_add_device(m, aerovm_virtio_fs_device(vfs)));
+    assert(aerovm_machine_add_device(m, aerovm_virtio_9p_device(p9)));
 
     /* Verify FDT auto-emission emits both virtio_mmio@10015000 and virtio_mmio@10019000 */
-    ocriscv_fdt_config_t fcfg;
+    aerovm_fdt_config_t fcfg;
     memset(&fcfg, 0, sizeof(fcfg));
     fcfg.ram_base = 0x80000000ULL;
     fcfg.ram_size = 16ULL * 1024ULL * 1024ULL;
     fcfg.num_harts = 1U;
     size_t dtb_len = 0U;
-    uint8_t *dtb = ocriscv_fdt_build_for_machine(m, &fcfg, &dtb_len);
+    uint8_t *dtb = aerovm_fdt_build_for_machine(m, &fcfg, &dtb_len);
     assert(dtb != NULL && dtb_len > 256U);
     bool found_fs_node = false, found_9p_node = false;
     for (size_t i = 0; i + 24 < dtb_len; ++i) {
@@ -150,21 +150,21 @@ static void test_virtio_fs_and_9p(void) {
 
     /* Check Device IDs & tags */
     uint64_t id_fs = 0, id_9p = 0;
-    ocriscv_machine_mmio_read(m, OCRISCV_VIRTIO_FS_BASE_ADDR + 0x008, 4, &id_fs);
-    ocriscv_machine_mmio_read(m, OCRISCV_VIRTIO_9P_BASE_ADDR + 0x008, 4, &id_9p);
+    aerovm_machine_mmio_read(m, AEROVM_VIRTIO_FS_BASE_ADDR + 0x008, 4, &id_fs);
+    aerovm_machine_mmio_read(m, AEROVM_VIRTIO_9P_BASE_ADDR + 0x008, 4, &id_9p);
     assert(id_fs == 26ULL && id_9p == 9ULL);
 
     /* --- Drive VirtIO-FS (Queue 1 = request queue) --- */
     uint64_t fs_qbase = 0x80100000ULL;
     uint16_t fs_avail = 0U;
-    vq_init_mmio(m, OCRISCV_VIRTIO_FS_BASE_ADDR, 1U, fs_qbase, fs_qbase + 0x1000ULL, fs_qbase + 0x2000ULL);
+    vq_init_mmio(m, AEROVM_VIRTIO_FS_BASE_ADDR, 1U, fs_qbase, fs_qbase + 0x1000ULL, fs_qbase + 0x2000ULL);
 
     uint8_t req[512], resp[1024];
     /* FUSE_INIT (opcode 26) */
     memset(req, 0, 56);
     wr32_le(req + 0, 56); wr32_le(req + 4, 26); wr64_le(req + 8, 1); wr64_le(req + 16, 1);
     wr32_le(req + 40, 7); wr32_le(req + 44, 31); wr32_le(req + 48, 65536);
-    uint32_t rl = vq_submit_sync(m, OCRISCV_VIRTIO_FS_BASE_ADDR, 1U, fs_qbase, fs_qbase + 0x1000ULL,
+    uint32_t rl = vq_submit_sync(m, AEROVM_VIRTIO_FS_BASE_ADDR, 1U, fs_qbase, fs_qbase + 0x1000ULL,
                                  fs_qbase + 0x2000ULL, &fs_avail, req, 56, resp, sizeof(resp));
     assert(rl == 80U && (int32_t)rd32_le(resp + 4) == 0 && rd32_le(resp + 16) == 7U);
 
@@ -172,7 +172,7 @@ static void test_virtio_fs_and_9p(void) {
     memset(req, 0, 64);
     memcpy(req + 40, "hello.txt", 10);
     wr32_le(req + 0, 50); wr32_le(req + 4, 1); wr64_le(req + 8, 2); wr64_le(req + 16, 1);
-    rl = vq_submit_sync(m, OCRISCV_VIRTIO_FS_BASE_ADDR, 1U, fs_qbase, fs_qbase + 0x1000ULL,
+    rl = vq_submit_sync(m, AEROVM_VIRTIO_FS_BASE_ADDR, 1U, fs_qbase, fs_qbase + 0x1000ULL,
                         fs_qbase + 0x2000ULL, &fs_avail, req, 50, resp, sizeof(resp));
     assert(rl == 144U && (int32_t)rd32_le(resp + 4) == 0);
     uint64_t hello_nid = rd64_le(resp + 16);
@@ -181,7 +181,7 @@ static void test_virtio_fs_and_9p(void) {
     /* FUSE_OPEN (opcode 14) + FUSE_READ (opcode 15) */
     memset(req, 0, 48);
     wr32_le(req + 0, 48); wr32_le(req + 4, 14); wr64_le(req + 8, 3); wr64_le(req + 16, hello_nid);
-    rl = vq_submit_sync(m, OCRISCV_VIRTIO_FS_BASE_ADDR, 1U, fs_qbase, fs_qbase + 0x1000ULL,
+    rl = vq_submit_sync(m, AEROVM_VIRTIO_FS_BASE_ADDR, 1U, fs_qbase, fs_qbase + 0x1000ULL,
                         fs_qbase + 0x2000ULL, &fs_avail, req, 48, resp, sizeof(resp));
     assert(rl == 32U && (int32_t)rd32_le(resp + 4) == 0);
     uint64_t fh = rd64_le(resp + 16);
@@ -189,7 +189,7 @@ static void test_virtio_fs_and_9p(void) {
     memset(req, 0, 80);
     wr32_le(req + 0, 80); wr32_le(req + 4, 15); wr64_le(req + 8, 4); wr64_le(req + 16, hello_nid);
     wr64_le(req + 40, fh); wr64_le(req + 48, 0); wr32_le(req + 56, 64);
-    rl = vq_submit_sync(m, OCRISCV_VIRTIO_FS_BASE_ADDR, 1U, fs_qbase, fs_qbase + 0x1000ULL,
+    rl = vq_submit_sync(m, AEROVM_VIRTIO_FS_BASE_ADDR, 1U, fs_qbase, fs_qbase + 0x1000ULL,
                         fs_qbase + 0x2000ULL, &fs_avail, req, 80, resp, sizeof(resp));
     assert(rl == 16U + 17U && memcmp(resp + 16, "Host-to-Guest-OK!", 17) == 0);
 
@@ -198,7 +198,7 @@ static void test_virtio_fs_and_9p(void) {
     wr32_le(req + 0, 56 + 13); wr32_le(req + 4, 35); wr64_le(req + 8, 5); wr64_le(req + 16, 1);
     wr32_le(req + 40, 02); wr32_le(req + 44, 0644);
     memcpy(req + 56, "from_vfs.txt", 13);
-    rl = vq_submit_sync(m, OCRISCV_VIRTIO_FS_BASE_ADDR, 1U, fs_qbase, fs_qbase + 0x1000ULL,
+    rl = vq_submit_sync(m, AEROVM_VIRTIO_FS_BASE_ADDR, 1U, fs_qbase, fs_qbase + 0x1000ULL,
                         fs_qbase + 0x2000ULL, &fs_avail, req, 69, resp, sizeof(resp));
     assert(rl == 160U && (int32_t)rd32_le(resp + 4) == 0);
     uint64_t w_nid = rd64_le(resp + 16);
@@ -208,7 +208,7 @@ static void test_virtio_fs_and_9p(void) {
     wr32_le(req + 0, 80 + 12); wr32_le(req + 4, 16); wr64_le(req + 8, 6); wr64_le(req + 16, w_nid);
     wr64_le(req + 40, w_fh); wr64_le(req + 48, 0); wr32_le(req + 56, 12);
     memcpy(req + 80, "VirtIOFS-Win", 12);
-    rl = vq_submit_sync(m, OCRISCV_VIRTIO_FS_BASE_ADDR, 1U, fs_qbase, fs_qbase + 0x1000ULL,
+    rl = vq_submit_sync(m, AEROVM_VIRTIO_FS_BASE_ADDR, 1U, fs_qbase, fs_qbase + 0x1000ULL,
                         fs_qbase + 0x2000ULL, &fs_avail, req, 92, resp, sizeof(resp));
     assert(rl == 24U && rd32_le(resp + 16) == 12U);
 
@@ -217,19 +217,19 @@ static void test_virtio_fs_and_9p(void) {
     wr32_le(req + 0, 56 + 10); wr32_le(req + 4, 35); wr64_le(req + 8, 7); wr64_le(req + 16, 1);
     wr32_le(req + 40, 02); wr32_le(req + 44, 0644);
     memcpy(req + 56, "../escape", 10);
-    rl = vq_submit_sync(m, OCRISCV_VIRTIO_FS_BASE_ADDR, 1U, fs_qbase, fs_qbase + 0x1000ULL,
+    rl = vq_submit_sync(m, AEROVM_VIRTIO_FS_BASE_ADDR, 1U, fs_qbase, fs_qbase + 0x1000ULL,
                         fs_qbase + 0x2000ULL, &fs_avail, req, 66, resp, sizeof(resp));
     assert(rl == 16U && (int32_t)rd32_le(resp + 4) < 0);
 
     /* --- Drive VirtIO-9P (Queue 0) --- */
     uint64_t p9_qbase = 0x80200000ULL;
     uint16_t p9_avail = 0U;
-    vq_init_mmio(m, OCRISCV_VIRTIO_9P_BASE_ADDR, 0U, p9_qbase, p9_qbase + 0x1000ULL, p9_qbase + 0x2000ULL);
+    vq_init_mmio(m, AEROVM_VIRTIO_9P_BASE_ADDR, 0U, p9_qbase, p9_qbase + 0x1000ULL, p9_qbase + 0x2000ULL);
 
     /* Tversion (100) */
     wr32_le(req + 0, 21); req[4] = 100; wr16_le(req + 5, 0xFFFFU);
     wr32_le(req + 7, 65536); wr16_le(req + 11, 8); memcpy(req + 13, "9P2000.L", 8);
-    rl = vq_submit_sync(m, OCRISCV_VIRTIO_9P_BASE_ADDR, 0U, p9_qbase, p9_qbase + 0x1000ULL,
+    rl = vq_submit_sync(m, AEROVM_VIRTIO_9P_BASE_ADDR, 0U, p9_qbase, p9_qbase + 0x1000ULL,
                         p9_qbase + 0x2000ULL, &p9_avail, req, 21, resp, sizeof(resp));
     assert(rl >= 21U && resp[4] == 101U);
 
@@ -237,7 +237,7 @@ static void test_virtio_fs_and_9p(void) {
     memset(req, 0, 32);
     wr32_le(req + 0, 23); req[4] = 104; wr16_le(req + 5, 1);
     wr32_le(req + 7, 1); wr32_le(req + 11, 0xFFFFFFFFU);
-    rl = vq_submit_sync(m, OCRISCV_VIRTIO_9P_BASE_ADDR, 0U, p9_qbase, p9_qbase + 0x1000ULL,
+    rl = vq_submit_sync(m, AEROVM_VIRTIO_9P_BASE_ADDR, 0U, p9_qbase, p9_qbase + 0x1000ULL,
                         p9_qbase + 0x2000ULL, &p9_avail, req, 23, resp, sizeof(resp));
     assert(rl == 20U && resp[4] == 105U);
 
@@ -245,26 +245,26 @@ static void test_virtio_fs_and_9p(void) {
     wr32_le(req + 0, 31); req[4] = 110; wr16_le(req + 5, 2);
     wr32_le(req + 7, 1); wr32_le(req + 11, 2); wr16_le(req + 15, 1);
     wr16_le(req + 17, 12); memcpy(req + 19, "from_vfs.txt", 12);
-    rl = vq_submit_sync(m, OCRISCV_VIRTIO_9P_BASE_ADDR, 0U, p9_qbase, p9_qbase + 0x1000ULL,
+    rl = vq_submit_sync(m, AEROVM_VIRTIO_9P_BASE_ADDR, 0U, p9_qbase, p9_qbase + 0x1000ULL,
                         p9_qbase + 0x2000ULL, &p9_avail, req, 31, resp, sizeof(resp));
     assert(rl == 22U && resp[4] == 111U && rd16_le(resp + 7) == 1U);
 
     wr32_le(req + 0, 15); req[4] = 12; wr16_le(req + 5, 3);
     wr32_le(req + 7, 2); wr32_le(req + 11, 0);
-    rl = vq_submit_sync(m, OCRISCV_VIRTIO_9P_BASE_ADDR, 0U, p9_qbase, p9_qbase + 0x1000ULL,
+    rl = vq_submit_sync(m, AEROVM_VIRTIO_9P_BASE_ADDR, 0U, p9_qbase, p9_qbase + 0x1000ULL,
                         p9_qbase + 0x2000ULL, &p9_avail, req, 15, resp, sizeof(resp));
     assert(rl == 24U && resp[4] == 13U);
 
     wr32_le(req + 0, 23); req[4] = 116; wr16_le(req + 5, 4);
     wr32_le(req + 7, 2); wr64_le(req + 11, 0); wr32_le(req + 19, 64);
-    rl = vq_submit_sync(m, OCRISCV_VIRTIO_9P_BASE_ADDR, 0U, p9_qbase, p9_qbase + 0x1000ULL,
+    rl = vq_submit_sync(m, AEROVM_VIRTIO_9P_BASE_ADDR, 0U, p9_qbase, p9_qbase + 0x1000ULL,
                         p9_qbase + 0x2000ULL, &p9_avail, req, 23, resp, sizeof(resp));
     assert(rl == 11U + 12U && resp[4] == 117U && memcmp(resp + 11, "VirtIOFS-Win", 12) == 0);
 
-    ocriscv_virtio_9p_destroy(p9);
-    ocriscv_virtio_fs_destroy(vfs);
-    ocriscv_plic_destroy(plic);
-    ocriscv_destroy(m);
+    aerovm_virtio_9p_destroy(p9);
+    aerovm_virtio_fs_destroy(vfs);
+    aerovm_plic_destroy(plic);
+    aerovm_destroy(m);
 
     char created_path[512];
     snprintf(created_path, sizeof(created_path), "%s/from_vfs.txt", dir);
@@ -304,15 +304,15 @@ static size_t build_guest_l4_frame(uint8_t *out, uint8_t proto, uint32_t sip, ui
 
 static void test_inbound_hostfwd(void) {
     static const uint8_t g_mac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
-    ocriscv_net_stack_t *ns = ocriscv_net_stack_create(NULL, NULL);
+    aerovm_net_stack_t *ns = aerovm_net_stack_create(NULL, NULL);
     assert(ns != NULL);
-    ocriscv_net_stack_set_macs(ns, g_mac, NULL);
-    assert(ocriscv_net_stack_attach_host_network(ns));
+    aerovm_net_stack_set_macs(ns, g_mac, NULL);
+    assert(aerovm_net_stack_attach_host_network(ns));
 
     uint16_t tcp_port = 0U, udp_port = 0U;
-    assert(ocriscv_net_stack_parse_hostfwd(ns, "tcp:127.0.0.1:0-:2222", &tcp_port) && tcp_port > 0U);
-    assert(ocriscv_net_stack_parse_hostfwd(ns, "udp:127.0.0.1:0-:5353", &udp_port) && udp_port > 0U);
-    ocriscv_net_backend_t *be = ocriscv_net_stack_backend(ns);
+    assert(aerovm_net_stack_parse_hostfwd(ns, "tcp:127.0.0.1:0-:2222", &tcp_port) && tcp_port > 0U);
+    assert(aerovm_net_stack_parse_hostfwd(ns, "udp:127.0.0.1:0-:5353", &udp_port) && udp_port > 0U);
+    aerovm_net_backend_t *be = aerovm_net_stack_backend(ns);
 
     /* 2A. Inbound TCP hostfwd: connect from host socket -> guest port 2222 */
     int cfd = socket(AF_INET, SOCK_STREAM, 0);
@@ -329,7 +329,7 @@ static void test_inbound_hostfwd(void) {
     size_t flen = 0U;
     for (int i = 0; i < 50 && flen == 0U; ++i) {
         be->poll(be->user);
-        if (ocriscv_net_stack_has_frame(ns)) flen = ocriscv_net_stack_pop_frame(ns, frame, sizeof(frame));
+        if (aerovm_net_stack_has_frame(ns)) flen = aerovm_net_stack_pop_frame(ns, frame, sizeof(frame));
     }
     assert(flen >= 54U && memcmp(frame, g_mac, 6) == 0); /* Unicast guest MAC (PACKET_HOST)! */
     assert(frame[23] == 6U && frame[34 + 13] == 0x02U);  /* TCP SYN */
@@ -350,9 +350,9 @@ static void test_inbound_hostfwd(void) {
     wr16_be(tcp + 16, ip_csum(tcp, 20, psum));
     uint8_t gframe[256];
     size_t gflen = build_guest_l4_frame(gframe, 6, 0x0A00020FU, 0x0A000202U, tcp, 20);
-    assert(ocriscv_net_stack_handle_frame(ns, gframe, gflen) == gflen);
+    assert(aerovm_net_stack_handle_frame(ns, gframe, gflen) == gflen);
     /* Pop ACK */
-    flen = ocriscv_net_stack_pop_frame(ns, frame, sizeof(frame));
+    flen = aerovm_net_stack_pop_frame(ns, frame, sizeof(frame));
     assert(flen >= 54U && frame[34 + 13] == 0x10U);
 
     /* Host sends "PING-SSH" over TCP -> guest receives PSH+ACK */
@@ -360,7 +360,7 @@ static void test_inbound_hostfwd(void) {
     flen = 0U;
     for (int i = 0; i < 50 && flen == 0U; ++i) {
         be->poll(be->user);
-        if (ocriscv_net_stack_has_frame(ns)) flen = ocriscv_net_stack_pop_frame(ns, frame, sizeof(frame));
+        if (aerovm_net_stack_has_frame(ns)) flen = aerovm_net_stack_pop_frame(ns, frame, sizeof(frame));
     }
     assert(flen == 54U + 8U && memcmp(frame + 54, "PING-SSH", 8) == 0);
 
@@ -374,8 +374,8 @@ static void test_inbound_hostfwd(void) {
     psum = (uint32_t)(~ip_csum(ph, 12, 0) & 0xFFFFU);
     wr16_be(tcp + 16, ip_csum(tcp, 28, psum));
     gflen = build_guest_l4_frame(gframe, 6, 0x0A00020FU, 0x0A000202U, tcp, 28);
-    assert(ocriscv_net_stack_handle_frame(ns, gframe, gflen) == gflen);
-    (void)ocriscv_net_stack_pop_frame(ns, frame, sizeof(frame));
+    assert(aerovm_net_stack_handle_frame(ns, gframe, gflen) == gflen);
+    (void)aerovm_net_stack_pop_frame(ns, frame, sizeof(frame));
 
     char rbuf[32] = {0};
     ssize_t rn = 0;
@@ -395,7 +395,7 @@ static void test_inbound_hostfwd(void) {
     flen = 0U;
     for (int i = 0; i < 50 && flen == 0U; ++i) {
         be->poll(be->user);
-        if (ocriscv_net_stack_has_frame(ns)) flen = ocriscv_net_stack_pop_frame(ns, frame, sizeof(frame));
+        if (aerovm_net_stack_has_frame(ns)) flen = aerovm_net_stack_pop_frame(ns, frame, sizeof(frame));
     }
     assert(flen == 42U + 6U && frame[23] == 17U && memcmp(frame + 42, "UDP-IN", 6) == 0);
     uint16_t usynth = rd16_be(frame + 34);
@@ -405,25 +405,25 @@ static void test_inbound_hostfwd(void) {
     wr16_be(udp + 0, 5353U); wr16_be(udp + 2, usynth); wr16_be(udp + 4, 15U); wr16_be(udp + 6, 0U);
     memcpy(udp + 8, "UDP-OUT", 7);
     gflen = build_guest_l4_frame(gframe, 17, 0x0A00020FU, 0x0A000202U, udp, 15);
-    assert(ocriscv_net_stack_handle_frame(ns, gframe, gflen) == gflen);
+    assert(aerovm_net_stack_handle_frame(ns, gframe, gflen) == gflen);
     rn = recvfrom(ufd, rbuf, sizeof(rbuf), 0, NULL, NULL);
     assert(rn == 7 && memcmp(rbuf, "UDP-OUT", 7) == 0);
     close(ufd);
 
-    ocriscv_net_stack_destroy(ns);
+    aerovm_net_stack_destroy(ns);
 }
 
 /* ============================================================================
  * 3. Test GDB Remote Serial Protocol (RSP) Stub with Active JIT
  * ========================================================================== */
 typedef struct gdb_thread_ctx {
-    ocriscv_control_t *ctl;
-    ocriscv_control_result_t res;
+    aerovm_control_t *ctl;
+    aerovm_control_result_t res;
 } gdb_thread_ctx_t;
 
 static void *gdb_vm_worker(void *arg) {
     gdb_thread_ctx_t *tc = (gdb_thread_ctx_t *)arg;
-    (void)ocriscv_control_run(tc->ctl, &tc->res);
+    (void)aerovm_control_run(tc->ctl, &tc->res);
     return NULL;
 }
 
@@ -463,9 +463,9 @@ static size_t rsp_recv(int fd, char *out, size_t cap, bool no_ack) {
 }
 
 static void test_gdb_rsp_stub(void) {
-    ocriscv_machine_t *m = ocriscv_create(0x80000000ULL, 4ULL * 1024ULL * 1024ULL, 1U);
+    aerovm_machine_t *m = aerovm_create(0x80000000ULL, 4ULL * 1024ULL * 1024ULL, 1U);
     assert(m != NULL);
-    ocriscv_set_jit_enabled(m, true);
+    aerovm_set_jit_enabled(m, true);
 
     /* RV64 guest program at 0x80000000:
      *   0x80000000: addi a0, x0, 10   (0x00a00513)
@@ -473,21 +473,21 @@ static void test_gdb_rsp_stub(void) {
      *   0x80000008: addi a0, a0, 12   (0x00c50513)
      *   0x8000000c: ecall             (0x00000073) */
     const uint32_t prog[4] = { 0x00a00513U, 0x01450513U, 0x00c50513U, 0x00000073U };
-    assert(ocriscv_ram_write(m, 0x80000000ULL, prog, sizeof(prog)));
+    assert(aerovm_ram_write(m, 0x80000000ULL, prog, sizeof(prog)));
 
-    ocriscv_control_options_t copts;
+    aerovm_control_options_t copts;
     memset(&copts, 0, sizeof(copts));
     copts.max_steps = 1000000LL;
-    ocriscv_control_t *ctl = ocriscv_control_create(m, &copts);
+    aerovm_control_t *ctl = aerovm_control_create(m, &copts);
     assert(ctl != NULL);
-    ocriscv_control_reset(ctl, 0x80000000ULL);
-    ocriscv_set_hart_state(m, 0U, 2);
+    aerovm_control_reset(ctl, 0x80000000ULL);
+    aerovm_set_hart_state(m, 0U, 2);
 
-    ocriscv_gdb_t *gdb = ocriscv_gdb_create(m, ctl, "127.0.0.1", 0U, true);
+    aerovm_gdb_t *gdb = aerovm_gdb_create(m, ctl, "127.0.0.1", 0U, true);
     assert(gdb != NULL);
-    uint16_t port = ocriscv_gdb_port(gdb);
+    uint16_t port = aerovm_gdb_port(gdb);
     assert(port > 0U);
-    ocriscv_control_set_gdb(ctl, gdb);
+    aerovm_control_set_gdb(ctl, gdb);
 
     gdb_thread_ctx_t tc;
     memset(&tc, 0, sizeof(tc));
@@ -581,12 +581,12 @@ static void test_gdb_rsp_stub(void) {
     pthread_join(th, NULL);
     assert(tc.res.exit_code == 77);
 
-    ocriscv_gdb_destroy(gdb);
-    ocriscv_control_destroy(ctl);
-    ocriscv_destroy(m);
+    aerovm_gdb_destroy(gdb);
+    aerovm_control_destroy(ctl);
+    aerovm_destroy(m);
 }
 
-#if !defined(OCRISCV_MINIMAL)
+#if !defined(AEROVM_MINIMAL)
 /* ============================================================================
  * 4. Test Built-in VNC RFB 3.8 Server + Dynamic dlopen SDL2 Frontend
  * ========================================================================== */
@@ -605,14 +605,14 @@ static bool recv_exact(int fd, void *dst, size_t len) {
 }
 
 typedef struct vnc_poll_worker_ctx {
-    ocriscv_vnc_server_t *vnc;
+    aerovm_vnc_server_t *vnc;
     volatile int stop;
 } vnc_poll_worker_ctx_t;
 
 static void *vnc_poll_worker(void *arg) {
     vnc_poll_worker_ctx_t *w = (vnc_poll_worker_ctx_t *)arg;
     while (!__atomic_load_n(&w->stop, __ATOMIC_ACQUIRE)) {
-        ocriscv_vnc_server_poll(w->vnc);
+        aerovm_vnc_server_poll(w->vnc);
         struct timespec ts = {0, 2000000L};
         nanosleep(&ts, NULL);
     }
@@ -620,21 +620,21 @@ static void *vnc_poll_worker(void *arg) {
 }
 
 static void test_vnc_and_sdl2_frontends(void) {
-    ocriscv_machine_t *m = ocriscv_create(0x80000000ULL, 16ULL * 1024ULL * 1024ULL, 1U);
-    ocriscv_plic_t *plic = ocriscv_plic_create(1);
-    ocriscv_framebuffer_t *fb = ocriscv_framebuffer_create(m, OCRISCV_FB_BASE_ADDR, 128, 96, 0);
-    ocriscv_virtio_input_t *kbd = ocriscv_virtio_input_create(
-        m, plic, OCRISCV_VIRTIO_INPUT_KEYBOARD_IRQ, OCRISCV_VIRTIO_INPUT_KEYBOARD_BASE_ADDR, OCRISCV_INPUT_KEYBOARD);
-    ocriscv_virtio_input_t *ptr = ocriscv_virtio_input_create(
-        m, plic, OCRISCV_VIRTIO_INPUT_POINTER_IRQ, OCRISCV_VIRTIO_INPUT_POINTER_BASE_ADDR, OCRISCV_INPUT_POINTER_TABLET);
+    aerovm_machine_t *m = aerovm_create(0x80000000ULL, 16ULL * 1024ULL * 1024ULL, 1U);
+    aerovm_plic_t *plic = aerovm_plic_create(1);
+    aerovm_framebuffer_t *fb = aerovm_framebuffer_create(m, AEROVM_FB_BASE_ADDR, 128, 96, 0);
+    aerovm_virtio_input_t *kbd = aerovm_virtio_input_create(
+        m, plic, AEROVM_VIRTIO_INPUT_KEYBOARD_IRQ, AEROVM_VIRTIO_INPUT_KEYBOARD_BASE_ADDR, AEROVM_INPUT_KEYBOARD);
+    aerovm_virtio_input_t *ptr = aerovm_virtio_input_create(
+        m, plic, AEROVM_VIRTIO_INPUT_POINTER_IRQ, AEROVM_VIRTIO_INPUT_POINTER_BASE_ADDR, AEROVM_INPUT_POINTER_TABLET);
     assert(m && plic && fb && kbd && ptr);
 
-    ocriscv_framebuffer_fill_rect(fb, 0, 0, 128, 96, 0x112233U);
-    ocriscv_framebuffer_fill_rect(fb, 10, 20, 16, 12, 0xFF8040U);
+    aerovm_framebuffer_fill_rect(fb, 0, 0, 128, 96, 0x112233U);
+    aerovm_framebuffer_fill_rect(fb, 10, 20, 16, 12, 0xFF8040U);
 
-    ocriscv_vnc_server_t *vnc = ocriscv_vnc_server_create("127.0.0.1", 0U, fb, NULL, kbd, ptr);
+    aerovm_vnc_server_t *vnc = aerovm_vnc_server_create("127.0.0.1", 0U, fb, NULL, kbd, ptr);
     assert(vnc != NULL);
-    uint16_t port = ocriscv_vnc_server_port(vnc);
+    uint16_t port = aerovm_vnc_server_port(vnc);
     assert(port > 0U);
 
     vnc_poll_worker_ctx_t wc = { .vnc = vnc, .stop = 0 };
@@ -696,45 +696,45 @@ static void test_vnc_and_sdl2_frontends(void) {
 
     /* Wait briefly for VNC poll worker to push events into VirtIO-Input */
     for (int i = 0; i < 40; ++i) {
-        if (ocriscv_virtio_input_is_key_pressed(kbd, 30U) &&
-            ocriscv_virtio_input_is_mouse_button_pressed(ptr, 0x110U))
+        if (aerovm_virtio_input_is_key_pressed(kbd, 30U) &&
+            aerovm_virtio_input_is_mouse_button_pressed(ptr, 0x110U))
             break;
         struct timespec ts = {0, 2000000L};
         nanosleep(&ts, NULL);
     }
-    assert(ocriscv_virtio_input_is_key_pressed(kbd, 30U));
-    assert(ocriscv_virtio_input_is_mouse_button_pressed(ptr, 0x110U));
+    assert(aerovm_virtio_input_is_key_pressed(kbd, 30U));
+    assert(aerovm_virtio_input_is_mouse_button_pressed(ptr, 0x110U));
 
     close(fd);
     __atomic_store_n(&wc.stop, 1, __ATOMIC_RELEASE);
     pthread_join(th, NULL);
-    ocriscv_vnc_server_destroy(vnc);
+    aerovm_vnc_server_destroy(vnc);
 
     /* Test Dynamic dlopen SDL2 Frontend under dummy driver if libSDL2 is present on host */
     setenv("SDL_VIDEODRIVER", "dummy", 1);
     setenv("SDL_AUDIODRIVER", "dummy", 1);
-    ocriscv_sdl_frontend_t *sdl = ocriscv_sdl_frontend_create(NULL, fb, NULL, kbd, ptr, "OCRISCV-SDL2-Test");
+    aerovm_sdl_frontend_t *sdl = aerovm_sdl_frontend_create(NULL, fb, NULL, kbd, ptr, "AEROVM-SDL2-Test");
     if (sdl != NULL) {
         int16_t pcm[256];
         memset(pcm, 0, sizeof(pcm));
-        (void)ocriscv_sdl_frontend_write_audio(sdl, pcm, sizeof(pcm));
-        ocriscv_sdl_frontend_poll(sdl);
-        ocriscv_sdl_frontend_destroy(sdl);
+        (void)aerovm_sdl_frontend_write_audio(sdl, pcm, sizeof(pcm));
+        aerovm_sdl_frontend_poll(sdl);
+        aerovm_sdl_frontend_destroy(sdl);
     }
 
-    ocriscv_virtio_input_destroy(ptr);
-    ocriscv_virtio_input_destroy(kbd);
-    ocriscv_framebuffer_destroy(fb);
-    ocriscv_plic_destroy(plic);
-    ocriscv_destroy(m);
+    aerovm_virtio_input_destroy(ptr);
+    aerovm_virtio_input_destroy(kbd);
+    aerovm_framebuffer_destroy(fb);
+    aerovm_plic_destroy(plic);
+    aerovm_destroy(m);
 }
-#endif /* !OCRISCV_MINIMAL */
+#endif /* !AEROVM_MINIMAL */
 
 int main(void) {
     test_virtio_fs_and_9p();
     test_inbound_hostfwd();
     test_gdb_rsp_stub();
-#if !defined(OCRISCV_MINIMAL)
+#if !defined(AEROVM_MINIMAL)
     test_vnc_and_sdl2_frontends();
 #endif
     printf("QEMU_PARITY_SUITE_OK\n");

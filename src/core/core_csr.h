@@ -1,16 +1,16 @@
-#ifndef OCRISCV_CORE_CSR_H
-#define OCRISCV_CORE_CSR_H
+#ifndef AEROVM_CORE_CSR_H
+#define AEROVM_CORE_CSR_H
 
 /* ============================================================================
  * CSR Subsystem (Exact CsrFile.java Parity)
  * ========================================================================== */
 
-static void csr_set_mstatus(rv64_cpu_t *ctx, uint64_t value);
-static inline void rv64_sbi_hart_reset(rv64_cpu_t *ctx, bool preserve_fwft);
+static void csr_set_mstatus(aerovm_cpu_t *ctx, uint64_t value);
+static inline void rv64_sbi_hart_reset(aerovm_cpu_t *ctx, bool preserve_fwft);
 
-static void csr_reset(rv64_cpu_t *ctx) {
+static void csr_reset(aerovm_cpu_t *ctx) {
     if (ctx->isa.ext_mask == 0ULL) {
-        ctx->isa = k_ocriscv_cpu_profiles[0].isa;
+        ctx->isa = k_aerovm_cpu_profiles[0].isa;
     }
     ctx->misa = rv64_compute_misa(&ctx->isa);
     ctx->mstatus = 0ULL;
@@ -41,7 +41,7 @@ static void csr_reset(rv64_cpu_t *ctx) {
     ctx->vtype = RV_VTYPE_VILL;
 }
 
-static void cpu_reset(rv64_cpu_t *ctx, uint64_t entry_pc) {
+static void cpu_reset(aerovm_cpu_t *ctx, uint64_t entry_pc) {
     memset(ctx->regs, 0, sizeof(ctx->regs));
     memset(ctx->fregs, 0, sizeof(ctx->fregs));
     memset(ctx->vregs, 0, sizeof(ctx->vregs));
@@ -85,25 +85,25 @@ static void cpu_reset(rv64_cpu_t *ctx, uint64_t entry_pc) {
     rv64_jit_flush(ctx);
 }
 
-RV_INLINE bool csr_is_fp_enabled(const rv64_cpu_t *ctx) {
-    return (ctx->isa.ext_mask & OCRISCV_EXT_F) != 0ULL &&
+RV_INLINE bool csr_is_fp_enabled(const aerovm_cpu_t *ctx) {
+    return (ctx->isa.ext_mask & AEROVM_EXT_F) != 0ULL &&
            (ctx->mstatus & RV_MSTATUS_FS_MASK) != RV_MSTATUS_FS_OFF;
 }
 
-RV_INLINE void csr_mark_fp_dirty(rv64_cpu_t *ctx) {
+RV_INLINE void csr_mark_fp_dirty(aerovm_cpu_t *ctx) {
     ctx->mstatus = (ctx->mstatus & ~RV_MSTATUS_FS_MASK) | RV_MSTATUS_FS_DIRTY | RV_MSTATUS_SD;
 }
 
-RV_INLINE bool csr_is_vector_enabled(const rv64_cpu_t *ctx) {
-    return (ctx->isa.ext_mask & OCRISCV_EXT_V) != 0ULL &&
+RV_INLINE bool csr_is_vector_enabled(const aerovm_cpu_t *ctx) {
+    return (ctx->isa.ext_mask & AEROVM_EXT_V) != 0ULL &&
            (ctx->mstatus & RV_MSTATUS_VS_MASK) != RV_MSTATUS_VS_OFF;
 }
 
-RV_INLINE void csr_mark_vector_dirty(rv64_cpu_t *ctx) {
+RV_INLINE void csr_mark_vector_dirty(aerovm_cpu_t *ctx) {
     ctx->mstatus = (ctx->mstatus & ~RV_MSTATUS_VS_MASK) | RV_MSTATUS_VS_DIRTY | RV_MSTATUS_SD;
 }
 
-RV_INLINE void csr_accrue_fflags(rv64_cpu_t *ctx, uint32_t flags) {
+RV_INLINE void csr_accrue_fflags(aerovm_cpu_t *ctx, uint32_t flags) {
     uint32_t masked = flags & 0x1FU;
     if (masked != 0U) {
         ctx->fcsr |= masked;
@@ -111,21 +111,21 @@ RV_INLINE void csr_accrue_fflags(rv64_cpu_t *ctx, uint32_t flags) {
     }
 }
 
-static void csr_set_mstatus(rv64_cpu_t *ctx, uint64_t value) {
+static void csr_set_mstatus(aerovm_cpu_t *ctx, uint64_t value) {
     uint64_t prev_mpp = ctx->mstatus & RV_MSTATUS_MPP_MASK;
     uint64_t next = value & RV_MSTATUS_WRITE_MASK;
-    if ((ctx->isa.priv_mask & OCRISCV_PRIV_U) != 0U) next |= RV_MSTATUS_UXL_64;
-    if ((ctx->isa.priv_mask & OCRISCV_PRIV_S) != 0U) next |= RV_MSTATUS_SXL_64;
-    if ((ctx->isa.ext_mask & OCRISCV_EXT_F) == 0ULL) {
+    if ((ctx->isa.priv_mask & AEROVM_PRIV_U) != 0U) next |= RV_MSTATUS_UXL_64;
+    if ((ctx->isa.priv_mask & AEROVM_PRIV_S) != 0U) next |= RV_MSTATUS_SXL_64;
+    if ((ctx->isa.ext_mask & AEROVM_EXT_F) == 0ULL) {
         next &= ~RV_MSTATUS_FS_MASK;
     }
-    if ((ctx->isa.ext_mask & OCRISCV_EXT_V) == 0ULL) {
+    if ((ctx->isa.ext_mask & AEROVM_EXT_V) == 0ULL) {
         next &= ~RV_MSTATUS_VS_MASK;
     }
     uint64_t mpp = (next & RV_MSTATUS_MPP_MASK) >> RV_MSTATUS_MPP_SHIFT;
     if (mpp == 2ULL ||
-        (mpp == 1ULL && (ctx->isa.priv_mask & OCRISCV_PRIV_S) == 0U) ||
-        (mpp == 0ULL && (ctx->isa.priv_mask & OCRISCV_PRIV_U) == 0U)) {
+        (mpp == 1ULL && (ctx->isa.priv_mask & AEROVM_PRIV_S) == 0U) ||
+        (mpp == 0ULL && (ctx->isa.priv_mask & AEROVM_PRIV_U) == 0U)) {
         next = (next & ~RV_MSTATUS_MPP_MASK) | prev_mpp;
     }
     if ((next & RV_MSTATUS_FS_MASK) == RV_MSTATUS_FS_DIRTY ||
@@ -135,16 +135,16 @@ static void csr_set_mstatus(rv64_cpu_t *ctx, uint64_t value) {
     ctx->mstatus = next;
 }
 
-static bool rv64_mmu_mode_supported(const rv64_cpu_t *ctx, uint32_t satp_mode) {
+static bool rv64_mmu_mode_supported(const aerovm_cpu_t *ctx, uint32_t satp_mode) {
     uint32_t mm = ctx->isa.mmu_modes;
-    if (satp_mode == RV_SATP_MODE_BARE) return (mm & OCRISCV_MMU_BARE) != 0U;
-    if (satp_mode == RV_SATP_MODE_SV39) return (mm & OCRISCV_MMU_SV39) != 0U;
-    if (satp_mode == RV_SATP_MODE_SV48) return (mm & OCRISCV_MMU_SV48) != 0U;
-    if (satp_mode == RV_SATP_MODE_SV57) return (mm & OCRISCV_MMU_SV57) != 0U;
+    if (satp_mode == RV_SATP_MODE_BARE) return (mm & AEROVM_MMU_BARE) != 0U;
+    if (satp_mode == RV_SATP_MODE_SV39) return (mm & AEROVM_MMU_SV39) != 0U;
+    if (satp_mode == RV_SATP_MODE_SV48) return (mm & AEROVM_MMU_SV48) != 0U;
+    if (satp_mode == RV_SATP_MODE_SV57) return (mm & AEROVM_MMU_SV57) != 0U;
     return false;
 }
 
-static void csr_set_satp(rv64_cpu_t *ctx, uint64_t value) {
+static void csr_set_satp(aerovm_cpu_t *ctx, uint64_t value) {
     uint32_t mode = (uint32_t)((value >> 60) & 0xFULL);
     if (!rv64_mmu_mode_supported(ctx, mode)) {
         return; /* WARL: unsupported satp.MODE write is ignored */
@@ -156,7 +156,7 @@ static void csr_set_satp(rv64_cpu_t *ctx, uint64_t value) {
     }
 }
 
-static bool csr_check_counter_access(const rv64_cpu_t *ctx, int bit, int csr, int priv,
+static bool csr_check_counter_access(const aerovm_cpu_t *ctx, int bit, int csr, int priv,
                                      uint64_t *trap_cause, uint64_t *trap_tval) {
     uint64_t mask = 1ULL << bit;
     if (priv == RV_PRIV_S && (ctx->mcounteren & mask) == 0ULL) {
@@ -172,10 +172,10 @@ static bool csr_check_counter_access(const rv64_cpu_t *ctx, int bit, int csr, in
     return true;
 }
 
-static bool csr_read(const rv64_cpu_t *ctx, int csr, int priv,
+static bool csr_read(const aerovm_cpu_t *ctx, int csr, int priv,
                      uint64_t *out_val, uint64_t *trap_cause, uint64_t *trap_tval) {
     int req_priv = (csr >> 8) & 0x3;
-    if (priv < req_priv || (req_priv == RV_PRIV_S && (ctx->isa.priv_mask & OCRISCV_PRIV_S) == 0U)) {
+    if (priv < req_priv || (req_priv == RV_PRIV_S && (ctx->isa.priv_mask & AEROVM_PRIV_S) == 0U)) {
         *trap_cause = RV_CAUSE_ILLEGAL_INSN;
         *trap_tval = (uint64_t)(uint32_t)csr;
         return false;
@@ -346,14 +346,14 @@ static bool csr_read(const rv64_cpu_t *ctx, int csr, int priv,
             *out_val = ctx->mcounteren;
             return true;
         case RV_CSR_MENVCFG:
-            *out_val = ((ctx->isa.ext_mask & OCRISCV_EXT_SSTC) != 0ULL ? (1ULL << 63) : 0ULL) |
-                       ((ctx->isa.ext_mask & OCRISCV_EXT_ZICBOZ) != 0ULL ? (1ULL << 6) : 0ULL);
+            *out_val = ((ctx->isa.ext_mask & AEROVM_EXT_SSTC) != 0ULL ? (1ULL << 63) : 0ULL) |
+                       ((ctx->isa.ext_mask & AEROVM_EXT_ZICBOZ) != 0ULL ? (1ULL << 6) : 0ULL);
             return true;
         case RV_CSR_MCOUNTINHIBIT:
             *out_val = 0ULL;
             return true;
         case RV_CSR_STIMECMP:
-            if ((ctx->isa.ext_mask & OCRISCV_EXT_SSTC) == 0ULL) {
+            if ((ctx->isa.ext_mask & AEROVM_EXT_SSTC) == 0ULL) {
                 *trap_cause = RV_CAUSE_ILLEGAL_INSN;
                 *trap_tval = (uint64_t)(uint32_t)csr;
                 return false;
@@ -411,7 +411,7 @@ static bool csr_read(const rv64_cpu_t *ctx, int csr, int priv,
             *out_val = ctx->minstret;
             return true;
         default:
-            if ((ctx->isa.ext_mask & OCRISCV_EXT_XTHEAD) != 0ULL) {
+            if ((ctx->isa.ext_mask & AEROVM_EXT_XTHEAD) != 0ULL) {
                 switch (csr) {
                     case 0x7C0: *out_val = ctx->thead_mxstatus | (1ULL << 22); return true;
                     case 0x7C1: *out_val = ctx->thead_mhcr; return true;
@@ -436,11 +436,11 @@ static bool csr_read(const rv64_cpu_t *ctx, int csr, int priv,
     }
 }
 
-static bool csr_write(rv64_cpu_t *ctx, int csr, uint64_t value, int priv,
+static bool csr_write(aerovm_cpu_t *ctx, int csr, uint64_t value, int priv,
                       uint64_t *trap_cause, uint64_t *trap_tval) {
     int req_priv = (csr >> 8) & 0x3;
     if (priv < req_priv || (((csr >> 10) & 0x3) == 0x3) ||
-        (req_priv == RV_PRIV_S && (ctx->isa.priv_mask & OCRISCV_PRIV_S) == 0U)) {
+        (req_priv == RV_PRIV_S && (ctx->isa.priv_mask & AEROVM_PRIV_S) == 0U)) {
         *trap_cause = RV_CAUSE_ILLEGAL_INSN;
         *trap_tval = (uint64_t)(uint32_t)csr;
         return false;
@@ -604,7 +604,7 @@ static bool csr_write(rv64_cpu_t *ctx, int csr, uint64_t value, int priv,
             ctx->minstret = value;
             return true;
         case RV_CSR_STIMECMP:
-            if ((ctx->isa.ext_mask & OCRISCV_EXT_SSTC) == 0ULL) {
+            if ((ctx->isa.ext_mask & AEROVM_EXT_SSTC) == 0ULL) {
                 *trap_cause = RV_CAUSE_ILLEGAL_INSN;
                 *trap_tval = (uint64_t)(uint32_t)csr;
                 return false;
@@ -621,7 +621,7 @@ static bool csr_write(rv64_cpu_t *ctx, int csr, uint64_t value, int priv,
             else rv64_mip_update_atomic(ctx, 0ULL, RV_MIP_STIP);
             return true;
         default:
-            if ((ctx->isa.ext_mask & OCRISCV_EXT_XTHEAD) != 0ULL) {
+            if ((ctx->isa.ext_mask & AEROVM_EXT_XTHEAD) != 0ULL) {
                 switch (csr) {
                     case 0x7C0: ctx->thead_mxstatus = value; return true;
                     case 0x7C1: ctx->thead_mhcr = value; return true;
@@ -646,4 +646,4 @@ static bool csr_write(rv64_cpu_t *ctx, int csr, uint64_t value, int priv,
     }
 }
 
-#endif /* OCRISCV_CORE_CSR_H */
+#endif /* AEROVM_CORE_CSR_H */

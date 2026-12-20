@@ -1,12 +1,12 @@
 /*
  * Pass 240 (`fuse-width-ext`): `SLLI(k) + SRLI/SRAI(k)` -> `JIT_SOP_WIDTH_EXT`
  */
-#ifndef OCRISCV_JIT_PASS_FUSE_WIDTH_EXT_H
-#define OCRISCV_JIT_PASS_FUSE_WIDTH_EXT_H
+#ifndef AEROVM_JIT_PASS_FUSE_WIDTH_EXT_H
+#define AEROVM_JIT_PASS_FUSE_WIDTH_EXT_H
 
 #include "jit_pass_helpers.h"
 
-static inline uint32_t jit_pass_run_fuse_width_ext(ocriscv_jit_opt_ctx_t *ctx, void *user) {
+static inline uint32_t jit_pass_run_fuse_width_ext(aerovm_jit_opt_ctx_t *ctx, void *user) {
     (void)user;
     uint64_t ext_zero_mask = ctx->caps->ext_zero_mask;
     uint64_t ext_sign_mask = ctx->caps->ext_sign_mask;
@@ -38,7 +38,7 @@ static inline uint32_t jit_pass_run_fuse_width_ext(ocriscv_jit_opt_ctx_t *ctx, v
         unsigned tmp = sh2->rs1;
         int j = -1;
         for (int k = (int)i - 1; k >= 0 && (unsigned)((unsigned)i - (unsigned)k) <= 8U; --k) {
-            if (jit_ir_state_at(plan, (unsigned)k) == OCRISCV_JIT_IR_DEAD_SKIP) continue;
+            if (jit_ir_state_at(plan, (unsigned)k) == AEROVM_JIT_IR_DEAD_SKIP) continue;
             const jit_insn_t *in = &insns[k];
             if (in->ikind != IKIND_INLINE) break;
             if (jit_ir_writes_gpr(insns, plan, (unsigned)k, tmp)) {
@@ -58,7 +58,7 @@ static inline uint32_t jit_pass_run_fuse_width_ext(ocriscv_jit_opt_ctx_t *ctx, v
 
         bool ok = true;
         for (unsigned t = (unsigned)j + 1U; t < i; ++t) {
-            if (jit_ir_state_at(plan, t) == OCRISCV_JIT_IR_DEAD_SKIP) continue;
+            if (jit_ir_state_at(plan, t) == AEROVM_JIT_IR_DEAD_SKIP) continue;
             const jit_insn_t *mid = &insns[t];
             if (jit_state_observing(mid) || !jit_pure_alu(mid)) { ok = false; break; }
             if (jit_ir_reads_gpr(insns, plan, t, tmp) ||
@@ -71,9 +71,9 @@ static inline uint32_t jit_pass_run_fuse_width_ext(ocriscv_jit_opt_ctx_t *ctx, v
         if (!ok) continue;
         if (tmp != sh2->rd && !jit_ir_reg_dead_after(insns, plan, count, i + 1U, tmp)) continue;
 
-        ocriscv_jit_opt_ensure_state(ctx);
-        plan->state[j] = OCRISCV_JIT_IR_DEAD_SKIP;
-        ocriscv_jit_opt_emit_superop(ctx, i, OCRISCV_JIT_SOP_WIDTH_EXT,
+        aerovm_jit_opt_ensure_state(ctx);
+        plan->state[j] = AEROVM_JIT_IR_DEAD_SKIP;
+        aerovm_jit_opt_emit_superop(ctx, i, AEROVM_JIT_SOP_WIDTH_EXT,
                                      sh2->rd, (uint8_t)src, 0U, 0U,
                                      (uint8_t)width, 0U,
                                      arith ? 1U : 0U, 0);
@@ -82,4 +82,4 @@ static inline uint32_t jit_pass_run_fuse_width_ext(ocriscv_jit_opt_ctx_t *ctx, v
     return hits;
 }
 
-#endif /* OCRISCV_JIT_PASS_FUSE_WIDTH_EXT_H */
+#endif /* AEROVM_JIT_PASS_FUSE_WIDTH_EXT_H */

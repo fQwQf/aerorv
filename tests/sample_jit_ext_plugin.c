@@ -1,11 +1,11 @@
 /*
  * Standalone Zero-Link Dynamic JIT Extension Plugin (`sample_jit_ext_plugin.c`)
  *
- * Compiled with ONLY `-Iinclude` (`ocriscv_plugin.h`) and ZERO link dependency
- * on `libocriscv`. Exercises all three pluggable JIT extension mechanisms:
+ * Compiled with ONLY `-Iinclude` (`aerovm_plugin.h`) and ZERO link dependency
+ * on `libaerovm`. Exercises all three pluggable JIT extension mechanisms:
  *   1. Pass-1.5 Optimization Pass (`ext-fold-alu-imm`, phase 205):
  *      Folds chained associative immediate ALU ops (ADDI/ADDIW/XORI/ORI/ANDI)
- *      into a single 32-bit immediate Super-Op (`OCRISCV_JIT_SOP_ALU_IMM32`).
+ *      into a single 32-bit immediate Super-Op (`AEROVM_JIT_SOP_ALU_IMM32`).
  *   2. TB Loop Idiom Accelerator (`ext-xor32-reduce-loop`):
  *      Page-batched native C/64-bit XOR-reduction accelerator for 32-bit word
  *      arrays across Bare and Sv39/Sv48/Sv57 virtual memory.
@@ -14,7 +14,7 @@
  *      AAPCS64 AArch64) with Pass-1.5 Super-Op lowering, direct TB-to-TB branch
  *      chaining, W^X dual-mapping I-cache publication, and helper fallback.
  */
-#include "ocriscv_plugin.h"
+#include "aerovm_plugin.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -22,7 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const ocriscv_host_api_t *g_host = NULL;
+static const aerovm_host_api_t *g_host = NULL;
 
 /* ============================================================================
  * 1. Pluggable Pass-1.5 Optimization Pass: `ext-fold-alu-imm` (phase 205)
@@ -34,19 +34,19 @@ static inline int32_t ext_imm_i(uint32_t insn) {
     return (int32_t)((raw ^ mask) - mask);
 }
 
-static inline bool ext_reads_gpr(const ocriscv_jit_insn_t *insns,
-                                 const ocriscv_jit_opt_plan_t *plan,
+static inline bool ext_reads_gpr(const aerovm_jit_insn_t *insns,
+                                 const aerovm_jit_opt_plan_t *plan,
                                  uint32_t idx, uint8_t g) {
     if (g == 0U) return false;
     if (plan->has_state) {
         uint8_t st = plan->state[idx];
-        if (st == OCRISCV_JIT_IR_DEAD_SKIP) return false;
-        if (st == OCRISCV_JIT_IR_SUPEROP_HEAD) {
-            const ocriscv_jit_superop_t *s = &plan->sop[idx];
+        if (st == AEROVM_JIT_IR_DEAD_SKIP) return false;
+        if (st == AEROVM_JIT_IR_SUPEROP_HEAD) {
+            const aerovm_jit_superop_t *s = &plan->sop[idx];
             return s->src0 == g || s->src1 == g || s->src2 == g;
         }
     }
-    const ocriscv_jit_insn_t *in = &insns[idx];
+    const aerovm_jit_insn_t *in = &insns[idx];
     switch (in->opcode) {
     case 0x13U: case 0x1BU: case 0x03U: case 0x67U:
         return in->rs1 == g;
@@ -59,18 +59,18 @@ static inline bool ext_reads_gpr(const ocriscv_jit_insn_t *insns,
     }
 }
 
-static inline bool ext_writes_gpr(const ocriscv_jit_insn_t *insns,
-                                  const ocriscv_jit_opt_plan_t *plan,
+static inline bool ext_writes_gpr(const aerovm_jit_insn_t *insns,
+                                  const aerovm_jit_opt_plan_t *plan,
                                   uint32_t idx, uint8_t g) {
     if (g == 0U) return false;
     if (plan->has_state) {
         uint8_t st = plan->state[idx];
-        if (st == OCRISCV_JIT_IR_DEAD_SKIP) return false;
-        if (st == OCRISCV_JIT_IR_SUPEROP_HEAD) {
+        if (st == AEROVM_JIT_IR_DEAD_SKIP) return false;
+        if (st == AEROVM_JIT_IR_SUPEROP_HEAD) {
             return plan->sop[idx].dst == g;
         }
     }
-    const ocriscv_jit_insn_t *in = &insns[idx];
+    const aerovm_jit_insn_t *in = &insns[idx];
     switch (in->opcode) {
     case 0x37U: case 0x17U: case 0x6FU:
     case 0x13U: case 0x1BU: case 0x33U: case 0x3BU:
@@ -80,14 +80,14 @@ static inline bool ext_writes_gpr(const ocriscv_jit_insn_t *insns,
     }
 }
 
-static bool ext_reg_dead_after(const ocriscv_jit_insn_t *insns,
-                               const ocriscv_jit_opt_plan_t *plan,
+static bool ext_reg_dead_after(const aerovm_jit_insn_t *insns,
+                               const aerovm_jit_opt_plan_t *plan,
                                uint32_t count, uint32_t start, uint8_t g) {
     if (g == 0U) return true;
     for (uint32_t k = start; k < count; ++k) {
-        if (plan->has_state && plan->state[k] == OCRISCV_JIT_IR_DEAD_SKIP) continue;
-        const ocriscv_jit_insn_t *in = &insns[k];
-        if (in->ikind != OCRISCV_IKIND_INLINE) return false;
+        if (plan->has_state && plan->state[k] == AEROVM_JIT_IR_DEAD_SKIP) continue;
+        const aerovm_jit_insn_t *in = &insns[k];
+        if (in->ikind != AEROVM_IKIND_INLINE) return false;
         if (ext_reads_gpr(insns, plan, k, g)) return false;
         switch (in->opcode) {
         case 0x03U: case 0x23U: case 0x2FU: case 0x07U: case 0x27U:
@@ -105,8 +105,8 @@ static bool ext_reg_dead_after(const ocriscv_jit_insn_t *insns,
     return false;
 }
 
-static bool ext_is_foldable_alu_imm(const ocriscv_jit_insn_t *in, bool *out_w, uint8_t *out_f3) {
-    if (in->ikind != OCRISCV_IKIND_INLINE || in->rd == 0U) return false;
+static bool ext_is_foldable_alu_imm(const aerovm_jit_insn_t *in, bool *out_w, uint8_t *out_f3) {
+    if (in->ikind != AEROVM_IKIND_INLINE || in->rd == 0U) return false;
     if (in->opcode == 0x13U) {
         if (in->f3 == 0U || in->f3 == 4U || in->f3 == 6U || in->f3 == 7U) {
             *out_w = false;
@@ -121,22 +121,22 @@ static bool ext_is_foldable_alu_imm(const ocriscv_jit_insn_t *in, bool *out_w, u
     return false;
 }
 
-static uint32_t ext_pass_fold_alu_imm(ocriscv_jit_opt_ctx_t *ctx, void *user) {
+static uint32_t ext_pass_fold_alu_imm(aerovm_jit_opt_ctx_t *ctx, void *user) {
     (void)user;
-    const ocriscv_jit_insn_t *insns = ctx->insns;
+    const aerovm_jit_insn_t *insns = ctx->insns;
     uint32_t count = ctx->count;
-    ocriscv_jit_opt_plan_t *plan = ctx->plan;
+    aerovm_jit_opt_plan_t *plan = ctx->plan;
     if (count < 2U) return 0U;
 
     uint32_t hits = 0U;
     for (uint32_t i = 0U; i + 1U < count; ++i) {
-        if (plan->has_state && plan->state[i] != OCRISCV_JIT_IR_NORMAL) continue;
-        if (plan->has_state && plan->state[i + 1U] != OCRISCV_JIT_IR_NORMAL) continue;
+        if (plan->has_state && plan->state[i] != AEROVM_JIT_IR_NORMAL) continue;
+        if (plan->has_state && plan->state[i + 1U] != AEROVM_JIT_IR_NORMAL) continue;
 
         bool w1 = false, w2 = false;
         uint8_t f1 = 0U, f2 = 0U;
-        const ocriscv_jit_insn_t *i1 = &insns[i];
-        const ocriscv_jit_insn_t *i2 = &insns[i + 1U];
+        const aerovm_jit_insn_t *i1 = &insns[i];
+        const aerovm_jit_insn_t *i2 = &insns[i + 1U];
         if (!ext_is_foldable_alu_imm(i1, &w1, &f1)) continue;
         if (!ext_is_foldable_alu_imm(i2, &w2, &f2)) continue;
         if (w1 != w2 || f1 != f2) continue;
@@ -168,10 +168,10 @@ static uint32_t ext_pass_fold_alu_imm(ocriscv_jit_opt_ctx_t *ctx, void *user) {
             memset(plan->state, 0, count);
             plan->has_state = true;
         }
-        plan->state[i] = OCRISCV_JIT_IR_DEAD_SKIP;
-        plan->state[i + 1U] = OCRISCV_JIT_IR_SUPEROP_HEAD;
-        ocriscv_jit_superop_t *s = &plan->sop[i + 1U];
-        s->kind   = OCRISCV_JIT_SOP_ALU_IMM32;
+        plan->state[i] = AEROVM_JIT_IR_DEAD_SKIP;
+        plan->state[i + 1U] = AEROVM_JIT_IR_SUPEROP_HEAD;
+        aerovm_jit_superop_t *s = &plan->sop[i + 1U];
+        s->kind   = AEROVM_JIT_SOP_ALU_IMM32;
         s->dst    = i2->rd;
         s->src0   = i1->rs1;
         s->src1   = 0U;
@@ -196,19 +196,19 @@ static uint32_t ext_pass_fold_alu_imm(ocriscv_jit_opt_ctx_t *ctx, void *user) {
  *   3: bne  r_ptr, r_end, loop_start
  * ========================================================================== */
 
-static bool ext_match_xor32_loop(void *cpu_ctx, const ocriscv_jit_insn_t *insns,
+static bool ext_match_xor32_loop(void *cpu_ctx, const aerovm_jit_insn_t *insns,
                                  uint32_t count, bool is_self_loop, uint32_t tb_flags,
                                  uint64_t start_pc, void *user,
                                  uint64_t *out_exit_pc, uint64_t *out_meta) {
     (void)cpu_ctx; (void)tb_flags; (void)user;
     if (!is_self_loop || count != 4U) return false;
-    const ocriscv_jit_insn_t *ld  = &insns[0];
-    const ocriscv_jit_insn_t *xr  = &insns[1];
-    const ocriscv_jit_insn_t *add = &insns[2];
-    const ocriscv_jit_insn_t *br  = &insns[3];
+    const aerovm_jit_insn_t *ld  = &insns[0];
+    const aerovm_jit_insn_t *xr  = &insns[1];
+    const aerovm_jit_insn_t *add = &insns[2];
+    const aerovm_jit_insn_t *br  = &insns[3];
 
     /* 0: lw/lwu r_tmp, 0(r_ptr) */
-    if (ld->ikind != OCRISCV_IKIND_INLINE || ld->opcode != 0x03U ||
+    if (ld->ikind != AEROVM_IKIND_INLINE || ld->opcode != 0x03U ||
         (ld->f3 != 2U && ld->f3 != 6U) || ext_imm_i(ld->insn) != 0) return false;
     bool is_signed_lw = (ld->f3 == 2U);
     uint8_t r_tmp = ld->rd;
@@ -216,7 +216,7 @@ static bool ext_match_xor32_loop(void *cpu_ctx, const ocriscv_jit_insn_t *insns,
     if (r_tmp == 0U || r_ptr == 0U || r_tmp == r_ptr) return false;
 
     /* 1: xor r_acc, r_acc, r_tmp */
-    if (xr->ikind != OCRISCV_IKIND_INLINE || xr->opcode != 0x33U ||
+    if (xr->ikind != AEROVM_IKIND_INLINE || xr->opcode != 0x33U ||
         xr->f3 != 4U || xr->f7 != 0U) return false;
     uint8_t r_acc = xr->rd;
     if (r_acc == 0U || r_acc == r_tmp || r_acc == r_ptr) return false;
@@ -224,12 +224,12 @@ static bool ext_match_xor32_loop(void *cpu_ctx, const ocriscv_jit_insn_t *insns,
           (xr->rs2 == r_acc && xr->rs1 == r_tmp))) return false;
 
     /* 2: addi r_ptr, r_ptr, 4 */
-    if (add->ikind != OCRISCV_IKIND_INLINE || add->opcode != 0x13U ||
+    if (add->ikind != AEROVM_IKIND_INLINE || add->opcode != 0x13U ||
         add->f3 != 0U || add->rd != r_ptr || add->rs1 != r_ptr ||
         ext_imm_i(add->insn) != 4) return false;
 
     /* 3: bne r_ptr, r_end, start_pc */
-    if (br->ikind != OCRISCV_IKIND_INLINE || br->opcode != 0x63U || br->f3 != 1U) return false;
+    if (br->ikind != AEROVM_IKIND_INLINE || br->opcode != 0x63U || br->f3 != 1U) return false;
     uint8_t r_end = 0U;
     if (br->rs1 == r_ptr) r_end = br->rs2;
     else if (br->rs2 == r_ptr) r_end = br->rs1;
@@ -328,14 +328,14 @@ static int64_t ext_exec_xor32_loop(void *cpu_ctx, uint64_t budget, uint64_t meta
  * ========================================================================== */
 
 typedef struct {
-    const ocriscv_jit_core_abi_t *abi;
+    const aerovm_jit_core_abi_t *abi;
     uint32_t                      exit_epilogue_off;
 } mini_jit_hart_t;
 
-static inline ocriscv_jit_target_caps_t mini_target_caps(void) {
-    ocriscv_jit_target_caps_t caps;
+static inline aerovm_jit_target_caps_t mini_target_caps(void) {
+    aerovm_jit_target_caps_t caps;
     memset(&caps, 0, sizeof(caps));
-    caps.cap_mask = OCRISCV_JIT_CAP_ALU_IMM32;
+    caps.cap_mask = AEROVM_JIT_CAP_ALU_IMM32;
     return caps;
 }
 
@@ -398,11 +398,11 @@ static inline uint32_t mx_aligned_jmp_placeholder(mini_x64_buf_t *b) {
     return off;
 }
 
-static bool mini_x64_init_hart(const ocriscv_jit_code_arena_t *arena,
-                               const ocriscv_jit_core_abi_t *core_abi,
+static bool mini_x64_init_hart(const aerovm_jit_code_arena_t *arena,
+                               const aerovm_jit_core_abi_t *core_abi,
                                void *backend_user,
                                uint32_t *out_trampoline_end,
-                               ocriscv_jit_enter_fn *out_enter_fn,
+                               aerovm_jit_enter_fn *out_enter_fn,
                                void **out_hart_priv) {
     (void)backend_user;
     mini_jit_hart_t *st = (mini_jit_hart_t *)calloc(1U, sizeof(*st));
@@ -438,7 +438,7 @@ static bool mini_x64_init_hart(const ocriscv_jit_code_arena_t *arena,
 static void mini_x64_emit_chain_exit(mini_x64_buf_t *b, const mini_jit_hart_t *st,
                                      uint64_t next_pc, uint64_t page_base_va,
                                      uint32_t flags, uint32_t pa_page, bool allow_chain) {
-    const ocriscv_jit_core_abi_t *abi = st->abi;
+    const aerovm_jit_core_abi_t *abi = st->abi;
     mx_mov_rax_imm64(b, next_pc);
     mx_u8(b, 0x48U); mx_u8(b, 0x89U); mx_u8(b, 0x83U); mx_u32(b, abi->off_pc); /* mov [rbx+off_pc], rax */
     bool same_page = ((next_pc & ~0xFFFULL) == page_base_va);
@@ -453,19 +453,19 @@ static void mini_x64_emit_chain_exit(mini_x64_buf_t *b, const mini_jit_hart_t *s
     mx_jmp_to(b, st->exit_epilogue_off);
 }
 
-static uint32_t mini_x64_compile_tb(const ocriscv_jit_code_arena_t *arena,
+static uint32_t mini_x64_compile_tb(const aerovm_jit_code_arena_t *arena,
                                     void *hart_priv, void *cpu_ctx,
-                                    const ocriscv_jit_tb_front_t *front,
+                                    const aerovm_jit_tb_front_t *front,
                                     uint32_t tb_start_off, uint32_t tb_buf_cap,
                                     bool is_tier0, void *backend_user) {
     (void)cpu_ctx; (void)is_tier0; (void)backend_user;
     const mini_jit_hart_t *st = (const mini_jit_hart_t *)hart_priv;
-    const ocriscv_jit_core_abi_t *abi = st->abi;
-    const ocriscv_jit_insn_t *insns = front->insns;
+    const aerovm_jit_core_abi_t *abi = st->abi;
+    const aerovm_jit_insn_t *insns = front->insns;
     uint16_t count = front->count;
 
-    ocriscv_jit_target_caps_t caps = mini_target_caps();
-    ocriscv_jit_opt_plan_t plan;
+    aerovm_jit_target_caps_t caps = mini_target_caps();
+    aerovm_jit_opt_plan_t plan;
     abi->run_opt_passes(insns, count, &caps, false, front->is_single_step,
                         front->tb_traits, front->load_clobber_mask,
                         front->tb_traits_valid, &plan);
@@ -482,18 +482,18 @@ static uint32_t mini_x64_compile_tb(const ocriscv_jit_code_arena_t *arena,
     memcpy(&step_fn_addr, &abi->step_guest_insn, sizeof(step_fn_addr));
 
     for (uint16_t i = 0U; i < count; ++i) {
-        const ocriscv_jit_insn_t *in = &insns[i];
-        uint8_t state = plan.has_state ? plan.state[i] : OCRISCV_JIT_IR_NORMAL;
+        const aerovm_jit_insn_t *in = &insns[i];
+        uint8_t state = plan.has_state ? plan.state[i] : AEROVM_JIT_IR_NORMAL;
 
-        if (state == OCRISCV_JIT_IR_DEAD_SKIP) {
+        if (state == AEROVM_JIT_IR_DEAD_SKIP) {
             /* Decrement budget by 1 for the fused instruction */
             mx_u8(&b, 0x49U); mx_u8(&b, 0xFFU); mx_u8(&b, 0xCCU); /* dec r12 */
             continue;
         }
 
         bool handled_native = false;
-        if (state == OCRISCV_JIT_IR_SUPEROP_HEAD && plan.sop[i].kind == OCRISCV_JIT_SOP_ALU_IMM32) {
-            const ocriscv_jit_superop_t *s = &plan.sop[i];
+        if (state == AEROVM_JIT_IR_SUPEROP_HEAD && plan.sop[i].kind == AEROVM_JIT_SOP_ALU_IMM32) {
+            const aerovm_jit_superop_t *s = &plan.sop[i];
             if (s->dst != 0U) {
                 mx_load_gpr64_rax(&b, abi->off_regs, s->src0);
                 uint8_t subop = (s->imm0 == 0U) ? 0xC0U : (s->imm0 == 4U) ? 0xF0U :
@@ -508,7 +508,7 @@ static uint32_t mini_x64_compile_tb(const ocriscv_jit_code_arena_t *arena,
             }
             mx_u8(&b, 0x49U); mx_u8(&b, 0xFFU); mx_u8(&b, 0xCCU); /* dec r12 */
             handled_native = true;
-        } else if (in->ikind == OCRISCV_IKIND_INLINE) {
+        } else if (in->ikind == AEROVM_IKIND_INLINE) {
             if (in->opcode == 0x37U) { /* LUI */
                 if (in->rd != 0U) {
                     uint64_t val = (uint64_t)(int64_t)(int32_t)(in->insn & 0xFFFFF000U);
@@ -591,7 +591,7 @@ static uint32_t mini_x64_compile_tb(const ocriscv_jit_code_arena_t *arena,
     return b.pos;
 }
 
-static void mini_x64_patch_chain(const ocriscv_jit_code_arena_t *arena,
+static void mini_x64_patch_chain(const aerovm_jit_code_arena_t *arena,
                                  void *hart_priv, uint32_t patch_off,
                                  uint32_t target_off, void *backend_user) {
     (void)backend_user;
@@ -658,11 +658,11 @@ static inline void ma_b_to(mini_a64_buf_t *b, uint32_t target_off) {
     ma_w(b, 0x14000000U | imm26);
 }
 
-static bool mini_a64_init_hart(const ocriscv_jit_code_arena_t *arena,
-                               const ocriscv_jit_core_abi_t *core_abi,
+static bool mini_a64_init_hart(const aerovm_jit_code_arena_t *arena,
+                               const aerovm_jit_core_abi_t *core_abi,
                                void *backend_user,
                                uint32_t *out_trampoline_end,
-                               ocriscv_jit_enter_fn *out_enter_fn,
+                               aerovm_jit_enter_fn *out_enter_fn,
                                void **out_hart_priv) {
     (void)backend_user;
     mini_jit_hart_t *st = (mini_jit_hart_t *)calloc(1U, sizeof(*st));
@@ -692,19 +692,19 @@ static bool mini_a64_init_hart(const ocriscv_jit_code_arena_t *arena,
     return true;
 }
 
-static uint32_t mini_a64_compile_tb(const ocriscv_jit_code_arena_t *arena,
+static uint32_t mini_a64_compile_tb(const aerovm_jit_code_arena_t *arena,
                                     void *hart_priv, void *cpu_ctx,
-                                    const ocriscv_jit_tb_front_t *front,
+                                    const aerovm_jit_tb_front_t *front,
                                     uint32_t tb_start_off, uint32_t tb_buf_cap,
                                     bool is_tier0, void *backend_user) {
     (void)cpu_ctx; (void)is_tier0; (void)backend_user;
     const mini_jit_hart_t *st = (const mini_jit_hart_t *)hart_priv;
-    const ocriscv_jit_core_abi_t *abi = st->abi;
-    const ocriscv_jit_insn_t *insns = front->insns;
+    const aerovm_jit_core_abi_t *abi = st->abi;
+    const aerovm_jit_insn_t *insns = front->insns;
     uint16_t count = front->count;
 
-    ocriscv_jit_target_caps_t caps = mini_target_caps();
-    ocriscv_jit_opt_plan_t plan;
+    aerovm_jit_target_caps_t caps = mini_target_caps();
+    aerovm_jit_opt_plan_t plan;
     abi->run_opt_passes(insns, count, &caps, false, front->is_single_step,
                         front->tb_traits, front->load_clobber_mask,
                         front->tb_traits_valid, &plan);
@@ -723,15 +723,15 @@ static uint32_t mini_a64_compile_tb(const ocriscv_jit_code_arena_t *arena,
     memcpy(&step_fn_addr, &abi->step_guest_insn, sizeof(step_fn_addr));
 
     for (uint16_t i = 0U; i < count; ++i) {
-        const ocriscv_jit_insn_t *in = &insns[i];
-        uint8_t state = plan.has_state ? plan.state[i] : OCRISCV_JIT_IR_NORMAL;
-        if (state == OCRISCV_JIT_IR_DEAD_SKIP) {
+        const aerovm_jit_insn_t *in = &insns[i];
+        uint8_t state = plan.has_state ? plan.state[i] : AEROVM_JIT_IR_NORMAL;
+        if (state == AEROVM_JIT_IR_DEAD_SKIP) {
             ma_w(&b, 0xD1000694U); /* sub x20, x20, #1 */
             continue;
         }
         bool handled_native = false;
-        if (state == OCRISCV_JIT_IR_SUPEROP_HEAD && plan.sop[i].kind == OCRISCV_JIT_SOP_ALU_IMM32) {
-            const ocriscv_jit_superop_t *s = &plan.sop[i];
+        if (state == AEROVM_JIT_IR_SUPEROP_HEAD && plan.sop[i].kind == AEROVM_JIT_SOP_ALU_IMM32) {
+            const aerovm_jit_superop_t *s = &plan.sop[i];
             if (s->dst != 0U) {
                 if (s->src0 == 0U) ma_imm64(&b, 9U, 0ULL);
                 else ma_ldr64_x19(&b, 9U, abi->off_regs + (uint32_t)s->src0 * 8U);
@@ -747,7 +747,7 @@ static uint32_t mini_a64_compile_tb(const ocriscv_jit_code_arena_t *arena,
             }
             ma_w(&b, 0xD1000694U); /* sub x20, x20, #1 */
             handled_native = true;
-        } else if (in->ikind == OCRISCV_IKIND_INLINE && in->opcode == 0x37U) {
+        } else if (in->ikind == AEROVM_IKIND_INLINE && in->opcode == 0x37U) {
             if (in->rd != 0U) {
                 uint64_t val = (uint64_t)(int64_t)(int32_t)(in->insn & 0xFFFFF000U);
                 ma_imm64(&b, 9U, val);
@@ -811,7 +811,7 @@ static uint32_t mini_a64_compile_tb(const ocriscv_jit_code_arena_t *arena,
     return b.pos;
 }
 
-static void mini_a64_patch_chain(const ocriscv_jit_code_arena_t *arena,
+static void mini_a64_patch_chain(const aerovm_jit_code_arena_t *arena,
                                  void *hart_priv, uint32_t patch_off,
                                  uint32_t target_off, void *backend_user) {
     (void)backend_user;
@@ -843,12 +843,12 @@ static void mini_destroy_hart(void *hart_priv, void *backend_user) {
  * 4. Pluggable Custom Firmware SBI v3.0 Extension: `ext-sbi-fw-calc` (0x0A000042)
  * ========================================================================== */
 
-static uint64_t ext_sbi_fw_probe(ocriscv_machine_t *machine, uint32_t eid, void *user) {
+static uint64_t ext_sbi_fw_probe(aerovm_machine_t *machine, uint32_t eid, void *user) {
     (void)machine; (void)user;
     return (eid == 0x0A000042U) ? 0x30042ULL : 0ULL;
 }
 
-static int64_t ext_sbi_fw_handle(ocriscv_machine_t *machine, uint32_t hart,
+static int64_t ext_sbi_fw_handle(aerovm_machine_t *machine, uint32_t hart,
                                  uint32_t eid, uint32_t fid,
                                  const uint64_t args[6], uint64_t *out_value,
                                  void *user) {
@@ -865,35 +865,35 @@ static int64_t ext_sbi_fw_handle(ocriscv_machine_t *machine, uint32_t hart,
 }
 
 /* ============================================================================
- * Plugin Entry Point (`ocriscv_plugin_init`)
+ * Plugin Entry Point (`aerovm_plugin_init`)
  * ========================================================================== */
 
-OCRISCV_PLUGIN_EXPORT bool ocriscv_plugin_init(const ocriscv_host_api_t *host,
+AEROVM_PLUGIN_EXPORT bool aerovm_plugin_init(const aerovm_host_api_t *host,
                                                const char *plugin_args) {
     (void)plugin_args;
-    if (host == NULL || host->abi_version != OCRISCV_PLUGIN_ABI_VERSION) {
+    if (host == NULL || host->abi_version != AEROVM_PLUGIN_ABI_VERSION) {
         return false;
     }
-    if (host->struct_size < offsetof(ocriscv_host_api_t, jit_cpu_translate_ram) + sizeof(void *)) {
+    if (host->struct_size < offsetof(aerovm_host_api_t, jit_cpu_translate_ram) + sizeof(void *)) {
         return false;
     }
     g_host = host;
 
     /* 1. Register external Super-Op optimization pass */
-    ocriscv_jit_opt_pass_t pass;
+    aerovm_jit_opt_pass_t pass;
     memset(&pass, 0, sizeof(pass));
     pass.name            = "ext-fold-alu-imm";
     pass.description     = "External plugin pass folding chained ADDI/ADDIW/XORI/ORI/ANDI -> SOP_ALU_IMM32";
     pass.phase_order     = 205U;
-    pass.req_tb_traits   = OCRISCV_JIT_TRAIT_ALU_IMM2 | OCRISCV_JIT_TRAIT_LEN_GE_2;
-    pass.req_target_caps = OCRISCV_JIT_CAP_ALU_IMM32;
+    pass.req_tb_traits   = AEROVM_JIT_TRAIT_ALU_IMM2 | AEROVM_JIT_TRAIT_LEN_GE_2;
+    pass.req_target_caps = AEROVM_JIT_CAP_ALU_IMM32;
     pass.run             = ext_pass_fold_alu_imm;
     if (!host->register_jit_opt_pass(&pass)) {
         return false;
     }
 
     /* 2. Register external TB loop idiom accelerator */
-    ocriscv_jit_idiom_t idiom;
+    aerovm_jit_idiom_t idiom;
     memset(&idiom, 0, sizeof(idiom));
     idiom.name          = "ext-xor32-reduce-loop";
     idiom.description   = "External plugin page-batched 32-bit word XOR-reduction loop accelerator";
@@ -909,7 +909,7 @@ OCRISCV_PLUGIN_EXPORT bool ocriscv_plugin_init(const ocriscv_host_api_t *host,
 
 #if MINI_BACKEND_SUPPORTED
     /* 3. Register external native-codegen host JIT backend */
-    ocriscv_jit_backend_t be;
+    aerovm_jit_backend_t be;
     memset(&be, 0, sizeof(be));
     be.name            = "mini-native-jit";
     be.host_arch       = MINI_HOST_ARCH_STR;
@@ -928,9 +928,9 @@ OCRISCV_PLUGIN_EXPORT bool ocriscv_plugin_init(const ocriscv_host_api_t *host,
 #endif
 
     /* 4. Register external custom Firmware SBI v3.0 extension (0x0A000042) */
-    if (host->struct_size >= offsetof(ocriscv_host_api_t, register_sbi_extension) + sizeof(void *) &&
+    if (host->struct_size >= offsetof(aerovm_host_api_t, register_sbi_extension) + sizeof(void *) &&
         host->register_sbi_extension != NULL) {
-        ocriscv_sbi_ext_t sbi_ext;
+        aerovm_sbi_ext_t sbi_ext;
         memset(&sbi_ext, 0, sizeof(sbi_ext));
         sbi_ext.name      = "ext-sbi-fw-calc";
         sbi_ext.eid_start = 0x0A000042U;

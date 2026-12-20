@@ -15,7 +15,7 @@
  *   9. HSM  (0x0048534D, FID 0..3) & SUSP (0x53555350, FID 0) SMP + non-retentive resume
  *  10. "sbi_v3" VM Snapshot Save/Restore & Dynamic Plugin Custom SBI Extension (0x0A000042)
  */
-#include "ocriscv.h"
+#include "aerovm.h"
 
 #include <assert.h>
 #include <inttypes.h>
@@ -102,8 +102,8 @@ static uint64_t read_le64_h(const uint8_t *p) {
 typedef struct {
     char     tx_buf[4096];
     size_t   tx_len;
-    ocriscv_machine_t *m;
-    ocriscv_control_t *ctl;
+    aerovm_machine_t *m;
+    aerovm_control_t *ctl;
     bool     use_jit;
 } sbi_harness_t;
 
@@ -118,21 +118,21 @@ static void harness_uart_tx(void *user, uint8_t ch) {
 static void harness_init(sbi_harness_t *h, uint32_t num_harts, bool use_jit, const char *cpu_profile) {
     memset(h, 0, sizeof(*h));
     h->use_jit = use_jit;
-    h->m = ocriscv_create(RAM_BASE, RAM_SIZE, num_harts);
+    h->m = aerovm_create(RAM_BASE, RAM_SIZE, num_harts);
     assert(h->m != NULL);
-    ocriscv_set_jit_enabled(h->m, use_jit);
+    aerovm_set_jit_enabled(h->m, use_jit);
     if (cpu_profile != NULL) {
-        bool ok = ocriscv_set_cpu_profile(h->m, cpu_profile);
+        bool ok = aerovm_set_cpu_profile(h->m, cpu_profile);
         assert(ok);
     }
     /* Add writable SRAM (0x0C000000, 64 KiB) and read-only BootROM (0x00010000, 16 KiB) */
-    assert(ocriscv_machine_add_memory_region(h->m, 0x0C000000ULL, 0x10000ULL, false, "test_sram"));
-    assert(ocriscv_machine_add_memory_region(h->m, 0x00010000ULL, 0x04000ULL, true,  "test_bootrom"));
+    assert(aerovm_machine_add_memory_region(h->m, 0x0C000000ULL, 0x10000ULL, false, "test_sram"));
+    assert(aerovm_machine_add_memory_region(h->m, 0x00010000ULL, 0x04000ULL, true,  "test_bootrom"));
 
-    ocriscv_control_options_t opt;
+    aerovm_control_options_t opt;
     memset(&opt, 0, sizeof(opt));
-    opt.uart_base = OCRISCV_CONTROL_DEFAULT_UART;
-    opt.plic_base = OCRISCV_PLIC_BASE_ADDR;
+    opt.uart_base = AEROVM_CONTROL_DEFAULT_UART;
+    opt.plic_base = AEROVM_PLIC_BASE_ADDR;
     opt.enable_uart = true;
     opt.enable_plic = true;
     opt.uart_tx = harness_uart_tx;
@@ -140,7 +140,7 @@ static void harness_init(sbi_harness_t *h, uint32_t num_harts, bool use_jit, con
     opt.max_steps = 50000;
     opt.chunk_steps = 1024;
     opt.wfi_wait = true;
-    h->ctl = ocriscv_control_create(h->m, &opt);
+    h->ctl = aerovm_control_create(h->m, &opt);
     assert(h->ctl != NULL);
 
     /* Place a deterministic ECALL + SRST shutdown stub at RAM_BASE:
@@ -165,14 +165,14 @@ static void harness_init(sbi_harness_t *h, uint32_t num_harts, bool use_jit, con
     };
     uint8_t raw[sizeof(stub)];
     for (size_t i = 0U; i < sizeof(stub) / 4U; ++i) write_le32_h(raw + i * 4U, stub[i]);
-    assert(ocriscv_ram_write(h->m, RAM_BASE, raw, sizeof(raw)));
-    ocriscv_boot_supervisor(h->m, 0U, RAM_BASE, 0ULL);
-    ocriscv_set_hart_state(h->m, 0U, 2);
+    assert(aerovm_ram_write(h->m, RAM_BASE, raw, sizeof(raw)));
+    aerovm_boot_supervisor(h->m, 0U, RAM_BASE, 0ULL);
+    aerovm_set_hart_state(h->m, 0U, 2);
 }
 
 static void harness_destroy(sbi_harness_t *h) {
-    if (h->ctl) ocriscv_control_destroy(h->ctl);
-    if (h->m) ocriscv_destroy(h->m);
+    if (h->ctl) aerovm_control_destroy(h->ctl);
+    if (h->m) aerovm_destroy(h->m);
     memset(h, 0, sizeof(*h));
 }
 
@@ -181,23 +181,23 @@ static void sbi_call(sbi_harness_t *h, uint64_t eid, uint64_t fid,
                      uint64_t a0, uint64_t a1, uint64_t a2,
                      uint64_t a3, uint64_t a4, uint64_t a5,
                      int64_t *out_err, uint64_t *out_val) {
-    ocriscv_set_hart_state(h->m, 0U, 2);
-    ocriscv_set_pc(h->m, 0U, RAM_BASE);
-    ocriscv_set_reg(h->m, 0U, 17U, eid);
-    ocriscv_set_reg(h->m, 0U, 16U, fid);
-    ocriscv_set_reg(h->m, 0U, 10U, a0);
-    ocriscv_set_reg(h->m, 0U, 11U, a1);
-    ocriscv_set_reg(h->m, 0U, 12U, a2);
-    ocriscv_set_reg(h->m, 0U, 13U, a3);
-    ocriscv_set_reg(h->m, 0U, 14U, a4);
-    ocriscv_set_reg(h->m, 0U, 15U, a5);
+    aerovm_set_hart_state(h->m, 0U, 2);
+    aerovm_set_pc(h->m, 0U, RAM_BASE);
+    aerovm_set_reg(h->m, 0U, 17U, eid);
+    aerovm_set_reg(h->m, 0U, 16U, fid);
+    aerovm_set_reg(h->m, 0U, 10U, a0);
+    aerovm_set_reg(h->m, 0U, 11U, a1);
+    aerovm_set_reg(h->m, 0U, 12U, a2);
+    aerovm_set_reg(h->m, 0U, 13U, a3);
+    aerovm_set_reg(h->m, 0U, 14U, a4);
+    aerovm_set_reg(h->m, 0U, 15U, a5);
 
-    ocriscv_control_result_t res;
-    int rc = ocriscv_control_run(h->ctl, &res);
+    aerovm_control_result_t res;
+    int rc = aerovm_control_run(h->ctl, &res);
     assert(rc == 0);
     assert(!res.unhandled_trap && !res.unhandled_mmio && !res.max_steps_reached);
-    if (out_err) *out_err = (int64_t)ocriscv_get_reg(h->m, 0U, 5U);
-    if (out_val) *out_val = ocriscv_get_reg(h->m, 0U, 6U);
+    if (out_err) *out_err = (int64_t)aerovm_get_reg(h->m, 0U, 5U);
+    if (out_val) *out_val = aerovm_get_reg(h->m, 0U, 6U);
 }
 
 /* ============================================================================
@@ -216,7 +216,7 @@ static void test_base_encoding_legacy_dbcn_rfnc(bool use_jit) {
 
     /* Verify BASE was serviced in Tier-1 Zero-VM-Exit fast-path (only SRST hit slowpath!) */
     uint64_t fp = 0, sp = 0;
-    ocriscv_sbi_stats(h.m, 0U, &fp, &sp);
+    aerovm_sbi_stats(h.m, 0U, &fp, &sp);
     assert(fp == 1ULL && sp == 1ULL);
 
     /* BASE FID 1 & 2: default & configurable Implementation ID (including ID=0 BBL) */
@@ -225,13 +225,13 @@ static void test_base_encoding_legacy_dbcn_rfnc(bool use_jit) {
     sbi_call(&h, EID_BASE, 2ULL, 0, 0, 0, 0, 0, 0, &err, &val);
     assert(err == SBI_OK && val == 0x00030000ULL);
 
-    ocriscv_set_sbi_identity(h.m, 0ULL, 0x00030001ULL);
+    aerovm_set_sbi_identity(h.m, 0ULL, 0x00030001ULL);
     sbi_call(&h, EID_BASE, 1ULL, 0, 0, 0, 0, 0, 0, &err, &val);
     assert(err == SBI_OK && val == 0ULL);
     sbi_call(&h, EID_BASE, 2ULL, 0, 0, 0, 0, 0, 0, &err, &val);
     assert(err == SBI_OK && val == 0x00030001ULL);
 
-    ocriscv_set_sbi_identity(h.m, 12ULL, 0x00030000ULL);
+    aerovm_set_sbi_identity(h.m, 12ULL, 0x00030000ULL);
     sbi_call(&h, EID_BASE, 1ULL, 0, 0, 0, 0, 0, 0, &err, &val);
     assert(err == SBI_OK && val == 12ULL);
 
@@ -281,7 +281,7 @@ static void test_base_encoding_legacy_dbcn_rfnc(bool use_jit) {
     assert(h.tx_len == 1U && h.tx_buf[0] == 'L');
     sbi_call(&h, 0x02ULL /* GETCHAR empty */, 0ULL, 0, magic_a1, 0, 0, 0, 0, &err, &val);
     assert(err == -1LL && val == magic_a1);
-    assert(ocriscv_control_inject_input(h.ctl, "Q", 1U) == 1U);
+    assert(aerovm_control_inject_input(h.ctl, "Q", 1U) == 1U);
     sbi_call(&h, 0x02ULL /* GETCHAR 'Q' */, 0ULL, 0, magic_a1, 0, 0, 0, 0, &err, &val);
     assert(err == (int64_t)'Q' && val == magic_a1);
     sbi_call(&h, 0x03ULL /* CLEAR_IPI */, 0ULL, 0, magic_a1, 0, 0, 0, 0, &err, &val);
@@ -289,18 +289,18 @@ static void test_base_encoding_legacy_dbcn_rfnc(bool use_jit) {
 
     uint8_t ipi_mask_le[8];
     write_le64_h(ipi_mask_le, 0x2ULL); /* hart 1 */
-    assert(ocriscv_ram_write(h.m, RAM_BASE + 0x1000ULL, ipi_mask_le, 8U));
+    assert(aerovm_ram_write(h.m, RAM_BASE + 0x1000ULL, ipi_mask_le, 8U));
     sbi_call(&h, 0x04ULL /* SEND_IPI */, 0ULL, RAM_BASE + 0x1000ULL, magic_a1, 0, 0, 0, 0, &err, &val);
     assert(err == 0LL && val == magic_a1);
-    assert((ocriscv_read_csr_debug(h.m, 1U, 0x344U /* mip */) & (1ULL << 1)) != 0ULL);
+    assert((aerovm_read_csr_debug(h.m, 1U, 0x344U /* mip */) & (1ULL << 1)) != 0ULL);
 
     /* TIME (0x54494D45, FID 0): arm stimecmp = 0 -> immediate STIP pending in mip (bit 5), then clear */
     sbi_call(&h, EID_TIME, 0ULL, 0ULL, magic_a1, 0, 0, 0, 0, &err, &val);
     assert(err == SBI_OK && val == 0ULL);
-    assert((ocriscv_read_csr_debug(h.m, 0U, 0x344U) & (1ULL << 5)) != 0ULL);
+    assert((aerovm_read_csr_debug(h.m, 0U, 0x344U) & (1ULL << 5)) != 0ULL);
     sbi_call(&h, EID_TIME, 0ULL, ~0ULL, 0, 0, 0, 0, 0, &err, &val);
     assert(err == SBI_OK && val == 0ULL);
-    assert((ocriscv_read_csr_debug(h.m, 0U, 0x344U) & (1ULL << 5)) == 0ULL);
+    assert((aerovm_read_csr_debug(h.m, 0U, 0x344U) & (1ULL << 5)) == 0ULL);
 
     /* sPI & RFNC strict hart_mask / hart_mask_base conformance (4-hart machine: harts 0..3) */
     sbi_call(&h, EID_SPI, 0ULL, 0x10ULL /* bit 4 invalid! */, 0ULL /* base 0 */, 0, 0, 0, 0, &err, &val);
@@ -313,7 +313,7 @@ static void test_base_encoding_legacy_dbcn_rfnc(bool use_jit) {
     /* Broadcast hart_mask_base == ~0ULL */
     sbi_call(&h, EID_SPI, 0ULL, 0ULL, ~0ULL, 0, 0, 0, 0, &err, &val);
     assert(err == SBI_OK);
-    assert((ocriscv_read_csr_debug(h.m, 3U, 0x344U) & (1ULL << 1)) != 0ULL);
+    assert((aerovm_read_csr_debug(h.m, 3U, 0x344U) & (1ULL << 1)) != 0ULL);
 
     /* RFNC (0x52464E43): FID 0..2 valid, wraparound overflow -> INVALID_ADDRESS, >16b ASID -> INVALID_PARAM,
      * FID 3..6 (HFENCE.*) -> NOT_SUPPORTED when H extension is absent */
@@ -332,9 +332,9 @@ static void test_base_encoding_legacy_dbcn_rfnc(bool use_jit) {
 
     /* DBCN (0x4442434E, FID 0..2) across DDR RAM, writable SRAM (0x0C000000), and RO BootROM (0x00010000) */
     h.tx_len = 0U;
-    assert(ocriscv_ram_write(h.m, RAM_BASE + 0x2000ULL, "RAM-", 4U));
-    assert(ocriscv_ram_write(h.m, 0x0C000100ULL, "SRAM-", 5U));
-    assert(ocriscv_ram_write(h.m, 0x00010040ULL, "ROM", 3U));
+    assert(aerovm_ram_write(h.m, RAM_BASE + 0x2000ULL, "RAM-", 4U));
+    assert(aerovm_ram_write(h.m, 0x0C000100ULL, "SRAM-", 5U));
+    assert(aerovm_ram_write(h.m, 0x00010040ULL, "ROM", 3U));
 
     sbi_call(&h, EID_DBCN, 0ULL, 4ULL, RAM_BASE + 0x2000ULL, 0ULL, 0, 0, 0, &err, &val);
     assert(err == SBI_OK && val == 4ULL);
@@ -353,13 +353,13 @@ static void test_base_encoding_legacy_dbcn_rfnc(bool use_jit) {
     assert(err == SBI_ERR_INVALID_ADDRESS);
 
     /* DBCN FID 1 (console_read): succeeds into SRAM, rejects read-only BootROM */
-    assert(ocriscv_control_inject_input(h.ctl, "HELLO", 5U) == 5U);
+    assert(aerovm_control_inject_input(h.ctl, "HELLO", 5U) == 5U);
     sbi_call(&h, EID_DBCN, 1ULL, 8ULL, 0x00010080ULL /* RO BootROM! */, 0ULL, 0, 0, 0, &err, &val);
     assert(err == SBI_ERR_INVALID_ADDRESS);
     sbi_call(&h, EID_DBCN, 1ULL, 8ULL, 0x0C000200ULL /* RW SRAM */, 0ULL, 0, 0, 0, &err, &val);
     assert(err == SBI_OK && val == 5ULL);
     char rbuf[6] = {0};
-    assert(ocriscv_ram_read(h.m, 0x0C000200ULL, rbuf, 5U));
+    assert(aerovm_ram_read(h.m, 0x0C000200ULL, rbuf, 5U));
     assert(memcmp(rbuf, "HELLO", 5U) == 0);
 
     harness_destroy(&h);
@@ -399,7 +399,7 @@ static void test_pmu_v3_and_sta(bool use_jit) {
     write_le32_h(ev_tbl + 32U, 0x00006U); write_le64_h(ev_tbl + 40U, 0ULL);
     /* Entry 3: FW_SET_TIMER (0xF0005) -> supported (1) */
     write_le32_h(ev_tbl + 48U, 0xF0005U); write_le64_h(ev_tbl + 56U, 0ULL);
-    assert(ocriscv_ram_write(h.m, ev_tbl_pa, ev_tbl, sizeof(ev_tbl)));
+    assert(aerovm_ram_write(h.m, ev_tbl_pa, ev_tbl, sizeof(ev_tbl)));
 
     /* Unaligned shmem_lo -> INVALID_PARAM */
     sbi_call(&h, EID_PMU, 8ULL, ev_tbl_pa + 8ULL, 0ULL, 4ULL, 0ULL, 0, 0, &err, &val);
@@ -407,7 +407,7 @@ static void test_pmu_v3_and_sta(bool use_jit) {
     /* Valid batch query */
     sbi_call(&h, EID_PMU, 8ULL, ev_tbl_pa, 0ULL, 4ULL, 0ULL, 0, 0, &err, &val);
     assert(err == SBI_OK);
-    assert(ocriscv_ram_read(h.m, ev_tbl_pa, ev_tbl, sizeof(ev_tbl)));
+    assert(aerovm_ram_read(h.m, ev_tbl_pa, ev_tbl, sizeof(ev_tbl)));
     assert(read_le32_h(ev_tbl + 4U)  == 1U);
     assert(read_le32_h(ev_tbl + 20U) == 1U);
     assert(read_le32_h(ev_tbl + 36U) == 0U);
@@ -415,7 +415,7 @@ static void test_pmu_v3_and_sta(bool use_jit) {
 
     /* Reserved bits [31:20] in event_idx -> INVALID_PARAM */
     write_le32_h(ev_tbl + 0U, (1U << 20) | 0x00001U);
-    assert(ocriscv_ram_write(h.m, ev_tbl_pa, ev_tbl, 16U));
+    assert(aerovm_ram_write(h.m, ev_tbl_pa, ev_tbl, 16U));
     sbi_call(&h, EID_PMU, 8ULL, ev_tbl_pa, 0ULL, 1ULL, 0ULL, 0, 0, &err, &val);
     assert(err == SBI_ERR_INVALID_PARAM);
 
@@ -455,7 +455,7 @@ static void test_pmu_v3_and_sta(bool use_jit) {
     sbi_call(&h, EID_PMU, 4ULL, 2ULL, 0x3ULL, 0x2ULL /* TAKE_SNAPSHOT */, 0, 0, 0, &err, &val);
     assert(err == SBI_OK);
     uint8_t snap_hdr[24];
-    assert(ocriscv_ram_read(h.m, snap_pa, snap_hdr, sizeof(snap_hdr)));
+    assert(aerovm_ram_read(h.m, snap_pa, snap_hdr, sizeof(snap_hdr)));
     uint64_t snap_instret = read_le64_h(snap_hdr + 8U);
     uint64_t snap_fw_timer = read_le64_h(snap_hdr + 16U);
     assert(snap_instret >= 4ULL && snap_fw_timer == 2ULL);
@@ -466,7 +466,7 @@ static void test_pmu_v3_and_sta(bool use_jit) {
 
     /* Update snapshot relative slot 1 (counter 3) to 100 and start with INIT_SNAPSHOT */
     write_le64_h(snap_hdr + 16U, 100ULL);
-    assert(ocriscv_ram_write(h.m, snap_pa, snap_hdr, sizeof(snap_hdr)));
+    assert(aerovm_ram_write(h.m, snap_pa, snap_hdr, sizeof(snap_hdr)));
     sbi_call(&h, EID_PMU, 3ULL /* start */, 2ULL, 0x3ULL, 0x2ULL /* INIT_SNAPSHOT */, 0, 0, 0, &err, &val);
     assert(err == SBI_OK);
     sbi_call(&h, EID_TIME, 0ULL, ~0ULL, 0, 0, 0, 0, 0, &err, &val);
@@ -477,7 +477,7 @@ static void test_pmu_v3_and_sta(bool use_jit) {
     const uint64_t sta_pa = RAM_BASE + 0x6000ULL;
     uint8_t dirty64[64];
     memset(dirty64, 0xFF, sizeof(dirty64));
-    assert(ocriscv_ram_write(h.m, sta_pa, dirty64, sizeof(dirty64)));
+    assert(aerovm_ram_write(h.m, sta_pa, dirty64, sizeof(dirty64)));
 
     sbi_call(&h, EID_STA, 0ULL, sta_pa + 32ULL /* not 64B aligned */, 0ULL, 0ULL, 0, 0, 0, &err, &val);
     assert(err == SBI_ERR_INVALID_PARAM);
@@ -485,7 +485,7 @@ static void test_pmu_v3_and_sta(bool use_jit) {
     assert(err == SBI_ERR_INVALID_PARAM);
     sbi_call(&h, EID_STA, 0ULL, sta_pa, 0ULL, 0ULL, 0, 0, 0, &err, &val);
     assert(err == SBI_OK);
-    assert(ocriscv_ram_read(h.m, sta_pa, dirty64, sizeof(dirty64)));
+    assert(aerovm_ram_read(h.m, sta_pa, dirty64, sizeof(dirty64)));
     uint32_t sta_seq = read_le32_h(dirty64 + 0U);
     assert(sta_seq >= 2U && (sta_seq & 1U) == 0U); /* valid even sequence */
     assert(read_le32_h(dirty64 + 4U) == 0U && read_le64_h(dirty64 + 8U) == 0ULL && dirty64[16] == 0U);
@@ -529,7 +529,7 @@ static void test_fwft_v3_and_svadu_mmu(bool use_jit) {
     /* Toggle MISALIGNED_EXC_DELEG -> 0 and lock it */
     sbi_call(&h, EID_FWFT, 0ULL /* SET */, 0ULL, 0ULL, 1ULL /* LOCK */, 0, 0, 0, &err, &val);
     assert(err == SBI_OK);
-    assert((ocriscv_read_csr_debug(h.m, 0U, 0x302U /* medeleg */) & ((1ULL << 4) | (1ULL << 6))) == 0ULL);
+    assert((aerovm_read_csr_debug(h.m, 0U, 0x302U /* medeleg */) & ((1ULL << 4) | (1ULL << 6))) == 0ULL);
     /* Subsequent SET returns SBI_ERR_DENIED_LOCKED (-14) */
     sbi_call(&h, EID_FWFT, 0ULL /* SET */, 0ULL, 1ULL, 0ULL, 0, 0, 0, &err, &val);
     assert(err == SBI_ERR_DENIED_LOCKED);
@@ -554,25 +554,25 @@ static void test_fwft_v3_and_svadu_mmu(bool use_jit) {
 
     uint8_t zero_pg[4096];
     memset(zero_pg, 0, sizeof(zero_pg));
-    assert(ocriscv_ram_write(h.m, pt_root, zero_pg, 4096U));
-    assert(ocriscv_ram_write(h.m, pt_l1,   zero_pg, 4096U));
-    assert(ocriscv_ram_write(h.m, pt_l0,   zero_pg, 4096U));
-    assert(ocriscv_ram_write(h.m, data_pa, zero_pg, 4096U));
+    assert(aerovm_ram_write(h.m, pt_root, zero_pg, 4096U));
+    assert(aerovm_ram_write(h.m, pt_l1,   zero_pg, 4096U));
+    assert(aerovm_ram_write(h.m, pt_l0,   zero_pg, 4096U));
+    assert(aerovm_ram_write(h.m, data_pa, zero_pg, 4096U));
 
     uint8_t pte8[8];
     /* Root[2]: PPN = 0x80000000 >> 12 = 0x80000, flags = V|R|W|X|A|D (0xCF) */
     write_le64_h(pte8, (0x80000ULL << 10) | 0xCFULL);
-    assert(ocriscv_ram_write(h.m, pt_root + 2U * 8U, pte8, 8U));
+    assert(aerovm_ram_write(h.m, pt_root + 2U * 8U, pte8, 8U));
     /* Root[0] -> pt_l1 */
     write_le64_h(pte8, ((pt_l1 >> 12) << 10) | 0x01ULL);
-    assert(ocriscv_ram_write(h.m, pt_root + 0U * 8U, pte8, 8U));
+    assert(aerovm_ram_write(h.m, pt_root + 0U * 8U, pte8, 8U));
     /* L1[0] -> pt_l0 */
     write_le64_h(pte8, ((pt_l0 >> 12) << 10) | 0x01ULL);
-    assert(ocriscv_ram_write(h.m, pt_l1 + 0U * 8U, pte8, 8U));
+    assert(aerovm_ram_write(h.m, pt_l1 + 0U * 8U, pte8, 8U));
     /* L0[0x10] -> data_pa with V|R|W ONLY (A=0, D=0 -> 0x07)! */
     const uint64_t leaf_pte_addr = pt_l0 + 0x10U * 8U;
     write_le64_h(pte8, ((data_pa >> 12) << 10) | 0x07ULL);
-    assert(ocriscv_ram_write(h.m, leaf_pte_addr, pte8, 8U));
+    assert(aerovm_ram_write(h.m, leaf_pte_addr, pte8, 8U));
 
     /* Trap handler at trap_pa: records scause in s2 (x18), advances sepc by 4, and executes sret */
     uint32_t trap_code[] = {
@@ -584,7 +584,7 @@ static void test_fwft_v3_and_svadu_mmu(bool use_jit) {
     };
     uint8_t trap_raw[sizeof(trap_code)];
     for (size_t i = 0U; i < sizeof(trap_code) / 4U; ++i) write_le32_h(trap_raw + i * 4U, trap_code[i]);
-    assert(ocriscv_ram_write(h.m, trap_pa, trap_raw, sizeof(trap_raw)));
+    assert(aerovm_ram_write(h.m, trap_pa, trap_raw, sizeof(trap_raw)));
 
     /* Guest test sequence at code_pa:
      *   csrw stvec, s0 (x8 = trap_pa)
@@ -610,23 +610,23 @@ static void test_fwft_v3_and_svadu_mmu(bool use_jit) {
     };
     uint8_t mmu_raw[sizeof(mmu_prog)];
     for (size_t i = 0U; i < sizeof(mmu_prog) / 4U; ++i) write_le32_h(mmu_raw + i * 4U, mmu_prog[i]);
-    assert(ocriscv_ram_write(h.m, code_pa, mmu_raw, sizeof(mmu_raw)));
+    assert(aerovm_ram_write(h.m, code_pa, mmu_raw, sizeof(mmu_raw)));
 
     const uint64_t satp_sv39 = (8ULL << 60) | (pt_root >> 12);
     const uint64_t store_magic = 0x55AA112233447788ULL;
 
     /* Run 1: PTE_AD_HW_UPDATING == 0 (Svade): store MUST trap with Store Page Fault (scause == 15) */
-    ocriscv_set_hart_state(h.m, 0U, 2);
-    ocriscv_set_pc(h.m, 0U, code_pa);
-    ocriscv_set_reg(h.m, 0U, 8U,  trap_pa);
-    ocriscv_set_reg(h.m, 0U, 9U,  satp_sv39);
-    ocriscv_set_reg(h.m, 0U, 18U, 0xDEADULL);
-    ocriscv_set_reg(h.m, 0U, 20U, test_va);
-    ocriscv_set_reg(h.m, 0U, 21U, store_magic);
-    ocriscv_control_result_t res;
-    assert(ocriscv_control_run(h.ctl, &res) == 0);
-    assert(ocriscv_get_reg(h.m, 0U, 18U) == 15ULL); /* Store/AMO Page Fault! */
-    assert(ocriscv_ram_read(h.m, leaf_pte_addr, pte8, 8U));
+    aerovm_set_hart_state(h.m, 0U, 2);
+    aerovm_set_pc(h.m, 0U, code_pa);
+    aerovm_set_reg(h.m, 0U, 8U,  trap_pa);
+    aerovm_set_reg(h.m, 0U, 9U,  satp_sv39);
+    aerovm_set_reg(h.m, 0U, 18U, 0xDEADULL);
+    aerovm_set_reg(h.m, 0U, 20U, test_va);
+    aerovm_set_reg(h.m, 0U, 21U, store_magic);
+    aerovm_control_result_t res;
+    assert(aerovm_control_run(h.ctl, &res) == 0);
+    assert(aerovm_get_reg(h.m, 0U, 18U) == 15ULL); /* Store/AMO Page Fault! */
+    assert(aerovm_ram_read(h.m, leaf_pte_addr, pte8, 8U));
     assert((read_le64_h(pte8) & 0xC0ULL) == 0ULL);  /* PTE A & D untouched */
 
     /* Enable PTE_AD_HW_UPDATING == 1 (Svadu) via FWFT.set with LOCK */
@@ -636,20 +636,20 @@ static void test_fwft_v3_and_svadu_mmu(bool use_jit) {
     assert(err == SBI_OK && val == 1ULL);
 
     /* Run 2: PTE_AD_HW_UPDATING == 1 (Svadu): store succeeds with ZERO fault and hardware sets PTE.A|PTE.D! */
-    ocriscv_set_hart_state(h.m, 0U, 2);
-    ocriscv_set_pc(h.m, 0U, code_pa);
-    ocriscv_set_reg(h.m, 0U, 8U,  trap_pa);
-    ocriscv_set_reg(h.m, 0U, 9U,  satp_sv39);
-    ocriscv_set_reg(h.m, 0U, 18U, 0xBEEFULL);
-    ocriscv_set_reg(h.m, 0U, 20U, test_va);
-    ocriscv_set_reg(h.m, 0U, 21U, store_magic);
-    assert(ocriscv_control_run(h.ctl, &res) == 0);
-    assert(ocriscv_get_reg(h.m, 0U, 18U) == 0xBEEFULL); /* No trap taken! */
+    aerovm_set_hart_state(h.m, 0U, 2);
+    aerovm_set_pc(h.m, 0U, code_pa);
+    aerovm_set_reg(h.m, 0U, 8U,  trap_pa);
+    aerovm_set_reg(h.m, 0U, 9U,  satp_sv39);
+    aerovm_set_reg(h.m, 0U, 18U, 0xBEEFULL);
+    aerovm_set_reg(h.m, 0U, 20U, test_va);
+    aerovm_set_reg(h.m, 0U, 21U, store_magic);
+    assert(aerovm_control_run(h.ctl, &res) == 0);
+    assert(aerovm_get_reg(h.m, 0U, 18U) == 0xBEEFULL); /* No trap taken! */
 
-    assert(ocriscv_ram_read(h.m, leaf_pte_addr, pte8, 8U));
+    assert(aerovm_ram_read(h.m, leaf_pte_addr, pte8, 8U));
     assert((read_le64_h(pte8) & 0xC0ULL) == 0xC0ULL);   /* Hardware updated PTE.A (bit 6) & PTE.D (bit 7)! */
     uint8_t data8[8];
-    assert(ocriscv_ram_read(h.m, data_pa, data8, 8U));
+    assert(aerovm_ram_read(h.m, data_pa, data8, 8U));
     assert(read_le64_h(data8) == store_magic);
 
     harness_destroy(&h);
@@ -700,7 +700,7 @@ static void test_hsm_smp_and_susp(bool use_jit) {
     };
     uint8_t h1_raw[sizeof(h1_prog)];
     for (size_t i = 0U; i < sizeof(h1_prog) / 4U; ++i) write_le32_h(h1_raw + i * 4U, h1_prog[i]);
-    assert(ocriscv_ram_write(h.m, h1_entry, h1_raw, sizeof(h1_raw)));
+    assert(aerovm_ram_write(h.m, h1_entry, h1_raw, sizeof(h1_raw)));
 
     /* Place resume stub at RAM_BASE + 0xA000:
      *   saves a0 -> x5, a1 -> x6, and executes SRST shutdown */
@@ -717,21 +717,21 @@ static void test_hsm_smp_and_susp(bool use_jit) {
     };
     uint8_t res_raw[sizeof(res_prog)];
     for (size_t i = 0U; i < sizeof(res_prog) / 4U; ++i) write_le32_h(res_raw + i * 4U, res_prog[i]);
-    assert(ocriscv_ram_write(h.m, resume_pa, res_raw, sizeof(res_raw)));
+    assert(aerovm_ram_write(h.m, resume_pa, res_raw, sizeof(res_raw)));
 
     /* Mark Hart 1 transiently STARTED without running it to test SUSP denial when >1 hart active */
-    ocriscv_set_hart_state(h.m, 1U, 2);
-    ocriscv_set_pc(h.m, 1U, h1_entry);
+    aerovm_set_hart_state(h.m, 1U, 2);
+    aerovm_set_pc(h.m, 1U, h1_entry);
     /* Wait: test SUSP denial directly on a 1-ECALL Hart 0 test while Hart 1 loops on NOPs */
     uint32_t spin_prog[] = { rv_nop(), rv_bne(0, 0, 0) /* fallthrough nop */, rv_addi(0, 0, 0), rv_bne(10, 0, -4) };
     uint8_t spin_raw[sizeof(spin_prog)];
     for (size_t i = 0U; i < sizeof(spin_prog) / 4U; ++i) write_le32_h(spin_raw + i * 4U, spin_prog[i]);
-    assert(ocriscv_ram_write(h.m, RAM_BASE + 0xB000ULL, spin_raw, sizeof(spin_raw)));
-    ocriscv_set_pc(h.m, 1U, RAM_BASE + 0xB000ULL);
-    ocriscv_set_reg(h.m, 1U, 10U, 1ULL);
+    assert(aerovm_ram_write(h.m, RAM_BASE + 0xB000ULL, spin_raw, sizeof(spin_raw)));
+    aerovm_set_pc(h.m, 1U, RAM_BASE + 0xB000ULL);
+    aerovm_set_reg(h.m, 1U, 10U, 1ULL);
     sbi_call(&h, EID_SUSP, 0ULL, 0ULL /* SUSPEND_TO_RAM */, resume_pa, 0x777ULL, 0, 0, 0, &err, &val);
     assert(err == SBI_ERR_DENIED); /* Denied because Hart 1 is STARTED! */
-    ocriscv_set_hart_state(h.m, 1U, 1); /* Stop Hart 1 */
+    aerovm_set_hart_state(h.m, 1U, 1); /* Stop Hart 1 */
 
     /* Now start Hart 1 via HSM.hart_start(1, h1_entry, h1_mbox) and let it run to hart_stop! */
     uint32_t h0_wait[] = {
@@ -755,23 +755,23 @@ static void test_hsm_smp_and_susp(bool use_jit) {
     };
     uint8_t h0_raw[sizeof(h0_wait)];
     for (size_t i = 0U; i < sizeof(h0_wait) / 4U; ++i) write_le32_h(h0_raw + i * 4U, h0_wait[i]);
-    assert(ocriscv_ram_write(h.m, RAM_BASE + 0xC000ULL, h0_raw, sizeof(h0_raw)));
+    assert(aerovm_ram_write(h.m, RAM_BASE + 0xC000ULL, h0_raw, sizeof(h0_raw)));
 
-    ocriscv_set_hart_state(h.m, 0U, 2);
-    ocriscv_set_pc(h.m, 0U, RAM_BASE + 0xC000ULL);
-    ocriscv_set_reg(h.m, 0U, 17U, EID_HSM);
-    ocriscv_set_reg(h.m, 0U, 16U, 0ULL);
-    ocriscv_set_reg(h.m, 0U, 10U, 1ULL);
-    ocriscv_set_reg(h.m, 0U, 11U, h1_entry);
-    ocriscv_set_reg(h.m, 0U, 12U, h1_mbox);
-    ocriscv_control_result_t res;
-    assert(ocriscv_control_run(h.ctl, &res) == 0);
+    aerovm_set_hart_state(h.m, 0U, 2);
+    aerovm_set_pc(h.m, 0U, RAM_BASE + 0xC000ULL);
+    aerovm_set_reg(h.m, 0U, 17U, EID_HSM);
+    aerovm_set_reg(h.m, 0U, 16U, 0ULL);
+    aerovm_set_reg(h.m, 0U, 10U, 1ULL);
+    aerovm_set_reg(h.m, 0U, 11U, h1_entry);
+    aerovm_set_reg(h.m, 0U, 12U, h1_mbox);
+    aerovm_control_result_t res;
+    assert(aerovm_control_run(h.ctl, &res) == 0);
 
     uint8_t mbox_out[16];
-    assert(ocriscv_ram_read(h.m, h1_mbox, mbox_out, 16U));
+    assert(aerovm_ram_read(h.m, h1_mbox, mbox_out, 16U));
     assert(read_le64_h(mbox_out + 0U) == 1ULL);
     assert(read_le64_h(mbox_out + 8U) == h1_mbox);
-    assert(ocriscv_get_hart_state(h.m, 1U) == 1);
+    assert(aerovm_get_hart_state(h.m, 1U) == 1);
 
     /* HSM FID 3: retentive suspend (0x00000000) & invalid suspend_type (0x1234 -> INVALID_PARAM) */
     sbi_call(&h, EID_HSM, 3ULL, 0ULL, 0ULL, 0ULL, 0, 0, 0, &err, &val);
@@ -808,7 +808,7 @@ static void test_snapshot_and_custom_plugin_sbi(const char *plugin_path, bool us
     int64_t err = 0;
     uint64_t val = 0;
 
-    ocriscv_set_sbi_identity(h1.m, 0x99ULL, 0x00030005ULL);
+    aerovm_set_sbi_identity(h1.m, 0x99ULL, 0x00030005ULL);
     sbi_call(&h1, EID_FWFT, 0ULL /* SET */, 4ULL, 1ULL, 1ULL /* LOCK */, 0, 0, 0, &err, &val);
     assert(err == SBI_OK);
     sbi_call(&h1, EID_PMU, 2ULL /* cfg_match */, 0ULL, 0x7FFULL, 0x6ULL, 0xF0005ULL, 0ULL, 0, &err, &val);
@@ -817,14 +817,14 @@ static void test_snapshot_and_custom_plugin_sbi(const char *plugin_path, bool us
     assert(err == SBI_OK);
 
     size_t snap_len = 0U;
-    uint8_t *snap_bytes = ocriscv_snapshot_export(h1.m, &snap_len);
+    uint8_t *snap_bytes = aerovm_snapshot_export(h1.m, &snap_len);
     assert(snap_bytes != NULL && snap_len > 0U);
     harness_destroy(&h1);
 
     /* Import into a brand-new machine and verify all SBI v3.0 state survived intact */
     sbi_harness_t h2;
     harness_init(&h2, 1U, use_jit, NULL);
-    assert(ocriscv_snapshot_import(h2.m, snap_bytes, snap_len));
+    assert(aerovm_snapshot_import(h2.m, snap_bytes, snap_len));
     free(snap_bytes);
 
     sbi_call(&h2, EID_BASE, 1ULL /* impl_id */, 0, 0, 0, 0, 0, 0, &err, &val);
@@ -841,7 +841,7 @@ static void test_snapshot_and_custom_plugin_sbi(const char *plugin_path, bool us
 
     /* Dynamic .so plugin custom SBI extension (0x0A000042, "ext-sbi-fw-calc") */
     if (plugin_path != NULL) {
-        assert(ocriscv_plugin_load(plugin_path, NULL));
+        assert(aerovm_plugin_load(plugin_path, NULL));
         /* BASE.probe_ext(0x0A000042) returns custom probe value 0x30042 in Tier-1! */
         sbi_call(&h2, EID_BASE, 3ULL, 0x0A000042ULL, 0, 0, 0, 0, 0, &err, &val);
         assert(err == SBI_OK && val == 0x30042ULL);

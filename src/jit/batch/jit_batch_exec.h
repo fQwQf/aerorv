@@ -1,11 +1,11 @@
 /*
- * OC-RISC-V Shared JIT Batch-Loop Runtime Execution Kernels
+ * AeroVM Shared JIT Batch-Loop Runtime Execution Kernels
  *
  * Architecture-neutral page-validated memory/string/crypto loop executors,
  * backed by host SIMD helpers (simd_x64.h / simd_a64.h) and libc vector scans.
  */
-#ifndef OCRISCV_JIT_BATCH_EXEC_H
-#define OCRISCV_JIT_BATCH_EXEC_H
+#ifndef AEROVM_JIT_BATCH_EXEC_H
+#define AEROVM_JIT_BATCH_EXEC_H
 
 #include "jit_batch.h"
 
@@ -23,7 +23,7 @@ typedef struct {
 static inline bool rv64_sha_sext32_ok(uint64_t v) {
     return (int64_t)v == (int64_t)(int32_t)(uint32_t)v;
 }
-static bool rv64_sha_resolve_page(rv64_cpu_t *ctx, uint64_t page, rv64_sha_page_t *out) {
+static bool rv64_sha_resolve_page(aerovm_cpu_t *ctx, uint64_t page, rv64_sha_page_t *out) {
     if (ctx == NULL || ctx->machine == NULL || !ctx->softmmu_initialized) return false;
     rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[ctx->softmmu_ctx_cur];
     int bank = softmmu_bank_index(ctx);
@@ -43,7 +43,7 @@ static bool rv64_sha_resolve_page(rv64_cpu_t *ctx, uint64_t page, rv64_sha_page_
         }
     }
     uint64_t pa = sc->r_pa[bank][idx];
-    rv64_machine_t *m = ctx->machine;
+    aerovm_vm_core_t *m = ctx->machine;
     if (pa < m->ram_base || pa - m->ram_base >= m->ram_size) {
         return false;
     }
@@ -63,7 +63,7 @@ static inline uint32_t rv64_sha_load32(const rv64_sha_page_t *pm, unsigned npm, 
     return 0U;
 }
 
-int64_t rv64_jit_sha256_rounds(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_count) {
+int64_t rv64_jit_sha256_rounds(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb_count) {
     if (ctx == NULL || ctx->machine == NULL || tb_count == 0U) return 0;
 #if defined(__x86_64__)
     if (!rv64_host_has_sha2()) return 0;
@@ -174,7 +174,7 @@ int64_t rv64_jit_sha256_rounds(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_cou
     return partial ? -steps : steps;
 }
 
-static bool rv64_sha_resolve_page_w(rv64_cpu_t *ctx, uint64_t page, rv64_sha_page_t *out) {
+static bool rv64_sha_resolve_page_w(aerovm_cpu_t *ctx, uint64_t page, rv64_sha_page_t *out) {
     if (ctx == NULL || ctx->machine == NULL || !ctx->softmmu_initialized || ctx->res_valid != 0) return false;
     rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[ctx->softmmu_ctx_cur];
     int bank = softmmu_bank_index(ctx);
@@ -194,7 +194,7 @@ static bool rv64_sha_resolve_page_w(rv64_cpu_t *ctx, uint64_t page, rv64_sha_pag
         }
     }
     uint64_t pa = sc->w_pa[bank][idx];
-    rv64_machine_t *m = ctx->machine;
+    aerovm_vm_core_t *m = ctx->machine;
     if (pa < m->ram_base || pa - m->ram_base >= m->ram_size) return false;
     out->page = page;
     out->host = (uint8_t *)((uintptr_t)page + e->addend);
@@ -211,7 +211,7 @@ static inline void rv64_sha_store32(const rv64_sha_page_t *pm, unsigned npm, uin
     }
 }
 
-int64_t rv64_jit_sha256_schedule(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_count) {
+int64_t rv64_jit_sha256_schedule(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb_count) {
     if (ctx == NULL || ctx->machine == NULL || tb_count == 0U) return 0;
 #if defined(__x86_64__)
     if (!rv64_host_has_sha2()) return 0;
@@ -310,7 +310,7 @@ int64_t rv64_jit_sha256_schedule(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_c
     return partial ? -sched_steps : sched_steps;
 }
 
-int64_t rv64_jit_sha256_loadswap(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_count, uint64_t tb_pc) {
+int64_t rv64_jit_sha256_loadswap(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb_count, uint64_t tb_pc) {
     if (ctx == NULL || ctx->machine == NULL || tb_count != 4U) return 0;
     uint64_t s0 = ctx->regs[8];
     uint64_t s3 = ctx->regs[19];
@@ -387,15 +387,15 @@ int64_t rv64_jit_sha256_loadswap(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_c
     return (int64_t)steps;
 }
 #else
-int64_t rv64_jit_sha256_rounds(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_count) {
+int64_t rv64_jit_sha256_rounds(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb_count) {
     (void)ctx; (void)budget; (void)tb_count;
     return 0;
 }
-int64_t rv64_jit_sha256_schedule(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_count) {
+int64_t rv64_jit_sha256_schedule(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb_count) {
     (void)ctx; (void)budget; (void)tb_count;
     return 0;
 }
-int64_t rv64_jit_sha256_loadswap(rv64_cpu_t *ctx, uint64_t budget, uint64_t tb_count, uint64_t tb_pc) {
+int64_t rv64_jit_sha256_loadswap(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb_count, uint64_t tb_pc) {
     (void)ctx; (void)budget; (void)tb_count; (void)tb_pc;
     return 0;
 }
@@ -405,9 +405,9 @@ static const uint8_t rv64_memloop_zero_page[4096] = { 0 };
 #define RV_MEMLOOP_MAX_ITERS 4096ULL
 #define RV_MEMLOOP_MAX_PAGES 16U
 
-int64_t rv64_jit_mem_loop(rv64_cpu_t *ctx, uint64_t budget, uint64_t meta) {
+int64_t rv64_jit_mem_loop(aerovm_cpu_t *ctx, uint64_t budget, uint64_t meta) {
     if (ctx == NULL || ctx->machine == NULL) return 0;
-    rv64_machine_t *m = ctx->machine;
+    aerovm_vm_core_t *m = ctx->machine;
     if (m->num_harts != 1U || ctx->res_valid != 0) return 0;
     if (!ctx->softmmu_initialized) return 0;
     if (ctx->privilege == RV_PRIV_M && (ctx->mstatus & RV_MSTATUS_MPRV) != 0ULL) return 0;
@@ -565,9 +565,9 @@ int64_t rv64_jit_mem_loop(rv64_cpu_t *ctx, uint64_t budget, uint64_t meta) {
 /* Page-safe guest strlen / memchr byte-scan accelerator (single-hart RAM).
  * Uses libc SIMD memchr() within each validated 4 KiB page while preserving
  * exact guest register values and fault boundaries. */
-int64_t rv64_jit_byte_scan_loop(rv64_cpu_t *ctx, uint64_t budget, uint64_t meta) {
+int64_t rv64_jit_byte_scan_loop(aerovm_cpu_t *ctx, uint64_t budget, uint64_t meta) {
     if (ctx == NULL || ctx->machine == NULL) return 0;
-    rv64_machine_t *m = ctx->machine;
+    aerovm_vm_core_t *m = ctx->machine;
     if (m->num_harts != 1U || ctx->res_valid != 0) return 0;
     if (!ctx->softmmu_initialized) return 0;
     if (ctx->privilege == RV_PRIV_M && (ctx->mstatus & RV_MSTATUS_MPRV) != 0ULL) return 0;
@@ -649,4 +649,4 @@ int64_t rv64_jit_byte_scan_loop(rv64_cpu_t *ctx, uint64_t budget, uint64_t meta)
     return -(int64_t)(scanned * (uint64_t)tb_count);
 }
 
-#endif /* OCRISCV_JIT_BATCH_EXEC_H */
+#endif /* AEROVM_JIT_BATCH_EXEC_H */

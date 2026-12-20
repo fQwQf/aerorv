@@ -1,5 +1,5 @@
-#ifndef OCRISCV_CORE_MMU_H
-#define OCRISCV_CORE_MMU_H
+#ifndef AEROVM_CORE_MMU_H
+#define AEROVM_CORE_MMU_H
 
 /* ============================================================================
  * Sv39 MMU & 1024-Entry Direct-Mapped TLB (Exact Mmu.java Parity)
@@ -54,8 +54,8 @@ RV_INLINE bool mmu_check_perms(uint8_t flags, int acc, int eff_priv, uint64_t ms
     return (flags & RV_PTE_W) != 0 && (flags & RV_PTE_D) != 0;
 }
 
-RV_INLINE uint8_t *mmu_resolve_host_page(rv64_cpu_t *ctx, uint64_t pa_page_base, bool alloc_on_write) {
-    rv64_machine_t *m = ctx->machine;
+RV_INLINE uint8_t *mmu_resolve_host_page(aerovm_cpu_t *ctx, uint64_t pa_page_base, bool alloc_on_write) {
+    aerovm_vm_core_t *m = ctx->machine;
     if (m->ram_size >= 4096ULL) {
         uint64_t ram_off = pa_page_base - m->ram_base;
         if (ram_off <= m->ram_size - 4096ULL) {
@@ -71,8 +71,8 @@ RV_INLINE uint8_t *mmu_resolve_host_page(rv64_cpu_t *ctx, uint64_t pa_page_base,
     return NULL;
 }
 
-static bool mmu_hw_update_pte_ad(rv64_cpu_t *ctx, uint64_t pte_addr, uint64_t set_bits, uint64_t *io_pte) {
-    rv64_machine_t *m = ctx->machine;
+static bool mmu_hw_update_pte_ad(aerovm_cpu_t *ctx, uint64_t pte_addr, uint64_t set_bits, uint64_t *io_pte) {
+    aerovm_vm_core_t *m = ctx->machine;
     if (RV_LIKELY(ram_in_bounds(ctx, pte_addr, 8ULL))) {
         uint64_t off = pte_addr - m->ram_base;
         uint32_t pidx = (uint32_t)(off >> RV_RAM_PAGE_SHIFT);
@@ -96,7 +96,7 @@ static bool mmu_hw_update_pte_ad(rv64_cpu_t *ctx, uint64_t pte_addr, uint64_t se
     return false;
 }
 
-static bool mmu_walk_paged(rv64_cpu_t *ctx, uint64_t va, uint64_t vpn, uint32_t tlb_idx,
+static bool mmu_walk_paged(aerovm_cpu_t *ctx, uint64_t va, uint64_t vpn, uint32_t tlb_idx,
                            uint64_t satp, int top_level, int acc, int eff_priv, uint64_t mstatus,
                            uint64_t *out_pa, uint8_t **out_host_page,
                            uint64_t *trap_cause, uint64_t *trap_tval) {
@@ -232,7 +232,7 @@ static bool mmu_walk_paged(rv64_cpu_t *ctx, uint64_t va, uint64_t vpn, uint32_t 
     return false;
 }
 
-RV_INLINE bool mmu_translate(rv64_cpu_t *ctx, uint64_t va, int acc,
+RV_INLINE bool mmu_translate(aerovm_cpu_t *ctx, uint64_t va, int acc,
                              uint64_t *out_pa, uint8_t **out_host_page,
                              uint64_t *trap_cause, uint64_t *trap_tval) {
     int eff_priv = ctx->privilege;
@@ -262,10 +262,10 @@ RV_INLINE bool mmu_translate(rv64_cpu_t *ctx, uint64_t va, int acc,
     if (RV_LIKELY(mode == RV_SATP_MODE_SV39)) {
         top_level = 2;
         sign_shift = 64U - 39U;
-    } else if (mode == RV_SATP_MODE_SV48 && (ctx->isa.mmu_modes & OCRISCV_MMU_SV48) != 0U) {
+    } else if (mode == RV_SATP_MODE_SV48 && (ctx->isa.mmu_modes & AEROVM_MMU_SV48) != 0U) {
         top_level = 3;
         sign_shift = 64U - 48U;
-    } else if (mode == RV_SATP_MODE_SV57 && (ctx->isa.mmu_modes & OCRISCV_MMU_SV57) != 0U) {
+    } else if (mode == RV_SATP_MODE_SV57 && (ctx->isa.mmu_modes & AEROVM_MMU_SV57) != 0U) {
         top_level = 4;
         sign_shift = 64U - 57U;
     } else {
@@ -309,13 +309,13 @@ RV_INLINE bool mmu_translate(rv64_cpu_t *ctx, uint64_t va, int acc,
                          out_pa, out_host_page, trap_cause, trap_tval);
 }
 
-bool rv64_mmu_translate_fetch(rv64_cpu_t *ctx, uint64_t va, uint64_t *out_pa, uint8_t **out_host_page) {
+bool rv64_mmu_translate_fetch(aerovm_cpu_t *ctx, uint64_t va, uint64_t *out_pa, uint8_t **out_host_page) {
     uint64_t tc = 0ULL;
     uint64_t tv = 0ULL;
     return mmu_translate(ctx, va, RV_ACC_FETCH, out_pa, out_host_page, &tc, &tv);
 }
 
-bool rv64_mmu_translate_fetch_ex(rv64_cpu_t *ctx, uint64_t va, uint64_t *out_pa,
+bool rv64_mmu_translate_fetch_ex(aerovm_cpu_t *ctx, uint64_t va, uint64_t *out_pa,
                                  uint8_t **out_host_page, uint64_t *trap_cause, uint64_t *trap_tval) {
     if (!mmu_translate(ctx, va, RV_ACC_FETCH, out_pa, out_host_page, trap_cause, trap_tval)) {
         return false;
@@ -337,10 +337,10 @@ bool rv64_mmu_translate_fetch_ex(rv64_cpu_t *ctx, uint64_t va, uint64_t *out_pa,
  * slot. This avoids 15 subsequent Sv39 walks/C refills per sequential slot
  * without touching the 512-entry superpage prefill that thrashes the 4K table.
  * Write prefill is single-hart and marks executable pages SLOW_BIT. */
-static void softmmu_sp_prefill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t va_page,
+static void softmmu_sp_prefill_r(aerovm_cpu_t *ctx, uint64_t va, uint64_t va_page,
                                  uint64_t pa_page, uint32_t c, int bank, intptr_t addend) {
     rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
-    rv64_machine_t *m = ctx->machine;
+    aerovm_vm_core_t *m = ctx->machine;
     if (RV_UNLIKELY(m == NULL || m->ram_size < (1ULL << 16) ||
                     (m->ram_base & 0xFFFFULL) != 0ULL || pa_page < m->ram_base ||
                     pa_page - m->ram_base >= m->ram_size ||
@@ -386,10 +386,10 @@ static void softmmu_sp_prefill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t va_page,
     __atomic_store_n(&sc->r_dirty[bank], dirty, __ATOMIC_RELEASE);
 }
 
-static void softmmu_sp_prefill_w(rv64_cpu_t *ctx, uint64_t va, uint64_t va_page,
+static void softmmu_sp_prefill_w(aerovm_cpu_t *ctx, uint64_t va, uint64_t va_page,
                                  uint64_t pa_page, uint32_t c, int bank, intptr_t addend) {
     rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
-    rv64_machine_t *m = ctx->machine;
+    aerovm_vm_core_t *m = ctx->machine;
     if (RV_UNLIKELY(m == NULL || m->num_harts > 1U || ctx->res_valid != 0 ||
                     m->ram_size < (1ULL << 16) || (m->ram_base & 0xFFFFULL) != 0ULL ||
                     pa_page < m->ram_base || pa_page - m->ram_base >= m->ram_size ||
@@ -441,7 +441,7 @@ static void softmmu_sp_prefill_w(rv64_cpu_t *ctx, uint64_t va, uint64_t va_page,
     __atomic_store_n(&sc->w_dirty[bank], dirty, __ATOMIC_RELEASE);
 }
 
-uint8_t *rv64_softmmu_fill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag) {
+uint8_t *rv64_softmmu_fill_r(aerovm_cpu_t *ctx, uint64_t va, uint64_t expected_tag) {
     ctx->softmmu_fault_pending = 0U;
     uint64_t va_page = va & ~0xFFFULL;
     if (RV_UNLIKELY(va_page != expected_tag || !ctx->softmmu_initialized)) {
@@ -464,7 +464,7 @@ uint8_t *rv64_softmmu_fill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
     uint64_t pa_page = va_page;
     uint8_t *hp = NULL;
 
-    rv64_machine_t *m = ctx->machine;
+    aerovm_vm_core_t *m = ctx->machine;
     if (sv39) {
         uint64_t pa = 0ULL;
         uint64_t tc = 0ULL;
@@ -552,7 +552,7 @@ uint8_t *rv64_softmmu_fill_r(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
     return hp + (va & 0xFFFULL);
 }
 
-uint8_t *rv64_softmmu_fill_w(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag_and_flags) {
+uint8_t *rv64_softmmu_fill_w(aerovm_cpu_t *ctx, uint64_t va, uint64_t expected_tag_and_flags) {
     ctx->softmmu_fault_pending = 0U;
     bool is_sc = (expected_tag_and_flags & 1ULL) != 0ULL;
     uint64_t expected_tag = expected_tag_and_flags & ~1ULL;
@@ -584,7 +584,7 @@ uint8_t *rv64_softmmu_fill_w(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
     uint8_t *hp = NULL;
     bool mapped_vram = false;
 
-    rv64_machine_t *m = ctx->machine;
+    aerovm_vm_core_t *m = ctx->machine;
     if (sv39) {
         uint64_t pa = 0ULL;
         uint64_t tc = 0ULL;
@@ -704,7 +704,7 @@ uint8_t *rv64_softmmu_fill_w(rv64_cpu_t *ctx, uint64_t va, uint64_t expected_tag
     return hp + (va & 0xFFFULL);
 }
 
-RV_INLINE bool needs_data_translation(const rv64_cpu_t *ctx) {
+RV_INLINE bool needs_data_translation(const aerovm_cpu_t *ctx) {
     if (ctx->satp == 0ULL) {
         return false;
     }
@@ -719,18 +719,18 @@ RV_INLINE bool needs_data_translation(const rv64_cpu_t *ctx) {
     return mpp != RV_PRIV_M;
 }
 
-RV_INLINE void smp_res_lock(rv64_machine_t *m) {
+RV_INLINE void smp_res_lock(aerovm_vm_core_t *m) {
     while (__atomic_exchange_n(&m->smp_res_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {
         /* short critical section: spin */
     }
 }
-RV_INLINE void smp_res_unlock(rv64_machine_t *m) {
+RV_INLINE void smp_res_unlock(aerovm_vm_core_t *m) {
     __atomic_store_n(&m->smp_res_lock, 0U, __ATOMIC_RELEASE);
 }
-static void smp_res_refresh_fast_views(rv64_machine_t *m) {
+static void smp_res_refresh_fast_views(aerovm_vm_core_t *m) {
     uint32_t mask = __atomic_load_n(&m->smp_res_mask, __ATOMIC_ACQUIRE);
     for (uint32_t h = 0U; h < m->num_harts; h++) {
-        rv64_cpu_t *hc = m->harts[h];
+        aerovm_cpu_t *hc = m->harts[h];
         if (hc == NULL || !hc->softmmu_initialized || hc->softmmu_empty == NULL) {
             continue;
         }
@@ -741,10 +741,10 @@ static void smp_res_refresh_fast_views(rv64_machine_t *m) {
     }
 }
 
-RV_INLINE void set_reservation_valid(rv64_cpu_t *ctx, int valid) {
+RV_INLINE void set_reservation_valid(aerovm_cpu_t *ctx, int valid) {
     bool compute_fast = (ctx->softmmu_initialized && ctx->softmmu_w_active != NULL);
     if (ctx->machine != NULL && ctx->machine->num_harts > 1U) {
-        rv64_machine_t *m = ctx->machine;
+        aerovm_vm_core_t *m = ctx->machine;
         uint32_t bit = 1U << (ctx->hart_id & 31U);
         smp_res_lock(m);
         ctx->res_valid = valid ? 1 : 0;
@@ -762,19 +762,19 @@ RV_INLINE void set_reservation_valid(rv64_cpu_t *ctx, int valid) {
     }
 }
 
-RV_INLINE void invalidate_reservation(rv64_cpu_t *ctx, uint64_t phys_addr, uint64_t width) {
+RV_INLINE void invalidate_reservation(aerovm_cpu_t *ctx, uint64_t phys_addr, uint64_t width) {
     if (RV_UNLIKELY(width == 0ULL)) {
         return;
     }
     uint64_t first_granule = phys_addr & ~7ULL;
     uint64_t last_granule = (phys_addr + width - 1ULL) & ~7ULL;
     if (ctx->machine != NULL && ctx->machine->num_harts > 1U) {
-        rv64_machine_t *m = ctx->machine;
+        aerovm_vm_core_t *m = ctx->machine;
         smp_res_lock(m);
         uint32_t mask = __atomic_load_n(&m->smp_res_mask, __ATOMIC_RELAXED);
         bool changed = false;
         for (uint32_t h = 0U; h < m->num_harts; h++) {
-            rv64_cpu_t *hc = m->harts[h];
+            aerovm_cpu_t *hc = m->harts[h];
             if (hc == NULL || hc->res_valid == 0) {
                 continue;
             }
@@ -804,23 +804,23 @@ RV_INLINE void invalidate_reservation(rv64_cpu_t *ctx, uint64_t phys_addr, uint6
  * Trap & Interrupt Delivery (Exact RiscVCpu.java Parity)
  * ========================================================================== */
 
-RV_INLINE void rv64_sbi_record_pmu_fw_event(rv64_cpu_t *ctx, uint32_t fw_event_code);
+RV_INLINE void rv64_sbi_record_pmu_fw_event(aerovm_cpu_t *ctx, uint32_t fw_event_code);
 
-static int handle_trap(rv64_cpu_t *ctx, uint64_t cause, uint64_t tval) {
+static int handle_trap(aerovm_cpu_t *ctx, uint64_t cause, uint64_t tval) {
     set_reservation_valid(ctx, 0);
     bool is_interrupt = (cause & RV_INTERRUPT_BIT) != 0ULL;
     uint64_t cause_code = cause & ~RV_INTERRUPT_BIT;
     if (RV_UNLIKELY(!is_interrupt && ctx->sbi.pmu_fw_active_count != 0U)) {
         if (cause_code == RV_CAUSE_LOAD_MISALIGNED)
-            rv64_sbi_record_pmu_fw_event(ctx, OCRISCV_SBI_PMU_FW_MISALIGNED_LOAD);
+            rv64_sbi_record_pmu_fw_event(ctx, AEROVM_SBI_PMU_FW_MISALIGNED_LOAD);
         else if (cause_code == RV_CAUSE_STORE_MISALIGNED)
-            rv64_sbi_record_pmu_fw_event(ctx, OCRISCV_SBI_PMU_FW_MISALIGNED_STORE);
+            rv64_sbi_record_pmu_fw_event(ctx, AEROVM_SBI_PMU_FW_MISALIGNED_STORE);
         else if (cause_code == RV_CAUSE_LOAD_ACCESS_FAULT)
-            rv64_sbi_record_pmu_fw_event(ctx, OCRISCV_SBI_PMU_FW_ACCESS_LOAD);
+            rv64_sbi_record_pmu_fw_event(ctx, AEROVM_SBI_PMU_FW_ACCESS_LOAD);
         else if (cause_code == RV_CAUSE_STORE_ACCESS_FAULT)
-            rv64_sbi_record_pmu_fw_event(ctx, OCRISCV_SBI_PMU_FW_ACCESS_STORE);
+            rv64_sbi_record_pmu_fw_event(ctx, AEROVM_SBI_PMU_FW_ACCESS_STORE);
         else if (cause_code == RV_CAUSE_ILLEGAL_INSN)
-            rv64_sbi_record_pmu_fw_event(ctx, OCRISCV_SBI_PMU_FW_ILLEGAL_INSN);
+            rv64_sbi_record_pmu_fw_event(ctx, AEROVM_SBI_PMU_FW_ILLEGAL_INSN);
     }
 
     bool delegate_to_s = false;
@@ -897,7 +897,7 @@ RV_INLINE int64_t select_highest_priority_irq(uint64_t pending_mask) {
 }
 
 /* Returns: 0 = no irq, 1 = irq handled (continue), 2 = unhandled trap */
-static int check_pending_interrupt(rv64_cpu_t *ctx) {
+static int check_pending_interrupt(aerovm_cpu_t *ctx) {
     uint64_t pending = rv64_mip_load_atomic(ctx) & ctx->mie;
     if (RV_LIKELY(pending == 0ULL)) {
         return 0;
@@ -932,4 +932,4 @@ static int check_pending_interrupt(rv64_cpu_t *ctx) {
     return 0;
 }
 
-#endif /* OCRISCV_CORE_MMU_H */
+#endif /* AEROVM_CORE_MMU_H */

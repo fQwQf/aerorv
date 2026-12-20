@@ -1,19 +1,19 @@
 /*
  * End-to-End Verification for Zero-Recompile Extensibility (`zero_recompile_ext_test.c`):
- *   1. Dynamic `.so`/`.dll` plugin loading (`ocriscv_plugin_load`) registering:
+ *   1. Dynamic `.so`/`.dll` plugin loading (`aerovm_plugin_load`) registering:
  *      - Custom CPU profile `"acme-x1"` (`mvendorid = 0xAC1E`)
  *      - Custom `compatible = "acme,xor-dma-v1"` peripheral driver
  *      - Custom RISC-V instruction (`custom-0` `0x0B`) & custom CSR (`0x808`)
- *   2. Reverse FDT v17 (`.dtb`) machine construction (`ocriscv_create_from_dtb`):
+ *   2. Reverse FDT v17 (`.dtb`) machine construction (`aerovm_create_from_dtb`):
  *      - Heterogeneous 2-hart `/cpus` (`Hart 0` RV64GCV+Sv48, `Hart 1` RV64IMAC+Bare)
  *      - Multi-slot memory (`/memory@80000000` + `mmio-sram@8000000` + `mtd-rom@10000`)
  *      - Automatic `/soc/xor-dma@10024000` probing with custom FDT prop `acme,xor-key`
  *      - Guest RV64 JIT execution of custom op `0x0B`, custom CSR `0x808`, XOR-DMA to
  *        SRAM, PLIC IRQ 27 delivery, `.emit_fdt` round-trip & snapshot save/restore!
- *   3. External `.board` manifest loading (`ocriscv_board_find(path)` + `apply_devices`)
+ *   3. External `.board` manifest loading (`aerovm_board_find(path)` + `apply_devices`)
  *      and directory auto-discovery (`starfive-jh7110`, `spacemit-k1`).
  */
-#include "ocriscv.h"
+#include "aerovm.h"
 
 #include <assert.h>
 #include <inttypes.h>
@@ -209,8 +209,8 @@ static uint8_t *build_vendor_soc_dtb(size_t *out_len) {
     return blob;
 }
 
-static void run_guest_until_ecall(ocriscv_machine_t *m, uint32_t hart, int32_t max_steps) {
-    ocriscv_clint_t cl;
+static void run_guest_until_ecall(aerovm_machine_t *m, uint32_t hart, int32_t max_steps) {
+    aerovm_clint_t cl;
     memset(&cl, 0, sizeof(cl));
     cl.mtimecmp = ~0ULL;
     cl.stimecmp = ~0ULL;
@@ -218,22 +218,22 @@ static void run_guest_until_ecall(ocriscv_machine_t *m, uint32_t hart, int32_t m
 
     int32_t rem = max_steps;
     while (rem > 0) {
-        ocriscv_slice_result_t sr;
-        int rc = ocriscv_run_slice(m, hart, rem, &cl, &sr);
+        aerovm_slice_result_t sr;
+        int rc = aerovm_run_slice(m, hart, rem, &cl, &sr);
         rem -= (int32_t)sr.steps_executed;
-        if (rc == OCRISCV_EXIT_MMIO_READ) {
+        if (rc == AEROVM_EXIT_MMIO_READ) {
             uint64_t val = 0ULL;
-            bool ok = ocriscv_machine_mmio_read(m, sr.mmio_phys_addr, sr.mmio_width, &val);
+            bool ok = aerovm_machine_mmio_read(m, sr.mmio_phys_addr, sr.mmio_width, &val);
             assert(ok);
-            assert(!ocriscv_complete_mmio(m, hart, val, false, 0, 0));
-        } else if (rc == OCRISCV_EXIT_MMIO_WRITE) {
-            bool ok = ocriscv_machine_mmio_write(m, sr.mmio_phys_addr, sr.mmio_width, sr.mmio_write_val);
+            assert(!aerovm_complete_mmio(m, hart, val, false, 0, 0));
+        } else if (rc == AEROVM_EXIT_MMIO_WRITE) {
+            bool ok = aerovm_machine_mmio_write(m, sr.mmio_phys_addr, sr.mmio_width, sr.mmio_write_val);
             assert(ok);
-            assert(!ocriscv_complete_mmio(m, hart, 0, false, 0, 0));
-        } else if (rc == OCRISCV_EXIT_ECALL) {
+            assert(!aerovm_complete_mmio(m, hart, 0, false, 0, 0));
+        } else if (rc == AEROVM_EXIT_ECALL) {
             return;
         } else {
-            assert(rc == OCRISCV_EXIT_BUDGET);
+            assert(rc == AEROVM_EXIT_BUDGET);
         }
     }
     assert(!"guest did not reach ECALL within budget");
@@ -244,43 +244,43 @@ int main(int argc, char **argv) {
     const char *plugin_path = argv[1];
 
     /* 1. Verify external `boards/<name>.board` auto-discovery works with zero C edits */
-    const ocriscv_board_desc_t *jh = ocriscv_board_find("starfive-jh7110");
-    const ocriscv_board_desc_t *k1 = ocriscv_board_find("spacemit-k1");
+    const aerovm_board_desc_t *jh = aerovm_board_find("starfive-jh7110");
+    const aerovm_board_desc_t *k1 = aerovm_board_find("spacemit-k1");
     assert(jh != NULL && jh->default_harts == 4U);
     assert(k1 != NULL && k1->default_harts == 2U);
 
     /* 2. Dynamically load standalone third-party plugin (.so) */
-    assert(ocriscv_plugin_load(plugin_path, "seed=0x13572468"));
-    assert(ocriscv_plugin_count() >= 1U);
-    const ocriscv_cpu_profile_t *acme_cpu = ocriscv_find_cpu_profile("acme-x1");
+    assert(aerovm_plugin_load(plugin_path, "seed=0x13572468"));
+    assert(aerovm_plugin_count() >= 1U);
+    const aerovm_cpu_profile_t *acme_cpu = aerovm_find_cpu_profile("acme-x1");
     assert(acme_cpu != NULL && acme_cpu->isa.mvendorid == 0xAC1EULL && acme_cpu->isa.marchid == 0x2027ULL);
 
     /* 3. Reverse FDT (`DTB-as-Board`) zero-code instantiation + JIT guest execution */
     size_t dtb_len = 0U;
     uint8_t *dtb = build_vendor_soc_dtb(&dtb_len);
-    ocriscv_dtb_board_info_t dinfo;
-    assert(ocriscv_fdt_inspect_dtb(dtb, dtb_len, &dinfo));
+    aerovm_dtb_board_info_t dinfo;
+    assert(aerovm_fdt_inspect_dtb(dtb, dtb_len, &dinfo));
     assert(dinfo.num_harts == 2U);
     assert(dinfo.ram_base == 0x80000000ULL && dinfo.ram_size == 16ULL * 1024ULL * 1024ULL);
     assert(dinfo.aux_mem_count == 2U);
     assert(strcmp(dinfo.bootargs, "console=ttyS0,115200 acme_npu=on") == 0);
 
-    ocriscv_plic_t *plic = NULL;
-    ocriscv_machine_t *vm = ocriscv_create_from_dtb(dtb, dtb_len, &plic, NULL);
+    aerovm_plic_t *plic = NULL;
+    aerovm_machine_t *vm = aerovm_create_from_dtb(dtb, dtb_len, &plic, NULL);
     assert(vm != NULL && plic != NULL);
 
     /* Verify heterogeneous harts configured directly from DTB! */
-    ocriscv_isa_config_t h0_isa, h1_isa;
-    assert(ocriscv_get_hart_isa(vm, 0U, &h0_isa));
-    assert(ocriscv_get_hart_isa(vm, 1U, &h1_isa));
-    assert((h0_isa.ext_mask & OCRISCV_EXT_V) != 0ULL && (h0_isa.ext_mask & OCRISCV_EXT_ZICOND) != 0ULL);
-    assert((h0_isa.mmu_modes & OCRISCV_MMU_SV48) != 0ULL);
-    assert((h1_isa.ext_mask & OCRISCV_EXT_V) == 0ULL && (h1_isa.ext_mask & OCRISCV_EXT_F) == 0ULL);
-    assert(h1_isa.mmu_modes == OCRISCV_MMU_BARE);
+    aerovm_isa_config_t h0_isa, h1_isa;
+    assert(aerovm_get_hart_isa(vm, 0U, &h0_isa));
+    assert(aerovm_get_hart_isa(vm, 1U, &h1_isa));
+    assert((h0_isa.ext_mask & AEROVM_EXT_V) != 0ULL && (h0_isa.ext_mask & AEROVM_EXT_ZICOND) != 0ULL);
+    assert((h0_isa.mmu_modes & AEROVM_MMU_SV48) != 0ULL);
+    assert((h1_isa.ext_mask & AEROVM_EXT_V) == 0ULL && (h1_isa.ext_mask & AEROVM_EXT_F) == 0ULL);
+    assert(h1_isa.mmu_modes == AEROVM_MMU_BARE);
 
     /* Seed 16 bytes in DDR at 0x80002000 for plugin XOR-DMA -> SRAM at 0x08000100 */
     const uint32_t src_words[4] = { 0x11111111U, 0x22222222U, 0x33333333U, 0x44444444U };
-    assert(ocriscv_ram_write(vm, 0x80002000ULL, src_words, sizeof(src_words)));
+    assert(aerovm_ram_write(vm, 0x80002000ULL, src_words, sizeof(src_words)));
 
     /* Guest RV64 program executed under JIT on Hart 0:
      *   x5  = 0x10024000 (plugin MMIO base from DTB)
@@ -311,32 +311,32 @@ int main(int argc, char **argv) {
         enc_i(0x03, 14, 6, 9, 0),                       /* lwu  x14, 0(x9) from SRAM! */
         0x00000073U,                                    /* ecall */
     };
-    assert(ocriscv_ram_write(vm, 0x80000000ULL, prog, sizeof(prog)));
-    ocriscv_reset(vm, 0U, 0x80000000ULL);
-    ocriscv_set_jit_enabled(vm, true);
-    ocriscv_set_reg(vm, 0U, 6U, 0x01020304ULL);
-    ocriscv_set_reg(vm, 0U, 7U, 0x00FF00FFULL);
-    ocriscv_set_reg(vm, 0U, 8U, 0x80002000ULL);
-    ocriscv_set_reg(vm, 0U, 9U, 0x08000100ULL);
+    assert(aerovm_ram_write(vm, 0x80000000ULL, prog, sizeof(prog)));
+    aerovm_reset(vm, 0U, 0x80000000ULL);
+    aerovm_set_jit_enabled(vm, true);
+    aerovm_set_reg(vm, 0U, 6U, 0x01020304ULL);
+    aerovm_set_reg(vm, 0U, 7U, 0x00FF00FFULL);
+    aerovm_set_reg(vm, 0U, 8U, 0x80002000ULL);
+    aerovm_set_reg(vm, 0U, 9U, 0x08000100ULL);
 
     run_guest_until_ecall(vm, 0U, 256);
 
-    assert((uint32_t)ocriscv_get_reg(vm, 0U, 10U) == 0x41434D45U);
-    assert((uint32_t)ocriscv_get_reg(vm, 0U, 11U) == 0xCAFE1234U);
-    assert(ocriscv_get_reg(vm, 0U, 12U) == 0x13572468ULL);
+    assert((uint32_t)aerovm_get_reg(vm, 0U, 10U) == 0x41434D45U);
+    assert((uint32_t)aerovm_get_reg(vm, 0U, 11U) == 0xCAFE1234U);
+    assert(aerovm_get_reg(vm, 0U, 12U) == 0x13572468ULL);
     uint64_t expect_c0 = (uint64_t)0x04030201U ^ 0x00FF00FFULL ^ 0xFFFFFFFFCAFE1234ULL;
-    assert(ocriscv_get_reg(vm, 0U, 13U) == expect_c0);
-    assert(ocriscv_get_reg(vm, 0U, 14U) == (uint64_t)(0x11111111U ^ 0xCAFE1234U));
-    assert(ocriscv_plic_is_irq_pending(plic, 27));
+    assert(aerovm_get_reg(vm, 0U, 13U) == expect_c0);
+    assert(aerovm_get_reg(vm, 0U, 14U) == (uint64_t)(0x11111111U ^ 0xCAFE1234U));
+    assert(aerovm_plic_is_irq_pending(plic, 27));
 
     /* Verify plugin `.emit_fdt` and `.save_state`/`.load_state` round-trip */
-    ocriscv_fdt_config_t fcfg;
+    aerovm_fdt_config_t fcfg;
     memset(&fcfg, 0, sizeof(fcfg));
     fcfg.ram_base = 0x80000000ULL;
     fcfg.ram_size = 16ULL * 1024ULL * 1024ULL;
     fcfg.num_harts = 2U;
     size_t emitted_len = 0U;
-    uint8_t *emitted_dtb = ocriscv_fdt_build_for_machine(vm, &fcfg, &emitted_len);
+    uint8_t *emitted_dtb = aerovm_fdt_build_for_machine(vm, &fcfg, &emitted_len);
     assert(emitted_dtb != NULL && emitted_len > 64U);
     bool saw_compat = false;
     for (size_t i = 0U; i + 15U < emitted_len; ++i) {
@@ -346,18 +346,18 @@ int main(int argc, char **argv) {
     free(emitted_dtb);
 
     size_t snap_len = 0U;
-    uint8_t *snap = ocriscv_snapshot_export(vm, &snap_len);
+    uint8_t *snap = aerovm_snapshot_export(vm, &snap_len);
     assert(snap != NULL && snap_len > 0U);
     /* Corrupt key via MMIO, restore snapshot, and confirm key + xfer_cnt restored! */
-    assert(ocriscv_machine_mmio_write(vm, 0x10024004ULL, 4U, 0xDEADBEEFU));
-    assert(ocriscv_snapshot_import(vm, snap, snap_len));
+    assert(aerovm_machine_mmio_write(vm, 0x10024004ULL, 4U, 0xDEADBEEFU));
+    assert(aerovm_snapshot_import(vm, snap, snap_len));
     uint64_t restored_key = 0ULL, restored_cnt = 0ULL;
-    assert(ocriscv_machine_mmio_read(vm, 0x10024004ULL, 4U, &restored_key) && restored_key == 0xCAFE1234ULL);
-    assert(ocriscv_machine_mmio_read(vm, 0x10024024ULL, 4U, &restored_cnt) && restored_cnt == 1ULL);
+    assert(aerovm_machine_mmio_read(vm, 0x10024004ULL, 4U, &restored_key) && restored_key == 0xCAFE1234ULL);
+    assert(aerovm_machine_mmio_read(vm, 0x10024024ULL, 4U, &restored_cnt) && restored_cnt == 1ULL);
     free(snap);
 
-    ocriscv_plic_destroy(plic);
-    ocriscv_destroy(vm);
+    aerovm_plic_destroy(plic);
+    aerovm_destroy(vm);
     free(dtb);
 
     /* 4. External `.board` manifest string/file zero-code instantiation */
@@ -371,24 +371,24 @@ int main(int argc, char **argv) {
         "sram = fast-sram@0x08000000:64K\n"
         "device = acme,xor-dma-v1@0x10028000:0x1000:irq=29:key=0x55AA33CC\n";
     const char *bname = NULL;
-    assert(ocriscv_load_board_manifest(manifest, &bname) && bname != NULL);
-    const ocriscv_board_desc_t *cbd = ocriscv_board_find("acme-custom-board");
+    assert(aerovm_load_board_manifest(manifest, &bname) && bname != NULL);
+    const aerovm_board_desc_t *cbd = aerovm_board_find("acme-custom-board");
     assert(cbd != NULL);
 
-    ocriscv_machine_t *vm2 = ocriscv_create(cbd->ram_base, cbd->default_ram_size, cbd->default_harts);
-    ocriscv_plic_t *plic2 = ocriscv_plic_create(1);
+    aerovm_machine_t *vm2 = aerovm_create(cbd->ram_base, cbd->default_ram_size, cbd->default_harts);
+    aerovm_plic_t *plic2 = aerovm_plic_create(1);
     assert(vm2 != NULL && plic2 != NULL);
-    assert(ocriscv_board_apply_machine(cbd, vm2, NULL));
-    assert(ocriscv_notify_machine_init(vm2, plic2));
-    assert(ocriscv_board_apply_devices(cbd, vm2, plic2));
+    assert(aerovm_board_apply_machine(cbd, vm2, NULL));
+    assert(aerovm_notify_machine_init(vm2, plic2));
+    assert(aerovm_board_apply_devices(cbd, vm2, plic2));
 
-    assert(ocriscv_read_csr_debug(vm2, 0U, 0xF11U) == 0xAC1EULL); /* mvendorid from plugin CPU profile! */
+    assert(aerovm_read_csr_debug(vm2, 0U, 0xF11U) == 0xAC1EULL); /* mvendorid from plugin CPU profile! */
     uint64_t mm_magic = 0ULL, mm_key = 0ULL;
-    assert(ocriscv_machine_mmio_read(vm2, 0x10028000ULL, 4U, &mm_magic) && mm_magic == 0x41434D45ULL);
-    assert(ocriscv_machine_mmio_read(vm2, 0x10028004ULL, 4U, &mm_key) && mm_key == 0x55AA33CCULL);
+    assert(aerovm_machine_mmio_read(vm2, 0x10028000ULL, 4U, &mm_magic) && mm_magic == 0x41434D45ULL);
+    assert(aerovm_machine_mmio_read(vm2, 0x10028004ULL, 4U, &mm_key) && mm_key == 0x55AA33CCULL);
 
-    ocriscv_plic_destroy(plic2);
-    ocriscv_destroy(vm2);
+    aerovm_plic_destroy(plic2);
+    aerovm_destroy(vm2);
 
     printf("ZERO_RECOMPILE_EXT_TEST_OK\n");
     return 0;

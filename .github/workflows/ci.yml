@@ -1,4 +1,4 @@
-name: AeroRV Pure-C11 CI
+name: AeroVM Pure-C11 CI
 
 on:
   push:
@@ -26,7 +26,7 @@ jobs:
       - name: Build all VMM profiles (Full -O3, Full -Os, Minimal -O3, Tiny -Os)
         run: |
           make -j"$(nproc)" all full-size minimal minimal-size
-          ls -lh build/aerorv build/aerorv-full-os build/aerorv-minimal build/aerorv-tiny
+          ls -lh build/aerovm build/aerovm-full-os build/aerovm-minimal build/aerovm-tiny
 
       - name: Run Core, SBI v3.0, Plugin SDK, QEMU-Parity & CLI Test Suites
         run: |

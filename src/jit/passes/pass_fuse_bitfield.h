@@ -1,12 +1,12 @@
 /*
  * Pass 230 (`fuse-bitfield`): Right-Shift + `ANDI (2^w - 1)` -> `JIT_SOP_BITFIELD_EXT`
  */
-#ifndef OCRISCV_JIT_PASS_FUSE_BITFIELD_H
-#define OCRISCV_JIT_PASS_FUSE_BITFIELD_H
+#ifndef AEROVM_JIT_PASS_FUSE_BITFIELD_H
+#define AEROVM_JIT_PASS_FUSE_BITFIELD_H
 
 #include "jit_pass_helpers.h"
 
-static inline uint32_t jit_pass_run_fuse_bitfield(ocriscv_jit_opt_ctx_t *ctx, void *user) {
+static inline uint32_t jit_pass_run_fuse_bitfield(aerovm_jit_opt_ctx_t *ctx, void *user) {
     (void)user;
     const jit_insn_t *insns = ctx->insns;
     unsigned count = ctx->count;
@@ -38,7 +38,7 @@ static inline uint32_t jit_pass_run_fuse_bitfield(ocriscv_jit_opt_ctx_t *ctx, vo
 
         int j = -1;
         for (int k = (int)i - 1; k >= 0 && (unsigned)((unsigned)i - (unsigned)k) <= 8U; --k) {
-            if (jit_ir_state_at(plan, (unsigned)k) == OCRISCV_JIT_IR_DEAD_SKIP) continue;
+            if (jit_ir_state_at(plan, (unsigned)k) == AEROVM_JIT_IR_DEAD_SKIP) continue;
             const jit_insn_t *in = &insns[k];
             if (in->ikind != IKIND_INLINE) break;
             if (jit_ir_writes_gpr(insns, plan, (unsigned)k, andi->rs1)) {
@@ -61,7 +61,7 @@ static inline uint32_t jit_pass_run_fuse_bitfield(ocriscv_jit_opt_ctx_t *ctx, vo
 
         bool ok = true;
         for (unsigned t = (unsigned)j + 1U; t < i; ++t) {
-            if (jit_ir_state_at(plan, t) == OCRISCV_JIT_IR_DEAD_SKIP) continue;
+            if (jit_ir_state_at(plan, t) == AEROVM_JIT_IR_DEAD_SKIP) continue;
             const jit_insn_t *mid = &insns[t];
             if (jit_state_observing(mid) || !jit_pure_alu(mid)) { ok = false; break; }
             if (jit_ir_reads_gpr(insns, plan, t, sh->rd) ||
@@ -77,9 +77,9 @@ static inline uint32_t jit_pass_run_fuse_bitfield(ocriscv_jit_opt_ctx_t *ctx, vo
         if (andi->rd != sh->rd &&
             !jit_ir_reg_dead_after(insns, plan, count, i + 1U, sh->rd)) continue;
 
-        ocriscv_jit_opt_ensure_state(ctx);
-        plan->state[i] = OCRISCV_JIT_IR_DEAD_SKIP;
-        ocriscv_jit_opt_emit_superop(ctx, (unsigned)j, OCRISCV_JIT_SOP_BITFIELD_EXT,
+        aerovm_jit_opt_ensure_state(ctx);
+        plan->state[i] = AEROVM_JIT_IR_DEAD_SKIP;
+        aerovm_jit_opt_emit_superop(ctx, (unsigned)j, AEROVM_JIT_SOP_BITFIELD_EXT,
                                      andi->rd, sh->rs1, 0U, 0U,
                                      (uint8_t)shamt, (uint8_t)width,
                                      w ? 1U : 0U, 0);
@@ -88,4 +88,4 @@ static inline uint32_t jit_pass_run_fuse_bitfield(ocriscv_jit_opt_ctx_t *ctx, vo
     return hits;
 }
 
-#endif /* OCRISCV_JIT_PASS_FUSE_BITFIELD_H */
+#endif /* AEROVM_JIT_PASS_FUSE_BITFIELD_H */

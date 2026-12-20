@@ -1,5 +1,5 @@
 /*
- * OC-RISC-V Trait-Gated Pluggable Pass-1.5 Optimization Pipeline Manager
+ * AeroVM Trait-Gated Pluggable Pass-1.5 Optimization Pipeline Manager
  *
  * Zero-cost architecture:
  *   1. Pre-sorted dense active pass array (`g_jit_active_passes`) rebuilt only
@@ -8,8 +8,8 @@
  *      scoring loop — zero extra O(N) TB scan and zero dead `memset` on `sop[]`.
  *   3. Freestanding C11 compatible (`check_macos_hal.sh` `-ffreestanding`).
  */
-#ifndef OCRISCV_JIT_PASS_MANAGER_H
-#define OCRISCV_JIT_PASS_MANAGER_H
+#ifndef AEROVM_JIT_PASS_MANAGER_H
+#define AEROVM_JIT_PASS_MANAGER_H
 
 #include "jit_pass_helpers.h"
 #include "pass_s32_domain.h"
@@ -25,10 +25,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define OCRISCV_MAX_JIT_OPT_PASSES 32U
+#define AEROVM_MAX_JIT_OPT_PASSES 32U
 
 typedef struct {
-    ocriscv_jit_opt_pass_t desc;
+    aerovm_jit_opt_pass_t desc;
     char                  *owned_name;
     char                  *owned_desc;
     bool                   enabled;
@@ -39,14 +39,14 @@ typedef struct {
 typedef struct {
     uint64_t                req_tb_traits;
     uint64_t                req_target_caps;
-    ocriscv_jit_opt_pass_fn run;
+    aerovm_jit_opt_pass_fn run;
     void                   *user;
     uint32_t                slot_idx;
 } jit_active_pass_t;
 
-static jit_pass_slot_t   g_jit_pass_slots[OCRISCV_MAX_JIT_OPT_PASSES];
+static jit_pass_slot_t   g_jit_pass_slots[AEROVM_MAX_JIT_OPT_PASSES];
 static uint32_t          g_jit_pass_count = 0U;
-static jit_active_pass_t g_jit_active_passes[OCRISCV_MAX_JIT_OPT_PASSES];
+static jit_active_pass_t g_jit_active_passes[AEROVM_MAX_JIT_OPT_PASSES];
 static uint32_t          g_jit_active_pass_count = 0U;
 static bool              g_jit_passes_initialized = false;
 static bool              g_jit_custom_pass_registered = false;
@@ -97,7 +97,7 @@ static void jit_rebuild_active_passes(void) {
     g_jit_passes_default_fastpath = (!g_jit_custom_pass_registered && g_jit_pass_count == 9U && n == 9U);
 }
 
-static void jit_insert_pass_internal(const ocriscv_jit_opt_pass_t *pass, bool copy_strings) {
+static void jit_insert_pass_internal(const aerovm_jit_opt_pass_t *pass, bool copy_strings) {
     if (pass == NULL || pass->name == NULL || pass->run == NULL) return;
     if (copy_strings) g_jit_custom_pass_registered = true;
     /* Update existing pass if same name is re-registered */
@@ -111,7 +111,7 @@ static void jit_insert_pass_internal(const ocriscv_jit_opt_pass_t *pass, bool co
             return;
         }
     }
-    if (g_jit_pass_count >= OCRISCV_MAX_JIT_OPT_PASSES) return;
+    if (g_jit_pass_count >= AEROVM_MAX_JIT_OPT_PASSES) return;
 
     uint32_t pos = g_jit_pass_count;
     while (pos > 0U && g_jit_pass_slots[pos - 1U].desc.phase_order > pass->phase_order) {
@@ -133,12 +133,12 @@ static void jit_insert_pass_internal(const ocriscv_jit_opt_pass_t *pass, bool co
 
 static inline void jit_ensure_builtin_passes(void) {
     if (JIT_LIKELY(g_jit_passes_initialized)) return;
-    static const ocriscv_jit_opt_pass_t k_builtins[] = {
+    static const aerovm_jit_opt_pass_t k_builtins[] = {
         {
             "s32-domain",
             "Forward sign-extended 32-bit value domain tracking across RV64 operations",
             100U,
-            OCRISCV_JIT_TRAIT_LAZY_S32,
+            AEROVM_JIT_TRAIT_LAZY_S32,
             0ULL,
             jit_pass_run_s32_domain,
             NULL
@@ -156,8 +156,8 @@ static inline void jit_ensure_builtin_passes(void) {
             "fuse-rotate",
             "Windowed non-adjacent SLLI+SRLI+OR/ADD/XOR -> native ROR64/ROR32 super-op",
             200U,
-            OCRISCV_JIT_TRAIT_IMM_SHIFT2 | OCRISCV_JIT_TRAIT_LEN_GE_3,
-            OCRISCV_JIT_CAP_ROR,
+            AEROVM_JIT_TRAIT_IMM_SHIFT2 | AEROVM_JIT_TRAIT_LEN_GE_3,
+            AEROVM_JIT_CAP_ROR,
             jit_pass_run_fuse_rotate,
             NULL
         },
@@ -165,8 +165,8 @@ static inline void jit_ensure_builtin_passes(void) {
             "fuse-not-logic",
             "Windowed XORI -1 + AND/OR/XOR -> BMI1 ANDN / AArch64 BIC/ORN/EON super-op",
             210U,
-            OCRISCV_JIT_TRAIT_NOT_IMM | OCRISCV_JIT_TRAIT_LEN_GE_2,
-            OCRISCV_JIT_CAP_NOT_COMBINE,
+            AEROVM_JIT_TRAIT_NOT_IMM | AEROVM_JIT_TRAIT_LEN_GE_2,
+            AEROVM_JIT_CAP_NOT_COMBINE,
             jit_pass_run_fuse_not_logic,
             NULL
         },
@@ -174,8 +174,8 @@ static inline void jit_ensure_builtin_passes(void) {
             "fuse-scaled-addr",
             "SLLI 32 + SRLI (32-k) + ADD -> zero-ext 32-bit scaled address (LEA / ADD UXTW)",
             220U,
-            OCRISCV_JIT_TRAIT_IMM_SHIFT2 | OCRISCV_JIT_TRAIT_LEN_GE_3,
-            OCRISCV_JIT_CAP_ADDR_ZEXT,
+            AEROVM_JIT_TRAIT_IMM_SHIFT2 | AEROVM_JIT_TRAIT_LEN_GE_3,
+            AEROVM_JIT_CAP_ADDR_ZEXT,
             jit_pass_run_fuse_scaled_addr,
             NULL
         },
@@ -183,8 +183,8 @@ static inline void jit_ensure_builtin_passes(void) {
             "fuse-bitfield",
             "Right-shift + ANDI (2^w - 1) -> single-instruction UBFX / SHR+AND32 super-op",
             230U,
-            OCRISCV_JIT_TRAIT_IMM_SHIFT1 | OCRISCV_JIT_TRAIT_LEN_GE_2,
-            OCRISCV_JIT_CAP_BITFIELD_EXT,
+            AEROVM_JIT_TRAIT_IMM_SHIFT1 | AEROVM_JIT_TRAIT_LEN_GE_2,
+            AEROVM_JIT_CAP_BITFIELD_EXT,
             jit_pass_run_fuse_bitfield,
             NULL
         },
@@ -192,8 +192,8 @@ static inline void jit_ensure_builtin_passes(void) {
             "fuse-width-ext",
             "SLLI(k) + SRLI/SRAI(k) -> single-instruction MOVZX/MOVSX / UBFX/SBFX super-op",
             240U,
-            OCRISCV_JIT_TRAIT_IMM_SHIFT2 | OCRISCV_JIT_TRAIT_LEN_GE_2,
-            OCRISCV_JIT_CAP_WIDTH_EXT,
+            AEROVM_JIT_TRAIT_IMM_SHIFT2 | AEROVM_JIT_TRAIT_LEN_GE_2,
+            AEROVM_JIT_CAP_WIDTH_EXT,
             jit_pass_run_fuse_width_ext,
             NULL
         },
@@ -201,8 +201,8 @@ static inline void jit_ensure_builtin_passes(void) {
             "fuse-int-madd",
             "MUL/MULW + ADD/ADDW -> AArch64 4-operand integer MADD super-op",
             250U,
-            OCRISCV_JIT_TRAIT_MUL | OCRISCV_JIT_TRAIT_LEN_GE_2,
-            OCRISCV_JIT_CAP_INT_MADD,
+            AEROVM_JIT_TRAIT_MUL | AEROVM_JIT_TRAIT_LEN_GE_2,
+            AEROVM_JIT_CAP_INT_MADD,
             jit_pass_run_fuse_int_madd,
             NULL
         },
@@ -210,8 +210,8 @@ static inline void jit_ensure_builtin_passes(void) {
             "coalesce-load-burst",
             "Contiguous same-base integer load SoftMMU page-check coalescing",
             300U,
-            OCRISCV_JIT_TRAIT_MULTI_LOAD | OCRISCV_JIT_TRAIT_LEN_GE_2,
-            OCRISCV_JIT_CAP_LOAD_BURST,
+            AEROVM_JIT_TRAIT_MULTI_LOAD | AEROVM_JIT_TRAIT_LEN_GE_2,
+            AEROVM_JIT_CAP_LOAD_BURST,
             jit_pass_run_load_burst,
             NULL
         },
@@ -235,9 +235,9 @@ static inline uint64_t jit_scan_tb_traits_fallback(const jit_insn_t *insns,
     uint32_t n_loads = 0U;
     uint32_t n_alu_imm = 0U;
 
-    if (is_self_loop) traits |= OCRISCV_JIT_TRAIT_SELF_LOOP;
-    if (count >= 2U)  traits |= OCRISCV_JIT_TRAIT_LEN_GE_2;
-    if (count >= 3U)  traits |= OCRISCV_JIT_TRAIT_LEN_GE_3;
+    if (is_self_loop) traits |= AEROVM_JIT_TRAIT_SELF_LOOP;
+    if (count >= 2U)  traits |= AEROVM_JIT_TRAIT_LEN_GE_2;
+    if (count >= 3U)  traits |= AEROVM_JIT_TRAIT_LEN_GE_3;
 
     for (uint32_t k = 0U; k < count; ++k) {
         const jit_insn_t *in = &insns[k];
@@ -253,37 +253,37 @@ static inline uint64_t jit_scan_tb_traits_fallback(const jit_insn_t *insns,
                     n_alu_imm++;
                 }
                 if (in->f3 == 4U && (in->insn >> 20) == 0xFFFU) {
-                    traits |= OCRISCV_JIT_TRAIT_NOT_IMM;
+                    traits |= AEROVM_JIT_TRAIT_NOT_IMM;
                 }
             }
         } else if (op == 0x1BU) {
-            traits |= OCRISCV_JIT_TRAIT_WORD_PROD;
+            traits |= AEROVM_JIT_TRAIT_WORD_PROD;
             if (in->f3 == 1U || in->f3 == 5U) {
                 n_imm_shifts++;
             } else if (in->f3 == 0U) {
                 n_alu_imm++;
             }
         } else if (op == 0x3BU) {
-            traits |= OCRISCV_JIT_TRAIT_WORD_PROD;
-            if (in->f7 == 0x01U && in->f3 == 0U) traits |= OCRISCV_JIT_TRAIT_MUL;
+            traits |= AEROVM_JIT_TRAIT_WORD_PROD;
+            if (in->f7 == 0x01U && in->f3 == 0U) traits |= AEROVM_JIT_TRAIT_MUL;
         } else if (op == 0x33U) {
-            if (in->f7 == 0x01U && in->f3 == 0U) traits |= OCRISCV_JIT_TRAIT_MUL;
+            if (in->f7 == 0x01U && in->f3 == 0U) traits |= AEROVM_JIT_TRAIT_MUL;
         } else if (op == 0x37U) {
-            traits |= OCRISCV_JIT_TRAIT_WORD_PROD;
+            traits |= AEROVM_JIT_TRAIT_WORD_PROD;
         } else if (op == 0x0BU || op == 0x2BU || op == 0x5BU || op == 0x7BU) {
-            traits |= OCRISCV_JIT_TRAIT_CUSTOM_OP;
+            traits |= AEROVM_JIT_TRAIT_CUSTOM_OP;
         }
     }
-    if (n_imm_shifts >= 1U) traits |= OCRISCV_JIT_TRAIT_IMM_SHIFT1;
-    if (n_imm_shifts >= 2U) traits |= OCRISCV_JIT_TRAIT_IMM_SHIFT2;
-    if (n_loads >= 2U)      traits |= OCRISCV_JIT_TRAIT_MULTI_LOAD;
-    if (n_alu_imm >= 2U)    traits |= OCRISCV_JIT_TRAIT_ALU_IMM2;
+    if (n_imm_shifts >= 1U) traits |= AEROVM_JIT_TRAIT_IMM_SHIFT1;
+    if (n_imm_shifts >= 2U) traits |= AEROVM_JIT_TRAIT_IMM_SHIFT2;
+    if (n_loads >= 2U)      traits |= AEROVM_JIT_TRAIT_MULTI_LOAD;
+    if (n_alu_imm >= 2U)    traits |= AEROVM_JIT_TRAIT_ALU_IMM2;
     if (out_load_clobber_mask != NULL) *out_load_clobber_mask = clobber;
     return traits;
 }
 
-static const uint8_t                  k_jit_zero_u8[OCRISCV_JIT_IR_MAX_INSNS];
-static const ocriscv_jit_load_burst_t k_jit_zero_burst[OCRISCV_JIT_IR_MAX_INSNS];
+static const uint8_t                  k_jit_zero_u8[AEROVM_JIT_IR_MAX_INSNS];
+static const aerovm_jit_load_burst_t k_jit_zero_burst[AEROVM_JIT_IR_MAX_INSNS];
 
 static inline void jit_run_opt_pipeline(const jit_insn_t *insns, uint32_t count,
                                         const jit_target_caps_t *caps,
@@ -303,9 +303,9 @@ static inline void jit_run_opt_pipeline(const jit_insn_t *insns, uint32_t count,
         traits = jit_scan_tb_traits_fallback(insns, count, false, &clobber);
     }
     if (lazy_s32) {
-        traits |= OCRISCV_JIT_TRAIT_LAZY_S32;
+        traits |= AEROVM_JIT_TRAIT_LAZY_S32;
     } else {
-        traits &= ~OCRISCV_JIT_TRAIT_LAZY_S32;
+        traits &= ~AEROVM_JIT_TRAIT_LAZY_S32;
     }
 
     plan->load_clobber_mask = clobber;
@@ -320,7 +320,7 @@ static inline void jit_run_opt_pipeline(const jit_insn_t *insns, uint32_t count,
         return;
     }
 
-    ocriscv_jit_opt_ctx_t ctx;
+    aerovm_jit_opt_ctx_t ctx;
     ctx.insns     = insns;
     ctx.count     = count;
     ctx.tb_traits = traits;
@@ -339,56 +339,56 @@ static inline void jit_run_opt_pipeline(const jit_insn_t *insns, uint32_t count,
             g_jit_pass_slots[0].invocations++;
             g_jit_pass_slots[0].hits += (uint64_t)h;
         }
-        if ((traits & (OCRISCV_JIT_TRAIT_LAZY_S32 | OCRISCV_JIT_TRAIT_WORD_PROD)) != 0ULL) {
+        if ((traits & (AEROVM_JIT_TRAIT_LAZY_S32 | AEROVM_JIT_TRAIT_WORD_PROD)) != 0ULL) {
             uint32_t h = jit_pass_run_upper32_elision(&ctx, NULL);
             g_jit_pass_slots[1].invocations++;
             g_jit_pass_slots[1].hits += (uint64_t)h;
         }
-        if (((cap_mask & OCRISCV_JIT_CAP_ROR) != 0ULL) &&
-            ((traits & (OCRISCV_JIT_TRAIT_IMM_SHIFT2 | OCRISCV_JIT_TRAIT_LEN_GE_3)) ==
-             (OCRISCV_JIT_TRAIT_IMM_SHIFT2 | OCRISCV_JIT_TRAIT_LEN_GE_3))) {
+        if (((cap_mask & AEROVM_JIT_CAP_ROR) != 0ULL) &&
+            ((traits & (AEROVM_JIT_TRAIT_IMM_SHIFT2 | AEROVM_JIT_TRAIT_LEN_GE_3)) ==
+             (AEROVM_JIT_TRAIT_IMM_SHIFT2 | AEROVM_JIT_TRAIT_LEN_GE_3))) {
             uint32_t h = jit_pass_run_fuse_rotate(&ctx, NULL);
             g_jit_pass_slots[2].invocations++;
             g_jit_pass_slots[2].hits += (uint64_t)h;
         }
-        if (((cap_mask & OCRISCV_JIT_CAP_NOT_COMBINE) != 0ULL) &&
-            ((traits & (OCRISCV_JIT_TRAIT_NOT_IMM | OCRISCV_JIT_TRAIT_LEN_GE_2)) ==
-             (OCRISCV_JIT_TRAIT_NOT_IMM | OCRISCV_JIT_TRAIT_LEN_GE_2))) {
+        if (((cap_mask & AEROVM_JIT_CAP_NOT_COMBINE) != 0ULL) &&
+            ((traits & (AEROVM_JIT_TRAIT_NOT_IMM | AEROVM_JIT_TRAIT_LEN_GE_2)) ==
+             (AEROVM_JIT_TRAIT_NOT_IMM | AEROVM_JIT_TRAIT_LEN_GE_2))) {
             uint32_t h = jit_pass_run_fuse_not_logic(&ctx, NULL);
             g_jit_pass_slots[3].invocations++;
             g_jit_pass_slots[3].hits += (uint64_t)h;
         }
-        if (((cap_mask & OCRISCV_JIT_CAP_ADDR_ZEXT) != 0ULL) &&
-            ((traits & (OCRISCV_JIT_TRAIT_IMM_SHIFT2 | OCRISCV_JIT_TRAIT_LEN_GE_3)) ==
-             (OCRISCV_JIT_TRAIT_IMM_SHIFT2 | OCRISCV_JIT_TRAIT_LEN_GE_3))) {
+        if (((cap_mask & AEROVM_JIT_CAP_ADDR_ZEXT) != 0ULL) &&
+            ((traits & (AEROVM_JIT_TRAIT_IMM_SHIFT2 | AEROVM_JIT_TRAIT_LEN_GE_3)) ==
+             (AEROVM_JIT_TRAIT_IMM_SHIFT2 | AEROVM_JIT_TRAIT_LEN_GE_3))) {
             uint32_t h = jit_pass_run_fuse_scaled_addr(&ctx, NULL);
             g_jit_pass_slots[4].invocations++;
             g_jit_pass_slots[4].hits += (uint64_t)h;
         }
-        if (((cap_mask & OCRISCV_JIT_CAP_BITFIELD_EXT) != 0ULL) &&
-            ((traits & (OCRISCV_JIT_TRAIT_IMM_SHIFT1 | OCRISCV_JIT_TRAIT_LEN_GE_2)) ==
-             (OCRISCV_JIT_TRAIT_IMM_SHIFT1 | OCRISCV_JIT_TRAIT_LEN_GE_2))) {
+        if (((cap_mask & AEROVM_JIT_CAP_BITFIELD_EXT) != 0ULL) &&
+            ((traits & (AEROVM_JIT_TRAIT_IMM_SHIFT1 | AEROVM_JIT_TRAIT_LEN_GE_2)) ==
+             (AEROVM_JIT_TRAIT_IMM_SHIFT1 | AEROVM_JIT_TRAIT_LEN_GE_2))) {
             uint32_t h = jit_pass_run_fuse_bitfield(&ctx, NULL);
             g_jit_pass_slots[5].invocations++;
             g_jit_pass_slots[5].hits += (uint64_t)h;
         }
-        if (((cap_mask & OCRISCV_JIT_CAP_WIDTH_EXT) != 0ULL) &&
-            ((traits & (OCRISCV_JIT_TRAIT_IMM_SHIFT2 | OCRISCV_JIT_TRAIT_LEN_GE_2)) ==
-             (OCRISCV_JIT_TRAIT_IMM_SHIFT2 | OCRISCV_JIT_TRAIT_LEN_GE_2))) {
+        if (((cap_mask & AEROVM_JIT_CAP_WIDTH_EXT) != 0ULL) &&
+            ((traits & (AEROVM_JIT_TRAIT_IMM_SHIFT2 | AEROVM_JIT_TRAIT_LEN_GE_2)) ==
+             (AEROVM_JIT_TRAIT_IMM_SHIFT2 | AEROVM_JIT_TRAIT_LEN_GE_2))) {
             uint32_t h = jit_pass_run_fuse_width_ext(&ctx, NULL);
             g_jit_pass_slots[6].invocations++;
             g_jit_pass_slots[6].hits += (uint64_t)h;
         }
-        if (((cap_mask & OCRISCV_JIT_CAP_INT_MADD) != 0ULL) &&
-            ((traits & (OCRISCV_JIT_TRAIT_MUL | OCRISCV_JIT_TRAIT_LEN_GE_2)) ==
-             (OCRISCV_JIT_TRAIT_MUL | OCRISCV_JIT_TRAIT_LEN_GE_2))) {
+        if (((cap_mask & AEROVM_JIT_CAP_INT_MADD) != 0ULL) &&
+            ((traits & (AEROVM_JIT_TRAIT_MUL | AEROVM_JIT_TRAIT_LEN_GE_2)) ==
+             (AEROVM_JIT_TRAIT_MUL | AEROVM_JIT_TRAIT_LEN_GE_2))) {
             uint32_t h = jit_pass_run_fuse_int_madd(&ctx, NULL);
             g_jit_pass_slots[7].invocations++;
             g_jit_pass_slots[7].hits += (uint64_t)h;
         }
-        if (((cap_mask & OCRISCV_JIT_CAP_LOAD_BURST) != 0ULL) &&
-            ((traits & (OCRISCV_JIT_TRAIT_MULTI_LOAD | OCRISCV_JIT_TRAIT_LEN_GE_2)) ==
-             (OCRISCV_JIT_TRAIT_MULTI_LOAD | OCRISCV_JIT_TRAIT_LEN_GE_2))) {
+        if (((cap_mask & AEROVM_JIT_CAP_LOAD_BURST) != 0ULL) &&
+            ((traits & (AEROVM_JIT_TRAIT_MULTI_LOAD | AEROVM_JIT_TRAIT_LEN_GE_2)) ==
+             (AEROVM_JIT_TRAIT_MULTI_LOAD | AEROVM_JIT_TRAIT_LEN_GE_2))) {
             uint32_t h = jit_pass_run_load_burst(&ctx, NULL);
             g_jit_pass_slots[8].invocations++;
             g_jit_pass_slots[8].hits += (uint64_t)h;
@@ -402,7 +402,7 @@ static inline void jit_run_opt_pipeline(const jit_insn_t *insns, uint32_t count,
         if ((traits & ap->req_tb_traits) != ap->req_tb_traits) continue;
         if ((cap_mask & ap->req_target_caps) != ap->req_target_caps) continue;
         if (ap->run == jit_pass_run_upper32_elision &&
-            (traits & (OCRISCV_JIT_TRAIT_LAZY_S32 | OCRISCV_JIT_TRAIT_WORD_PROD)) == 0ULL) {
+            (traits & (AEROVM_JIT_TRAIT_LAZY_S32 | AEROVM_JIT_TRAIT_WORD_PROD)) == 0ULL) {
             continue;
         }
         uint32_t h = ap->run(&ctx, ap->user);
@@ -421,4 +421,4 @@ static inline void jit_build_opt_plan(const jit_insn_t *insns, unsigned count,
                          0ULL, 0U, false, plan);
 }
 
-#endif /* OCRISCV_JIT_PASS_MANAGER_H */
+#endif /* AEROVM_JIT_PASS_MANAGER_H */

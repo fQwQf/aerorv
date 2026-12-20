@@ -1,12 +1,12 @@
 /*
  * Pass 100 (`s32-domain`): Forward Sign-Extended 32-Bit Domain Analysis
  */
-#ifndef OCRISCV_JIT_PASS_S32_DOMAIN_H
-#define OCRISCV_JIT_PASS_S32_DOMAIN_H
+#ifndef AEROVM_JIT_PASS_S32_DOMAIN_H
+#define AEROVM_JIT_PASS_S32_DOMAIN_H
 
 #include "jit_pass_helpers.h"
 
-static inline uint32_t jit_pass_run_s32_domain(ocriscv_jit_opt_ctx_t *ctx, void *user) {
+static inline uint32_t jit_pass_run_s32_domain(aerovm_jit_opt_ctx_t *ctx, void *user) {
     (void)user;
     if (!ctx->lazy_s32 || ctx->count == 0U) return 0U;
     const jit_insn_t *insns = ctx->insns;
@@ -75,4 +75,4 @@ static inline uint32_t jit_pass_run_s32_domain(ocriscv_jit_opt_ctx_t *ctx, void 
     return 1U;
 }
 
-#endif /* OCRISCV_JIT_PASS_S32_DOMAIN_H */
+#endif /* AEROVM_JIT_PASS_S32_DOMAIN_H */

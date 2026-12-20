@@ -1,5 +1,5 @@
 /*
- * OC-RISC-V Host OS Executable Memory & Cache-Coherency HAL
+ * AeroVM Host OS Executable Memory & Cache-Coherency HAL
  *
  * Isolates all OS-specific executable memory allocation, W^X per-thread write
  * protection, and instruction-cache invalidation away from ISA codegen backends:
@@ -11,10 +11,10 @@
  *   - Linux x86-64 / POSIX: mmap(PROT_READ|PROT_WRITE|PROT_EXEC) (+ __builtin___clear_cache
  *                           on non-x86 architectures when running external backend plugins)
  */
-#ifndef OCRISCV_JIT_OS_MEM_H
-#define OCRISCV_JIT_OS_MEM_H
+#ifndef AEROVM_JIT_OS_MEM_H
+#define AEROVM_JIT_OS_MEM_H
 
-#include "../ocriscv_jit.h"
+#include "../aerovm_jit.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -62,7 +62,7 @@ static inline bool rv64_jit_os_alloc(rv64_jit_state_t *jit, uint32_t size) {
     rv64_jit_os_write_protect(false);
     return true;
 #elif defined(__linux__) && defined(__aarch64__) && !defined(__AARCH64EB__)
-    int fd = memfd_create("ocriscv-jit", MFD_CLOEXEC);
+    int fd = memfd_create("aerovm-jit", MFD_CLOEXEC);
     if (fd < 0) return false;
     void *rx = MAP_FAILED;
     uint8_t *rw = (uint8_t *)MAP_FAILED;
@@ -187,4 +187,4 @@ static inline void rv64_jit_os_publish_range(rv64_jit_state_t *jit, uint32_t fro
 #endif
 }
 
-#endif /* OCRISCV_JIT_OS_MEM_H */
+#endif /* AEROVM_JIT_OS_MEM_H */

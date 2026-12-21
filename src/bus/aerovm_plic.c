@@ -6,8 +6,8 @@
 #include <string.h>
 
 #define PLIC_NUM_SOURCES 64
-#define PLIC_MAX_HARTS 8
-#define PLIC_NUM_CONTEXTS 16
+#define PLIC_MAX_HARTS 16
+#define PLIC_NUM_CONTEXTS 32
 #define PLIC_PENDING_OFFSET 0x0001000ULL
 #define PLIC_PENDING_HI_OFFSET 0x0001004ULL
 #define PLIC_ENABLE_BASE_OFFSET 0x0002000ULL
@@ -70,12 +70,29 @@ static int plic_find_highest_pending(const aerovm_plic_t *plic, int ctx) {
     return best_irq;
 }
 
+static uint32_t liointc_core_status(const aerovm_plic_t *p, int hart) {
+    if (p == NULL || hart < 0 || hart >= 4) return 0U;
+    uint32_t active = (uint32_t)p->irq_levels & p->liointc_en;
+    if (active == 0U) return 0U;
+    uint32_t out = 0U;
+    uint32_t hbit = 1U << (uint32_t)hart;
+    uint32_t m = active;
+    while (m != 0U) {
+        uint32_t irq = (uint32_t)__builtin_ctz(m);
+        m &= m - 1U;
+        uint32_t cores = (uint32_t)(p->liointc_route[irq] & 0x0FU);
+        if (cores == 0U) cores = 1U;
+        if ((cores & hbit) != 0U) out |= (1U << irq);
+    }
+    return out;
+}
+
 uint64_t aerovm_plic_pending_mip_bits(const aerovm_plic_t *plic, int hart) {
     if (plic == NULL || hart < 0 || hart >= plic->num_harts) return 0ULL;
     uint64_t bits = 0ULL;
     if (plic_find_highest_pending(plic, hart * 2) != 0) bits |= AEROVM_MIP_MEIP;
     if (plic_find_highest_pending(plic, hart * 2 + 1) != 0) bits |= AEROVM_MIP_SEIP;
-    if (hart == 0 && ((uint32_t)plic->irq_levels & plic->liointc_en) != 0U) {
+    if (hart < 4 && liointc_core_status(plic, hart) != 0U) {
         bits |= AEROVM_MIP_MEIP;
     }
     return bits;
@@ -328,8 +345,11 @@ static uint32_t liointc_read32(aerovm_plic_t *p, uint64_t off) {
                ((uint32_t)p->liointc_route[base + 3U] << 24);
     }
     switch (off & ~3ULL) {
-    case 0x20ULL:
-    case 0x40ULL: return (uint32_t)p->irq_levels & p->liointc_en;
+    case 0x20ULL: return (uint32_t)p->irq_levels & p->liointc_en;
+    case 0x40ULL: return liointc_core_status(p, 0);
+    case 0x48ULL: return liointc_core_status(p, 1);
+    case 0x50ULL: return liointc_core_status(p, 2);
+    case 0x58ULL: return liointc_core_status(p, 3);
     case 0x24ULL: return p->liointc_en;
     case 0x30ULL: return p->liointc_pol;
     case 0x34ULL: return p->liointc_edge;

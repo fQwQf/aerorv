@@ -36,7 +36,7 @@ extern "C" {
 
 /* Executable code buffer sizes (lazy demand-paged on Linux & Windows; 0 extra RAM when secondary hart unused) */
 #define RV_JIT_CODE_CAP           (128U * 1024U * 1024U)
-#define RV_JIT_SECONDARY_CODE_CAP (32U * 1024U * 1024U)
+#define RV_JIT_SECONDARY_CODE_CAP (128U * 1024U * 1024U)
 #if RV_JIT_A64
 /* Allow 255 instructions, including worst-case atomic/vector slow exits. */
 #define RV_JIT_MAX_TB_BYTES       262144U
@@ -313,7 +313,7 @@ static inline void rv64_jit_smc_write_range_machine(aerovm_vm_core_t *m, uint64_
     if (m == NULL || len == 0U) {
         return;
     }
-    uint8_t *map = m->smc_code_page_4k;
+    uint16_t *map = m->smc_code_page_4k;
     uint32_t map_len = m->smc_code_page_4k_len;
     if (map == NULL || map_len == 0U) {
         return;
@@ -337,7 +337,7 @@ static inline void rv64_jit_smc_write_range(aerovm_cpu_t *ctx, uint64_t ram_off,
         return;
     }
     aerovm_vm_core_t *m = ctx->machine;
-    uint8_t *map = m->smc_code_page_4k;
+    uint16_t *map = m->smc_code_page_4k;
     uint32_t map_len = m->smc_code_page_4k_len;
     if (map == NULL || map_len == 0U) {
         return;

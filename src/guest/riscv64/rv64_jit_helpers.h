@@ -847,6 +847,10 @@ static void destroy_machine(aerovm_vm_core_t *m) {
     m->pages = NULL;
     free(m->smc_code_page_4k);
     m->smc_code_page_4k = NULL;
+    free(m->smp_res_page_4k);
+    m->smp_res_page_4k = NULL;
+    free(m->smp_w_slot_4k);
+    m->smp_w_slot_4k = NULL;
     free(m->fast_uart_tx_ring);
     m->fast_uart_tx_ring = NULL;
     free(m);
@@ -878,11 +882,14 @@ static aerovm_vm_core_t *create_machine(uint64_t ramBase, uint64_t ramSize, uint
         }
     }
     m->smc_code_page_4k_len = smc_page_count_for_size(ramSize);
-    m->smc_code_page_4k = (uint8_t *)calloc(m->smc_code_page_4k_len, 1U);
-    if (m->smc_code_page_4k == NULL) {
+    m->smc_code_page_4k = (uint16_t *)calloc(m->smc_code_page_4k_len, sizeof(uint16_t));
+    m->smp_res_page_4k  = (uint16_t *)calloc(m->smc_code_page_4k_len, sizeof(uint16_t));
+    m->smp_w_slot_4k    = (uint32_t *)malloc((size_t)m->smc_code_page_4k_len * sizeof(uint32_t));
+    if (m->smc_code_page_4k == NULL || m->smp_res_page_4k == NULL || m->smp_w_slot_4k == NULL) {
         destroy_machine(m);
         return NULL;
     }
+    memset(m->smp_w_slot_4k, 0xFF, (size_t)m->smc_code_page_4k_len * sizeof(uint32_t));
     for (uint32_t h = 0U; h < numHarts; h++) {
         m->clint_mtimecmp[h] = UINT64_MAX;
         m->clint_stimecmp[h] = UINT64_MAX;
@@ -982,6 +989,10 @@ static int32_t run_hart_slice_core_raw(
             ctx->clint_insn_accum -= 256U;
             mtime += ticks_per_256;
         }
+        if (m != NULL) {
+            m->clint_stimecmp[ctx->hart_id] = stimecmp;
+            m->clint_sbi_timer_armed[ctx->hart_id] = sbi_timer_armed ? 1U : 0U;
+        }
         clint_sync_to_cpu(ctx, mtime, mtimecmp, stimecmp, sbi_timer_armed, msip);
     } else {
         ctx->mtime_live_wallclock = 0U;
@@ -1005,7 +1016,7 @@ static int32_t run_hart_slice_core_raw(
         uint32_t qspins = 0U;
         while (__atomic_load_n(&ctx->machine->jit_qsbr_active, __ATOMIC_ACQUIRE) != 0U) {
             uint64_t ep = __atomic_load_n(&ctx->machine->jit_qsbr_epoch, __ATOMIC_ACQUIRE);
-            __atomic_store_n(&ctx->machine->jit_qs_epoch[ctx->hart_id], ep, __ATOMIC_RELEASE);
+            __atomic_store_n(&ctx->machine->hart_sync[ctx->hart_id].jit_qs_epoch, ep, __ATOMIC_RELEASE);
             if (++qspins >= 64U) {
                 rv_thread_yield();
                 qspins = 0U;
@@ -1225,6 +1236,15 @@ static int32_t run_hart_slice_core_raw(
         int st = execute_insn32(ctx, insn, insn_len, &next_pc, &trap_cause, &trap_tval);
 
         if (RV_LIKELY(st == STEP_OK)) {
+            if (RV_UNLIKELY((insn & 0x7FU) == 0x73U) && has_clint && m != NULL) {
+                uint64_t m_st = m->clint_stimecmp[ctx->hart_id];
+                bool m_arm = (m->clint_sbi_timer_armed[ctx->hart_id] != 0U);
+                if (m_st != stimecmp || m_arm != sbi_timer_armed) {
+                    stimecmp = m_st;
+                    sbi_timer_armed = m_arm;
+                    sbi_timer_dirty = true;
+                }
+            }
             ctx->pc = next_pc;
             ctx->mcycle++;
             ctx->minstret++;

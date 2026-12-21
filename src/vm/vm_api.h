@@ -501,6 +501,67 @@ void aerovm_update_mip_bits(aerovm_machine_t *machine, uint32_t hart,
     }
 }
 
+void aerovm_set_hart_wake_cb(aerovm_machine_t *machine, aerovm_hart_wake_fn fn, void *user) {
+    if (machine == NULL || machine->m == NULL) return;
+    machine->m->on_hart_wake_user = user;
+    __atomic_store_n(&machine->m->on_hart_wake, fn, __ATOMIC_RELEASE);
+}
+
+void aerovm_set_mttcg_active(aerovm_machine_t *machine, bool active) {
+    if (machine == NULL || machine->m == NULL) return;
+    __atomic_store_n(&machine->m->mttcg_active, active ? 1U : 0U, __ATOMIC_SEQ_CST);
+}
+
+void aerovm_request_stop_all(aerovm_machine_t *machine) {
+    if (machine == NULL || machine->m == NULL) return;
+    aerovm_vm_core_t *m = machine->m;
+    for (uint32_t h = 0U; h < m->num_harts; ++h) {
+        if (m->harts[h] != NULL) {
+            __atomic_fetch_or(&m->harts[h]->async_exit_flags, RV_EXIT_FLAG_STOP, __ATOMIC_SEQ_CST);
+        }
+    }
+}
+
+void aerovm_clear_stop_all(aerovm_machine_t *machine) {
+    if (machine == NULL || machine->m == NULL) return;
+    aerovm_vm_core_t *m = machine->m;
+    for (uint32_t h = 0U; h < m->num_harts; ++h) {
+        if (m->harts[h] != NULL) {
+            __atomic_fetch_and(&m->harts[h]->async_exit_flags, ~RV_EXIT_FLAG_STOP, __ATOMIC_SEQ_CST);
+        }
+    }
+}
+
+uint64_t aerovm_hart_wake_irq_mask(const aerovm_machine_t *machine, uint32_t hart) {
+    const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
+    if (ctx == NULL) return 0ULL;
+    if (ctx->arch == AEROVM_ARCH_LOONGARCH64) return RV_MIP_ALL_MASK;
+    uint64_t mie = ctx->mie & RV_MIP_ALL_MASK;
+    return (mie != 0ULL) ? mie : RV_MIP_ALL_MASK;
+}
+
+bool aerovm_hart_has_wake_event(aerovm_machine_t *machine, uint32_t hart, uint64_t now_ticks) {
+    aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
+    if (ctx == NULL) return false;
+    if (ctx->arch == AEROVM_ARCH_LOONGARCH64) {
+        la64_timer_tick(ctx, now_ticks);
+        la64_sync_ext_irq_from_mip(ctx);
+        return la64_pending_irqs(ctx) != 0ULL;
+    }
+    uint64_t mie = ctx->mie & RV_MIP_ALL_MASK;
+    uint64_t eff_mie = (mie != 0ULL) ? mie : RV_MIP_ALL_MASK;
+    return (rv64_mip_load_atomic(ctx) & eff_mie) != 0ULL;
+}
+
+uint64_t aerovm_hart_next_timer_deadline(const aerovm_machine_t *machine, uint32_t hart) {
+    const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
+    if (ctx == NULL) return UINT64_MAX;
+    if (ctx->arch == AEROVM_ARCH_LOONGARCH64) {
+        return ctx->la64.timer_active ? ctx->la64.timer_deadline : UINT64_MAX;
+    }
+    return UINT64_MAX;
+}
+
 uint64_t aerovm_get_mip(const aerovm_machine_t *machine, uint32_t hart) {
     const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
     return (ctx != NULL) ? rv64_mip_load_atomic(ctx) : 0ULL;

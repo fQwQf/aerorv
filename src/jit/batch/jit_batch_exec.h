@@ -250,7 +250,7 @@ int64_t rv64_jit_sha256_rounds(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb_c
 }
 
 static bool rv64_sha_resolve_page_w(aerovm_cpu_t *ctx, uint64_t page, rv64_sha_page_t *out) {
-    if (ctx == NULL || ctx->machine == NULL || !ctx->softmmu_initialized || ctx->machine->num_harts != 1U) return false;
+    if (ctx == NULL || ctx->machine == NULL || !ctx->softmmu_initialized) return false;
     rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[ctx->softmmu_ctx_cur];
     int bank = rv64_sha_softmmu_bank(ctx);
     uint32_t idx = (uint32_t)((page >> 12) & RV_SOFTMMU_MASK);
@@ -272,6 +272,14 @@ static bool rv64_sha_resolve_page_w(aerovm_cpu_t *ctx, uint64_t page, rv64_sha_p
     if (RV_UNLIKELY(ctx->res_valid != 0 && (pa & ~0xFFFULL) == (ctx->res_addr & ~0xFFFULL))) return false;
     aerovm_vm_core_t *m = ctx->machine;
     if (pa < m->ram_base || pa - m->ram_base >= m->ram_size) return false;
+    if (m->num_harts > 1U) {
+        uint32_t p4k = (uint32_t)((pa - m->ram_base) >> 12);
+        if (p4k < m->smc_code_page_4k_len &&
+            ((m->smc_code_page_4k != NULL && __atomic_load_n(&m->smc_code_page_4k[p4k], __ATOMIC_ACQUIRE) != 0U) ||
+             (m->smp_res_page_4k != NULL && __atomic_load_n(&m->smp_res_page_4k[p4k], __ATOMIC_ACQUIRE) != 0U))) {
+            return false;
+        }
+    }
     out->page = page;
     out->host = (uint8_t *)((uintptr_t)page + e->addend);
     return true;
@@ -540,7 +548,6 @@ static const uint8_t rv64_memloop_zero_page[4096] = { 0 };
 int64_t rv64_jit_mem_loop(aerovm_cpu_t *ctx, uint64_t budget, uint64_t meta) {
     if (ctx == NULL || ctx->machine == NULL) return 0;
     aerovm_vm_core_t *m = ctx->machine;
-    if (m->num_harts != 1U) return 0;
     if (!ctx->softmmu_initialized) return 0;
     if (ctx->privilege == RV_PRIV_M && (ctx->mstatus & RV_MSTATUS_MPRV) != 0ULL) return 0;
     uint32_t tb_count = (uint32_t)(meta & 0xFFFFULL);
@@ -619,8 +626,10 @@ int64_t rv64_jit_mem_loop(aerovm_cpu_t *ctx, uint64_t budget, uint64_t meta) {
         if (!ram_in_bounds(ctx, pa & ~0xFFFULL, 1ULL)) return 0;
         uint64_t off = (pa & ~0xFFFULL) - m->ram_base;
         uint32_t p4k = (uint32_t)(off >> 12);
-        if (m->smc_code_page_4k != NULL && p4k < m->smc_code_page_4k_len &&
-            __atomic_load_n(&m->smc_code_page_4k[p4k], __ATOMIC_ACQUIRE) != 0U) {
+        if (p4k < m->smc_code_page_4k_len &&
+            ((m->smc_code_page_4k != NULL && __atomic_load_n(&m->smc_code_page_4k[p4k], __ATOMIC_ACQUIRE) != 0U) ||
+             (m->num_harts > 1U && m->smp_res_page_4k != NULL &&
+              __atomic_load_n(&m->smp_res_page_4k[p4k], __ATOMIC_ACQUIRE) != 0U))) {
             return 0;
         }
         if (RV_UNLIKELY(ctx->res_valid != 0 && (pa & ~0xFFFULL) == (ctx->res_addr & ~0xFFFULL))) {
@@ -716,6 +725,21 @@ int64_t rv64_jit_mem_loop(aerovm_cpu_t *ctx, uint64_t budget, uint64_t meta) {
         if (val_reg != 0U) ctx->regs[val_reg] = last_val;
         ctx->regs[src_reg] = src_va + bytes;
     }
+    if (m->num_harts > 1U) {
+        for (uint32_t i = 0U; i < dst_pages; ++i) {
+            uint32_t p4k = (uint32_t)((dst_pa_page[i] - m->ram_base) >> 12);
+            if (p4k < m->smc_code_page_4k_len) {
+                if (m->smc_code_page_4k != NULL &&
+                    __atomic_load_n(&m->smc_code_page_4k[p4k], __ATOMIC_SEQ_CST) != 0U) {
+                    rv64_smc_notify_write_page(ctx, m, p4k);
+                }
+                if (m->smp_res_page_4k != NULL &&
+                    __atomic_load_n(&m->smp_res_page_4k[p4k], __ATOMIC_SEQ_CST) != 0U) {
+                    invalidate_reservation(ctx, dst_pa_page[i], 4096ULL);
+                }
+            }
+        }
+    }
     ctx->regs[dst_reg] = dst_va + bytes;
     if (!is_ptr_limit) {
         ctx->regs[count_reg] = count - iters;
@@ -730,7 +754,6 @@ int64_t rv64_jit_mem_loop(aerovm_cpu_t *ctx, uint64_t budget, uint64_t meta) {
 int64_t rv64_jit_byte_scan_loop(aerovm_cpu_t *ctx, uint64_t budget, uint64_t meta) {
     if (ctx == NULL || ctx->machine == NULL) return 0;
     aerovm_vm_core_t *m = ctx->machine;
-    if (m->num_harts != 1U || ctx->res_valid != 0) return 0;
     if (!ctx->softmmu_initialized) return 0;
     if (ctx->privilege == RV_PRIV_M && (ctx->mstatus & RV_MSTATUS_MPRV) != 0ULL) return 0;
 

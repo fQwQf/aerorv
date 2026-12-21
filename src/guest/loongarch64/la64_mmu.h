@@ -106,9 +106,9 @@ static void aerovm_la64_softmmu_sync_active(aerovm_cpu_t *ctx) {
     ctx->softmmu_ctx_cur = c;
     ctx->softmmu_r_active = sc->r[b];
     ctx->softmmu_w_active = sc->w[b];
-    bool smp_res = (ctx->machine != NULL && ctx->machine->num_harts > 1U &&
-                    __atomic_load_n(&ctx->machine->smp_res_mask, __ATOMIC_ACQUIRE) != 0U);
-    ctx->softmmu_w_fast = (ctx->res_valid || smp_res)
+    bool is_1hart_res = ((ctx->machine == NULL || ctx->machine->num_harts <= 1U) &&
+                         ctx->res_valid != 0);
+    ctx->softmmu_w_fast = is_1hart_res
                               ? (rv64_softmmu_entry_t *)ctx->softmmu_empty
                               : sc->w[b];
     ctx->softmmu_r_pa_active = sc->r_pa[b];
@@ -662,16 +662,11 @@ static uint8_t *aerovm_la64_softmmu_fill_w(aerovm_cpu_t *ctx, uint64_t va, uint6
         return NULL;
     }
     aerovm_vm_core_t *m = ctx->machine;
-    if (RV_UNLIKELY(!is_sc && m->num_harts > 1U &&
-                    (ctx->res_valid != 0 || __atomic_load_n(&m->smp_res_mask, __ATOMIC_ACQUIRE) != 0U))) {
-        return NULL;
-    }
-
     uint32_t c = ctx->softmmu_ctx_cur;
     rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
     int bank = la64_softmmu_bank(ctx);
     uint32_t idx = (uint32_t)((va_page >> 12) & RV_SOFTMMU_MASK);
-    if (RV_UNLIKELY(!is_sc && ctx->res_valid != 0)) {
+    if (RV_UNLIKELY(!is_sc && m->num_harts == 1U && ctx->res_valid != 0)) {
         if (__atomic_load_n(&sc->w[bank][idx].tag, __ATOMIC_ACQUIRE) == va_page &&
             sc->w_pa[bank][idx] != (ctx->res_addr & ~0xFFFULL)) {
             return (uint8_t *)((uintptr_t)va + sc->w[bank][idx].addend);
@@ -687,7 +682,8 @@ static uint8_t *aerovm_la64_softmmu_fill_w(aerovm_cpu_t *ctx, uint64_t va, uint6
         return NULL;
     }
     uint64_t pa_page = pa & ~0xFFFULL;
-    if (RV_UNLIKELY(!is_sc && ctx->res_valid != 0 && pa_page == (ctx->res_addr & ~0xFFFULL))) {
+    if (RV_UNLIKELY(!is_sc && m->num_harts == 1U && ctx->res_valid != 0 &&
+                    pa_page == (ctx->res_addr & ~0xFFFULL))) {
         return NULL;
     }
     if (m->ram_size < 4096ULL || (pa_page - m->ram_base) > m->ram_size - 4096ULL) {
@@ -699,11 +695,15 @@ static uint8_t *aerovm_la64_softmmu_fill_w(aerovm_cpu_t *ctx, uint64_t va, uint6
     }
     uint64_t ram_off = pa_page - m->ram_base;
     uint32_t page4k = (uint32_t)(ram_off >> 12);
-    if (RV_UNLIKELY(m->smc_code_page_4k != NULL && page4k < m->smc_code_page_4k_len &&
-                    __atomic_load_n(&m->smc_code_page_4k[page4k], __ATOMIC_ACQUIRE) != 0U)) {
-        sc->w_pa[bank][idx] = pa_page;
-        __atomic_store_n(&sc->w[bank][idx].tag, va_page | RV_SOFTMMU_SLOW_BIT, __ATOMIC_RELEASE);
+    bool slow_pg = (m->smc_code_page_4k != NULL && page4k < m->smc_code_page_4k_len &&
+                    __atomic_load_n(&m->smc_code_page_4k[page4k], __ATOMIC_ACQUIRE) != 0U) ||
+                   (!is_sc && m->num_harts > 1U && m->smp_res_page_4k != NULL &&
+                    page4k < m->smc_code_page_4k_len &&
+                    __atomic_load_n(&m->smp_res_page_4k[page4k], __ATOMIC_ACQUIRE) != 0U);
+    if (RV_UNLIKELY(slow_pg)) {
+        __atomic_store_n(&sc->w_pa[bank][idx], pa_page, __ATOMIC_RELEASE);
         __atomic_store_n(&sc->w_dirty[bank], sc->w_dirty[bank] | (1ULL << (idx >> 6)), __ATOMIC_RELEASE);
+        __atomic_store_n(&sc->w[bank][idx].tag, va_page | RV_SOFTMMU_SLOW_BIT, __ATOMIC_RELEASE);
         return NULL;
     }
     if (hp == NULL) {
@@ -713,18 +713,26 @@ static uint8_t *aerovm_la64_softmmu_fill_w(aerovm_cpu_t *ctx, uint64_t va, uint6
         hp = backing + (ram_off & 0xF000ULL);
     }
 
+    if (m->num_harts > 1U) {
+        rv64_smp_record_w_slot(m, page4k, idx);
+    }
     intptr_t addend = (intptr_t)((uintptr_t)hp - (uintptr_t)va_page);
-    sc->w_pa[bank][idx] = pa_page;
+    __atomic_store_n(&sc->w_pa[bank][idx], pa_page, __ATOMIC_SEQ_CST);
     sc->w[bank][idx].addend = addend;
-    __atomic_store_n(&sc->w[bank][idx].tag, va_page, __ATOMIC_SEQ_CST);
     __atomic_store_n(&sc->w_dirty[bank], sc->w_dirty[bank] | (1ULL << (idx >> 6)), __ATOMIC_SEQ_CST);
-    if (m->num_harts > 1U && m->smc_code_page_4k != NULL && page4k < m->smc_code_page_4k_len &&
-        __atomic_load_n(&m->smc_code_page_4k[page4k], __ATOMIC_SEQ_CST) != 0U) {
-        __atomic_store_n(&sc->w[bank][idx].tag, va_page | RV_SOFTMMU_SLOW_BIT, __ATOMIC_SEQ_CST);
-        return NULL;
+    __atomic_store_n(&sc->w[bank][idx].tag, va_page, __ATOMIC_SEQ_CST);
+    if (m->num_harts > 1U && page4k < m->smc_code_page_4k_len) {
+        bool slow_after = (m->smc_code_page_4k != NULL &&
+                           __atomic_load_n(&m->smc_code_page_4k[page4k], __ATOMIC_SEQ_CST) != 0U) ||
+                          (!is_sc && m->smp_res_page_4k != NULL &&
+                           __atomic_load_n(&m->smp_res_page_4k[page4k], __ATOMIC_SEQ_CST) != 0U);
+        if (RV_UNLIKELY(slow_after)) {
+            __atomic_store_n(&sc->w[bank][idx].tag, va_page | RV_SOFTMMU_SLOW_BIT, __ATOMIC_SEQ_CST);
+            return NULL;
+        }
     }
 
-    if (m->num_harts == 1U && !is_sc && ctx->res_valid == 0 &&
+    if (!is_sc && (m->num_harts > 1U || ctx->res_valid == 0) &&
         m->ram_size >= (1ULL << 16) && (m->ram_base & 0xFFFFULL) == 0ULL) {
         bool is_direct = !la64_is_paged(ctx);
         if (!is_direct) {
@@ -747,23 +755,53 @@ static uint8_t *aerovm_la64_softmmu_fill_w(aerovm_cpu_t *ctx, uint64_t va, uint6
                     uint8_t *backing = __atomic_load_n(&m->pages[slot_idx], __ATOMIC_ACQUIRE);
                     uint64_t va_slot = va_page & ~0xFFFFULL;
                     if (backing != NULL && (intptr_t)((uintptr_t)backing - (uintptr_t)va_slot) == addend) {
-                        uint8_t *smc = m->smc_code_page_4k;
+                        uint16_t *smc = m->smc_code_page_4k;
+                        uint16_t *res_map = m->smp_res_page_4k;
                         uint32_t smc_len = m->smc_code_page_4k_len;
                         uint64_t dirty = sc->w_dirty[bank];
-                        for (uint32_t i = 0U; i < 16U; ++i) {
-                            uint64_t vs = va_slot + ((uint64_t)i << 12);
-                            uint64_t ps = pa_slot + ((uint64_t)i << 12);
-                            uint32_t idx_i = (uint32_t)((vs >> 12) & RV_SOFTMMU_MASK);
-                            uint32_t pa4k = (uint32_t)((ps - m->ram_base) >> 12);
-                            bool code = (smc != NULL && pa4k < smc_len &&
-                                         __atomic_load_n(&smc[pa4k], __ATOMIC_ACQUIRE) != 0U);
-                            sc->w_pa[bank][idx_i] = ps;
-                            sc->w[bank][idx_i].addend = code ? 0 : addend;
-                            __atomic_store_n(&sc->w[bank][idx_i].tag,
-                                             code ? (vs | RV_SOFTMMU_SLOW_BIT) : vs, __ATOMIC_RELEASE);
-                            dirty |= (1ULL << (idx_i >> 6));
+                        if (m->num_harts == 1U) {
+                            for (uint32_t i = 0U; i < 16U; ++i) {
+                                uint64_t vs = va_slot + ((uint64_t)i << 12);
+                                uint64_t ps = pa_slot + ((uint64_t)i << 12);
+                                uint32_t idx_i = (uint32_t)((vs >> 12) & RV_SOFTMMU_MASK);
+                                uint32_t pa4k = (uint32_t)((ps - m->ram_base) >> 12);
+                                bool code = (smc != NULL && pa4k < smc_len &&
+                                             __atomic_load_n(&smc[pa4k], __ATOMIC_ACQUIRE) != 0U);
+                                sc->w_pa[bank][idx_i] = ps;
+                                sc->w[bank][idx_i].addend = code ? 0 : addend;
+                                __atomic_store_n(&sc->w[bank][idx_i].tag,
+                                                 code ? (vs | RV_SOFTMMU_SLOW_BIT) : vs, __ATOMIC_RELEASE);
+                                dirty |= 1ULL << (idx_i >> 6);
+                            }
+                            __atomic_store_n(&sc->w_dirty[bank], dirty, __ATOMIC_RELEASE);
+                        } else {
+                            for (uint32_t i = 0U; i < 16U; ++i) {
+                                uint64_t vs = va_slot + ((uint64_t)i << 12);
+                                uint64_t ps = pa_slot + ((uint64_t)i << 12);
+                                uint32_t idx_i = (uint32_t)((vs >> 12) & RV_SOFTMMU_MASK);
+                                uint32_t pa4k = (uint32_t)((ps - m->ram_base) >> 12);
+                                bool slow_i = (smc != NULL && pa4k < smc_len &&
+                                               __atomic_load_n(&smc[pa4k], __ATOMIC_ACQUIRE) != 0U) ||
+                                              (res_map != NULL && pa4k < smc_len &&
+                                               __atomic_load_n(&res_map[pa4k], __ATOMIC_ACQUIRE) != 0U);
+                                if (!slow_i) {
+                                    rv64_smp_record_w_slot(m, pa4k, idx_i);
+                                }
+                                __atomic_store_n(&sc->w_pa[bank][idx_i], ps, __ATOMIC_SEQ_CST);
+                                sc->w[bank][idx_i].addend = slow_i ? 0 : addend;
+                                dirty |= 1ULL << (idx_i >> 6);
+                                __atomic_store_n(&sc->w_dirty[bank], dirty, __ATOMIC_SEQ_CST);
+                                __atomic_store_n(&sc->w[bank][idx_i].tag,
+                                                 slow_i ? (vs | RV_SOFTMMU_SLOW_BIT) : vs, __ATOMIC_SEQ_CST);
+                                if (!slow_i && pa4k < smc_len) {
+                                    if ((smc != NULL && __atomic_load_n(&smc[pa4k], __ATOMIC_SEQ_CST) != 0U) ||
+                                        (res_map != NULL && __atomic_load_n(&res_map[pa4k], __ATOMIC_SEQ_CST) != 0U)) {
+                                        sc->w[bank][idx_i].addend = 0;
+                                        __atomic_store_n(&sc->w[bank][idx_i].tag, vs | RV_SOFTMMU_SLOW_BIT, __ATOMIC_SEQ_CST);
+                                    }
+                                }
+                            }
                         }
-                        __atomic_store_n(&sc->w_dirty[bank], dirty, __ATOMIC_RELEASE);
                     }
                 }
             }

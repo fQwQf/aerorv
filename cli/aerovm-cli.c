@@ -171,7 +171,7 @@ static void usage(FILE *out, const char *prog) {
         "  --sram BASE:SIZE  attach auxiliary 4K-aligned SRAM region (up to 4)\n"
         "  --rom BASE:SIZE   attach auxiliary 4K-aligned read-only BootROM region\n"
         "  --dma             attach SoC scatter/CRC32 DMA engine (0x10014000, IRQ 22)\n"
-        "  --harts N         hart count 1..8 (default 1)\n"
+        "  --harts N         hart count 1..16 (default 1)\n"
         "  --no-jit          disable the JIT and use the C interpreter\n"
         "  --jit-list-passes     list built-in + plugin Pass-1.5 JIT optimization passes\n"
         "  --jit-disable-pass P  disable comma-separated optimization pass(es) (or 'all')\n"
@@ -417,10 +417,18 @@ static void cli_print_jit_backends(FILE *out) {
 
 static void cli_print_jit_stats(FILE *out, const aerovm_machine_t *m) {
     const aerovm_jit_backend_t *act = aerovm_jit_active_backend();
-    fprintf(out, "=== JIT Pipeline Telemetry (backend=%s, compiled_tbs=%d, jit_steps=%" PRIu64 ") ===\n",
+    int64_t total_tbs = 0;
+    uint64_t total_steps = 0ULL;
+    if (m != NULL) {
+        uint32_t nh_s = aerovm_num_harts(m);
+        for (uint32_t h = 0U; h < nh_s; ++h) {
+            total_tbs += (int64_t)aerovm_jit_compiled_blocks(m, h);
+            total_steps += aerovm_jit_exec_steps(m, h);
+        }
+    }
+    fprintf(out, "=== JIT Pipeline Telemetry (backend=%s, compiled_tbs=%" PRId64 ", jit_steps=%" PRIu64 ") ===\n",
             (act != NULL && act->name != NULL) ? act->name : "none",
-            m != NULL ? aerovm_jit_compiled_blocks(m, 0U) : 0,
-            m != NULL ? aerovm_jit_exec_steps(m, 0U) : (uint64_t)0U);
+            total_tbs, total_steps);
     size_t np = aerovm_jit_opt_pass_count();
     for (size_t i = 0U; i < np; ++i) {
         const aerovm_jit_opt_pass_t *p = aerovm_jit_opt_pass_at(i);
@@ -648,7 +656,7 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
             else if (strcmp(a, "--dtb") == 0) o->dtb_path = v;
             else if (strcmp(a, "--bootargs") == 0) o->bootargs = v;
             else if (strcmp(a, "--harts") == 0) {
-                uint64_t hv = 0; if (!parse_u64(v, &hv) || hv < 1ULL || hv > 8ULL) return false;
+                uint64_t hv = 0; if (!parse_u64(v, &hv) || hv < 1ULL || hv > 16ULL) return false;
                 o->num_harts = (uint32_t)hv; o->harts_explicit = true;
             } else if (strcmp(a, "--virtio-blk") == 0) {
                 uint64_t bv = 0; if (!parse_u64(v, &bv) || bv > 16ULL) return false;

@@ -18,6 +18,7 @@ static void aerovm_la64_reset(aerovm_cpu_t *ctx, uint64_t entry_pc) {
     ctx->pc = entry_pc;
     ctx->cur_va_page = entry_pc & ~0xFFFULL;
     ctx->res_valid = 0;
+    ctx->res_page_4k = UINT32_MAX;
     ctx->res_addr = 0ULL;
     ctx->lr_res_val = 0ULL;
     ctx->pending_ecall_len = 0;
@@ -65,8 +66,11 @@ static inline void la64_sync_ext_irq_from_mip(aerovm_cpu_t *ctx) {
     } else {
         ctx->la64.estat &= ~LA64_ESTAT_IS_HWI0;
     }
-    if (ctx->la64.ipi_status != 0U && (ctx->la64.ipi_status & ctx->la64.ipi_enable) != 0U) {
+    uint32_t ipi_st = __atomic_load_n(&ctx->la64.ipi_status, __ATOMIC_ACQUIRE);
+    if ((ipi_st & ctx->la64.ipi_enable) != 0U) {
         ctx->la64.estat |= LA64_ESTAT_IS_IPI;
+    } else {
+        ctx->la64.estat &= ~LA64_ESTAT_IS_IPI;
     }
 }
 
@@ -426,21 +430,60 @@ static uint32_t la64_cpucfg_read(uint32_t idx) {
     }
 }
 
+static inline uint32_t la64_iocsr_wmask32(uint32_t wmask_dis) {
+    uint32_t m = 0U;
+    for (uint32_t b = 0U; b < 4U; ++b) {
+        if ((wmask_dis & (1U << b)) == 0U) {
+            m |= (0xFFU << (b * 8U));
+        }
+    }
+    return m;
+}
+
+static inline void la64_mailbuf_update_atomic(uint64_t *slot_ptr, uint64_t mask64, uint64_t val64) {
+    uint64_t cur = __atomic_load_n(slot_ptr, __ATOMIC_RELAXED);
+    for (;;) {
+        uint64_t next = (cur & ~mask64) | (val64 & mask64);
+        if (__atomic_compare_exchange_n(slot_ptr, &cur, next, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            return;
+        }
+    }
+}
+
 static uint64_t la64_iocsr_read(aerovm_cpu_t *ctx, uint32_t addr, int width) {
     uint64_t v = 0ULL;
-    switch (addr & ~7U) {
-        case 0x0000U: v = (1ULL << 1) | (1ULL << 2) | (1ULL << 3) | (1ULL << 7); break;
-        case 0x0008U: v = 0x0014C010ULL; break;
-        case 0x0010U: memcpy(&v, "Loongson", 8); break;
-        case 0x0020U: memcpy(&v, "3A5000\0\0", 8); break;
-        case 0x0420U: v = 0ULL; break;
-        case 0x1000U:
-            v = (uint64_t)ctx->la64.ipi_status | ((uint64_t)ctx->la64.ipi_enable << 32);
-            break;
-        case 0x1020U: case 0x1028U: case 0x1030U: case 0x1038U:
-            v = ctx->la64.mailbuf[(addr - 0x1020U) >> 3];
-            break;
-        default: v = 0ULL; break;
+    uint32_t base = addr & ~7U;
+    if (base >= 0x1600U && base < 0x1620U) {
+        uint32_t idx = base - 0x1600U;
+        memcpy(&v, &ctx->la64.extioi_en[idx >> 2], 8U);
+    } else if (base >= 0x1680U && base < 0x16A0U) {
+        uint32_t idx = base - 0x1680U;
+        memcpy(&v, &ctx->la64.extioi_bounce[idx >> 2], 8U);
+    } else if (base >= 0x1800U && base < 0x1820U) {
+        uint32_t idx = base - 0x1800U;
+        memcpy(&v, &ctx->la64.extioi_isr[idx >> 2], 8U);
+    } else if (base >= 0x14A0U && base < 0x14C0U) {
+        memcpy(&v, &ctx->la64.extioi_nodemap[base - 0x14A0U], 8U);
+    } else if (base >= 0x1C00U && base < 0x1D00U) {
+        memcpy(&v, &ctx->la64.extioi_route[base - 0x1C00U], 8U);
+    } else {
+        switch (base) {
+            case 0x0000U: v = (1ULL << 1) | (1ULL << 2) | (1ULL << 3) | (1ULL << 7) | (1ULL << 9); break;
+            case 0x0008U: v = 0x0014C010ULL; break;
+            case 0x0010U: memcpy(&v, "Loongson", 8); break;
+            case 0x0020U: memcpy(&v, "3A5000\0\0", 8); break;
+            case 0x0048U: v = __atomic_load_n(&ctx->la64.iocsr_misc_func, __ATOMIC_ACQUIRE); break;
+            case 0x0420U: v = 0ULL; break;
+            case 0x1000U: {
+                uint32_t st = __atomic_load_n(&ctx->la64.ipi_status, __ATOMIC_ACQUIRE);
+                v = (uint64_t)st | ((uint64_t)ctx->la64.ipi_enable << 32);
+                break;
+            }
+            case 0x1020U: case 0x1028U: case 0x1030U: case 0x1038U:
+                v = __atomic_load_n(&ctx->la64.mailbuf[(base - 0x1020U) >> 3], __ATOMIC_ACQUIRE);
+                break;
+            default: v = 0ULL; break;
+        }
     }
     uint32_t sh = (addr & 7U) * 8U;
     v >>= sh;
@@ -450,33 +493,129 @@ static uint64_t la64_iocsr_read(aerovm_cpu_t *ctx, uint32_t addr, int width) {
     return v;
 }
 
-static void la64_iocsr_write(aerovm_cpu_t *ctx, uint32_t addr, uint64_t val, int width) {
-    (void)width;
+static void la64_iocsr_write_target(aerovm_cpu_t *ctx, aerovm_cpu_t *caller_ctx,
+                                    uint32_t addr, uint64_t val, int width) {
     aerovm_vm_core_t *m = ctx->machine;
+    if (addr >= 0x1600U && addr < 0x1620U) {
+        uint32_t off = addr - 0x1600U;
+        uint8_t *p = (uint8_t *)ctx->la64.extioi_en + off;
+        int n = (width <= (int)(0x20U - off)) ? width : (int)(0x20U - off);
+        memcpy(p, &val, (size_t)n);
+        return;
+    }
+    if (addr >= 0x1680U && addr < 0x16A0U) {
+        uint32_t off = addr - 0x1680U;
+        uint8_t *p = (uint8_t *)ctx->la64.extioi_bounce + off;
+        int n = (width <= (int)(0x20U - off)) ? width : (int)(0x20U - off);
+        memcpy(p, &val, (size_t)n);
+        return;
+    }
+    if (addr >= 0x1800U && addr < 0x1820U) {
+        uint32_t idx = (addr - 0x1800U) >> 2;
+        if (idx < 8U) ctx->la64.extioi_isr[idx] &= ~(uint32_t)val;
+        return;
+    }
+    if (addr >= 0x14A0U && addr < 0x14C8U) {
+        if (addr < 0x14C0U) {
+            uint32_t off = addr - 0x14A0U;
+            int n = (width <= (int)(0x20U - off)) ? width : (int)(0x20U - off);
+            memcpy(&ctx->la64.extioi_nodemap[off], &val, (size_t)n);
+        }
+        return;
+    }
+    if (addr >= 0x1C00U && addr < 0x1D00U) {
+        uint32_t off = addr - 0x1C00U;
+        int n = (width <= (int)(0x100U - off)) ? width : (int)(0x100U - off);
+        memcpy(&ctx->la64.extioi_route[off], &val, (size_t)n);
+        return;
+    }
     switch (addr) {
+        case 0x0048U:
+            __atomic_store_n(&ctx->la64.iocsr_misc_func, val, __ATOMIC_RELEASE);
+            break;
         case 0x1004U:
             ctx->la64.ipi_enable = (uint32_t)val;
+            if (ctx == caller_ctx) la64_sync_ext_irq_from_mip(ctx);
             break;
         case 0x1008U:
-            ctx->la64.ipi_status |= (uint32_t)val;
-            if ((ctx->la64.ipi_status & ctx->la64.ipi_enable) != 0U) ctx->la64.estat |= LA64_ESTAT_IS_IPI;
+            __atomic_fetch_or(&ctx->la64.ipi_status, (uint32_t)val, __ATOMIC_SEQ_CST);
+            if (ctx == caller_ctx) la64_sync_ext_irq_from_mip(ctx);
+            else __atomic_fetch_or(&ctx->async_exit_flags, RV_EXIT_FLAG_IRQ, __ATOMIC_SEQ_CST);
             break;
         case 0x100CU:
-            ctx->la64.ipi_status &= ~(uint32_t)val;
-            if ((ctx->la64.ipi_status & ctx->la64.ipi_enable) == 0U) ctx->la64.estat &= ~LA64_ESTAT_IS_IPI;
+            __atomic_fetch_and(&ctx->la64.ipi_status, ~(uint32_t)val, __ATOMIC_SEQ_CST);
+            if (ctx == caller_ctx) la64_sync_ext_irq_from_mip(ctx);
             break;
         case 0x1040U: { /* IOCSR_IPI_SEND: [25:16] target CPU, [4:0] vector */
             uint32_t target = (uint32_t)((val >> 16) & 0x3FFULL);
             uint32_t vec = (uint32_t)(val & 0x1FULL);
             if (m != NULL && target < m->num_harts && m->harts[target] != NULL) {
-                aerovm_cpu_t * dst = m->harts[target];
-                if (__atomic_load_n(&dst->hart_state, __ATOMIC_ACQUIRE) == RV_HART_STATE_STOPPED) {
-                    if (dst->la64.mailbuf[0] != 0ULL) dst->pc = dst->la64.mailbuf[0];
-                    __atomic_store_n(&dst->hart_state, RV_HART_STATE_STARTED, __ATOMIC_RELEASE);
+                aerovm_cpu_t *dst = m->harts[target];
+                uint32_t expected_stopped = RV_HART_STATE_STOPPED;
+                uint64_t boot_pc = __atomic_load_n(&dst->la64.mailbuf[0], __ATOMIC_ACQUIRE);
+                if (boot_pc != 0ULL &&
+                    __atomic_load_n(&dst->hart_state, __ATOMIC_ACQUIRE) == RV_HART_STATE_STOPPED &&
+                    __atomic_compare_exchange_n(&dst->hart_state, &expected_stopped,
+                                                RV_HART_STATE_START_PENDING, false,
+                                                __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                    /* Emulate Loongson SMP BIOS slave boot stub: clear boot IPI, configure
+                     * DA or DMW matching entry segment, jump to mailbuf[0], and wake vCPU! */
+                    __atomic_store_n(&dst->la64.ipi_status, 0U, __ATOMIC_RELEASE);
+                    dst->pc = boot_pc;
+                    dst->cur_va_page = boot_pc & ~0xFFFULL;
+                    if ((boot_pc >> 60) >= 8ULL && caller_ctx != NULL) {
+                        for (int w = 0; w < 4; ++w) dst->la64.dmw[w] = caller_ctx->la64.dmw[w];
+                        dst->la64.crmd = LA64_CRMD_PG | (1ULL << 5) | (1ULL << 7);
+                    } else {
+                        dst->la64.crmd = LA64_CRMD_DA | (1ULL << 5) | (1ULL << 7);
+                    }
+                    la64_sync_priv_mirror(dst);
+                    rv64_softmmu_sync_active(dst);
+                    __atomic_store_n(&dst->hart_state, RV_HART_STATE_STARTED, __ATOMIC_SEQ_CST);
+                    if (m->on_hart_wake != NULL) {
+                        m->on_hart_wake(m->on_hart_wake_user, target);
+                    }
+                } else {
+                    __atomic_fetch_or(&dst->la64.ipi_status, (1U << vec), __ATOMIC_SEQ_CST);
+                    __atomic_fetch_or(&dst->async_exit_flags, RV_EXIT_FLAG_IRQ, __ATOMIC_SEQ_CST);
+                    if (dst == caller_ctx) {
+                        la64_sync_ext_irq_from_mip(dst);
+                    } else if (m->on_hart_wake != NULL) {
+                        m->on_hart_wake(m->on_hart_wake_user, target);
+                    }
                 }
-                __atomic_fetch_or(&dst->la64.ipi_status, (1U << vec), __ATOMIC_SEQ_CST);
-                __atomic_fetch_or(&dst->la64.estat, LA64_ESTAT_IS_IPI, __ATOMIC_SEQ_CST);
-                __atomic_fetch_or(&dst->async_exit_flags, RV_EXIT_FLAG_IRQ, __ATOMIC_SEQ_CST);
+            }
+            break;
+        }
+        case 0x1048U: { /* IOCSR_MBUF_SEND: [63:32] data32, [30:27] wmask_dis, [25:16] cpu, [4:2] box(0..7) */
+            uint32_t target = (uint32_t)((val >> 16) & 0x3FFULL);
+            uint32_t box = (uint32_t)((val >> 2) & 0x7ULL);
+            uint32_t wmask_dis = (uint32_t)((val >> 27) & 0xFULL);
+            uint32_t data32 = (uint32_t)(val >> 32);
+            if (m != NULL && target < m->num_harts && m->harts[target] != NULL) {
+                aerovm_cpu_t *dst = m->harts[target];
+                uint32_t slot = box >> 1;
+                uint32_t bmask = la64_iocsr_wmask32(wmask_dis);
+                uint64_t mask64 = ((box & 1U) != 0U) ? ((uint64_t)bmask << 32) : (uint64_t)bmask;
+                uint64_t val64  = ((box & 1U) != 0U) ? ((uint64_t)data32 << 32) : (uint64_t)data32;
+                la64_mailbuf_update_atomic(&dst->la64.mailbuf[slot], mask64, val64);
+            }
+            break;
+        }
+        case 0x1158U: { /* IOCSR_ANY_SEND: [63:32] data32, [30:27] wmask_dis, [25:16] cpu, [15:0] reg */
+            uint32_t target = (uint32_t)((val >> 16) & 0x3FFULL);
+            uint32_t reg = (uint32_t)(val & 0xFFFFULL);
+            uint32_t wmask_dis = (uint32_t)((val >> 27) & 0xFULL);
+            uint32_t data32 = (uint32_t)(val >> 32);
+            if (m != NULL && target < m->num_harts && m->harts[target] != NULL && reg != 0x1158U) {
+                aerovm_cpu_t *dst = m->harts[target];
+                uint32_t bmask = la64_iocsr_wmask32(wmask_dis);
+                uint32_t merged = data32;
+                if (bmask != 0xFFFFFFFFU) {
+                    uint32_t old32 = (uint32_t)la64_iocsr_read(dst, reg, 4);
+                    merged = (old32 & ~bmask) | (data32 & bmask);
+                }
+                la64_iocsr_write_target(dst, caller_ctx, reg, (uint64_t)merged, 4);
             }
             break;
         }
@@ -484,17 +623,23 @@ static void la64_iocsr_write(aerovm_cpu_t *ctx, uint32_t addr, uint64_t val, int
         case 0x1030U: case 0x1034U: case 0x1038U: case 0x103CU: {
             uint32_t slot = (addr - 0x1020U) >> 3;
             if ((addr & 4U) != 0U) {
-                ctx->la64.mailbuf[slot] = (ctx->la64.mailbuf[slot] & 0xFFFFFFFFULL) | ((val & 0xFFFFFFFFULL) << 32);
+                la64_mailbuf_update_atomic(&ctx->la64.mailbuf[slot], 0xFFFFFFFF00000000ULL,
+                                           (val & 0xFFFFFFFFULL) << 32);
             } else if (width == 8) {
-                ctx->la64.mailbuf[slot] = val;
+                __atomic_store_n(&ctx->la64.mailbuf[slot], val, __ATOMIC_SEQ_CST);
             } else {
-                ctx->la64.mailbuf[slot] = (ctx->la64.mailbuf[slot] & 0xFFFFFFFF00000000ULL) | (val & 0xFFFFFFFFULL);
+                la64_mailbuf_update_atomic(&ctx->la64.mailbuf[slot], 0x00000000FFFFFFFFULL,
+                                           val & 0xFFFFFFFFULL);
             }
             break;
         }
         default:
             break;
     }
+}
+
+static void la64_iocsr_write(aerovm_cpu_t *ctx, uint32_t addr, uint64_t val, int width) {
+    la64_iocsr_write_target(ctx, ctx, addr, val, width);
 }
 
 static uint32_t la64_crc32_step(uint32_t crc, uint64_t data, int bytes, uint32_t poly) {
@@ -710,9 +855,7 @@ static int aerovm_la64_exec_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *io_
         uint64_t off = pa - ctx->machine->ram_base;
         if ((op8 & 1U) == 0U) { /* LL.W / LL.D */
             uint64_t val = (width == 4) ? sext32_to_64(ram_read_u32_off(ctx, off)) : ram_read_u64_off(ctx, off);
-            set_reservation_valid(ctx, 1);
-            ctx->res_addr = pa;
-            ctx->lr_res_val = val;
+            arm_reservation(ctx, pa, val);
             if (rd != 0U) ctx->regs[rd] = val;
             return STEP_OK;
         } else { /* SC.W / SC.D (LA64 writes 1 on success, 0 on failure into rd!) */
@@ -732,7 +875,10 @@ static int aerovm_la64_exec_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *io_
                         ok = __atomic_compare_exchange_n((uint64_t *)(page + (off & RV_RAM_PAGE_MASK)), &exp64,
                                                          store_val, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
                     }
-                    if (ok) rv64_jit_smc_write_range(ctx, off, (uint32_t)width);
+                    if (ok) {
+                        invalidate_reservation(ctx, pa, (uint64_t)width);
+                        rv64_jit_smc_write_range(ctx, off, (uint32_t)width);
+                    }
                 } else {
                     if (width == 4) ram_write_u32_off(ctx, off, (uint32_t)store_val);
                     else            ram_write_u64_off(ctx, off, store_val);
@@ -1963,6 +2109,17 @@ static int32_t aerovm_la64_run_slice(aerovm_cpu_t *ctx, int32_t maxSteps,
         return RV_EXIT_UNHANDLED_TRAP;
     }
 
+    if (m != NULL && m->num_harts > 1U) {
+        uint32_t qspins = 0U;
+        while (__atomic_load_n(&m->jit_qsbr_active, __ATOMIC_ACQUIRE) != 0U) {
+            uint64_t ep = __atomic_load_n(&m->jit_qsbr_epoch, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&m->hart_sync[ctx->hart_id].jit_qs_epoch, ep, __ATOMIC_RELEASE);
+            if (++qspins >= 64U) {
+                rv_thread_yield();
+                qspins = 0U;
+            }
+        }
+    }
     __atomic_store_n(&ctx->in_slice, 1U, __ATOMIC_SEQ_CST);
     int32_t steps = 0;
     uint32_t clint_accum = ctx->clint_insn_accum;

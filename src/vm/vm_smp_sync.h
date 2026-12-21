@@ -73,20 +73,20 @@ void rv64_smc_notify_write_page(aerovm_cpu_t *writer_ctx, aerovm_vm_core_t *m, u
     if (m == NULL || m->smc_code_page_4k == NULL || page_4k >= m->smc_code_page_4k_len) {
         return;
     }
-    uint8_t mask = __atomic_load_n(&m->smc_code_page_4k[page_4k], __ATOMIC_ACQUIRE);
+    uint16_t mask = __atomic_load_n(&m->smc_code_page_4k[page_4k], __ATOMIC_ACQUIRE);
     if (mask == 0U) {
         return;
     }
     if (writer_ctx != NULL) {
-        uint8_t my_bit = (uint8_t)(1U << writer_ctx->hart_id);
+        uint16_t my_bit = (uint16_t)(1U << writer_ctx->hart_id);
         if ((mask & my_bit) != 0U) {
             rv64_jit_invalidate_phys_page(writer_ctx, page_4k);
         }
-        uint8_t others = (uint8_t)(mask & ~my_bit);
+        uint16_t others = (uint16_t)(mask & (uint16_t)~my_bit);
         if (others != 0U) {
             for (uint32_t h = 0U; h < m->num_harts; h++) {
-                if ((others & (uint8_t)(1U << h)) != 0U && m->harts[h] != NULL) {
-                    __atomic_fetch_and(&m->smc_code_page_4k[page_4k], (uint8_t)~(1U << h), __ATOMIC_SEQ_CST);
+                if ((others & (uint16_t)(1U << h)) != 0U && m->harts[h] != NULL) {
+                    __atomic_fetch_and(&m->smc_code_page_4k[page_4k], (uint16_t)~(1U << h), __ATOMIC_SEQ_CST);
                     rv64_smc_enqueue_hart(m->harts[h], page_4k);
                 }
             }
@@ -97,8 +97,8 @@ void rv64_smc_notify_write_page(aerovm_cpu_t *writer_ctx, aerovm_vm_core_t *m, u
         }
     } else {
         for (uint32_t h = 0U; h < m->num_harts; h++) {
-            if ((mask & (uint8_t)(1U << h)) != 0U && m->harts[h] != NULL) {
-                __atomic_fetch_and(&m->smc_code_page_4k[page_4k], (uint8_t)~(1U << h), __ATOMIC_SEQ_CST);
+            if ((mask & (uint16_t)(1U << h)) != 0U && m->harts[h] != NULL) {
+                __atomic_fetch_and(&m->smc_code_page_4k[page_4k], (uint16_t)~(1U << h), __ATOMIC_SEQ_CST);
                 rv64_smc_enqueue_hart(m->harts[h], page_4k);
             }
         }
@@ -113,15 +113,11 @@ void rv64_smc_notify_code_page_cross_hart(aerovm_cpu_t *compiler_ctx, uint32_t p
     if (m->num_harts <= 1U) {
         return;
     }
-    uint32_t entry = page_4k | RV_SMC_RING_MARK_CODE_BIT;
     for (uint32_t h = 0U; h < m->num_harts; h++) {
         if (h != compiler_ctx->hart_id && m->harts[h] != NULL) {
-            /* Synchronously CAS-set SLOW_BIT in target hart's softmmu_w so concurrent JIT stores
-             * on that hart IMMEDIATELY route through the slow path (zero race before ring drain!). */
+            /* Synchronously CAS-set SLOW_BIT in target hart's softmmu_w; paired with SEQ_CST
+             * Dekker re-check in softmmu_fill_w so zero RV_EXIT_FLAG_SMC kicks are needed! */
             rv64_softmmu_mark_code_page(m->harts[h], page_4k);
-            if (__atomic_load_n(&m->harts[h]->hart_state, __ATOMIC_ACQUIRE) != RV_HART_STATE_STOPPED) {
-                rv64_smc_enqueue_hart(m->harts[h], entry);
-            }
         }
     }
 }
@@ -209,7 +205,7 @@ static void rv64_jit_qsbr_report(aerovm_cpu_t *ctx, uint64_t epoch) {
     if (m == NULL || ctx->hart_id >= RV_MAX_HARTS) {
         return;
     }
-    __atomic_store_n(&m->jit_qs_epoch[ctx->hart_id], epoch, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->hart_sync[ctx->hart_id].jit_qs_epoch, epoch, __ATOMIC_RELEASE);
 }
 
 void rv64_jit_qsbr_enter(aerovm_cpu_t *ctx) {
@@ -277,7 +273,7 @@ void rv64_jit_qsbr_begin(aerovm_cpu_t *ctx) {
         }
         uint32_t wait_spins = 0U;
         for (;;) {
-            uint64_t qs = __atomic_load_n(&m->jit_qs_epoch[h], __ATOMIC_ACQUIRE);
+            uint64_t qs = __atomic_load_n(&m->hart_sync[h].jit_qs_epoch, __ATOMIC_ACQUIRE);
             uint32_t in_slice = __atomic_load_n(&hc->in_slice, __ATOMIC_ACQUIRE);
             uint32_t in_run = __atomic_load_n(&hc->jit_in_run, __ATOMIC_ACQUIRE);
             if (qs >= epoch || (in_slice == 0U && in_run == 0U)) {

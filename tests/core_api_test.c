@@ -280,6 +280,332 @@ static int test_control_loop(void) {
     return 0;
 }
 
+
+/* ============================================================================
+ * Directed Cross-ISA SMP Conformance & Atomic Contention Suite:
+ *   1) 16-hart VM creation, PLIC 32-context & 16-CPU FDT verification
+ *   2) 4-hart RV64 parallel LR.W/SC.W (LOCK CMPXCHG fused) + AMOADD.W contention
+ *   3) 4-hart LoongArch64 IOCSR_MBUF_SEND + IOCSR_IPI_SEND slave boot + LL.W/SC.W + AMCAS_DB.W contention
+ * ========================================================================== */
+static uint32_t rv_lr_w(uint32_t rd, uint32_t rs1) {
+    return (0x02U << 27) | (2U << 12) | (rs1 << 15) | (rd << 7) | 0x2FU;
+}
+static uint32_t rv_sc_w(uint32_t rd, uint32_t rs1, uint32_t rs2) {
+    return (0x03U << 27) | (rs2 << 20) | (rs1 << 15) | (2U << 12) | (rd << 7) | 0x2FU;
+}
+static uint32_t rv_amoadd_w(uint32_t rd, uint32_t rs1, uint32_t rs2) {
+    return (0x00U << 27) | (rs2 << 20) | (rs1 << 15) | (2U << 12) | (rd << 7) | 0x2FU;
+}
+
+static uint32_t la_lu12i_w(uint32_t rd, uint32_t si20) {
+    return (0x0AU << 25) | ((si20 & 0xFFFFFU) << 5) | (rd & 31U);
+}
+static uint32_t la_ori(uint32_t rd, uint32_t rj, uint32_t ui12) {
+    return (0x0EU << 22) | ((ui12 & 0xFFFU) << 10) | ((rj & 31U) << 5) | (rd & 31U);
+}
+static uint32_t la_addi_d(uint32_t rd, uint32_t rj, int32_t si12) {
+    return (0x0BU << 22) | (((uint32_t)si12 & 0xFFFU) << 10) | ((rj & 31U) << 5) | (rd & 31U);
+}
+static uint32_t la_addi_w(uint32_t rd, uint32_t rj, int32_t si12) {
+    return (0x0AU << 22) | (((uint32_t)si12 & 0xFFFU) << 10) | ((rj & 31U) << 5) | (rd & 31U);
+}
+static uint32_t la_slli_d(uint32_t rd, uint32_t rj, uint32_t ui6) {
+    return (0x0041U << 16) | ((ui6 & 63U) << 10) | ((rj & 31U) << 5) | (rd & 31U);
+}
+static uint32_t la_or(uint32_t rd, uint32_t rj, uint32_t rk) {
+    return (0x0002AU << 15) | ((rk & 31U) << 10) | ((rj & 31U) << 5) | (rd & 31U);
+}
+static uint32_t la_iocsrwr_d(uint32_t rd, uint32_t rj) {
+    return (0x19207U << 10) | ((rj & 31U) << 5) | (rd & 31U);
+}
+static uint32_t la_iocsrwr_w(uint32_t rd, uint32_t rj) {
+    return (0x19206U << 10) | ((rj & 31U) << 5) | (rd & 31U);
+}
+static uint32_t la_ll_w(uint32_t rd, uint32_t rj, int32_t si14_words) {
+    return (0x20U << 24) | (((uint32_t)si14_words & 0x3FFFU) << 10) | ((rj & 31U) << 5) | (rd & 31U);
+}
+static uint32_t la_sc_w(uint32_t rd, uint32_t rj, int32_t si14_words) {
+    return (0x21U << 24) | (((uint32_t)si14_words & 0x3FFFU) << 10) | ((rj & 31U) << 5) | (rd & 31U);
+}
+static uint32_t la_ld_w(uint32_t rd, uint32_t rj, int32_t si12) {
+    return (0xA2U << 22) | (((uint32_t)si12 & 0xFFFU) << 10) | ((rj & 31U) << 5) | (rd & 31U);
+}
+static uint32_t la_st_w(uint32_t rd, uint32_t rj, int32_t si12) {
+    return (0xA6U << 22) | (((uint32_t)si12 & 0xFFFU) << 10) | ((rj & 31U) << 5) | (rd & 31U);
+}
+static uint32_t la_amcas_db_w(uint32_t rd, uint32_t rk, uint32_t rj) {
+    return (0x070B2U << 15) | ((rk & 31U) << 10) | ((rj & 31U) << 5) | (rd & 31U);
+}
+static uint32_t la_beq(uint32_t rj, uint32_t rd, int32_t offs_insns) {
+    return (0x16U << 26) | (((uint32_t)offs_insns & 0xFFFFU) << 10) | ((rj & 31U) << 5) | (rd & 31U);
+}
+static uint32_t la_bne(uint32_t rj, uint32_t rd, int32_t offs_insns) {
+    return (0x17U << 26) | (((uint32_t)offs_insns & 0xFFFFU) << 10) | ((rj & 31U) << 5) | (rd & 31U);
+}
+
+static int test_cross_isa_smp_conformance(void) {
+    /* 1. 16-Hart machine + 32-context PLIC + 16-hart FDT verification */
+    {
+        const uint64_t base = 0x80000000ULL;
+        aerovm_machine_t *m16 = aerovm_create(base, 4ULL << 20, 16U);
+        if (m16 == NULL || aerovm_num_harts(m16) != 16U) {
+            fprintf(stderr, "smp16: aerovm_create(16) failed\n");
+            if (m16) aerovm_destroy(m16);
+            return 1;
+        }
+        aerovm_plic_t *p16 = aerovm_plic_create(16);
+        if (p16 == NULL || aerovm_plic_num_harts(p16) != 16 || aerovm_plic_num_contexts(p16) != 32) {
+            fprintf(stderr, "smp16: aerovm_plic_create(16) failed\n");
+            if (p16) aerovm_plic_destroy(p16);
+            aerovm_destroy(m16);
+            return 1;
+        }
+        aerovm_fdt_config_t fc;
+        memset(&fc, 0, sizeof(fc));
+        fc.ram_base = base;
+        fc.ram_size = 4ULL << 20;
+        fc.num_harts = 16U;
+        size_t fdt_len = 0U;
+        uint8_t *fdt = aerovm_fdt_build_for_machine(m16, &fc, &fdt_len);
+        if (fdt == NULL || fdt_len < 512U) {
+            fprintf(stderr, "smp16: 16-hart FDT generation failed\n");
+            free(fdt);
+            aerovm_plic_destroy(p16);
+            aerovm_destroy(m16);
+            return 1;
+        }
+        free(fdt);
+        aerovm_plic_destroy(p16);
+        aerovm_destroy(m16);
+    }
+
+    /* 2. 4-Hart RV64 Parallel LR.W/SC.W (fused LOCK CMPXCHG) + AMOADD.W Contention */
+    {
+        const uint64_t base = 0x80000000ULL;
+        const uint64_t data_pa = base + 0x2000ULL;
+        const uint32_t iters = 2000U;
+        aerovm_machine_t *m = aerovm_create(base, 2ULL << 20, 4U);
+        if (m == NULL) return 1;
+
+        /* Shared memory at data_pa: [0]=cnt_lrsc, [4]=cnt_amo, [8]=done_harts */
+        uint32_t zeros[4] = {0, 0, 0, 0};
+        if (!aerovm_ram_write(m, data_pa, zeros, sizeof(zeros))) {
+            aerovm_destroy(m);
+            return 1;
+        }
+
+        /* Worker program executed concurrently by all 4 RV64 harts:
+         *   x5 = data_pa (0x80002000), x6 = iters (2000), x11 = 1, x12 = 4
+         *   loop:
+         *     retry_lrsc: lr.w x7, (x5); addi x7, x7, 1; sc.w x8, x5, x7; bne x8, x0, retry_lrsc
+         *     addi x9, x5, 4; amoadd.w x0, x9, x11
+         *     addi x6, x6, -1; bne x6, x0, loop
+         *   addi x9, x5, 8; amoadd.w x7, x9, x11; addi x7, x7, 1
+         *   beq x7, x12, exit_syscon
+         *   spin: jal x0, 0
+         *   exit_syscon: lui x13, 0x100; addi x14, x0, 0x5555 (0x555 via lui+addi); sw x14, 0(x13)
+         */
+        uint32_t rv_prog[] = {
+            0x00002297U,                      /* 0: auipc x5, 2 -> 0x80002000 */
+            addi(6, 0, (int32_t)iters),       /* 1: x6 = 2000 */
+            addi(11, 0, 1),                   /* 2: x11 = 1 */
+            addi(12, 0, 4),                   /* 3: x12 = 4 */
+            /* 4: retry_lrsc: */
+            rv_lr_w(7, 5),                    /* 4: lr.w x7, (x5) */
+            addi(7, 7, 1),                    /* 5: x7++ */
+            rv_sc_w(8, 5, 7),                 /* 6: sc.w x8, x7, (x5) */
+            bne(8, 0, -12),                   /* 7: if (x8 != 0) goto 4 */
+            addi(9, 5, 4),                    /* 8: x9 = &cnt_amo */
+            rv_amoadd_w(0, 9, 11),            /* 9: amoadd.w x0, x11, (x9) */
+            addi(6, 6, -1),                   /* 10: x6-- */
+            bne(6, 0, -28),                   /* 11: if (x6 != 0) goto 4 */
+            addi(9, 5, 8),                    /* 12: x9 = &done_harts */
+            rv_amoadd_w(7, 9, 11),            /* 13: x7 = old done_harts */
+            addi(7, 7, 1),                    /* 14: x7 = new done_harts */
+            bne(7, 12, 16),                   /* 15: if (x7 != 4) goto spin (insn 19) */
+            lui(13, 0x100U),                  /* 16: x13 = 0x00100000 (AEROVM_SYSCON_BASE_ADDR) */
+            lui(14, 0x5U),                    /* 17: x14 = 0x5000 */
+            addi(14, 14, 0x555),              /* 18: x14 = 0x5555 */
+            /* wait: insn 15 bne +16 -> insn 19! Put sw at 19 and spin at 21 */
+            sw(14, 13, 0),                    /* 19: syscon poweroff */
+            0x0000006FU,                      /* 20: jal x0, 0 */
+            0x10500073U,                      /* 21: wfi */
+            0xFFDFF06FU                       /* 22: jal x0, -4 (back to wfi) */
+        };
+        /* Fix branch offset at insn 15: target is insn 21 -> offset = (21 - 15) * 4 = 24 */
+        rv_prog[15] = bne(7, 12, 24);
+
+        if (!aerovm_ram_write(m, base, rv_prog, sizeof(rv_prog))) {
+            aerovm_destroy(m);
+            return 1;
+        }
+        aerovm_control_options_t copts;
+        memset(&copts, 0, sizeof(copts));
+        copts.max_steps = 50000000LL;
+        copts.chunk_steps = 4096;
+        copts.wfi_wait = true;
+        copts.live_wallclock = true;
+        aerovm_control_t *ctl = aerovm_control_create(m, &copts);
+        if (ctl == NULL) { aerovm_destroy(m); return 1; }
+        aerovm_control_reset(ctl, base);
+        for (uint32_t h = 0U; h < 4U; ++h) {
+            aerovm_set_pc(m, h, base);
+            aerovm_set_hart_state(m, h, 2);
+        }
+        aerovm_control_result_t cres;
+        int rc = aerovm_control_run(ctl, &cres);
+        uint32_t out_vals[3] = {0, 0, 0};
+        (void)aerovm_ram_read(m, data_pa, out_vals, sizeof(out_vals));
+        aerovm_control_destroy(ctl);
+        aerovm_destroy(m);
+        if (rc != 0 || out_vals[0] != 4U * iters || out_vals[1] != 4U * iters || out_vals[2] != 4U) {
+            fprintf(stderr, "rv64_smp4 failed: rc=%d lrsc=%u amo=%u done=%u\n",
+                    rc, out_vals[0], out_vals[1], out_vals[2]);
+            return 1;
+        }
+    }
+
+    /* 3. 4-Hart LoongArch64 SMP IOCSR_MBUF_SEND + IOCSR_IPI_SEND Bring-Up + LL.W/SC.W + AMCAS_DB.W Contention */
+    {
+        const uint64_t base = 0x00000000ULL;
+        const uint64_t boot_pa = 0x00001000ULL;
+        const uint64_t worker_pa = 0x00002000ULL;
+        const uint64_t data_pa = 0x00004000ULL;
+        const uint32_t iters = 2000U;
+        aerovm_machine_t *m = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, base, 2ULL << 20, 4U);
+        if (m == NULL) return 1;
+
+        uint32_t zeros[4] = {0, 0, 0, 0};
+        if (!aerovm_ram_write(m, data_pa, zeros, sizeof(zeros))) {
+            aerovm_destroy(m);
+            return 1;
+        }
+
+        /* Worker at 0x2000 (executed by all 4 LA64 cores):
+         *   r12 = 0x4000 (cnt_llsc), r13 = 0x4004 (cnt_amcas), r14 = 0x4008 (done_harts)
+         *   r15 = iters (2000), r16 = 4
+         */
+        uint32_t la_worker[] = {
+            la_ori(12, 0, 0x400),             /* 0: placeholder replaced below */
+            la_addi_d(13, 12, 4),             /* 1: r13 = 0x4004 */
+            la_addi_d(14, 12, 8),             /* 2: r14 = 0x4008 */
+            la_ori(15, 0, iters),             /* 3: r15 = 2000 */
+            la_ori(16, 0, 4),                 /* 4: r16 = 4 */
+            /* 5: retry_llsc: */
+            la_ll_w(4, 12, 0),                /* 5: ll.w r4, r12, 0 */
+            la_addi_w(5, 4, 1),               /* 6: r5 = r4 + 1 */
+            la_sc_w(5, 12, 0),                /* 7: sc.w r5, r12, 0 */
+            la_beq(5, 0, -3),                 /* 8: if (r5 == 0) goto 5 */
+            /* 9: retry_cas: */
+            la_ld_w(4, 13, 0),                /* 9: r4 = *r13 */
+            la_ori(6, 4, 0),                  /* 10: r6 = old = r4 */
+            la_addi_w(5, 4, 1),               /* 11: r5 = old + 1 */
+            la_amcas_db_w(6, 5, 13),          /* 12: amcas_db.w r6(old->prev), r5(new), r13(addr) */
+            la_bne(6, 4, -4),                 /* 13: if (r6 != r4) goto 9 */
+            la_addi_w(15, 15, -1),            /* 14: r15-- */
+            la_bne(15, 0, -10),               /* 15: if (r15 != 0) goto 5 */
+            /* 16: increment done_harts via ll/sc */
+            la_ll_w(4, 14, 0),                /* 16: ll.w r4, r14, 0 */
+            la_addi_w(5, 4, 1),               /* 17: r5 = r4 + 1 */
+            la_ori(7, 5, 0),                  /* 18: r7 = new done count */
+            la_sc_w(5, 14, 0),                /* 19: sc.w r5, r14, 0 */
+            la_beq(5, 0, -4),                 /* 20: if (r5 == 0) goto 16 */
+            la_bne(7, 16, 4),                 /* 21: if (r7 != 4) goto idle_spin (25) */
+            la_lu12i_w(8, 0x100U),            /* 22: r8 = 0x00100000 (AEROVM_SYSCON_BASE_ADDR) */
+            la_lu12i_w(9, 0x5U),              /* 23: r9 = 0x5000 */
+            la_ori(9, 9, 0x555U),             /* 24: r9 = 0x5555 */
+            la_st_w(9, 8, 0),                 /* 25: syscon poweroff */
+            0x06488000U,                      /* 26: idle 0 */
+            la_beq(0, 0, -1)                  /* 27: b -4 (back to idle) */
+        };
+        la_worker[0] = la_lu12i_w(12, 0x4U);  /* r12 = 0x4000 */
+        la_worker[21] = la_bne(7, 16, 5);     /* 21 + 5 = 26 (idle 0) */
+
+        /* Hart 0 bootstrap at 0x1000: wakes Harts 1, 2, 3 via IOCSR_MBUF_SEND (0x1048) + IOCSR_IPI_SEND (0x1040)
+         *   MBUF_SEND value for target cpu `c`, box 0, data32 = 0x2000: ((uint64_t)0x2000 << 32) | ((uint64_t)c << 16)
+         *   IPI_SEND value for target cpu `c`, vector 0: ((uint64_t)c << 16) | 0
+         */
+        uint32_t la_boot0[] = {
+            la_ori(10, 0, 0x1048U & 0xFFFU),  /* 0: fix below: r10 = 0x1048 */
+            la_ori(11, 0, 0x1040U & 0xFFFU),  /* 1: fix below: r11 = 0x1040 */
+            la_lu12i_w(12, 0x2U),             /* 2: r12 = 0x2000 */
+            la_slli_d(12, 12, 32),            /* 3: r12 = 0x2000ULL << 32 */
+            /* Wake core 1 */
+            la_lu12i_w(13, 0x10U),            /* 4: r13 = 1 << 16 */
+            la_or(14, 12, 13),                /* 5: r14 = (0x2000<<32) | (1<<16) */
+            la_iocsrwr_d(14, 10),             /* 6: iocsrwr.d r14, 0x1048 */
+            la_iocsrwr_w(13, 11),             /* 7: iocsrwr.w r13, 0x1040 */
+            /* Wake core 2 */
+            la_lu12i_w(13, 0x20U),            /* 8: r13 = 2 << 16 */
+            la_or(14, 12, 13),                /* 9: r14 = (0x2000<<32) | (2<<16) */
+            la_iocsrwr_d(14, 10),             /* 10: iocsrwr.d r14, 0x1048 */
+            la_iocsrwr_w(13, 11),             /* 11: iocsrwr.w r13, 0x1040 */
+            /* Wake core 3 */
+            la_lu12i_w(13, 0x30U),            /* 12: r13 = 3 << 16 */
+            la_or(14, 12, 13),                /* 13: r14 = (0x2000<<32) | (3<<16) */
+            la_iocsrwr_d(14, 10),             /* 14: iocsrwr.d r14, 0x1048 */
+            la_iocsrwr_w(13, 11),             /* 15: iocsrwr.w r13, 0x1040 */
+            /* Jump Hart 0 to worker at 0x2000 (offset = (0x2000 - (0x1000 + 16*4)) / 4 = 1024 - 16 = 1008) */
+            la_beq(0, 0, 1008)                /* 16: b 0x2000 */
+        };
+        /* 0x1048 = 0x1000 + 0x48: use lu12i.w r10, 1; ori r10, r10, 0x48 -> simpler: addi.w r10, r0, 0x400 * 4?
+         * Wait: lu12i.w r10, 1 sets r10 = 0x1000! Let's build la_boot0 cleanly with lu12i.w + ori: */
+        uint32_t la_boot_clean[] = {
+            la_lu12i_w(10, 0x1U),             /* 0: r10 = 0x1000 */
+            la_ori(11, 10, 0x040U),           /* 1: r11 = 0x1040 (IOCSR_IPI_SEND) */
+            la_ori(10, 10, 0x048U),           /* 2: r10 = 0x1048 (IOCSR_MBUF_SEND) */
+            la_lu12i_w(12, 0x2U),             /* 3: r12 = 0x2000 */
+            la_slli_d(12, 12, 32),            /* 4: r12 = 0x2000ULL << 32 */
+            la_lu12i_w(13, 0x10U),            /* 5: r13 = 1 << 16 */
+            la_or(14, 12, 13),                /* 6 */
+            la_iocsrwr_d(14, 10),             /* 7 */
+            la_iocsrwr_w(13, 11),             /* 8 */
+            la_lu12i_w(13, 0x20U),            /* 9: r13 = 2 << 16 */
+            la_or(14, 12, 13),                /* 10 */
+            la_iocsrwr_d(14, 10),             /* 11 */
+            la_iocsrwr_w(13, 11),             /* 12 */
+            la_lu12i_w(13, 0x30U),            /* 13: r13 = 3 << 16 */
+            la_or(14, 12, 13),                /* 14 */
+            la_iocsrwr_d(14, 10),             /* 15 */
+            la_iocsrwr_w(13, 11),             /* 16 */
+            la_beq(0, 0, 1024 - 17)           /* 17: b 0x2000 */
+        };
+        (void)la_boot0;
+
+        if (!aerovm_ram_write(m, boot_pa, la_boot_clean, sizeof(la_boot_clean)) ||
+            !aerovm_ram_write(m, worker_pa, la_worker, sizeof(la_worker))) {
+            aerovm_destroy(m);
+            return 1;
+        }
+        aerovm_control_options_t copts;
+        memset(&copts, 0, sizeof(copts));
+        copts.max_steps = 50000000LL;
+        copts.chunk_steps = 4096;
+        copts.wfi_wait = true;
+        copts.live_wallclock = true;
+        aerovm_control_t *ctl = aerovm_control_create(m, &copts);
+        if (ctl == NULL) { aerovm_destroy(m); return 1; }
+        aerovm_control_reset(ctl, boot_pa);
+        aerovm_set_hart_state(m, 0U, 2);
+        aerovm_set_hart_state(m, 1U, 0);
+        aerovm_set_hart_state(m, 2U, 0);
+        aerovm_set_hart_state(m, 3U, 0);
+
+        aerovm_control_result_t cres;
+        int rc = aerovm_control_run(ctl, &cres);
+        uint32_t out_vals[3] = {0, 0, 0};
+        (void)aerovm_ram_read(m, data_pa, out_vals, sizeof(out_vals));
+        aerovm_control_destroy(ctl);
+        aerovm_destroy(m);
+        if (rc != 0 || out_vals[0] != 4U * iters || out_vals[1] != 4U * iters || out_vals[2] != 4U) {
+            fprintf(stderr, "la64_smp4 failed: rc=%d llsc=%u amcas=%u done=%u\n",
+                    rc, out_vals[0], out_vals[1], out_vals[2]);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int main(void) {
     const uint64_t base = 0x80000000ULL;
     aerovm_machine_t *m = aerovm_create(base, 1ULL << 20, 1U);
@@ -354,7 +680,8 @@ int main(void) {
         return 1;
     }
     aerovm_destroy(m);
-    if (test_plic() != 0 || test_fdt() != 0 || test_control_loop() != 0) {
+    if (test_plic() != 0 || test_fdt() != 0 || test_control_loop() != 0 ||
+        test_cross_isa_smp_conformance() != 0) {
         return 1;
     }
     printf("CORE_API_TEST_OK\n");

@@ -78,13 +78,13 @@ uint8_t *aerovm_jit_cpu_translate_ram(void *cpu_ctx, uint64_t guest_va,
 #if RV_JIT_SUPPORTED
 #include "jit/jit_os_mem.h"
 #include "jit/jit_ir.h"
-#include "arch/loongarch64/aerovm_la64_jit.h"
+#include "guest/loongarch64/la64_jit_frontend.h"
 
 #if RV_JIT_A64
-#include "jit/arch/aarch64/jit_a64_emit.h"
+#include "jit/host/aarch64/jit_a64_emit.h"
 #elif RV_JIT_X64
-#include "jit/arch/x86_64/jit_x64_emit.h"
-#include "jit/arch/x86_64/jit_x64_tramp.h"
+#include "jit/host/x86_64/x64_emit_inl.h"
+#include "jit/host/x86_64/x64_tramp.h"
 #else
 enum { JIT_MAX_SLOW_STUBS = 256 };
 static inline void jit_detect_cpu_features(rv64_jit_state_t *jit) {
@@ -483,10 +483,10 @@ void rv64_jit_destroy(aerovm_cpu_t *ctx) {
     }
     rv64_jit_state_t *jit = ctx->jit;
     if (ctx->machine != NULL && ctx->machine->smc_code_page_4k != NULL) {
-        uint8_t my_bit = (uint8_t)(1U << ctx->hart_id);
-        uint8_t clear_mask = (uint8_t)~my_bit;
+        uint16_t my_bit = (uint16_t)(1U << ctx->hart_id);
+        uint16_t clear_mask = (uint16_t)~my_bit;
         uint32_t n = ctx->machine->smc_code_page_4k_len;
-        uint8_t *smc_map = ctx->machine->smc_code_page_4k;
+        uint16_t *smc_map = ctx->machine->smc_code_page_4k;
         for (uint32_t i = 0U; i < n; i++) {
             if ((__atomic_load_n(&smc_map[i], __ATOMIC_RELAXED) & my_bit) != 0U) {
                 __atomic_fetch_and(&smc_map[i], clear_mask, __ATOMIC_SEQ_CST);
@@ -836,10 +836,10 @@ void rv64_jit_invalidate_phys_page(aerovm_cpu_t *ctx, uint32_t ram_page_4k) {
     if (ram_page_4k >= jit->page_tb_head_len) {
         return;
     }
-    uint8_t my_bit = (uint8_t)(1U << ctx->hart_id);
-    uint8_t prev = 0U;
+    uint16_t my_bit = (uint16_t)(1U << ctx->hart_id);
+    uint16_t prev = 0U;
     if (m->smc_code_page_4k != NULL && ram_page_4k < m->smc_code_page_4k_len) {
-        prev = __atomic_fetch_and(&m->smc_code_page_4k[ram_page_4k], (uint8_t)~my_bit, __ATOMIC_SEQ_CST);
+        prev = __atomic_fetch_and(&m->smc_code_page_4k[ram_page_4k], (uint16_t)~my_bit, __ATOMIC_SEQ_CST);
     }
     int32_t tid = jit->page_tb_head[ram_page_4k];
     if (tid < 0 && (prev & my_bit) == 0U) {
@@ -960,7 +960,7 @@ static void rv64_jit_flush_body(aerovm_cpu_t *ctx) {
         return;
     }
     aerovm_vm_core_t *m = ctx->machine;
-    uint8_t clear_mask = (uint8_t)~(1U << ctx->hart_id);
+    uint16_t clear_mask = (uint16_t)~(1U << ctx->hart_id);
     for (uint32_t s = 0U; s < RV_MAX_PFLASH_SLOTS; s++) {
         __atomic_fetch_and(&m->pflash[s].has_jit_tb, clear_mask, __ATOMIC_SEQ_CST);
     }
@@ -980,7 +980,7 @@ static void rv64_jit_flush_body(aerovm_cpu_t *ctx) {
         jit->phys_ht_head[i] = -1;
     }
     if (jit->page_tb_head != NULL && jit->page_tb_head_len > 0U) {
-        uint8_t *smc_map = m->smc_code_page_4k;
+        uint16_t *smc_map = m->smc_code_page_4k;
         uint32_t smc_len = m->smc_code_page_4k_len;
         for (uint32_t i = 0U; i < jit->page_tb_head_len; i++) {
             if (jit->page_tb_head[i] >= 0) {
@@ -991,11 +991,11 @@ static void rv64_jit_flush_body(aerovm_cpu_t *ctx) {
             }
         }
         if (m->num_harts == 1U && smc_map != NULL && smc_len > 0U) {
-            memset(smc_map, 0, smc_len);
+            memset(smc_map, 0, (size_t)smc_len * sizeof(uint16_t));
         } else if (smc_map != NULL && smc_len > 0U) {
             /* Also clear any single-step TB bits owned by this hart */
             for (uint32_t i = 0U; i < smc_len; i++) {
-                if ((__atomic_load_n(&smc_map[i], __ATOMIC_RELAXED) & (uint8_t)(1U << ctx->hart_id)) != 0U) {
+                if ((__atomic_load_n(&smc_map[i], __ATOMIC_RELAXED) & (uint16_t)(1U << ctx->hart_id)) != 0U) {
                     __atomic_fetch_and(&smc_map[i], clear_mask, __ATOMIC_SEQ_CST);
                 }
             }
@@ -1683,9 +1683,9 @@ static uint8_t jit_classify_insn(const aerovm_cpu_t *ctx, const rv64_jit_state_t
 #include "jit/jit_opt_common.h"
 
 #if RV_JIT_A64
-#include "jit/arch/aarch64/jit_a64_translate.h"
+#include "jit/host/aarch64/jit_a64_translate.h"
 #elif RV_JIT_X64
-#include "jit/arch/x86_64/jit_x64_translate.h"
+#include "jit/host/x86_64/x64_compile_inl.h"
 #endif
 
 /* ============================================================================
@@ -2189,21 +2189,22 @@ static bool jit_resolve_fetch_page(aerovm_cpu_t *ctx, uint64_t va, uint32_t flag
         return true;
     }
 
-    bool in_ram = (m->ram_size >= 2ULL) && ((va - m->ram_base) <= m->ram_size - 2ULL);
+    uint64_t dpa = (ctx->arch == AEROVM_ARCH_LOONGARCH64) ? (va & LA64_PHYS_MASK) : va;
+    bool in_ram = (m->ram_size >= 2ULL) && ((dpa - m->ram_base) <= m->ram_size - 2ULL);
     if (JIT_UNLIKELY(!in_ram)) {
         uint32_t pf_slot = 0U;
         uint32_t pf_p4k = 0U;
-        const uint8_t *pf_hp = rv64_pflash_resolve_read_page(ctx, va & ~0xFFFULL, &pf_slot, &pf_p4k);
+        const uint8_t *pf_hp = rv64_pflash_resolve_read_page(ctx, dpa & ~0xFFFULL, &pf_slot, &pf_p4k);
         if (pf_hp != NULL) {
-            *out_pa = va;
+            *out_pa = dpa;
             *out_host_page = pf_hp;
             *out_ram_page_4k = RV_JIT_ROM_PAGE_FLAG | (pf_slot << 28) | pf_p4k;
             *out_limit_4k = 4096U;
             return true;
         }
-        const uint8_t *aux_hp = rv64_aux_mem_resolve_exec_page(ctx, va & ~0xFFFULL, &pf_slot, &pf_p4k);
+        const uint8_t *aux_hp = rv64_aux_mem_resolve_exec_page(ctx, dpa & ~0xFFFULL, &pf_slot, &pf_p4k);
         if (aux_hp != NULL) {
-            *out_pa = va;
+            *out_pa = dpa;
             *out_host_page = aux_hp;
             *out_ram_page_4k = RV_JIT_ROM_PAGE_FLAG | ((2U + pf_slot) << 26) | (pf_p4k & 0x03FFFFFFU);
             *out_limit_4k = 4096U;
@@ -2213,7 +2214,7 @@ static bool jit_resolve_fetch_page(aerovm_cpu_t *ctx, uint64_t va, uint32_t flag
         *out_trap_tval = va;
         return false;
     }
-    uint64_t ram_off = va - m->ram_base;
+    uint64_t ram_off = dpa - m->ram_base;
     uint32_t p4k = (uint32_t)(ram_off >> 12);
     if (JIT_UNLIKELY(p4k >= ctx->jit->page_tb_head_len)) {
         *out_trap_cause = RV_CAUSE_INSN_ACCESS_FAULT;
@@ -2231,7 +2232,7 @@ static bool jit_resolve_fetch_page(aerovm_cpu_t *ctx, uint64_t va, uint32_t flag
     if (JIT_UNLIKELY(page64 == NULL)) {
         if (out_is_zero_page != NULL) {
             *out_is_zero_page = true;
-            *out_pa = va;
+            *out_pa = dpa;
             *out_host_page = NULL;
             *out_ram_page_4k = p4k;
             *out_limit_4k = lim;
@@ -2241,7 +2242,7 @@ static bool jit_resolve_fetch_page(aerovm_cpu_t *ctx, uint64_t va, uint32_t flag
         *out_trap_tval = 0ULL;
         return false;
     }
-    *out_pa = va;
+    *out_pa = dpa;
     *out_host_page = page64 + (ram_off & 0xF000ULL);
     *out_ram_page_4k = p4k;
     *out_limit_4k = lim;
@@ -2291,11 +2292,11 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
     }
     {
         aerovm_vm_core_t *m_pre = ctx->machine;
-        uint8_t my_bit_pre = (uint8_t)(1U << ctx->hart_id);
+        uint16_t my_bit_pre = (uint16_t)(1U << ctx->hart_id);
         if ((ram_page_4k & RV_JIT_ROM_PAGE_FLAG) == 0U &&
             m_pre != NULL && m_pre->smc_code_page_4k != NULL &&
             ram_page_4k < m_pre->smc_code_page_4k_len) {
-            uint8_t prev = __atomic_fetch_or(&m_pre->smc_code_page_4k[ram_page_4k], my_bit_pre, __ATOMIC_SEQ_CST);
+            uint16_t prev = __atomic_fetch_or(&m_pre->smc_code_page_4k[ram_page_4k], my_bit_pre, __ATOMIC_SEQ_CST);
             if ((prev & my_bit_pre) == 0U) {
                 rv64_softmmu_mark_code_page(ctx, ram_page_4k);
             }
@@ -2429,8 +2430,8 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
                 if ((p4k2 & RV_JIT_ROM_PAGE_FLAG) == 0U &&
                     ctx->machine != NULL && ctx->machine->smc_code_page_4k != NULL &&
                     p4k2 < ctx->machine->smc_code_page_4k_len) {
-                    uint8_t my_bit2 = (uint8_t)(1U << ctx->hart_id);
-                    uint8_t prev2 = __atomic_fetch_or(&ctx->machine->smc_code_page_4k[p4k2], my_bit2, __ATOMIC_SEQ_CST);
+                    uint16_t my_bit2 = (uint16_t)(1U << ctx->hart_id);
+                    uint16_t prev2 = __atomic_fetch_or(&ctx->machine->smc_code_page_4k[p4k2], my_bit2, __ATOMIC_SEQ_CST);
                     if ((prev2 & my_bit2) == 0U) {
                         rv64_softmmu_mark_code_page(ctx, p4k2);
                     }
@@ -2929,10 +2930,10 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
     if (!tb_end_off) return false;
     /* Mark shared physical code page hart-bitmask for cross-hart SMC invalidation! */
     aerovm_vm_core_t *m = ctx->machine;
-    uint8_t my_hart_bit = (uint8_t)(1U << ctx->hart_id);
+    uint16_t my_hart_bit = (uint16_t)(1U << ctx->hart_id);
     if ((ram_page_4k & RV_JIT_ROM_PAGE_FLAG) == 0U) {
         if (m->smc_code_page_4k != NULL && ram_page_4k < m->smc_code_page_4k_len) {
-            uint8_t prev = __atomic_fetch_or(&m->smc_code_page_4k[ram_page_4k], my_hart_bit, __ATOMIC_SEQ_CST);
+            uint16_t prev = __atomic_fetch_or(&m->smc_code_page_4k[ram_page_4k], my_hart_bit, __ATOMIC_SEQ_CST);
             if ((prev & my_hart_bit) == 0U) {
                 rv64_softmmu_mark_code_page(ctx, ram_page_4k);
             }
@@ -2949,7 +2950,7 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
     if (is_cross_page_tb && ram_page_4k_2 != ram_page_4k) {
         if ((ram_page_4k_2 & RV_JIT_ROM_PAGE_FLAG) == 0U) {
             if (m->smc_code_page_4k != NULL && ram_page_4k_2 < m->smc_code_page_4k_len) {
-                uint8_t prev2 = __atomic_fetch_or(&m->smc_code_page_4k[ram_page_4k_2], my_hart_bit, __ATOMIC_SEQ_CST);
+                uint16_t prev2 = __atomic_fetch_or(&m->smc_code_page_4k[ram_page_4k_2], my_hart_bit, __ATOMIC_SEQ_CST);
                 if ((prev2 & my_hart_bit) == 0U) {
                     rv64_softmmu_mark_code_page(ctx, ram_page_4k_2);
                 }
@@ -3621,7 +3622,7 @@ bool rv64_jit_ensure_init(aerovm_cpu_t *ctx) {
 void rv64_jit_destroy(aerovm_cpu_t *ctx) { (void)ctx; }
 void rv64_jit_flush(aerovm_cpu_t *ctx) {
     if (ctx != NULL && ctx->machine != NULL) {
-        uint8_t clear_mask = (uint8_t)~(1U << ctx->hart_id);
+        uint16_t clear_mask = (uint16_t)~(1U << ctx->hart_id);
         for (uint32_t s = 0U; s < RV_MAX_PFLASH_SLOTS; s++) {
             __atomic_fetch_and(&ctx->machine->pflash[s].has_jit_tb, clear_mask, __ATOMIC_SEQ_CST);
         }

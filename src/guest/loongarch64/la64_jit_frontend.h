@@ -384,8 +384,19 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
     /* 5a. Indexed Register+Register Loads/Stores (LDX.*, STX.*, FLDX.D, FSTX.D) & Barriers */
     if (op6 == 0x0EU) {
         uint32_t hi17_m = insn >> 15;
-        if (hi17_m == 0x70E4U) { /* DBAR -> canonical FENCE */
-            la64_jit_fill_canonical(in, cur_pc, page_base_va, 0x0FF0000FU);
+        if (hi17_m == 0x70E4U) { /* DBAR hint -> exact canonical FENCE pred, succ */
+            uint32_t hint = insn & 0x7FFFU;
+            uint32_t fence_ir = 0x0FF0000FU;
+            if (hint == 0x700U) {
+                fence_ir = 0x0220000FU; /* LLDBAR: speculative LL load guard (fence r, r) */
+            } else if ((hint & 0xFFE0U) == 0U) {
+                uint32_t pred = (((hint & 0x8U) == 0U) ? 2U : 0U) | (((hint & 0x4U) == 0U) ? 1U : 0U);
+                uint32_t succ = (((hint & 0x2U) == 0U) ? 2U : 0U) | (((hint & 0x1U) == 0U) ? 1U : 0U);
+                if (pred != 0U && succ != 0U) {
+                    fence_ir = (pred << 24) | (succ << 20) | 0x0FU;
+                }
+            }
+            la64_jit_fill_canonical(in, cur_pc, page_base_va, fence_ir);
             return;
         }
         if (hi17_m == 0x70E5U) { /* IBAR -> canonical FENCE.I */
@@ -430,6 +441,17 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
                 return;
             }
         }
+#if defined(__x86_64__) || defined(_M_X64)
+        /* Inline AMCAS[_DB].{W,D} (hi17 = 0x70B2, 0x70B3, 0x70B6, 0x70B7) -> shared 0x2FU f5=0x05 LOCK CMPXCHG */
+        if ((hi17_m == 0x70B2U || hi17_m == 0x70B3U || hi17_m == 0x70B6U || hi17_m == 0x70B7U) &&
+            !(rd != 0U && rd == rj)) {
+            uint32_t f3 = ((hi17_m & 1U) != 0U) ? 3U : 2U;
+            uint32_t f7 = (0x05U << 2) | ((hi17_m >= 0x70B6U) ? 3U : 0U);
+            la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x2FU, rd, f3, rj, rk, f7));
+            *out_uses_slow = true;
+            return;
+        }
+#endif
         /* Inline AMSWAP..AMMIN_U[_DB].{W,D} (hi17 = 0x70C0..0x70E3) via shared 0x2FU RV64A backend */
         if (hi17_m >= 0x70C0U && hi17_m <= 0x70E3U && !(rd != 0U && (rd == rj || rd == rk))) {
             static const uint8_t k_amo_f5[9] = {

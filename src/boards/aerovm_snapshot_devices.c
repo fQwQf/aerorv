@@ -99,9 +99,10 @@ static bool snapdev_clint_save(void *u, uint8_t **out, size_t *len) {
     aerovm_clint_state_t st; memset(&st, 0, sizeof(st));
     aerovm_clint_dev_export_state((aerovm_clint_dev_t *)u, &st);
     snapw_t w; memset(&w, 0, sizeof(w));
-    snapw_u32(&w, 0x434C4E31U);
+    unsigned slots = (st.num_harts > 8U) ? 16U : 8U;
+    snapw_u32(&w, (slots == 16U) ? 0x434C4E32U : 0x434C4E31U);
     snapw_u64(&w, st.mtime); snapw_u32(&w, st.num_harts);
-    for (unsigned i = 0; i < 8; ++i) {
+    for (unsigned i = 0; i < slots; ++i) {
         snapw_u64(&w, st.mtimecmp[i]); snapw_u64(&w, st.stimecmp[i]);
         snapw_u8(&w, st.sbi_timer_armed[i]); snapw_u8(&w, st.msip[i]); snapw_u8(&w, st.sbi_ipi[i]);
     }
@@ -109,10 +110,12 @@ static bool snapdev_clint_save(void *u, uint8_t **out, size_t *len) {
 }
 static bool snapdev_clint_load(void *u, const uint8_t *data, size_t len) {
     snapr_t r; snapr_init(&r, data, len);
-    if (snapr_u32(&r) != 0x434C4E31U) return false;
+    uint32_t magic = snapr_u32(&r);
+    if (magic != 0x434C4E31U && magic != 0x434C4E32U) return false;
+    unsigned slots = (magic == 0x434C4E32U) ? 16U : 8U;
     aerovm_clint_state_t st; memset(&st, 0, sizeof(st));
     st.mtime = snapr_u64(&r); st.num_harts = snapr_u32(&r);
-    for (unsigned i = 0; i < 8; ++i) {
+    for (unsigned i = 0; i < slots; ++i) {
         st.mtimecmp[i] = snapr_u64(&r); st.stimecmp[i] = snapr_u64(&r);
         st.sbi_timer_armed[i] = snapr_u8(&r); st.msip[i] = snapr_u8(&r); st.sbi_ipi[i] = snapr_u8(&r);
     }

@@ -61,8 +61,10 @@ aerovm/
 ├── cli/
 │   └── aerovm-cli.c          # Standalone CLI frontend (builds `aerovm`)
 ├── src/
-│   ├── arch/loongarch64/     # Modular LA64 v1.10 state, DMW/MTLB/HPTW MMU, CPU/FPU/Timer & Pass-1 JIT frontend
-│   ├── core/                 # Shared 1-branch SoftMMU, 64 KiB sparse RAM, snapshots & RV64GCV+Svadu core
+│   ├── host/                 # Layer 0: Portable OS/compiler, cacheline, atomic, clock & bit/float primitives
+│   ├── vm/                   # Layer 1: ISA-agnostic 1-branch SoftMMU, SMP QSBR/SMC/RFENCE, sparse RAM & snapshots
+│   ├── guest/riscv64/        # Layer 2: Symmetric RV64GCV + Sv39/48/57 + Privileged M/S/U guest frontend
+│   ├── guest/loongarch64/    # Layer 2: Symmetric LA64 v1.10 + DMW/STLB/MTLB/HPTW + Pass-1 JIT guest frontend
 │   ├── jit/                  # x86-64 & AArch64 native JIT backends, Pass-1.5 Super-Ops & loop idioms
 │   ├── sbi/                  # Modular Two-Tier Ratified RISC-V SBI v3.0 SEE subsystem
 │   ├── bus/                  # Per-VM O(log N) MMIO bus, PLIC, CLINT & PCIe ECAM host bridge

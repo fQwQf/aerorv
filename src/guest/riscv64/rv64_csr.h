@@ -70,6 +70,7 @@ static void cpu_reset(aerovm_cpu_t *ctx, uint64_t entry_pc) {
     ctx->privilege = RV_PRIV_M;
     ctx->host_sbi_enabled = 0;
     ctx->res_valid = 0;
+    ctx->res_page_4k = UINT32_MAX;
     if (ctx->softmmu_initialized && ctx->softmmu_w_active != NULL) {
         ctx->softmmu_w_fast = ctx->softmmu_w_active;
     }

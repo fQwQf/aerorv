@@ -227,7 +227,7 @@ static bool aerovm_boot_linux_image_inner(aerovm_machine_t *machine, uint32_t ha
     }
     uint32_t num_harts = cfg->num_harts ? cfg->num_harts : aerovm_num_harts(machine);
     if (num_harts < 1) num_harts = 1;
-    if (num_harts > 8) num_harts = 8;
+    if (num_harts > 16) num_harts = 16;
     bool has_initrd = (cfg->initrd != NULL && cfg->initrd_len > 0);
     aerovm_fdt_config_t fdt;
     memset(&fdt, 0, sizeof(fdt));

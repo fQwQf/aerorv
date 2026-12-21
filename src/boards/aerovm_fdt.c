@@ -202,7 +202,7 @@ uint8_t *aerovm_fdt_build_for_machine(const aerovm_machine_t *machine,
     bool emit_rtc = edk2_mode || (c->flags & AEROVM_FDT_GOLDFISH_RTC) != 0U;
     uint32_t num_harts = c->num_harts;
     if (num_harts < 1U) num_harts = 1U;
-    if (num_harts > 8U) num_harts = 8U;
+    if (num_harts > 16U) num_harts = 16U;
     bool has_fb = (c->framebuffer_base != 0ULL && c->framebuffer_width > 0U && c->framebuffer_height > 0U);
     bool is_la64 = (machine != NULL && aerovm_get_arch(machine) == AEROVM_ARCH_LOONGARCH64);
     bool la64_low_ram = is_la64 && (c->ram_base < 0x10000000ULL);
@@ -333,7 +333,7 @@ uint8_t *aerovm_fdt_build_for_machine(const aerovm_machine_t *machine,
         }
         snprintf(node, sizeof(node), "cpu@%u", h);
         w_begin_node(&w, node);
-        if (num_harts > 1U) w_prop_u32(&w, "phandle", 20U + h);
+        if (num_harts > 1U) w_prop_u32(&w, "phandle", 30U + h);
         w_prop_string(&w, "device_type", "cpu");
         w_prop_u32(&w, "reg", h);
         w_prop_string(&w, "status", "okay");
@@ -354,7 +354,7 @@ uint8_t *aerovm_fdt_build_for_machine(const aerovm_machine_t *machine,
         for (uint32_t h = 0; h < num_harts; ++h) {
             snprintf(node, sizeof(node), "core%u", h);
             w_begin_node(&w, node);
-            w_prop_u32(&w, "cpu", 20U + h);
+            w_prop_u32(&w, "cpu", 30U + h);
             w_end_node(&w);
         }
         w_end_node(&w);
@@ -384,7 +384,7 @@ uint8_t *aerovm_fdt_build_for_machine(const aerovm_machine_t *machine,
         w_prop_u32(&w, "phandle", 2U);
         w_end_node(&w);
     } else {
-        uint32_t irq_ext[8 * 4];
+        uint32_t irq_ext[16 * 4];
         size_t irq_n = 0U;
         for (uint32_t h = 0; h < num_harts; ++h) {
             uint32_t intc = (h == 0U) ? 1U : (10U + h);

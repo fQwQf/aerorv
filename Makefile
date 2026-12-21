@@ -13,7 +13,8 @@ BINDIR ?= $(PREFIX)/bin
 LIBDIR ?= $(PREFIX)/lib
 INCDIR ?= $(PREFIX)/include
 
-INC_DIRS := -Iinclude -Isrc -Isrc/core -Isrc/sbi -Isrc/bus -Isrc/boards \
+INC_DIRS := -Iinclude -Isrc -Isrc/host -Isrc/vm -Isrc/guest/riscv64 -Isrc/guest/loongarch64 \
+	-Isrc/sbi -Isrc/bus -Isrc/boards \
 	-Isrc/devices/virtio -Isrc/devices/pci -Isrc/devices/soc -Isrc/devices/ipc -Isrc/backends
 
 SBI_SRC := src/sbi/aerovm_sbi.c
@@ -42,10 +43,11 @@ MEDIA_SRC := src/backends/aerovm_h264.c src/backends/aerovm_opus.c
 PLATFORM_SRC := $(SBI_SRC) $(BUS_SRC) $(BOARDS_SRC) $(VIRTIO_SRC) $(PCI_DEV_SRC) $(SOC_DEV_SRC) $(IPC_DEV_SRC) $(BACKEND_SRC)
 SRC := src/aerovm_core.c src/aerovm_jit.c $(PLATFORM_SRC) $(MEDIA_SRC)
 
-CORE_MOD_HDR := $(wildcard src/core/*.h src/arch/*/*.h)
-JIT_MOD_HDR := $(wildcard src/jit/*.h src/jit/passes/*.h src/jit/batch/*.h src/jit/arch/*/*.h src/arch/*/*.h)
+PUBLIC_SUB_HDR := $(wildcard include/aerovm/*.h)
+CORE_MOD_HDR := $(wildcard src/host/*.h src/vm/*.h src/guest/*/*.h)
+JIT_MOD_HDR := $(wildcard src/jit/*.h src/jit/passes/*.h src/jit/batch/*.h src/jit/host/*/*.h src/guest/*/*.h)
 SUBSYS_HDR := $(wildcard src/sbi/*.h src/bus/*.h src/boards/*.h src/devices/*/*.h src/backends/*.h)
-HDR := src/aerovm_core.h src/aerovm_jit.h include/aerovm.h include/aerovm_plugin.h $(CORE_MOD_HDR) $(JIT_MOD_HDR) $(SUBSYS_HDR)
+HDR := src/aerovm_core.h src/aerovm_jit.h include/aerovm.h include/aerovm_plugin.h $(PUBLIC_SUB_HDR) $(CORE_MOD_HDR) $(JIT_MOD_HDR) $(SUBSYS_HDR)
 
 CC_LINUX      ?= gcc
 AR            ?= ar
@@ -66,7 +68,7 @@ AEROVM_BIN := $(CORE_DIR)/aerovm
 
 CORE_CFLAGS := -O3 -fomit-frame-pointer -fno-math-errno -std=c11 -Wall -Wextra -pthread -fPIC $(INC_DIRS)
 
-.PHONY: all standalone core cli full-size minimal minimal-size test test-core test-minimal test-jit check-macos-hal install clean
+.PHONY: all standalone core cli full-size minimal minimal-size test test-core test-minimal test-jit check-headers check-macos-hal install clean
 
 all: standalone
 
@@ -139,7 +141,12 @@ $(FULL_OS_BIN): cli/aerovm-cli.c $(FULL_OS_LIB) include/aerovm.h
 	@mkdir -p $(CORE_DIR)
 	$(CC_LINUX) $(FULL_OS_CFLAGS) $< $(FULL_OS_LIB) -pthread $(FULL_OS_LDFLAGS) -lm $(LIB_DL) -o $@
 
-test: test-core test-minimal test-jit check-macos-hal
+check-headers:
+	@set -e; for h in include/aerovm.h include/aerovm_plugin.h include/aerovm/*.h src/host/host_platform.h src/aerovm_core.h src/aerovm_jit.h; do \
+		$(CC_LINUX) -fsyntax-only -std=c11 -Wall -Wextra $(INC_DIRS) "$$h"; \
+	done; echo "STANDALONE_HEADERS_OK"
+
+test: check-headers test-core test-minimal test-jit check-macos-hal
 
 test-core: core cli
 	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
@@ -279,4 +286,6 @@ install: standalone
 	install -m 0755 $(AEROVM_BIN) "$(DESTDIR)$(BINDIR)/aerovm"
 	install -m 0644 $(AEROVM_LIB) "$(DESTDIR)$(LIBDIR)/libaerovm.a"
 	install -m 0755 $(AEROVM_SO) "$(DESTDIR)$(LIBDIR)/libaerovm.so"
-	install -m 0644 include/aerovm.h include/aerovm_plugin.h "$(DESTDIR)$(INCDIR)/"
+	install -d "$(DESTDIR)$(INCDIR)/aerovm"
+	install -m 0644 include/aerovm.h include/aerovm_plugin.h include/aerovm_h264.h include/aerovm_opus.h "$(DESTDIR)$(INCDIR)/"
+	install -m 0644 include/aerovm/*.h "$(DESTDIR)$(INCDIR)/aerovm/"

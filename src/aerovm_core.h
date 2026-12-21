@@ -5,7 +5,17 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include "sbi/sbi_spec.h"
-#include "arch/loongarch64/aerovm_la64.h"
+#include "guest/loongarch64/la64_defs.h"
+
+#ifndef AEROVM_CACHELINE_ALIGNED
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__cplusplus)
+#define AEROVM_CACHELINE_ALIGNED _Alignas(64)
+#elif defined(__GNUC__) || defined(__clang__)
+#define AEROVM_CACHELINE_ALIGNED __attribute__((aligned(64)))
+#else
+#define AEROVM_CACHELINE_ALIGNED
+#endif
+#endif
 
 #ifndef AEROVM_ISA_TYPES_DEFINED
 #define AEROVM_ISA_TYPES_DEFINED
@@ -107,7 +117,7 @@ extern "C" {
 #define RV_ZICBOZ_BLOCK_SIZE 64U
 
 /* QEMU MTTCG Multi-Core SMP limits & states (pure C11, Linux .so & Windows MinGW .dll identical) */
-#define RV_MAX_HARTS                8U
+#define RV_MAX_HARTS                16U
 #define RV_HART_STATE_STOPPED       0U
 #define RV_HART_STATE_START_PENDING 1U
 #define RV_HART_STATE_STARTED       2U
@@ -128,7 +138,7 @@ extern "C" {
 #define RV_RFENCE_SFENCE_VMA_VA  (1U << 2)
 
 /* Per-hart SMC invalidation ring capacity & mark-code-page sentinel bit */
-#define RV_SMC_RING_SIZE          64U
+#define RV_SMC_RING_SIZE          1024U
 #define RV_SMC_RING_MARK_CODE_BIT 0x80000000U
 
 /* Sparse RAM geometry (64 KiB backing pages) */
@@ -404,8 +414,8 @@ typedef struct rv64_pflash_slot {
     uint8_t  *default_fill; /* num_chunks bytes (0x00 or 0xFF when chunk is NULL) */
     uint32_t  num_chunks;
     uint8_t   array_mode;   /* 1 = fast-path read & XIP; 0 = CFI query/ID/status -> MMIO_READ exit */
-    uint8_t   has_jit_tb;   /* 1 if any JIT TB (normal or single-step) was compiled from this slot */
-    uint8_t   _pad[2];
+    uint8_t   _pad0;
+    uint16_t  has_jit_tb;   /* Hart bitmask if any JIT TB was compiled from this slot */
 } rv64_pflash_slot_t;
 
 #define RV_MAX_AUX_MEM_SLOTS 4U
@@ -415,9 +425,15 @@ typedef struct rv64_aux_mem_slot {
     uint64_t size;
     uint8_t *data;
     uint8_t  read_only;
-    uint8_t  has_jit_tb;
+    uint8_t  _pad0;
+    uint16_t has_jit_tb;
     char     name[32];
 } rv64_aux_mem_slot_t;
+
+typedef struct rv64_hart_sync_slot {
+    AEROVM_CACHELINE_ALIGNED uint64_t jit_qs_epoch;
+    uint64_t _pad[7];
+} rv64_hart_sync_slot_t;
 
 /*
  * Shared MTTCG machine state across 1..RV_MAX_HARTS harts.
@@ -457,13 +473,15 @@ typedef struct aerovm_vm_core {
     /* Sparse 64 KiB PFlash0/PFlash1 read-array mirror slots (zero VM-exit read & XIP) */
     rv64_pflash_slot_t pflash[RV_MAX_PFLASH_SLOTS];
 
-    /* Shared per-4KiB physical RAM page SMC hart bitmask (bit h = hart h holds compiled TBs on page) */
-    uint8_t  *smc_code_page_4k;
+    /* Shared per-4KiB physical RAM page 16-hart SMC & LR/LL reservation bitmasks */
+    uint16_t *smc_code_page_4k;
+    uint16_t *smp_res_page_4k;
+    uint32_t *smp_w_slot_4k;
     uint32_t  smc_code_page_4k_len;
     uint32_t  config_lock;
 
-    /* Shared monotonic 10 MHz CLINT state (protected by mtime_anchor_seq seqlock) */
-    uint64_t mtime_anchor_ns;
+    /* Shared monotonic 10 MHz CLINT state (64B cacheline-isolated from config & locks) */
+    AEROVM_CACHELINE_ALIGNED uint64_t mtime_anchor_ns;
     uint64_t mtime_anchor_val;
     uint32_t mtime_live_wallclock;
     uint32_t mtime_anchor_seq;
@@ -475,9 +493,8 @@ typedef struct aerovm_vm_core {
     uint64_t clint_stimecmp[RV_MAX_HARTS];
     uint8_t  clint_sbi_timer_armed[RV_MAX_HARTS];
 
-    /* Fast polled-16550 MMIO path: UART TX bytes are queued natively and drained into the
-     * Java Uart16550Device at batch end; LSR reads return 0x60 when no RX byte is pending. */
-    uint64_t fast_uart_base;
+    /* Fast polled-16550 MMIO path (64B cacheline-isolated) */
+    AEROVM_CACHELINE_ALIGNED uint64_t fast_uart_base;
     uint8_t *fast_uart_tx_ring;
     uint32_t fast_uart_tx_cap;
     uint32_t fast_uart_tx_head;
@@ -487,16 +504,19 @@ typedef struct aerovm_vm_core {
     uint32_t fast_uart_tx_enabled;
     uint32_t fast_uart_rx_pending;
 
-    /* Cross-hart LR/SC reservation tracking (SMP only; single-hart uses local res_valid). */
+    /* Cross-hart split LR/LL reservation active counter & MTTCG wake hooks (64B cacheline-isolated). */
+    AEROVM_CACHELINE_ALIGNED uint32_t smp_res_active_count;
     uint32_t smp_res_lock;
-    uint32_t smp_res_mask; /* bit h set while hart h holds a reservation */
+    uint32_t smp_res_mask;
+    uint32_t mttcg_active;
+    void (*on_hart_wake)(void *user, uint32_t target_hart);
+    void *on_hart_wake_user;
 
-    /* Machine-wide JIT QSBR reclamation barrier: code buffers/TB pools may only be
-     * reset/reused after all other harts reach a quiescent boundary. */
-    uint32_t jit_qsbr_lock;
+    /* Machine-wide JIT QSBR reclamation barrier (each hart's epoch on its own 64B cache line!). */
+    AEROVM_CACHELINE_ALIGNED uint32_t jit_qsbr_lock;
     uint32_t jit_qsbr_active;
     uint64_t jit_qsbr_epoch;
-    uint64_t jit_qs_epoch[RV_MAX_HARTS];
+    rv64_hart_sync_slot_t hart_sync[RV_MAX_HARTS];
 
     /* Optional copy-on-write file-backed RAM mapping installed by fast snapshot load.
      * Mapped pages are never passed to free(); ram_resize_m materializes them first. */
@@ -669,6 +689,10 @@ typedef struct aerovm_cpu {
     uint32_t _softmmu_ctx_pad;
     uint64_t softmmu_ctx_lru;
     uint8_t softmmu_initialized;
+    uint8_t softmmu_valid_mask;
+    uint32_t fused_res_valid;
+    uint64_t fused_res_addr;
+    uint64_t fused_res_val;
 
     /* Private QEMU TCG-style JIT state (lazily initialized on first execution!) */
     int32_t jit_enabled;
@@ -713,8 +737,12 @@ typedef struct aerovm_cpu {
     /* Per-hart Ratified RISC-V SBI v3.0 Runtime State (PMU, FWFT, STA) */
     rv64_sbi_hart_state_t sbi;
 
-    /* Modular multi-ISA selector & LoongArch64 architectural state (appended at tail
-     * so 100% of hot RV64 register/CSR/SoftMMU/JIT field offsets remain identical!) */
+    /* Per-hart SMP reservation lock & tracked 4 KiB RAM page index (kept at tail so
+     * 100% of hot RV64 register/CSR/SoftMMU/JIT disp8 field offsets remain identical!) */
+    uint32_t res_lock;
+    uint32_t res_page_4k;
+
+    /* Modular multi-ISA selector & LoongArch64 architectural state */
     uint32_t arch;
     uint32_t _arch_pad;
     aerovm_la64_state_t la64;
@@ -748,6 +776,10 @@ void rv64_smc_notify_write_page(aerovm_cpu_t *writer_ctx, aerovm_vm_core_t *m, u
 void rv64_smc_notify_code_page_cross_hart(aerovm_cpu_t *compiler_ctx, uint32_t page_4k);
 uint64_t rv64_mip_load_atomic(const aerovm_cpu_t *ctx);
 void rv64_mip_update_atomic(aerovm_cpu_t *ctx, uint64_t set_bits, uint64_t clear_bits);
+void rv64_jit_helper_smp_lr_arm(aerovm_cpu_t *ctx, uint64_t pa, uint64_t val);
+uint64_t rv64_jit_helper_smp_sc_exec(aerovm_cpu_t *ctx, uint64_t pa, uint64_t store_val, uint64_t host_ptr_and_width);
+void rv64_jit_helper_smp_clear_res(aerovm_cpu_t *ctx);
+void rv64_jit_helper_smp_inval_remote_res(aerovm_cpu_t *ctx, uint64_t pa, uint64_t width);
 
 /* TCG Zero-Fallback typed C runtime helpers (<= 4 scalar integer args for SysV + Win64 ABI!) */
 int64_t rv64_jit_helper_ld_slow(aerovm_cpu_t *ctx, uint64_t insn, uint64_t insn_len, uint64_t retired_before);

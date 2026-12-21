@@ -301,7 +301,14 @@ static void sbi_handle_rfnc(aerovm_machine_t *machine, uint32_t hart, uint64_t f
         }
     }
 
-    uint32_t rmask = AEROVM_RFENCE_SFENCE_VMA_ALL | ((fid == 0ULL) ? AEROVM_RFENCE_FENCE_I : 0U);
+    uint32_t rmask;
+    if (fid == 0ULL) {
+        rmask = AEROVM_RFENCE_FENCE_I;
+    } else if (!(a2 == 0ULL && a3 == 0ULL) && a3 != ~0ULL && a3 <= (64ULL * 4096ULL)) {
+        rmask = AEROVM_RFENCE_SFENCE_VMA_VA;
+    } else {
+        rmask = AEROVM_RFENCE_SFENCE_VMA_ALL;
+    }
     if (ops && ops->apply_rfence && selected != 0U) {
         ops->apply_rfence(ops->platform_user, hart, selected, rmask, a2, a3);
     }

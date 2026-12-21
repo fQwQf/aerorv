@@ -907,6 +907,262 @@ static inline bool rv64_sbi_try_fast_ecall(aerovm_cpu_t *ctx, uint64_t insn_len,
         return true;
     }
 
+    /* 7. Zero-VM-Exit SMP IPI (EID 0x735049 FID 0 & Legacy 0x04) */
+    if (eid == AEROVM_SBI_EID_SPI || eid == AEROVM_SBI_EID_LEGACY_SEND_IPI) {
+        aerovm_vm_core_t *m = ctx->machine;
+        if (m == NULL) return false;
+        if (eid == AEROVM_SBI_EID_SPI && fid != 0ULL) {
+            ctx->regs[10] = (uint64_t)AEROVM_SBI_ERR_NOT_SUPPORTED;
+            ctx->regs[11] = 0ULL;
+            ctx->pc += insn_len;
+            ctx->sbi.fastpath_calls++;
+            return true;
+        }
+        uint32_t nh = m->num_harts;
+        uint32_t selected = 0U;
+        if (eid == AEROVM_SBI_EID_SPI) {
+            uint64_t hmask = ctx->regs[10];
+            uint64_t hbase = ctx->regs[11];
+            if (hbase == ~0ULL) {
+                selected = (nh >= 32U) ? 0xFFFFFFFFU : ((1U << nh) - 1U);
+            } else if (hmask != 0ULL) {
+                if (hbase >= (uint64_t)nh) {
+                    ctx->regs[10] = (uint64_t)AEROVM_SBI_ERR_INVALID_PARAM;
+                    ctx->regs[11] = 0ULL;
+                    ctx->pc += insn_len;
+                    ctx->sbi.fastpath_calls++;
+                    return true;
+                }
+                uint32_t max_b = nh - (uint32_t)hbase;
+                if (max_b < 64U && (hmask >> max_b) != 0ULL) {
+                    ctx->regs[10] = (uint64_t)AEROVM_SBI_ERR_INVALID_PARAM;
+                    ctx->regs[11] = 0ULL;
+                    ctx->pc += insn_len;
+                    ctx->sbi.fastpath_calls++;
+                    return true;
+                }
+                for (uint32_t b = 0U; b < max_b && b < 32U; ++b) {
+                    if (((hmask >> b) & 1ULL) != 0ULL) selected |= (1U << ((uint32_t)hbase + b));
+                }
+            }
+        } else {
+            uint64_t mask = ~0ULL;
+            if (ctx->regs[10] != 0ULL) {
+                uint8_t mb[8];
+                if (!rv64_sbi_phys_read_m(ctx, ctx->regs[10], mb, 8U)) {
+                    ctx->regs[10] = (uint64_t)AEROVM_SBI_ERR_INVALID_ADDRESS;
+                    ctx->pc += insn_len;
+                    ctx->sbi.fastpath_calls++;
+                    return true;
+                }
+                mask = 0ULL;
+                for (unsigned bi = 0U; bi < 8U; ++bi) mask |= (uint64_t)mb[bi] << (8U * bi);
+            }
+            for (uint32_t h = 0U; h < nh && h < 32U; ++h) {
+                if (((mask >> h) & 1ULL) != 0ULL) selected |= (1U << h);
+            }
+        }
+        if (selected != 0U) {
+            rv64_sbi_record_pmu_fw_event(ctx, AEROVM_SBI_PMU_FW_IPI_SENT);
+            for (uint32_t h = 0U; h < nh; ++h) {
+                if ((selected & (1U << h)) == 0U || m->harts[h] == NULL) continue;
+                aerovm_cpu_t *dst = m->harts[h];
+                rv64_mip_update_atomic(dst, RV_MIP_SSIP, 0ULL);
+                if (h == ctx->hart_id) {
+                    if ((rv64_mip_load_atomic(ctx) & ctx->mie) != 0ULL) ctx->jit_check_irq = 1U;
+                } else {
+                    __atomic_fetch_or(&dst->async_exit_flags, RV_EXIT_FLAG_IRQ, __ATOMIC_SEQ_CST);
+                    if (m->on_hart_wake != NULL) {
+                        m->on_hart_wake(m->on_hart_wake_user, h);
+                    }
+                }
+                rv64_sbi_record_pmu_fw_event(dst, AEROVM_SBI_PMU_FW_IPI_RECEIVED);
+            }
+        }
+        ctx->regs[10] = 0ULL;
+        if (eid == AEROVM_SBI_EID_SPI) ctx->regs[11] = 0ULL;
+        ctx->pc += insn_len;
+        ctx->sbi.fastpath_calls++;
+        return true;
+    }
+
+    /* 8. Zero-VM-Exit SMP RFENCE (EID 0x52464E43 FID 0..6 & Legacy 0x05..0x07 when MTTCG active or 1-hart) */
+    if (eid == AEROVM_SBI_EID_RFNC ||
+        (eid >= AEROVM_SBI_EID_LEGACY_REMOTE_FENCE_I && eid <= AEROVM_SBI_EID_LEGACY_REMOTE_SFENCE_VMA_ASID)) {
+        aerovm_vm_core_t *m = ctx->machine;
+        if (m == NULL) return false;
+        uint32_t nh = m->num_harts;
+        if (nh > 1U && __atomic_load_n(&m->mttcg_active, __ATOMIC_ACQUIRE) == 0U) {
+            return false; /* Single-threaded multi-hart harness: let control_apply_fences flush directly */
+        }
+        uint32_t selected = 0U;
+        uint32_t rmask = 0U;
+        uint64_t rva = 0ULL, rsize = 0ULL;
+        uint32_t sent_ev = AEROVM_SBI_PMU_FW_SFENCE_VMA_SENT;
+
+        if (eid == AEROVM_SBI_EID_RFNC) {
+            if (fid > 6ULL) {
+                ctx->regs[10] = (uint64_t)AEROVM_SBI_ERR_NOT_SUPPORTED;
+                ctx->regs[11] = 0ULL;
+                ctx->pc += insn_len;
+                ctx->sbi.fastpath_calls++;
+                return true;
+            }
+            uint64_t a0 = ctx->regs[10], a1 = ctx->regs[11], a2 = ctx->regs[12], a3 = ctx->regs[13], a4 = ctx->regs[14];
+            if (a1 == ~0ULL) {
+                selected = (nh >= 32U) ? 0xFFFFFFFFU : ((1U << nh) - 1U);
+            } else if (a0 != 0ULL) {
+                if (a1 >= (uint64_t)nh || ((nh - (uint32_t)a1) < 64U && (a0 >> (nh - (uint32_t)a1)) != 0ULL)) {
+                    ctx->regs[10] = (uint64_t)AEROVM_SBI_ERR_INVALID_PARAM;
+                    ctx->regs[11] = 0ULL;
+                    ctx->pc += insn_len;
+                    ctx->sbi.fastpath_calls++;
+                    return true;
+                }
+                uint32_t max_b = nh - (uint32_t)a1;
+                for (uint32_t b = 0U; b < max_b && b < 32U; ++b) {
+                    if (((a0 >> b) & 1ULL) != 0ULL) selected |= (1U << ((uint32_t)a1 + b));
+                }
+            }
+            if (fid >= 3ULL) {
+                for (uint32_t h = 0U; h < nh; ++h) {
+                    if (selected != 0U && (selected & (1U << h)) == 0U) continue;
+                    if (m->harts[h] == NULL || (m->harts[h]->misa & (1ULL << 7)) == 0ULL) {
+                        ctx->regs[10] = (uint64_t)AEROVM_SBI_ERR_NOT_SUPPORTED;
+                        ctx->regs[11] = 0ULL;
+                        ctx->pc += insn_len;
+                        ctx->sbi.fastpath_calls++;
+                        return true;
+                    }
+                }
+            }
+            if (fid >= 1ULL) {
+                if (!(a2 == 0ULL && a3 == 0ULL) && a3 != ~0ULL && a3 > 0ULL && (a2 + a3) < a2) {
+                    ctx->regs[10] = (uint64_t)AEROVM_SBI_ERR_INVALID_ADDRESS;
+                    ctx->regs[11] = 0ULL;
+                    ctx->pc += insn_len;
+                    ctx->sbi.fastpath_calls++;
+                    return true;
+                }
+                if ((fid == 2ULL || fid == 5ULL) && (a4 >> 16) != 0ULL) {
+                    ctx->regs[10] = (uint64_t)AEROVM_SBI_ERR_INVALID_PARAM;
+                    ctx->regs[11] = 0ULL;
+                    ctx->pc += insn_len;
+                    ctx->sbi.fastpath_calls++;
+                    return true;
+                }
+            }
+            rva = a2;
+            rsize = a3;
+            if (fid == 0ULL) {
+                rmask = RV_RFENCE_FENCE_I;
+                sent_ev = AEROVM_SBI_PMU_FW_FENCE_I_SENT;
+            } else {
+                rmask = (!(a2 == 0ULL && a3 == 0ULL) && a3 != ~0ULL && a3 <= (64ULL * 4096ULL))
+                            ? RV_RFENCE_SFENCE_VMA_VA
+                            : RV_RFENCE_SFENCE_VMA_ALL;
+                sent_ev = (fid == 1ULL) ? AEROVM_SBI_PMU_FW_SFENCE_VMA_SENT
+                                        : AEROVM_SBI_PMU_FW_SFENCE_VMA_ASID_SENT;
+            }
+        } else {
+            uint64_t mask = ~0ULL;
+            if (ctx->regs[10] != 0ULL) {
+                uint8_t mb[8];
+                if (!rv64_sbi_phys_read_m(ctx, ctx->regs[10], mb, 8U)) {
+                    ctx->regs[10] = (uint64_t)AEROVM_SBI_ERR_INVALID_ADDRESS;
+                    ctx->pc += insn_len;
+                    ctx->sbi.fastpath_calls++;
+                    return true;
+                }
+                mask = 0ULL;
+                for (unsigned bi = 0U; bi < 8U; ++bi) mask |= (uint64_t)mb[bi] << (8U * bi);
+            }
+            for (uint32_t h = 0U; h < nh && h < 32U; ++h) {
+                if (((mask >> h) & 1ULL) != 0ULL) selected |= (1U << h);
+            }
+            rmask = RV_RFENCE_SFENCE_VMA_ALL |
+                    ((eid == AEROVM_SBI_EID_LEGACY_REMOTE_FENCE_I) ? RV_RFENCE_FENCE_I : 0U);
+            sent_ev = (eid == AEROVM_SBI_EID_LEGACY_REMOTE_FENCE_I)
+                          ? AEROVM_SBI_PMU_FW_FENCE_I_SENT
+                          : ((eid == AEROVM_SBI_EID_LEGACY_REMOTE_SFENCE_VMA)
+                                 ? AEROVM_SBI_PMU_FW_SFENCE_VMA_SENT
+                                 : AEROVM_SBI_PMU_FW_SFENCE_VMA_ASID_SENT);
+        }
+
+        if (selected != 0U) {
+            rv64_sbi_record_pmu_fw_event(ctx, sent_ev);
+            uint32_t wait_hart[RV_MAX_HARTS];
+            uint64_t wait_seq[RV_MAX_HARTS];
+            uint32_t nwait = 0U;
+            for (uint32_t h = 0U; h < nh; ++h) {
+                if ((selected & (1U << h)) == 0U || m->harts[h] == NULL) continue;
+                aerovm_cpu_t *dst = m->harts[h];
+                rv64_sbi_record_pmu_fw_event(dst, sent_ev + 1U);
+                if (h == ctx->hart_id) {
+                    if ((rmask & RV_RFENCE_FENCE_I) != 0U) rv64_drain_smc_ring(ctx);
+                    if ((rmask & RV_RFENCE_SFENCE_VMA_ALL) != 0U) {
+                        rv64_tlb_flush_all(ctx);
+                        rv64_jit_invalidate_va_cache(ctx);
+                    } else if ((rmask & RV_RFENCE_SFENCE_VMA_VA) != 0U) {
+                        uint64_t start_pg = rva & ~0xFFFULL;
+                        uint64_t end_pg = (rsize > 0ULL) ? ((rva + rsize - 1ULL) & ~0xFFFULL) : start_pg;
+                        for (uint64_t pg = start_pg; pg <= end_pg; pg += 4096ULL) {
+                            if (rv64_tlb_flush_va(ctx, pg)) {
+                                rv64_jit_invalidate_va_cache(ctx);
+                                break;
+                            }
+                            rv64_jit_invalidate_va_page(ctx, pg);
+                            if (pg == UINT64_MAX - 4095ULL) break;
+                        }
+                    }
+                    continue;
+                }
+                uint64_t seq = rv64_enqueue_rfence_hart(dst, rmask, rva, rsize);
+                if (seq != 0ULL && __atomic_load_n(&dst->hart_state, __ATOMIC_ACQUIRE) == RV_HART_STATE_STARTED) {
+                    wait_hart[nwait] = h;
+                    wait_seq[nwait] = seq;
+                    ++nwait;
+                    if (__atomic_load_n(&dst->in_slice, __ATOMIC_ACQUIRE) == 0U && m->on_hart_wake != NULL) {
+                        m->on_hart_wake(m->on_hart_wake_user, h);
+                    }
+                }
+            }
+            uint32_t spins = 0U;
+            while (nwait > 0U && __atomic_load_n(&m->mttcg_active, __ATOMIC_ACQUIRE) != 0U) {
+                if ((__atomic_load_n(&ctx->async_exit_flags, __ATOMIC_ACQUIRE) & RV_EXIT_FLAG_STOP) != 0U) {
+                    break;
+                }
+                (void)rv64_process_async_flags(ctx);
+                rv64_jit_qsbr_enter(ctx);
+                bool all_done = true;
+                for (uint32_t wi = 0U; wi < nwait; ++wi) {
+                    if (wait_seq[wi] == 0ULL) continue;
+                    aerovm_cpu_t *wh = m->harts[wait_hart[wi]];
+                    if (wh == NULL || __atomic_load_n(&wh->hart_state, __ATOMIC_ACQUIRE) != RV_HART_STATE_STARTED ||
+                        __atomic_load_n(&wh->rfence_ack_seq, __ATOMIC_ACQUIRE) >= wait_seq[wi]) {
+                        wait_seq[wi] = 0ULL;
+                        continue;
+                    }
+                    if ((spins & 63U) == 63U && __atomic_load_n(&wh->in_slice, __ATOMIC_ACQUIRE) == 0U &&
+                        m->on_hart_wake != NULL) {
+                        m->on_hart_wake(m->on_hart_wake_user, wait_hart[wi]);
+                    }
+                    all_done = false;
+                }
+                if (all_done) break;
+                if (++spins >= 64U) {
+                    rv_thread_yield();
+                    spins = 0U;
+                }
+            }
+        }
+        ctx->regs[10] = 0ULL;
+        if (eid == AEROVM_SBI_EID_RFNC) ctx->regs[11] = 0ULL;
+        ctx->pc += insn_len;
+        ctx->sbi.fastpath_calls++;
+        return true;
+    }
+
     return false;
 }
 

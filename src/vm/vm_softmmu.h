@@ -136,6 +136,7 @@ static bool softmmu_init(aerovm_cpu_t *ctx) {
     }
     ctx->softmmu_ctx_cur = 0U;
     ctx->softmmu_ctx_lru = 0ULL;
+    ctx->softmmu_valid_mask = 0U;
     ctx->softmmu_initialized = 1U;
     ctx->softmmu_r_active = ctx->softmmu_ctx[0].r[1];
     ctx->softmmu_w_active = ctx->softmmu_ctx[0].w[1];
@@ -160,6 +161,7 @@ static void softmmu_destroy(aerovm_cpu_t *ctx) {
         }
         sc->valid = 0U;
     }
+    ctx->softmmu_valid_mask = 0U;
     ctx->softmmu_initialized = 0U;
     ctx->softmmu_r_active = NULL;
     ctx->softmmu_w_active = NULL;
@@ -172,6 +174,7 @@ void rv64_softmmu_flush_all(aerovm_cpu_t *ctx) {
     if (RV_UNLIKELY(!ctx->softmmu_initialized)) {
         return;
     }
+    __atomic_store_n(&ctx->softmmu_valid_mask, 0U, __ATOMIC_RELEASE);
     for (uint32_t c = 0U; c < RV_SOFTMMU_CONTEXTS; c++) {
         softmmu_ctx_flush_all(ctx, c);
         ctx->softmmu_ctx[c].valid = 0U;
@@ -248,6 +251,7 @@ static uint32_t softmmu_select_context(aerovm_cpu_t *ctx, uint64_t want_satp) {
     sc->valid = 1U;
     sc->satp = want_satp;
     sc->lru = seq;
+    __atomic_fetch_or(&ctx->softmmu_valid_mask, (uint8_t)(1U << victim), __ATOMIC_RELEASE);
     return victim;
 }
 
@@ -281,9 +285,9 @@ void rv64_softmmu_sync_active(aerovm_cpu_t *ctx) {
     ctx->softmmu_ctx_cur = c;
     ctx->softmmu_r_active = sc->r[b];
     ctx->softmmu_w_active = sc->w[b];
-    bool smp_res = (ctx->machine != NULL && ctx->machine->num_harts > 1U &&
-                    __atomic_load_n(&ctx->machine->smp_res_mask, __ATOMIC_ACQUIRE) != 0U);
-    ctx->softmmu_w_fast = (ctx->res_valid || smp_res)
+    bool is_1hart_res = ((ctx->machine == NULL || ctx->machine->num_harts <= 1U) &&
+                         ctx->res_valid != 0);
+    ctx->softmmu_w_fast = is_1hart_res
                               ? (rv64_softmmu_entry_t *)ctx->softmmu_empty
                               : sc->w[b];
     ctx->softmmu_r_pa_active = sc->r_pa[b];
@@ -337,6 +341,7 @@ void rv64_tlb_flush_asid(aerovm_cpu_t *ctx, uint64_t asid) {
                 softmmu_ctx_flush_all(ctx, c);
                 sc->valid = 0U;
                 sc->satp = UINT64_MAX;
+                __atomic_fetch_and(&ctx->softmmu_valid_mask, (uint8_t)~(1U << c), __ATOMIC_RELEASE);
             }
         }
         if (ctx->softmmu_initialized &&
@@ -386,15 +391,79 @@ bool rv64_tlb_flush_va_asid(aerovm_cpu_t *ctx, uint64_t va, uint64_t asid) {
     return false;
 }
 
+RV_INLINE void rv64_smp_record_w_slot(aerovm_vm_core_t *m, uint32_t p4k, uint32_t idx) {
+    if (m->smp_w_slot_4k == NULL || p4k >= m->smc_code_page_4k_len) {
+        return;
+    }
+    uint32_t want = idx & 0xFFFFU;
+    uint32_t cur = __atomic_load_n(&m->smp_w_slot_4k[p4k], __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (cur == 0xFFFEFFFEU) return;
+        uint32_t s0 = cur & 0xFFFFU;
+        uint32_t s1 = cur >> 16;
+        if (s0 == want || s1 == want) return;
+        uint32_t next;
+        if (s0 == 0xFFFFU) next = 0xFFFF0000U | want;
+        else if (s1 == 0xFFFFU) next = (want << 16) | s0;
+        else next = 0xFFFEFFFEU;
+        if (__atomic_compare_exchange_n(&m->smp_w_slot_4k[p4k], &cur, next, false,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
+            return;
+        }
+    }
+}
+
 void rv64_softmmu_mark_code_page(aerovm_cpu_t *ctx, uint32_t ram_page_4k) {
     if (RV_UNLIKELY(ctx == NULL || ctx->machine == NULL || !ctx->softmmu_initialized ||
                     (ram_page_4k & RV_JIT_ROM_PAGE_FLAG) != 0U)) {
         return;
     }
-    uint64_t target_pa_page = ctx->machine->ram_base + ((uint64_t)ram_page_4k << 12);
-    for (uint32_t c = 0U; c < RV_SOFTMMU_CONTEXTS; c++) {
+    aerovm_vm_core_t *m = ctx->machine;
+    uint32_t packed = 0xFFFEFFFEU;
+    if (m->num_harts > 1U && m->smp_w_slot_4k != NULL && ram_page_4k < m->smc_code_page_4k_len) {
+        packed = __atomic_load_n(&m->smp_w_slot_4k[ram_page_4k], __ATOMIC_SEQ_CST);
+        if (packed == 0xFFFFFFFFU) {
+            return;
+        }
+    }
+    uint32_t vmask = (uint32_t)__atomic_load_n(&ctx->softmmu_valid_mask, __ATOMIC_ACQUIRE);
+    if (vmask == 0U) {
+        return;
+    }
+    uint64_t target_pa_page = m->ram_base + ((uint64_t)ram_page_4k << 12);
+    if (packed != 0xFFFEFFFEU) {
+        uint32_t s0 = packed & 0xFFFFU;
+        uint32_t s1 = packed >> 16;
+        while (vmask != 0U) {
+            uint32_t c = (uint32_t)__builtin_ctz(vmask);
+            vmask &= vmask - 1U;
+            rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
+            for (uint32_t b = 0U; b < RV_SOFTMMU_BANKS; b++) {
+                rv64_softmmu_entry_t *tbl = sc->w[b];
+                if (s0 < RV_SOFTMMU_SIZE) {
+                    uint64_t cur_tag = __atomic_load_n(&tbl[s0].tag, __ATOMIC_ACQUIRE);
+                    if ((cur_tag & RV_SOFTMMU_SLOW_BIT) == 0ULL &&
+                        __atomic_load_n(&sc->w_pa[b][s0], __ATOMIC_RELAXED) == target_pa_page) {
+                        (void)__atomic_compare_exchange_n(&tbl[s0].tag, &cur_tag, cur_tag | RV_SOFTMMU_SLOW_BIT,
+                                                          false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+                    }
+                }
+                if (s1 < RV_SOFTMMU_SIZE) {
+                    uint64_t cur_tag = __atomic_load_n(&tbl[s1].tag, __ATOMIC_ACQUIRE);
+                    if ((cur_tag & RV_SOFTMMU_SLOW_BIT) == 0ULL &&
+                        __atomic_load_n(&sc->w_pa[b][s1], __ATOMIC_RELAXED) == target_pa_page) {
+                        (void)__atomic_compare_exchange_n(&tbl[s1].tag, &cur_tag, cur_tag | RV_SOFTMMU_SLOW_BIT,
+                                                          false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    while (vmask != 0U) {
+        uint32_t c = (uint32_t)__builtin_ctz(vmask);
+        vmask &= vmask - 1U;
         rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
-        if (!sc->valid) continue;
         for (uint32_t b = 0U; b < RV_SOFTMMU_BANKS; b++) {
             uint64_t mask = __atomic_load_n(&sc->w_dirty[b], __ATOMIC_ACQUIRE);
             if (mask == 0ULL) {

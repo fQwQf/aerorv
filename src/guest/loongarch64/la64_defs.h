@@ -282,10 +282,16 @@ typedef struct aerovm_la64_state {
     uint32_t fcsr0;
     uint32_t cpucfg[0x14]; /* Cached CPUCFG words 0x00..0x13 for inline JIT reads */
 
-    /* Per-core IOCSR IPI & mailbox registers */
+    /* Per-core IOCSR IPI, mailbox, MISC_FUNC & EXTIOI shadow registers */
     uint32_t ipi_status;
     uint32_t ipi_enable;
     uint64_t mailbuf[4];
+    uint64_t iocsr_misc_func;
+    uint32_t extioi_en[8];
+    uint32_t extioi_bounce[8];
+    uint32_t extioi_isr[8];
+    uint8_t  extioi_nodemap[32];
+    uint8_t  extioi_route[256];
 
     /* Architectural 2048-entry 8-way STLB (256 sets) + 64-entry fully-associative MTLB */
     uint32_t tlb_fill_cursor;

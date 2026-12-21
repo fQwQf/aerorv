@@ -180,7 +180,7 @@ static inline void jit_ensure_builtin_idioms(void) {
     builtins[0].description   = "Hardware SHA-NI / ARMv8-SHA256 compression round loop accelerator";
     builtins[0].req_host_caps = AEROVM_HOST_CAP_SHA2;
     builtins[0].loop_only     = true;
-    builtins[0].forbid_smp    = true;
+    builtins[0].forbid_smp    = false;
     builtins[0].is_4arg_pc    = false;
     builtins[0].match         = jit_builtin_match_sha256_rounds;
     builtins[0].raw_fn_addr   = jit_fn_to_addr_3(rv64_jit_sha256_rounds);
@@ -189,7 +189,7 @@ static inline void jit_ensure_builtin_idioms(void) {
     builtins[1].description   = "Hardware SHA-NI / ARMv8-SHA256 48-word message schedule loop accelerator";
     builtins[1].req_host_caps = AEROVM_HOST_CAP_SHA2;
     builtins[1].loop_only     = true;
-    builtins[1].forbid_smp    = true;
+    builtins[1].forbid_smp    = false;
     builtins[1].is_4arg_pc    = false;
     builtins[1].match         = jit_builtin_match_sha256_schedule;
     builtins[1].raw_fn_addr   = jit_fn_to_addr_3(rv64_jit_sha256_schedule);
@@ -198,7 +198,7 @@ static inline void jit_ensure_builtin_idioms(void) {
     builtins[2].description   = "Big-endian 16-word SHA-256 block load-and-bswap macro-idiom";
     builtins[2].req_host_caps = AEROVM_HOST_CAP_SHA2;
     builtins[2].loop_only     = false;
-    builtins[2].forbid_smp    = true;
+    builtins[2].forbid_smp    = false;
     builtins[2].is_4arg_pc    = true;
     builtins[2].match         = jit_builtin_match_sha256_loadswap;
     builtins[2].raw_fn_addr   = jit_fn_to_addr_4(rv64_jit_sha256_loadswap);
@@ -207,7 +207,7 @@ static inline void jit_ensure_builtin_idioms(void) {
     builtins[3].description   = "Vectorized page-batched memset / memcpy / memmove loop accelerator";
     builtins[3].req_host_caps = 0ULL;
     builtins[3].loop_only     = true;
-    builtins[3].forbid_smp    = true;
+    builtins[3].forbid_smp    = false;
     builtins[3].is_4arg_pc    = false;
     builtins[3].match         = jit_builtin_match_mem_loop;
     builtins[3].raw_fn_addr   = jit_fn_to_addr_3(rv64_jit_mem_loop);
@@ -216,7 +216,7 @@ static inline void jit_ensure_builtin_idioms(void) {
     builtins[4].description   = "SIMD 16B/iter strlen / memchr / strchr byte-scan loop accelerator";
     builtins[4].req_host_caps = 0ULL;
     builtins[4].loop_only     = true;
-    builtins[4].forbid_smp    = true;
+    builtins[4].forbid_smp    = false;
     builtins[4].is_4arg_pc    = false;
     builtins[4].match         = jit_builtin_match_byte_scan;
     builtins[4].raw_fn_addr   = jit_fn_to_addr_3(rv64_jit_byte_scan_loop);
@@ -238,7 +238,6 @@ static inline bool jit_match_registered_idiom(void *cpu_ctx,
                                               aerovm_jit_idiom_match_t *out_match) {
     jit_ensure_builtin_idioms();
     if (JIT_LIKELY(g_jit_idioms_default_fastpath)) {
-        if (is_smp) return false;
         const bool has_sha = (host_caps & AEROVM_HOST_CAP_SHA2) != 0ULL;
         uint64_t exit_pc = 0ULL;
         const bool is_la64 = (tb_flags & TB_FLAG_LA64) != 0U;

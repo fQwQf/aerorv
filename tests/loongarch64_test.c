@@ -1059,7 +1059,7 @@ static void test_la64_cross_isa_optimizations(void) {
     prog[n++] = LA_ORI(14, 0, 0);
     prog[n++] = LA_CSRXCHG(14, 13, 0x000U);            /* disable CRMD.IE */
     prog[n++] = LA_ADDI_D(12, 12, -1);
-    prog[n++] = LA_BNEZ(12, (int32_t)ie_loop - (int32_t)n);
+    { int32_t d = (int32_t)ie_loop - (int32_t)n; prog[n++] = LA_BNEZ(12, d); }
 
     /* (B) Inline 0x2FU Atomics: LL.W/SC.W & LL.D/SC.D (^1 success=1 / broken=0) + all 9 AM*[_DB] */
     n = emit_li64(prog, n, 12, 0x0000000010203040ULL);
@@ -1140,7 +1140,7 @@ static void test_la64_cross_isa_optimizations(void) {
     prog[n++] = LA_ST_B(5, 4, 0);
     prog[n++] = LA_ADDI_D(4, 4, 1);
     prog[n++] = LA_ADDI_D(6, 6, -1);
-    prog[n++] = LA_BLT(0, 6, (int32_t)mset_lp - (int32_t)n);
+    { int32_t d = (int32_t)mset_lp - (int32_t)n; prog[n++] = LA_BLT(0, 6, d); }
 
     /* 2. Down-counted BLT $zero, count signed LD.B memcpy (kind=3): copy 48 bytes [sp+256] -> [sp+320] */
     prog[n++] = LA_ADDI_D(4, 3, 256);
@@ -1152,7 +1152,7 @@ static void test_la64_cross_isa_optimizations(void) {
     prog[n++] = LA_ADDI_D(5, 5, 1);
     prog[n++] = LA_ADDI_D(4, 4, 1);
     prog[n++] = LA_ADDI_D(6, 6, -1);
-    prog[n++] = LA_BLT(0, 6, (int32_t)mcpy_lp - (int32_t)n);
+    { int32_t d = (int32_t)mcpy_lp - (int32_t)n; prog[n++] = LA_BLT(0, 6, d); }
 
     /* 3. Unrolled 64B BLTU ptr, end __memset_fast (kind=5) at [sp+512..768) */
     prog[n++] = LA_ADDI_D(4, 3, 512);
@@ -1161,7 +1161,7 @@ static void test_la64_cross_isa_optimizations(void) {
     size_t m64_lp = n;
     for (int k = 0; k < 8; ++k) prog[n++] = LA_ST_D(6, 4, k * 8);
     prog[n++] = LA_ADDI_D(4, 4, 64);
-    prog[n++] = LA_BLTU(4, 5, (int32_t)m64_lp - (int32_t)n);
+    { int32_t d = (int32_t)m64_lp - (int32_t)n; prog[n++] = LA_BLTU(4, 5, d); }
 
     /* 4. Unrolled 128B BNE ptr, end clear_page (kind=4) at [sp+1024..1536) */
     prog[n++] = LA_ADDI_D(4, 3, 1024);
@@ -1170,7 +1170,7 @@ static void test_la64_cross_isa_optimizations(void) {
     size_t m128_lp = n;
     prog[n++] = LA_ADDI_D(4, 4, 128);
     for (int k = 0; k < 16; ++k) prog[n++] = LA_ST_D(6, 4, -128 + k * 8);
-    prog[n++] = LA_BNE(4, 5, (int32_t)m128_lp - (int32_t)n);
+    { int32_t d = (int32_t)m128_lp - (int32_t)n; prog[n++] = LA_BNE(4, 5, d); }
 
     /* 5. batch-byte-scan strlen over the 48 non-zero 0xAB bytes at [sp+256] (byte 304 is 0) */
     prog[n++] = LA_ST_B(0, 3, 304);
@@ -1178,7 +1178,7 @@ static void test_la64_cross_isa_optimizations(void) {
     size_t scan_lp = n;
     prog[n++] = LA_LD_BU(9, 8, 0);
     prog[n++] = LA_ADDI_D(8, 8, 1);
-    prog[n++] = LA_BNEZ(9, (int32_t)scan_lp - (int32_t)n);
+    { int32_t d = (int32_t)scan_lp - (int32_t)n; prog[n++] = LA_BNEZ(9, d); }
 
     /* 6. LA64 SHA-256 6-insn load+bswap loop: swap 16 words from [sp+512] -> [sp+800] */
     prog[n++] = LA_ADDI_D(10, 3, 512);
@@ -1191,7 +1191,7 @@ static void test_la64_cross_isa_optimizations(void) {
     prog[n++] = (0x0099U << 15) | (16U << 10) | (14U << 5) | 14U; /* ROTRI.W r14, r14, 16 */
     prog[n++] = la_3r(0x7030U, 12, 11, 14);            /* STX.W r14, r11, r12 */
     prog[n++] = LA_ADDI_D(12, 12, 4);
-    prog[n++] = LA_BNE(12, 13, (int32_t)lsw_lp - (int32_t)n);
+    { int32_t d = (int32_t)lsw_lp - (int32_t)n; prog[n++] = LA_BNE(12, 13, d); }
 
     /* 7. Monomorphic JIRL $zero, rj, 0 indirect jump IC + coalesce-load-burst + upper32-elision */
     prog[n++] = LA_ORI(25, 0, 32);
@@ -1212,7 +1212,7 @@ static void test_la64_cross_isa_optimizations(void) {
     prog[n++] = LA_XOR(26, 26, 14);
     prog[n++] = LA_ADD_D(26, 26, 15);
     prog[n++] = LA_ADDI_D(25, 25, -1);
-    prog[n++] = LA_BNEZ(25, (int32_t)ic_loop - (int32_t)n);
+    { int32_t d = (int32_t)ic_loop - (int32_t)n; prog[n++] = LA_BNEZ(25, d); }
 
     prog[n++] = LA_IDLE(0);
 
@@ -1482,6 +1482,404 @@ static void test_la64_chaining_plt_straddle_invtlb(void) {
     printf("LA64_CHAINING_PLT_STRADDLE_INVTLB_OK\n");
 }
 
+static void test_la64_wave3_revh_mulh_prmd_cntc_huge_invtlb(void) {
+    const uint64_t base = 0x00000000ULL;
+    const uint64_t ram_sz = 16ULL * 1024ULL * 1024ULL;
+    aerovm_machine_t *m_jit = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, base, ram_sz, 1U);
+    aerovm_machine_t *m_int = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, base, ram_sz, 1U);
+    ASSERT_TRUE(m_jit != NULL && m_int != NULL);
+    aerovm_set_jit_enabled(m_jit, true);
+    aerovm_set_jit_enabled(m_int, false);
+    aerovm_machine_t *vms[2] = { m_jit, m_int };
+
+    const uint64_t pgdh_pa  = 0x00040000ULL;
+    const uint64_t hdir1_pa = 0x00041000ULL;
+    const uint64_t pgdl1_pa = 0x00042000ULL;
+    const uint64_t l1_d1_pa = 0x00043000ULL;
+    const uint64_t l1_pt_pa = 0x00044000ULL;
+    const uint64_t pgdl2_pa = 0x00045000ULL;
+    const uint64_t l2_d1_pa = 0x00046000ULL;
+    const uint64_t l2_pt_pa = 0x00047000ULL;
+
+    const uint64_t pte_fl = (1ULL << 0) | (1ULL << 1) | (1ULL << 4);
+    const uint64_t huge_fl = pte_fl | (1ULL << 6) | (1ULL << 12); /* HUGE + HGLOBAL */
+    const uint64_t magic_huge = 0x1122334455667788ULL;
+    const uint64_t magic_a1_a = 0xAAAA000011112222ULL;
+    const uint64_t magic_a1_b = 0xBBBB000033334444ULL;
+    const uint64_t magic_a2_a = 0xCCCC000055556666ULL;
+    const uint64_t magic_a2_b = 0xDDDD000077778888ULL;
+
+    for (int vi = 0; vi < 2; ++vi) {
+        aerovm_machine_t *m = vms[vi];
+        uint64_t e_hdir1 = hdir1_pa, e_huge = 0x00400000ULL | huge_fl;
+        /* 0xFFFF800000400000 -> bits[38:30]=0, bits[29:21]=2 */
+        ASSERT_TRUE(aerovm_ram_write(m, pgdh_pa + 0U * 8U, &e_hdir1, 8U));
+        ASSERT_TRUE(aerovm_ram_write(m, hdir1_pa + 2U * 8U, &e_huge, 8U));
+        ASSERT_TRUE(aerovm_ram_write(m, 0x00401000ULL, &magic_huge, 8U));
+
+        /* ASID 1: VA 0x20000000 -> bits[38:30]=0, bits[29:21]=256, bits[20:12]=0 -> PA 0x00100000 */
+        uint64_t e_l1d1 = l1_d1_pa, e_l1pt = l1_pt_pa, pte_1a = 0x00100000ULL | pte_fl;
+        ASSERT_TRUE(aerovm_ram_write(m, pgdl1_pa + 0U * 8U, &e_l1d1, 8U));
+        ASSERT_TRUE(aerovm_ram_write(m, l1_d1_pa + 256U * 8U, &e_l1pt, 8U));
+        ASSERT_TRUE(aerovm_ram_write(m, l1_pt_pa + 0U * 8U, &pte_1a, 8U));
+        ASSERT_TRUE(aerovm_ram_write(m, 0x00100000ULL, &magic_a1_a, 8U));
+        ASSERT_TRUE(aerovm_ram_write(m, 0x00104000ULL, &magic_a1_b, 8U));
+
+        /* ASID 2: VA 0x20000000 -> PA 0x00200000 */
+        uint64_t e_l2d1 = l2_d1_pa, e_l2pt = l2_pt_pa, pte_2a = 0x00200000ULL | pte_fl;
+        ASSERT_TRUE(aerovm_ram_write(m, pgdl2_pa + 0U * 8U, &e_l2d1, 8U));
+        ASSERT_TRUE(aerovm_ram_write(m, l2_d1_pa + 256U * 8U, &e_l2pt, 8U));
+        ASSERT_TRUE(aerovm_ram_write(m, l2_pt_pa + 0U * 8U, &pte_2a, 8U));
+        ASSERT_TRUE(aerovm_ram_write(m, 0x00200000ULL, &magic_a2_a, 8U));
+        ASSERT_TRUE(aerovm_ram_write(m, 0x00204000ULL, &magic_a2_b, 8U));
+    }
+
+    uint32_t prog[160];
+    size_t n = 0U;
+    /* Enable HPTW in CSR.PWCH (bit 24) + setup PGDH + PGDL(ASID 1) */
+    n = emit_li64(prog, n, 12, (1ULL << 24));
+    prog[n++] = LA_CSRWR(12, 0x01DU); /* CSR.PWCH */
+    n = emit_li64(prog, n, 12, pgdh_pa);
+    prog[n++] = LA_CSRWR(12, 0x01AU); /* CSR.PGDH */
+    prog[n++] = LA_ORI(12, 0, 1);
+    prog[n++] = LA_CSRWR(12, 0x018U); /* CSR.ASID = 1 */
+    n = emit_li64(prog, n, 12, pgdl1_pa);
+    prog[n++] = LA_CSRWR(12, 0x019U); /* CSR.PGDL */
+    prog[n++] = LA_INVTLB(0U, 0U, 0U);
+
+    /* 1. Walk 2 MiB global huge page via HPTW */
+    n = emit_li64(prog, n, 13, 0xFFFF800000401000ULL);
+    prog[n++] = LA_LD_D(20, 13, 0);
+
+    /* 2. Walk 4 KiB page in ASID 1, remap PTE, and issue INVTLB op=5 (ASID 1, VA 0x20000000) */
+    n = emit_li64(prog, n, 14, 0x20000000ULL);
+    prog[n++] = LA_LD_D(21, 14, 0);
+    n = emit_li64(prog, n, 15, 0x9000000000000000ULL | l1_pt_pa);
+    n = emit_li64(prog, n, 16, 0x00104000ULL | pte_fl);
+    prog[n++] = LA_ST_D(16, 15, 0);
+    prog[n++] = LA_ORI(17, 0, 1);
+    prog[n++] = LA_INVTLB(5U, 17U, 14U);
+    prog[n++] = LA_LD_D(22, 14, 0);
+
+    /* 3. Switch to ASID 2, load VA 0x20000000, remap PTE, and issue INVTLB op=4 (ASID 2) */
+    prog[n++] = LA_ORI(12, 0, 2);
+    prog[n++] = LA_CSRWR(12, 0x018U);
+    n = emit_li64(prog, n, 12, pgdl2_pa);
+    prog[n++] = LA_CSRWR(12, 0x019U);
+    prog[n++] = LA_LD_D(23, 14, 0);
+    n = emit_li64(prog, n, 15, 0x9000000000000000ULL | l2_pt_pa);
+    n = emit_li64(prog, n, 16, 0x00204000ULL | pte_fl);
+    prog[n++] = LA_ST_D(16, 15, 0);
+    prog[n++] = LA_ORI(17, 0, 2);
+    prog[n++] = LA_INVTLB(4U, 17U, 0U);
+    prog[n++] = LA_LD_D(24, 14, 0);
+
+    /* 4. Test REVH.2W (0x00004000), REVH.D (0x00004400), MULH.W (0x001C8000), MULH.WU (0x001D0000), IBAR 0 */
+    n = emit_li64(prog, n, 12, 0x1122334455667788ULL);
+    prog[n++] = 0x00004000U | (12U << 5) | 25U; /* revh.2w $r25, $r12 -> 0x3344112277885566 */
+    prog[n++] = 0x00004400U | (12U << 5) | 26U; /* revh.d  $r26, $r12 -> 0x7788556633441122 */
+    n = emit_li64(prog, n, 12, 0xFFFFFFFF90000000ULL);
+    n = emit_li64(prog, n, 13, 0x0000000040000000ULL);
+    prog[n++] = 0x001C8000U | (13U << 10) | (12U << 5) | 27U; /* mulh.w  $r27, $r12, $r13 */
+    prog[n++] = 0x001D0000U | (13U << 10) | (12U << 5) | 28U; /* mulh.wu $r28, $r12, $r13 */
+    prog[n++] = 0x38728000U; /* ibar 0 */
+
+    /* 5. Test inline PLV0 CSRWR/CSRXCHG PRMD (& 0xF), watchpoint CSR 0x300, and RDTIME.D with non-zero CSR.CNTC */
+    prog[n++] = LA_ORI(12, 0, 0xFF);
+    prog[n++] = LA_CSRWR(12, 0x001U);               /* csrwr $r12, PRMD -> masked to 0xF */
+    prog[n++] = LA_ORI(13, 0, 0x06);
+    prog[n++] = LA_ORI(12, 0, 0x02);
+    prog[n++] = (0x04U << 24) | (0x001U << 10) | (13U << 5) | 12U; /* csrxchg $r12, $r13, PRMD */
+    prog[n++] = LA_CSRRD(29, 0x001U);               /* csrrd $r29, PRMD -> (0xF & ~6) | 2 = 0xB */
+    prog[n++] = LA_ORI(12, 29, 0);
+    prog[n++] = LA_CSRWR(12, 0x300U);               /* watchpoint CSR write -> ignored (old=0 in r12) */
+    prog[n++] = LA_CSRRD(30, 0x300U);               /* watchpoint CSR read  -> 0 */
+    n = emit_li64(prog, n, 12, 0x123450000ULL);
+    prog[n++] = LA_CSRWR(12, 0x043U);               /* CSR.CNTC = 0x123450000 */
+    prog[n++] = LA_ORI(12, 0, 0x77);
+    prog[n++] = LA_CSRWR(12, 0x040U);               /* CSR.TID  = 0x77 */
+    prog[n++] = 0x00006800U | (18U << 5) | 31U;     /* rdtime.d $r31, $r18 */
+
+    /* 6. Exercise 64 KiB DMW write/read prefill across 16 contiguous 4 KiB pages + LL.D active cross-page store */
+    n = emit_li64(prog, n, 15, 0x9000000000600000ULL);
+    n = emit_li64(prog, n, 16, 0x9000000000610000ULL);
+    prog[n++] = LA_LU12I_W(19, 1); /* 4096-byte page stride */
+    prog[n++] = (0x22U << 24) | (0U << 10) | (16U << 5) | 17U; /* ll.d $r17, $r16, 0 (leave reservation active!) */
+    size_t dmw_lp = n;
+    prog[n++] = LA_ST_D(15, 15, 0);
+    prog[n++] = LA_ADD_D(15, 15, 19);
+    { int32_t d = (int32_t)dmw_lp - (int32_t)n; prog[n++] = LA_BNE(15, 16, d); }
+    prog[n++] = LA_IDLE(0);
+
+    for (int vi = 0; vi < 2; ++vi) {
+        aerovm_machine_t *m = vms[vi];
+        ASSERT_TRUE(aerovm_ram_write(m, 0x00010000ULL, prog, n * 4U));
+        aerovm_boot_supervisor(m, 0U, 0x9000000000010000ULL, 0x9000000000300000ULL);
+    }
+
+    aerovm_clint_t cl_jit, cl_int;
+    memset(&cl_jit, 0, sizeof(cl_jit));
+    memset(&cl_int, 0, sizeof(cl_int));
+    cl_jit.mtime = cl_int.mtime = 1000ULL;
+    cl_jit.mtimecmp = cl_int.mtimecmp = UINT64_MAX;
+    cl_jit.stimecmp = cl_int.stimecmp = UINT64_MAX;
+
+    aerovm_slice_result_t r_jit, r_int;
+    memset(&r_jit, 0, sizeof(r_jit));
+    memset(&r_int, 0, sizeof(r_int));
+    ASSERT_EQ64(aerovm_run_slice(m_jit, 0U, 100000, &cl_jit, &r_jit), AEROVM_EXIT_WFI);
+    ASSERT_EQ64(aerovm_run_slice(m_int, 0U, 100000, &cl_int, &r_int), AEROVM_EXIT_WFI);
+
+    ASSERT_EQ64(r_jit.steps_executed, r_int.steps_executed);
+    for (uint32_t reg = 0U; reg < 32U; ++reg) {
+        ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, reg), aerovm_get_reg(m_int, 0U, reg));
+    }
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 20U), magic_huge);
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 21U), magic_a1_a);
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 22U), magic_a1_b);
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 23U), magic_a2_a);
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 24U), magic_a2_b);
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 25U), 0x3344112277885566ULL);
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 26U), 0x7788556633441122ULL);
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 29U), 0xBULL);
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 30U), 0ULL);
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 18U), 0x77ULL);
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 31U), 0x123450000ULL + 1000ULL);
+
+    aerovm_destroy(m_jit);
+    aerovm_destroy(m_int);
+    printf("LA64_WAVE3_REVH_MULH_PRMD_CNTC_HUGE_INVTLB_OK\n");
+}
+
+
+static void test_la64_wave4_cpucfg_estat_syscall_ertn_movcf_ticlr(void) {
+    const uint64_t base = 0x00000000ULL;
+    const uint64_t ram_sz = 8ULL * 1024ULL * 1024ULL;
+    aerovm_machine_t *m_jit = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, base, ram_sz, 1U);
+    aerovm_machine_t *m_int = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, base, ram_sz, 1U);
+    ASSERT_TRUE(m_jit != NULL && m_int != NULL);
+    aerovm_set_jit_enabled(m_jit, true);
+    aerovm_set_jit_enabled(m_int, false);
+    aerovm_machine_t *vms[2] = { m_jit, m_int };
+
+    /* Setup simple 3-level PGDL mapping user VA 0x00100000 -> PA 0x00200000 (PLV3 RX) */
+    const uint64_t pgdl_pa = 0x00050000ULL;
+    const uint64_t d1_pa   = 0x00051000ULL;
+    const uint64_t pt_pa   = 0x00052000ULL;
+    const uint64_t ucode_pa = 0x00200000ULL;
+    const uint64_t eentry_va = 0x9000000000020000ULL;
+    const uint64_t eentry_pa = 0x00020000ULL;
+    const uint64_t u_pte = ucode_pa | (1ULL << 0) | (1ULL << 4) | (3ULL << 2) | (1ULL << 7); /* V|MAT=CC|PLV3|P */
+
+    for (int vi = 0; vi < 2; ++vi) {
+        uint64_t e_d1 = d1_pa, e_pt = pt_pa;
+        ASSERT_TRUE(aerovm_ram_write(vms[vi], pgdl_pa + 0U, &e_d1, 8U));
+        ASSERT_TRUE(aerovm_ram_write(vms[vi], d1_pa + 0U, &e_pt, 8U));
+        ASSERT_TRUE(aerovm_ram_write(vms[vi], pt_pa + 0x100U * 8U, &u_pte, 8U)); /* VA 0x00100000 */
+    }
+
+    /* Exception handler at eentry_va (VS=0): increments r20, reads ESTAT/ERA/BADI, clears ESTAT.TI via TICLR, ERTNs! */
+    uint32_t hprog[32];
+    size_t hn = 0U;
+    hprog[hn++] = LA_ADDI_D(20, 20, 1);
+    hprog[hn++] = LA_CSRRD(21, 0x005U);        /* inline PLV0 CSRRD ESTAT */
+    hprog[hn++] = LA_CSRRD(22, 0x006U);        /* CSRRD ERA */
+    hprog[hn++] = LA_ADDI_D(22, 22, 4);        /* ERA += 4 (advance past SYSCALL) */
+    hprog[hn++] = LA_CSRWR(22, 0x006U);        /* CSRWR ERA */
+    hprog[hn++] = LA_ORI(12, 0, 1);
+    hprog[hn++] = LA_CSRWR(12, 0x044U);        /* inline PLV0 CSRWR r12, TICLR -> clears TI & sets r12=0! */
+    hprog[hn++] = LA_ADD_D(23, 23, 12);        /* r23 must stay unchanged (+0) */
+    hprog[hn++] = 0x06483800U;                 /* inline PLV0 ERTN! */
+
+    /* User PLV3 code at VA 0x00100000:
+     *   1. Constant & dynamic CPUCFG reads (0x00..0x15 including out-of-range >= 0x14)
+     *   2. MOVGR2CF / MOVCF2GR across all 8 $fcc0..$fcc7 bits + MOVFCSR2GR (fcs=0,1,2,3)
+     *   3. 4x SYSCALL -> ERTN loop, then final SYSCALL with r19=1 to finish in PLV0 IDLE!
+     */
+    uint32_t uprog[128];
+    size_t un = 0U;
+    uprog[un++] = LA_ORI(12, 0, 0x01);
+    uprog[un++] = 0x00006C00U | (12U << 5) | 24U; /* CPUCFG r24, r12 (const idx 0x01) */
+    uprog[un++] = LA_ORI(12, 0, 0x99);
+    uprog[un++] = 0x00006C00U | (12U << 5) | 25U; /* CPUCFG r25, r12 (const OOB 0x99 -> 0) */
+    uprog[un++] = LA_ORI(13, 0, 0);
+    uprog[un++] = LA_ORI(14, 0, 0x16);
+    uprog[un++] = LA_ORI(26, 0, 0);
+    size_t cfg_lp = un;
+    uprog[un++] = 0x00006C00U | (13U << 5) | 15U; /* dynamic CPUCFG r15, r13 */
+    uprog[un++] = LA_ADD_D(26, 26, 15);
+    uprog[un++] = LA_ADDI_D(13, 13, 1);
+    { int32_t d = (int32_t)cfg_lp - (int32_t)un; uprog[un++] = LA_BNE(13, 14, d); }
+
+    /* Exercise MOVGR2CF (0x04536) & MOVCF2GR (0x04537) on fcc0..fcc7 + MOVFCSR2GR (0x04532) */
+    for (uint32_t c = 0U; c < 8U; ++c) {
+        uint32_t bitv = ((0xA5U >> c) & 1U);
+        uprog[un++] = LA_ORI(12, 0, bitv);
+        uprog[un++] = (0x04536U << 10) | (12U << 5) | c; /* movgr2cf $fcc[c], $r12 */
+    }
+    uprog[un++] = LA_ORI(27, 0, 0);
+    for (uint32_t c = 0U; c < 8U; ++c) {
+        uprog[un++] = (0x04537U << 10) | (c << 5) | 12U; /* movcf2gr $r12, $fcc[c] */
+        uprog[un++] = (0x0041U << 16) | (c << 10) | (12U << 5) | 12U; /* slli.d r12, r12, c */
+        uprog[un++] = LA_ADD_D(27, 27, 12);
+    }
+    uprog[un++] = LA_ORI(12, 0, 0x315); /* RM=3 (0x300) | flags=0x15 */
+    uprog[un++] = (0x04530U << 10) | (12U << 5) | 0U; /* movgr2fcsr fcsr0, r12 */
+    uprog[un++] = (0x04532U << 10) | (0U << 5) | 28U; /* movfcsr2gr r28, fcsr0 */
+    uprog[un++] = (0x04532U << 10) | (1U << 5) | 29U; /* movfcsr2gr r29, fcsr1 (0x15) */
+    uprog[un++] = (0x04532U << 10) | (3U << 5) | 30U; /* movfcsr2gr r30, fcsr3 (0x300) */
+
+    /* 4 iterations of user SYSCALL -> kernel ERTN */
+    uprog[un++] = LA_ORI(18, 0, 4);
+    size_t sys_lp = un;
+    uprog[un++] = 0x002B0000U | 0x11U; /* syscall 0x11 */
+    uprog[un++] = LA_ADDI_D(18, 18, -1);
+    { int32_t d = (int32_t)sys_lp - (int32_t)un; uprog[un++] = LA_BNEZ(18, d); }
+    uprog[un++] = LA_ORI(19, 0, 1);
+    uprog[un++] = 0x002B0000U | 0x22U; /* final syscall -> handler halts when r19==1 */
+
+    /* Prepend check for r19==1 -> IDLE at top of handler */
+    uint32_t hfull[40];
+    size_t hf = 0U;
+    hfull[hf++] = LA_BEQZ(19, 2);
+    hfull[hf++] = LA_IDLE(0);
+    for (size_t i = 0; i < hn; ++i) hfull[hf++] = hprog[i];
+
+    /* Boot stub at 0x9000000000010000: enable FPE, configure EENTRY (VS=0), PGDL, ASID=1, PRMD=PLV3, ERA=0x100000, ERTN! */
+    uint32_t bprog[48];
+    size_t bn = 0U;
+    bprog[bn++] = LA_ORI(12, 0, 1);
+    bprog[bn++] = LA_CSRWR(12, 0x002U); /* EUEN.FPE = 1 */
+    bprog[bn++] = LA_CSRWR(12, 0x018U); /* ASID = 1 */
+    bn = emit_li64(bprog, bn, 12, pgdl_pa);
+    bprog[bn++] = LA_CSRWR(12, 0x019U); /* PGDL */
+    bprog[bn++] = LA_ORI(12, 0, 0);
+    bprog[bn++] = LA_CSRWR(12, 0x004U); /* ECFG (VS=0) */
+    bn = emit_li64(bprog, bn, 12, eentry_va);
+    bprog[bn++] = LA_CSRWR(12, 0x00CU); /* EENTRY */
+    bprog[bn++] = LA_ORI(12, 0, 3);     /* PRMD.PPLV = 3 (PLV3) */
+    bprog[bn++] = LA_CSRWR(12, 0x001U);
+    bn = emit_li64(bprog, bn, 12, 0x00100000ULL);
+    bprog[bn++] = LA_CSRWR(12, 0x006U); /* ERA = 0x00100000 */
+    bprog[bn++] = LA_ORI(19, 0, 0);
+    bprog[bn++] = LA_ORI(20, 0, 0);
+    bprog[bn++] = LA_ORI(23, 0, 77);
+    bprog[bn++] = LA_INVTLB(0U, 0U, 0U);
+    bprog[bn++] = 0x06483800U;          /* ERTN -> drops to PLV3 at 0x00100000! */
+
+    for (int vi = 0; vi < 2; ++vi) {
+        ASSERT_TRUE(aerovm_ram_write(vms[vi], 0x00010000ULL, bprog, bn * 4U));
+        ASSERT_TRUE(aerovm_ram_write(vms[vi], eentry_pa, hfull, hf * 4U));
+        ASSERT_TRUE(aerovm_ram_write(vms[vi], ucode_pa, uprog, un * 4U));
+        aerovm_boot_supervisor(vms[vi], 0U, 0x9000000000010000ULL, 0x9000000000300000ULL);
+    }
+
+    aerovm_slice_result_t r_jit, r_int;
+    memset(&r_jit, 0, sizeof(r_jit));
+    memset(&r_int, 0, sizeof(r_int));
+    ASSERT_EQ64(aerovm_run_slice(m_jit, 0U, 100000, NULL, &r_jit), AEROVM_EXIT_WFI);
+    ASSERT_EQ64(aerovm_run_slice(m_int, 0U, 100000, NULL, &r_int), AEROVM_EXIT_WFI);
+
+    ASSERT_EQ64(r_jit.steps_executed, r_int.steps_executed);
+    ASSERT_EQ64(aerovm_get_pc(m_jit, 0U), aerovm_get_pc(m_int, 0U));
+    ASSERT_EQ64(aerovm_la64_get_fcc(m_jit, 0U), 0xA5U);
+    ASSERT_EQ64(aerovm_la64_get_fcc(m_jit, 0U), aerovm_la64_get_fcc(m_int, 0U));
+    for (uint32_t reg = 0U; reg < 32U; ++reg) {
+        ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, reg), aerovm_get_reg(m_int, 0U, reg));
+    }
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 20U), 4ULL);     /* 4 handled SYSCALLs before final halt */
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 23U), 77ULL);    /* TICLR returned 0 into r12 */
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 25U), 0ULL);     /* OOB CPUCFG[0x99] == 0 */
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 27U), 0xA5ULL);  /* MOVGR2CF -> MOVCF2GR roundtrip */
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 28U), 0x315ULL); /* MOVFCSR2GR fcsr0 */
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 29U), 0x15ULL);  /* MOVFCSR2GR fcsr1 */
+    ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 30U), 0x300ULL); /* MOVFCSR2GR fcsr3 */
+
+    aerovm_destroy(m_jit);
+    aerovm_destroy(m_int);
+
+    /* Also verify NX high-half data TLB load does NOT break shared kernel key,
+     * whereas non-global executable high-half instruction fetch DOES isolate ASIDs! */
+    {
+        aerovm_machine_t *mk = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, 0x00000000ULL, 4ULL * 1024ULL * 1024ULL, 1U);
+        ASSERT_TRUE(mk != NULL);
+        aerovm_set_jit_enabled(mk, true);
+        /* Install an NX (bit 62) non-global (G=0) high-half data TLB entry at 0xFFFF800000000000
+         * and load from it in PLV0 under ASID=1, then switch to ASID=2: DMW1 kernel code must stay shared,
+         * and installing two distinct ASID=1 vs ASID=2 executable high-half TLB mappings at 0xFFFF800000020000
+         * must execute the distinct ASID-specific target block without stale L1 aliasing! */
+        uint32_t fn1[2] = { LA_ORI(20, 0, 111), LA_JIRL(0, 1, 0) };
+        uint32_t fn2[2] = { LA_ORI(20, 0, 222), LA_JIRL(0, 1, 0) };
+        ASSERT_TRUE(aerovm_ram_write(mk, 0x00050000ULL, fn1, sizeof(fn1)));
+        ASSERT_TRUE(aerovm_ram_write(mk, 0x00060000ULL, fn2, sizeof(fn2)));
+        uint64_t data_val = 0xDEADBEEFCAFE1234ULL;
+        ASSERT_TRUE(aerovm_ram_write(mk, 0x00040000ULL, &data_val, sizeof(data_val)));
+
+        uint32_t kprog[96];
+        size_t kn = 0U;
+        /* Program STLBPS = 12 (4K) */
+        kprog[kn++] = LA_ORI(12, 0, 12);
+        kprog[kn++] = LA_CSRWR(12, 0x01EU); /* STLBPS */
+        /* 1. ASID = 1, install NX non-global high-half data TLB at 0xFFFF800000000000 -> PA 0x40000 */
+        kprog[kn++] = LA_ORI(12, 0, 1);
+        kprog[kn++] = LA_CSRWR(12, 0x018U); /* ASID = 1 */
+        kn = emit_li64(kprog, kn, 12, 0x0000800000000000ULL);
+        kprog[kn++] = LA_CSRWR(12, 0x011U); /* TLBEHI */
+        kn = emit_li64(kprog, kn, 12, (12ULL << 24) | 2048ULL); /* MTLB slot 0, PS=12 */
+        kprog[kn++] = LA_CSRWR(12, 0x010U); /* TLBIDX */
+        kn = emit_li64(kprog, kn, 12, (1ULL << 62) | 0x00040000ULL | 0x3ULL); /* NX=1, V=1, D=1, PLV=0, G=0 */
+        kprog[kn++] = LA_CSRWR(12, 0x012U); /* TLBELO0 */
+        kprog[kn++] = LA_ORI(12, 0, 0);
+        kprog[kn++] = LA_CSRWR(12, 0x013U); /* TLBELO1 */
+        kprog[kn++] = 0x06483000U;          /* TLBWR */
+        kn = emit_li64(kprog, kn, 13, 0xFFFF800000000000ULL);
+        kprog[kn++] = LA_LD_D(21, 13, 0);   /* Load NX high-half data stack! */
+
+        /* 2. Install executable non-global high-half TLB at 0xFFFF800000020000:
+         *    ASID=1 -> PA 0x50000 (returns 111), ASID=2 -> PA 0x60000 (returns 222) */
+        kn = emit_li64(kprog, kn, 12, 0x0000800000020000ULL);
+        kprog[kn++] = LA_CSRWR(12, 0x011U); /* TLBEHI */
+        kn = emit_li64(kprog, kn, 12, (12ULL << 24) | 2049ULL); /* MTLB slot 1 */
+        kprog[kn++] = LA_CSRWR(12, 0x010U);
+        kn = emit_li64(kprog, kn, 12, 0x00050000ULL | 0x3ULL); /* NX=0, G=0, PA=0x50000 */
+        kprog[kn++] = LA_CSRWR(12, 0x012U);
+        kprog[kn++] = 0x06483000U;          /* TLBWR (ASID=1) */
+
+        kprog[kn++] = LA_ORI(12, 0, 2);
+        kprog[kn++] = LA_CSRWR(12, 0x018U); /* ASID = 2 */
+        kn = emit_li64(kprog, kn, 12, (12ULL << 24) | 2050ULL); /* MTLB slot 2 */
+        kprog[kn++] = LA_CSRWR(12, 0x010U);
+        kn = emit_li64(kprog, kn, 12, 0x00060000ULL | 0x3ULL); /* NX=0, G=0, PA=0x60000 */
+        kprog[kn++] = LA_CSRWR(12, 0x012U);
+        kprog[kn++] = 0x06483000U;          /* TLBWR (ASID=2) */
+
+        /* Call 0xFFFF800000020000 under ASID=1 -> r22=111, then switch to ASID=2 -> r23=222! */
+        kprog[kn++] = LA_ORI(12, 0, 1);
+        kprog[kn++] = LA_CSRWR(12, 0x018U);
+        kn = emit_li64(kprog, kn, 14, 0xFFFF800000020000ULL);
+        kprog[kn++] = LA_JIRL(1, 14, 0);
+        kprog[kn++] = LA_ADD_D(22, 20, 0);
+
+        kprog[kn++] = LA_ORI(12, 0, 2);
+        kprog[kn++] = LA_CSRWR(12, 0x018U);
+        kprog[kn++] = LA_JIRL(1, 14, 0);
+        kprog[kn++] = LA_ADD_D(23, 20, 0);
+        kprog[kn++] = LA_IDLE(0);
+
+        ASSERT_TRUE(aerovm_ram_write(mk, 0x00010000ULL, kprog, kn * 4U));
+        aerovm_boot_supervisor(mk, 0U, 0x9000000000010000ULL, 0x9000000000300000ULL);
+        aerovm_slice_result_t rk;
+        memset(&rk, 0, sizeof(rk));
+        ASSERT_EQ64(aerovm_run_slice(mk, 0U, 50000, NULL, &rk), AEROVM_EXIT_WFI);
+        ASSERT_EQ64(aerovm_get_reg(mk, 0U, 21U), data_val);
+        ASSERT_EQ64(aerovm_get_reg(mk, 0U, 22U), 111ULL);
+        ASSERT_EQ64(aerovm_get_reg(mk, 0U, 23U), 222ULL);
+        aerovm_destroy(mk);
+    }
+
+    printf("LA64_WAVE4_CPUCFG_ESTAT_SYSCALL_ERTN_MOVCF_TICLR_OK\n");
+}
+
 int main(int argc, char **argv) {
     const char *cli_bin = (argc > 1) ? argv[1] : NULL;
     test_la64_jit_differential_parity();
@@ -1490,6 +1888,8 @@ int main(int argc, char **argv) {
     test_la64_cli_and_gdb(cli_bin);
     test_la64_cross_isa_optimizations();
     test_la64_chaining_plt_straddle_invtlb();
+    test_la64_wave3_revh_mulh_prmd_cntc_huge_invtlb();
+    test_la64_wave4_cpucfg_estat_syscall_ertn_movcf_ticlr();
     printf("LOONGARCH64_FULL_SUITE_OK\n");
     return 0;
 }

@@ -163,9 +163,28 @@ static void alu(a64_t *b, const jit_insn_t *in) {
         } else if (in->jal_link_off == 9U) { /* ADDU16I.D */
             int32_t simm32 = (int32_t)(in->insn & 0xFFFF0000U);
             addi(b, d, x, simm32);
-        } else { /* jal_link_off == 10U: REVB.4H (REV16 Xd, Xn) / REVB.2W (REV32 Xd, Xn) */
-            uint32_t kind = (in->insn >> 20) & 1U;
-            rr(b, kind ? 0xdac00800u : 0xdac00400u, d, x);
+        } else if (in->jal_link_off == 11U) { /* LA64 CPUCFG rd, rj */
+            rr(b, 0x53007c00u, 2, x);
+            imm(b, 3, 0x14);
+            cmp(b, 2, 3);
+            mov(b, d, ZR);
+            uint32_t oor = label(b, HS);
+            addi(b, 3, CTX, (int64_t)offsetof(aerovm_cpu_t, la64.cpucfg));
+            rrr(b, 0xb8607800u, d, 3, 2);
+            bind(b, oor);
+        } else { /* jal_link_off == 10U: REVB.4H (0) / REVB.2W (1) / REVH.2W (2) / REVH.D (3) */
+            uint32_t kind = (in->insn >> 20) & 3U;
+            if (kind == 0U) {
+                rr(b, 0xdac00400u, d, x);
+            } else if (kind == 1U) {
+                rr(b, 0xdac00800u, d, x);
+            } else if (kind == 2U) {
+                rr(b, 0xdac00800u, d, x);
+                rr(b, 0xdac00400u, d, d);
+            } else {
+                rr(b, 0xdac00c00u, d, x);
+                rr(b, 0xdac00400u, d, d);
+            }
         }
         write_gpr(b, in->rd, d);
         return;
@@ -199,10 +218,16 @@ static void alu(a64_t *b, const jit_insn_t *in) {
         if (w) {
             if (f == 4U) { /* REVB.2H: REV16 Wd, Wn */
                 rr(b, 0x5ac00400u, d, x);
+            } else if (f == 5U) { /* MULH.W: SMULL Xd, Wn, Wm + ASR Xd, Xd, #32 */
+                rrr(b, 0x9b207c00u, d, x, y);
+                a64_emit_shift_imm(b, d, d, false, true, false, 32U);
+            } else if (f == 6U) { /* MULH.WU: UMULL Xd, Wn, Wm + LSR Xd, Xd, #32 */
+                rrr(b, 0x9ba07c00u, d, x, y);
+                a64_emit_shift_imm(b, d, d, false, false, false, 32U);
             } else { /* ALSL.W: ADD Wd, Wm, Wn, LSL #(f+1) */
                 word(b, 0x0b000000u | ((uint32_t)x << 16) | ((f + 1U) << 10) | ((uint32_t)y << 5) | (uint32_t)d);
             }
-            if (!b->omit_sxtw) rr(b, 0x93407c00u, d, d);
+            if (f != 5U && !b->omit_sxtw) rr(b, 0x93407c00u, d, d);
         } else {
             if (f == 0U)      rrr(b, 0x9b207c00u, d, x, y); /* smull xd, wn, wm */
             else if (f == 1U) rrr(b, 0x9ba07c00u, d, x, y); /* umull xd, wn, wm */
@@ -342,12 +367,12 @@ static void system_exit(a64_t *b, const jit_insn_t *in, unsigned i) {
         else imm(b, 2, in->insn);
         imm(b, 3, i);
         exit_call(b, (uintptr_t)rv64_jit_helper_trap);
-    } else if (in->f3 == 0 && (in->insn == 0x73 || in->insn == 0x10500073)) {
+    } else if (in->f3 == 0 && in->jal_link_off < 0x8001U && (in->insn == 0x73 || in->insn == 0x10500073)) {
         imm(b, 1, in->len);
         imm(b, 2, i);
         mov(b, 3, BUD);
         exit_call(b, in->insn == 0x73 ? (uintptr_t)rv64_jit_helper_ecall : (uintptr_t)rv64_jit_helper_wfi);
-    } else if (in->opcode == 0x73 && in->f3 == 0) {
+    } else if (in->opcode == 0x73 && in->f3 == 0 && in->jal_link_off < 0x8001U) {
         imm(b, 1, in->insn);
         imm(b, 2, in->len);
         imm(b, 3, i);

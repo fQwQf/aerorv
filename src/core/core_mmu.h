@@ -54,6 +54,45 @@ RV_INLINE bool mmu_check_perms(uint8_t flags, int acc, int eff_priv, uint64_t ms
     return (flags & RV_PTE_W) != 0 && (flags & RV_PTE_D) != 0;
 }
 
+static inline void rv64_ctx_record_superpage_mask(aerovm_cpu_t *ctx, uint64_t sbase, uint64_t smask) {
+    uint32_t scnt = ctx->tlb_super_cnt;
+    if (scnt > RV_TLB_MAX_SUPER) {
+        return;
+    }
+    bool is_2m = (smask == RV_SUPER_2M_MASK);
+    uint32_t bidx = 0U;
+    uint64_t bbit = 0ULL;
+    if (is_2m) {
+        bidx = rv64_super_2m_bloom_idx(sbase);
+        bbit = 1ULL << (bidx & 63U);
+        if ((ctx->tlb_super_bloom[bidx >> 6] & bbit) != 0ULL) {
+            for (uint32_t si = 0U; si < scnt; si++) {
+                if (ctx->tlb_super_base[si] == sbase && ctx->tlb_super_mask[si] == smask) {
+                    return;
+                }
+            }
+        }
+    } else {
+        for (uint32_t si = 0U; si < scnt; si++) {
+            if (ctx->tlb_super_base[si] == sbase && ctx->tlb_super_mask[si] == smask) {
+                return;
+            }
+        }
+    }
+    if (scnt < RV_TLB_MAX_SUPER) {
+        ctx->tlb_super_base[scnt] = sbase;
+        ctx->tlb_super_mask[scnt] = smask;
+        ctx->tlb_super_cnt = scnt + 1U;
+        if (is_2m) {
+            ctx->tlb_super_bloom[bidx >> 6] |= bbit;
+        } else {
+            ctx->tlb_has_non_2m_super = 1U;
+        }
+    } else {
+        ctx->tlb_super_cnt = RV_TLB_MAX_SUPER + 1U;
+    }
+}
+
 RV_INLINE uint8_t *mmu_resolve_host_page(aerovm_cpu_t *ctx, uint64_t pa_page_base, bool alloc_on_write) {
     aerovm_vm_core_t *m = ctx->machine;
     if (m->ram_size >= 4096ULL) {
@@ -172,6 +211,9 @@ static bool mmu_walk_paged(aerovm_cpu_t *ctx, uint64_t va, uint64_t vpn, uint32_
             *trap_tval = va;
             return false;
         }
+        if (RV_UNLIKELY(acc == RV_ACC_FETCH && (va >> 63) != 0ULL && (flags & RV_PTE_G) == 0U)) {
+            ctx->has_nonglobal_high_exec = 1U;
+        }
 
         uint64_t resolved_ppn;
         if (level == 0) {
@@ -195,29 +237,13 @@ static bool mmu_walk_paged(aerovm_cpu_t *ctx, uint64_t va, uint64_t vpn, uint32_
         ent->level = (uint8_t)level;
         ent->asid_gen = ctx->tlb_asid_gen[tlb_asid_index(satp)];
         if (RV_UNLIKELY(level > 0)) {
-            uint32_t sa = tlb_asid_index(satp);
-            ctx->tlb_super_asid_bits[sa >> 3] |= (uint8_t)(1U << (sa & 7U));
+            if ((flags & RV_PTE_G) == 0U) {
+                uint32_t sa = tlb_asid_index(satp);
+                ctx->tlb_super_asid_bits[sa >> 3] |= (uint8_t)(1U << (sa & 7U));
+            }
             uint64_t smask = ~((1ULL << (level * 9)) - 1ULL);
             uint64_t sbase = vpn & smask;
-            uint32_t scnt = ctx->tlb_super_cnt;
-            if (scnt <= RV_TLB_MAX_SUPER) {
-                bool found = false;
-                for (uint32_t si = 0U; si < scnt; si++) {
-                    if (ctx->tlb_super_base[si] == sbase && ctx->tlb_super_mask[si] == smask) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) {
-                    if (scnt < RV_TLB_MAX_SUPER) {
-                        ctx->tlb_super_base[scnt] = sbase;
-                        ctx->tlb_super_mask[scnt] = smask;
-                        ctx->tlb_super_cnt = scnt + 1U;
-                    } else {
-                        ctx->tlb_super_cnt = RV_TLB_MAX_SUPER + 1U;
-                    }
-                }
-            }
+            rv64_ctx_record_superpage_mask(ctx, sbase, smask);
         }
 
         *out_pa = pa_base | (va & 0xFFFULL);
@@ -323,6 +349,25 @@ bool rv64_mmu_translate_fetch(aerovm_cpu_t *ctx, uint64_t va, uint64_t *out_pa, 
     uint64_t tc = 0ULL;
     uint64_t tv = 0ULL;
     return mmu_translate(ctx, va, RV_ACC_FETCH, out_pa, out_host_page, &tc, &tv);
+}
+
+const uint8_t *rv64_ram_host_page_ro(const aerovm_cpu_t *ctx, uint64_t pa_page_base) {
+    if (ctx == NULL || ctx->machine == NULL || (pa_page_base & 0xFFFULL) != 0ULL) {
+        return NULL;
+    }
+    const aerovm_vm_core_t *m = ctx->machine;
+    if (m->ram_size >= 4096ULL && pa_page_base >= m->ram_base &&
+        (pa_page_base - m->ram_base) <= m->ram_size - 4096ULL) {
+        uint64_t ram_off = pa_page_base - m->ram_base;
+        uint32_t page_idx = (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT);
+        const uint8_t *backing = __atomic_load_n(&m->pages[page_idx], __ATOMIC_ACQUIRE);
+        return (backing != NULL) ? (backing + (ram_off & 0xF000ULL)) : k_zero_page_4k;
+    }
+    const rv64_aux_mem_slot_t *asl = aux_mem_find_const_m(m, pa_page_base, 4096ULL);
+    if (asl != NULL) {
+        return asl->data + (pa_page_base - asl->base);
+    }
+    return NULL;
 }
 
 bool rv64_mmu_translate_fetch_ex(aerovm_cpu_t *ctx, uint64_t va, uint64_t *out_pa,
@@ -577,10 +622,10 @@ uint8_t *rv64_softmmu_fill_w(aerovm_cpu_t *ctx, uint64_t va, uint64_t expected_t
     if (RV_UNLIKELY(va_page != expected_tag || !ctx->softmmu_initialized)) {
         return NULL;
     }
-    if (RV_UNLIKELY(!is_sc &&
+    aerovm_vm_core_t *m = ctx->machine;
+    if (RV_UNLIKELY(!is_sc && m != NULL && m->num_harts > 1U &&
                    (ctx->res_valid != 0 ||
-                    (ctx->machine != NULL && ctx->machine->num_harts > 1U &&
-                     __atomic_load_n(&ctx->machine->smp_res_mask, __ATOMIC_ACQUIRE) != 0U)))) {
+                    __atomic_load_n(&m->smp_res_mask, __ATOMIC_ACQUIRE) != 0U))) {
         return NULL;
     }
     if (RV_UNLIKELY(ctx->privilege == RV_PRIV_M && (ctx->mstatus & RV_MSTATUS_MPRV) != 0ULL)) {
@@ -597,11 +642,15 @@ uint8_t *rv64_softmmu_fill_w(aerovm_cpu_t *ctx, uint64_t va, uint64_t expected_t
     rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
     int bank = softmmu_bank_index(ctx);
     uint32_t idx = (uint32_t)((va_page >> 12) & RV_SOFTMMU_MASK);
+    if (RV_UNLIKELY(!is_sc && ctx->res_valid != 0)) {
+        if (__atomic_load_n(&sc->w[bank][idx].tag, __ATOMIC_ACQUIRE) == va_page &&
+            sc->w_pa[bank][idx] != (ctx->res_addr & ~0xFFFULL)) {
+            return (uint8_t *)((uintptr_t)va + sc->w[bank][idx].addend);
+        }
+    }
     uint64_t pa_page = va_page;
     uint8_t *hp = NULL;
     bool mapped_vram = false;
-
-    aerovm_vm_core_t *m = ctx->machine;
     if (sv39) {
         uint64_t pa = 0ULL;
         uint64_t tc = 0ULL;
@@ -691,6 +740,10 @@ uint8_t *rv64_softmmu_fill_w(aerovm_cpu_t *ctx, uint64_t va, uint64_t expected_t
         }
     }
 
+    if (RV_UNLIKELY(!is_sc && ctx->res_valid != 0 &&
+                    pa_page == (ctx->res_addr & ~0xFFFULL))) {
+        return NULL;
+    }
     if (mapped_vram) {
         /* Set vram_softmmu_mapped_w BEFORE installing softmmu_w with SEQ_CST so concurrent
          * nativeDrainVramDirtyTiles cannot miss a freshly-mapped VRAM write entry! */

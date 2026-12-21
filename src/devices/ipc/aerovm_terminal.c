@@ -158,7 +158,7 @@ static tm_cell_t *tm_row(aerovm_terminal_t *t, int y) {
     return t->cells + (size_t)y * (size_t)t->width;
 }
 
-static bool tm_row_dirty(const aerovm_terminal_t *t, int y) {
+static __attribute__((unused)) bool tm_row_dirty(const aerovm_terminal_t *t, int y) {
     if (y < 0 || y >= t->height) return false;
     return ((t->dirty_rows[y >> 6] >> (y & 63)) & 1ULL) != 0;
 }

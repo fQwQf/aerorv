@@ -74,7 +74,7 @@ static uint64_t vpblk_read_bar(void *ctx, int bar, uint64_t off, uint32_t width)
     aerovm_virtio_pci_block_t *b = (aerovm_virtio_pci_block_t *)ctx;
     if (bar != (int)VPBLK_BAR) return width >= 8U ? UINT64_MAX : ((1ULL << (width * 8U)) - 1ULL);
     aerovm_virtio_block_t *c = b->core;
-    if (off >= VPBLK_COMMON_OFF && off + width <= VPBLK_COMMON_OFF + 0x100U) {
+    if (off + width <= VPBLK_COMMON_OFF + 0x100U) {
         uint8_t img[VPBLK_COMMON_IMAGE_SIZE];
         vpblk_build_common(b, img);
         uint64_t v = 0;
@@ -156,7 +156,7 @@ static void vpblk_write_common(aerovm_virtio_pci_block_t *b, uint32_t rel, uint3
 static void vpblk_write_bar(void *ctx, int bar, uint64_t off, uint32_t width, uint64_t value) {
     aerovm_virtio_pci_block_t *b = (aerovm_virtio_pci_block_t *)ctx;
     if (bar != (int)VPBLK_BAR) return;
-    if (off >= VPBLK_COMMON_OFF && off + width <= VPBLK_COMMON_OFF + 0x100U) {
+    if (off + width <= VPBLK_COMMON_OFF + 0x100U) {
         vpblk_write_common(b, (uint32_t)(off - VPBLK_COMMON_OFF), width, value);
     } else if (off >= VPBLK_NOTIFY_OFF && off + width <= VPBLK_NOTIFY_OFF + 0x1000U) {
         if (off == VPBLK_NOTIFY_OFF && width >= 2U) {
@@ -346,15 +346,19 @@ static bool bochs_write_dispi(aerovm_bochs_display_t *b, int idx, int val) {
     }
     case 5: b->vbe_bank = bochs_clamp(val, 0, (int)(BOCHS_VRAM_SIZE >> 16) - 1); return false;
     case 6: {
-        int bpp = b->vbe_bpp / 8; if (bpp < 1) bpp = 1;
-        int maxw = b->vbe_xres > BOCHS_VRAM_SIZE / (b->vbe_yres * bpp) ? b->vbe_xres : BOCHS_VRAM_SIZE / (b->vbe_yres * bpp);
+        int bpp = b->vbe_bpp / 8;
+        if (bpp < 1) bpp = 1;
+        int limw = (int)(BOCHS_VRAM_SIZE / (uint32_t)(b->vbe_yres * bpp));
+        int maxw = b->vbe_xres > limw ? b->vbe_xres : limw;
         b->virt_w = bochs_clamp(val, b->vbe_xres, maxw);
         b->x_off = bochs_clamp(b->x_off, 0, b->virt_w > b->vbe_xres ? b->virt_w - b->vbe_xres : 0);
         return false;
     }
     case 7: {
-        int bpp = b->vbe_bpp / 8; if (bpp < 1) bpp = 1;
-        int maxh = b->vbe_yres > BOCHS_VRAM_SIZE / (b->virt_w * bpp) ? b->vbe_yres : BOCHS_VRAM_SIZE / (b->virt_w * bpp);
+        int bpp = b->vbe_bpp / 8;
+        if (bpp < 1) bpp = 1;
+        int limh = (int)(BOCHS_VRAM_SIZE / (uint32_t)(b->virt_w * bpp));
+        int maxh = b->vbe_yres > limh ? b->vbe_yres : limh;
         b->virt_h = bochs_clamp(val, b->vbe_yres, maxh);
         b->y_off = bochs_clamp(b->y_off, 0, b->virt_h > b->vbe_yres ? b->virt_h - b->vbe_yres : 0);
         return false;
@@ -367,7 +371,7 @@ static bool bochs_write_dispi(aerovm_bochs_display_t *b, int idx, int val) {
 static uint64_t bochs_read_bar(void *ctx, int bar, uint64_t off, uint32_t width) {
     aerovm_bochs_display_t *b = (aerovm_bochs_display_t *)ctx;
     if (bar == BOCHS_BAR_VRAM) return b->fb ? aerovm_framebuffer_mmio_read(b->fb, off, width) : 0ULL;
-    if (bar != BOCHS_BAR_MMIO || off + width > BOCHS_MMIO_SIZE) return (1ULL << (width * 8U)) - 1ULL;
+    if (bar != BOCHS_BAR_MMIO || off + width > BOCHS_MMIO_SIZE) return width >= 8U ? UINT64_MAX : ((1ULL << (width * 8U)) - 1ULL);
     uint64_t v = 0;
     if (off < 128U) {
         for (uint32_t i = 0; i < width; ++i) {

@@ -402,14 +402,20 @@ void rv64_tlb_flush_all(aerovm_cpu_t *ctx) {
 bool rv64_tlb_flush_va(aerovm_cpu_t *ctx, uint64_t va) {
     uint64_t vpn = va >> 12;
     uint32_t scnt = ctx->tlb_super_cnt;
-    if (scnt > RV_TLB_MAX_SUPER) {
-        tlb_flush(ctx);
-        return true;
-    }
-    for (uint32_t i = 0U; i < scnt; i++) {
-        if ((vpn & ctx->tlb_super_mask[i]) == ctx->tlb_super_base[i]) {
+    if (scnt != 0U) {
+        if (RV_UNLIKELY(scnt > RV_TLB_MAX_SUPER)) {
             tlb_flush(ctx);
             return true;
+        }
+        uint32_t bidx = rv64_super_2m_bloom_idx(vpn);
+        if (ctx->tlb_has_non_2m_super != 0U ||
+            ((ctx->tlb_super_bloom[bidx >> 6] >> (bidx & 63U)) & 1ULL) != 0ULL) {
+            for (uint32_t i = 0U; i < scnt; i++) {
+                if ((vpn & ctx->tlb_super_mask[i]) == ctx->tlb_super_base[i]) {
+                    tlb_flush(ctx);
+                    return true;
+                }
+            }
         }
     }
     uint32_t idx = (uint32_t)(vpn & RV_TLB_MASK);

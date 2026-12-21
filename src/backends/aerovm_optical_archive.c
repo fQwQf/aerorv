@@ -84,7 +84,9 @@ static bool oa_add_dir(aerovm_optical_archive_t *a, const char *path, uint64_t m
     if (a->dir_count == a->dir_cap) {
         int nc = a->dir_cap ? a->dir_cap * 2 : 16;
         oa_dir_t *nd = (oa_dir_t *)realloc(a->dirs, (size_t)nc * sizeof(oa_dir_t));
-        if (!nd) return false; a->dirs = nd; a->dir_cap = nc;
+        if (!nd) return false;
+        a->dirs = nd;
+        a->dir_cap = nc;
     }
     char *copy = oa_strdup(path); if (!copy) return false;
     a->dirs[a->dir_count].path = copy; a->dirs[a->dir_count].mtime = mtime; a->dir_count++;
@@ -233,18 +235,28 @@ uint8_t *aerovm_optical_archive_read_file(aerovm_optical_archive_t *a, const cha
     return buf;
 }
 static bool oa_wr32(uint8_t **p, size_t *rem, uint32_t v) {
-    if (*rem < 4) return false; (*p)[0]=(uint8_t)(v>>24); (*p)[1]=(uint8_t)(v>>16); (*p)[2]=(uint8_t)(v>>8); (*p)[3]=(uint8_t)v; *p+=4; *rem-=4; return true;
+    if (*rem < 4) return false;
+    (*p)[0]=(uint8_t)(v>>24); (*p)[1]=(uint8_t)(v>>16); (*p)[2]=(uint8_t)(v>>8); (*p)[3]=(uint8_t)v;
+    *p+=4; *rem-=4;
+    return true;
 }
 static bool oa_wr16(uint8_t **p, size_t *rem, uint16_t v) {
-    if (*rem < 2) return false; (*p)[0]=(uint8_t)(v>>8); (*p)[1]=(uint8_t)v; *p+=2; *rem-=2; return true;
+    if (*rem < 2) return false;
+    (*p)[0]=(uint8_t)(v>>8); (*p)[1]=(uint8_t)v;
+    *p+=2; *rem-=2;
+    return true;
 }
 static bool oa_wr64(uint8_t **p, size_t *rem, uint64_t v) {
     return oa_wr32(p, rem, (uint32_t)(v >> 32)) && oa_wr32(p, rem, (uint32_t)v);
 }
 static bool oa_wrutf(uint8_t **p, size_t *rem, const char *s) {
-    size_t l = strlen(s); if (l > 65535) return false;
+    size_t l = strlen(s);
+    if (l > 65535) return false;
     if (!oa_wr16(p, rem, (uint16_t)l)) return false;
-    if (*rem < l) return false; memcpy(*p, s, l); *p += l; *rem -= l; return true;
+    if (*rem < l) return false;
+    memcpy(*p, s, l);
+    *p += l; *rem -= l;
+    return true;
 }
 uint8_t *aerovm_optical_archive_encode(const aerovm_optical_archive_t *a, size_t *out_len) {
     if (out_len) *out_len = 0;
@@ -268,10 +280,16 @@ uint8_t *aerovm_optical_archive_encode(const aerovm_optical_archive_t *a, size_t
     return comp;
 }
 static bool oa_rd32(const uint8_t **p, size_t *rem, uint32_t *out) {
-    if (*rem < 4) return false; *out = ((uint32_t)(*p)[0]<<24)|((uint32_t)(*p)[1]<<16)|((uint32_t)(*p)[2]<<8)|(*p)[3]; *p+=4; *rem-=4; return true;
+    if (*rem < 4) return false;
+    *out = ((uint32_t)(*p)[0]<<24)|((uint32_t)(*p)[1]<<16)|((uint32_t)(*p)[2]<<8)|(*p)[3];
+    *p+=4; *rem-=4;
+    return true;
 }
 static bool oa_rd16(const uint8_t **p, size_t *rem, uint16_t *out) {
-    if (*rem < 2) return false; *out = (uint16_t)(((*p)[0]<<8)|(*p)[1]); *p+=2; *rem-=2; return true;
+    if (*rem < 2) return false;
+    *out = (uint16_t)(((*p)[0]<<8)|(*p)[1]);
+    *p+=2; *rem-=2;
+    return true;
 }
 static bool oa_rd64(const uint8_t **p, size_t *rem, uint64_t *out) {
     uint32_t hi, lo; if (!oa_rd32(p,rem,&hi)||!oa_rd32(p,rem,&lo)) return false; *out=((uint64_t)hi<<32)|lo; return true;

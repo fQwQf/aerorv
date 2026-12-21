@@ -146,13 +146,19 @@ extern "C" {
 /* Sv39 TLB geometry (4096-entry direct-mapped, epoch-tagged for O(1) flush) */
 #define RV_TLB_SIZE      4096
 #define RV_TLB_MASK      (RV_TLB_SIZE - 1)
-#define RV_TLB_MAX_SUPER 16
+#define RV_TLB_MAX_SUPER 512
+#define RV_SUPER_2M_MASK (~0x1FFULL)
 #define RV_TLB_ASID_COUNT 65536U
 #define RV_TLB_SUPER_ASID_BYTES (RV_TLB_ASID_COUNT / 8U)
 
+static inline uint32_t rv64_super_2m_bloom_idx(uint64_t vpn) {
+    uint64_t v2m = vpn >> 9;
+    return (uint32_t)((v2m ^ (v2m >> 12) ^ (v2m >> 24)) & 4095ULL);
+}
+
 /* QEMU-style SoftMMU geometry (3 banks: U-mode, S(SUM=0)/Bare, S(SUM=1)) */
 #define RV_SOFTMMU_BANKS    3U
-#define RV_SOFTMMU_CONTEXTS 4U
+#define RV_SOFTMMU_CONTEXTS 8U
 #define RV_SOFTMMU_SIZE     4096U
 #define RV_SOFTMMU_MASK     (RV_SOFTMMU_SIZE - 1U)
 #define RV_SOFTMMU_SLOW_BIT 1ULL
@@ -593,6 +599,7 @@ typedef struct aerovm_cpu {
     uint64_t jit_mem_va;
     struct rv64_l1_entry *jit_l1_cache;
     struct rv64_l1_entry *jit_icache;
+    uint8_t *jit_ic_page_dirty;
     uint32_t jit_last_patch_off;
     uint32_t jit_last_patch_flags;
     uint32_t jit_last_patch_pa_page;
@@ -676,6 +683,12 @@ typedef struct aerovm_cpu {
     uint32_t tlb_super_cnt;
     uint64_t tlb_super_base[RV_TLB_MAX_SUPER];
     uint64_t tlb_super_mask[RV_TLB_MAX_SUPER];
+    uint64_t tlb_super_bloom[64];
+    uint8_t  tlb_has_non_2m_super;
+    uint8_t  has_nonglobal_high_exec;
+    uint8_t  _tlb_super_pad[6];
+    uint64_t jit_l1_tag_low;
+    uint64_t jit_l1_tag_high;
     rv64_tlb_entry_t tlb[RV_TLB_SIZE];
 
 
@@ -764,6 +777,7 @@ int64_t rv64_jit_sha256_loadswap(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb
 int64_t rv64_jit_mem_loop(aerovm_cpu_t *ctx, uint64_t budget, uint64_t meta);
 int64_t rv64_jit_byte_scan_loop(aerovm_cpu_t *ctx, uint64_t budget, uint64_t meta);
 const uint8_t *rv64_aux_mem_resolve_exec_page(aerovm_cpu_t *ctx, uint64_t pa_page_base, uint32_t *out_slot, uint32_t *out_page_4k);
+const uint8_t *rv64_ram_host_page_ro(const aerovm_cpu_t *ctx, uint64_t pa_page_base);
 int rv64_jit_step_guest_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t pc, uint8_t len);
 uint8_t *rv64_jit_translate_ram(aerovm_cpu_t *ctx, uint64_t guest_va, bool is_write, uint32_t *out_page_rem);
 

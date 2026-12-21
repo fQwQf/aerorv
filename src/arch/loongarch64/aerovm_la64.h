@@ -278,8 +278,9 @@ typedef struct aerovm_la64_state {
     uint8_t  timer_active;
     uint8_t  in_tlbr;   /* 1 while inside TLB refill exception before ERTN */
     uint8_t  fcc;          /* 8 1-bit FP condition flags $fcc0..$fcc7 */
-    uint8_t  has_huge_ptw; /* 1 if HPTW encountered a directory huge-page leaf */
+    uint8_t  has_nonglobal_high_tlb; /* 1 if any valid G=0 high-half TLB entry is installed */
     uint32_t fcsr0;
+    uint32_t cpucfg[0x14]; /* Cached CPUCFG words 0x00..0x13 for inline JIT reads */
 
     /* Per-core IOCSR IPI & mailbox registers */
     uint32_t ipi_status;
@@ -298,7 +299,9 @@ struct aerovm_cpu;
 
 /* Cross-TU LoongArch64 helpers exported from aerovm_core.c for aerovm_jit.c */
 uint64_t aerovm_la64_mmu_context_key(const struct aerovm_cpu *ctx);
+uint64_t aerovm_la64_kernel_mmu_key(const struct aerovm_cpu *ctx);
 uint32_t aerovm_la64_jit_compute_flags(const struct aerovm_cpu *ctx);
+bool     aerovm_la64_jit_irq_ready(struct aerovm_cpu *ctx, uint8_t irq_mode);
 int64_t  aerovm_la64_jit_helper_fcmp_d(struct aerovm_cpu *ctx, uint64_t insn64);
 
 #endif /* AEROVM_LA64_H */

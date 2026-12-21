@@ -136,10 +136,13 @@ bool aerovm_gpt_repair_after_download(aerovm_block_backend_t *be, uint64_t sourc
     bool mbr_allzero = g_allzero(mbr, GPT_SECTOR);
     if (!needs_gpt && !mbr_sig) { /* no GPT write; still synthesize protective MBR only if empty */ }
     bool needs_mbr_update = mbr_sig;
-    bool mbr_has_prot = false; bool mbr_size_wrong = false;
+    bool mbr_size_wrong = false;
     if (mbr_sig) {
         uint32_t expect = disk_last > 0xFFFFFFFFULL ? 0xFFFFFFFFU : (uint32_t)disk_last;
-        for (int p = 0; p < 4; ++p) { const uint8_t *e = mbr + 446 + p * 16; if (e[4] == 0xEE && g_rd32(e + 8) == 1) { mbr_has_prot = true; if (g_rd32(e + 12) != expect) mbr_size_wrong = true; } }
+        for (int p = 0; p < 4; ++p) {
+            const uint8_t *e = mbr + 446 + p * 16;
+            if (e[4] == 0xEE && g_rd32(e + 8) == 1 && g_rd32(e + 12) != expect) mbr_size_wrong = true;
+        }
     }
     needs_mbr_update = mbr_size_wrong;
     if (!needs_gpt && !needs_mbr_update && !mbr_allzero) { g_free(&src); return true; }

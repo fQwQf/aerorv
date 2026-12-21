@@ -141,7 +141,8 @@ static int hda_format_rate(int fmt) {
     int base = (fmt & (1 << 14)) ? 44100 : 48000;
     int mult = ((fmt >> 11) & 7) + 1, div = ((fmt >> 8) & 7) + 1;
     int r = (base * mult) / div;
-    if (r < 8000) r = 8000; if (r > 192000) r = 192000;
+    if (r < 8000) r = 8000;
+    if (r > 192000) r = 192000;
     return r;
 }
 static int hda_format_channels(int fmt) { int ch = (fmt & 0x0F) + 1; return ch <= 1 ? 1 : 2; }
@@ -350,7 +351,8 @@ static int16_t hda_scale(int16_t s, double g) {
     if (g == 1.0) return s;
     if (g <= 0.0) return 0;
     long v = lround((double)s * g);
-    if (v > 32767) v = 32767; if (v < -32768) v = -32768;
+    if (v > 32767) v = 32767;
+    if (v < -32768) v = -32768;
     return (int16_t)v;
 }
 static void hda_write_dma_pos(aerovm_pci_hda_t *d, const hda_stream_t *s) {
@@ -467,17 +469,26 @@ static uint32_t hda_read_controller_byte(aerovm_pci_hda_t *d, int off) {
     if (off >= HDA_REG_SSYNC && off < HDA_REG_SSYNC + 4) return (d->ssync >> ((off - HDA_REG_SSYNC) * 8)) & 0xFF;
     if (off >= HDA_REG_CORBLBASE && off < HDA_REG_CORBLBASE + 4) return (uint8_t)(d->corb_base >> ((off - HDA_REG_CORBLBASE) * 8));
     if (off >= HDA_REG_CORBUBASE && off < HDA_REG_CORBUBASE + 4) return (uint8_t)(d->corb_base >> (32 + (off - HDA_REG_CORBUBASE) * 8));
-    if (off == HDA_REG_CORBWP) return (uint8_t)(d->corb_wp & 0xFF); if (off == HDA_REG_CORBWP+1) return (uint8_t)((d->corb_wp >> 8) & 0xFF);
-    if (off == HDA_REG_CORBRP) return (uint8_t)(d->corb_rp & 0xFF); if (off == HDA_REG_CORBRP+1) return (uint8_t)((d->corb_rp >> 8) & 0xFF);
-    if (off == HDA_REG_CORBCTL) return (uint8_t)d->corb_ctl; if (off == HDA_REG_CORBSTS) return (uint8_t)d->corb_sts; if (off == HDA_REG_CORBSIZE) return (uint8_t)d->corb_size;
+    if (off == HDA_REG_CORBWP) return (uint8_t)(d->corb_wp & 0xFF);
+    if (off == HDA_REG_CORBWP+1) return (uint8_t)((d->corb_wp >> 8) & 0xFF);
+    if (off == HDA_REG_CORBRP) return (uint8_t)(d->corb_rp & 0xFF);
+    if (off == HDA_REG_CORBRP+1) return (uint8_t)((d->corb_rp >> 8) & 0xFF);
+    if (off == HDA_REG_CORBCTL) return (uint8_t)d->corb_ctl;
+    if (off == HDA_REG_CORBSTS) return (uint8_t)d->corb_sts;
+    if (off == HDA_REG_CORBSIZE) return (uint8_t)d->corb_size;
     if (off >= HDA_REG_RIRBLBASE && off < HDA_REG_RIRBLBASE + 4) return (uint8_t)(d->rirb_base >> ((off - HDA_REG_RIRBLBASE) * 8));
     if (off >= HDA_REG_RIRBUBASE && off < HDA_REG_RIRBUBASE + 4) return (uint8_t)(d->rirb_base >> (32 + (off - HDA_REG_RIRBUBASE) * 8));
-    if (off == HDA_REG_RIRBWP) return (uint8_t)(d->rirb_wp & 0xFF); if (off == HDA_REG_RIRBWP+1) return (uint8_t)((d->rirb_wp >> 8) & 0xFF);
-    if (off == HDA_REG_RINTCNT) return (uint8_t)(d->rint_cnt & 0xFF); if (off == HDA_REG_RINTCNT+1) return (uint8_t)((d->rint_cnt >> 8) & 0xFF);
-    if (off == HDA_REG_RIRBCTL) return (uint8_t)d->rirb_ctl; if (off == HDA_REG_RIRBSTS) return (uint8_t)d->rirb_sts; if (off == HDA_REG_RIRBSIZE) return (uint8_t)d->rirb_size;
+    if (off == HDA_REG_RIRBWP) return (uint8_t)(d->rirb_wp & 0xFF);
+    if (off == HDA_REG_RIRBWP+1) return (uint8_t)((d->rirb_wp >> 8) & 0xFF);
+    if (off == HDA_REG_RINTCNT) return (uint8_t)(d->rint_cnt & 0xFF);
+    if (off == HDA_REG_RINTCNT+1) return (uint8_t)((d->rint_cnt >> 8) & 0xFF);
+    if (off == HDA_REG_RIRBCTL) return (uint8_t)d->rirb_ctl;
+    if (off == HDA_REG_RIRBSTS) return (uint8_t)d->rirb_sts;
+    if (off == HDA_REG_RIRBSIZE) return (uint8_t)d->rirb_size;
     if (off >= HDA_REG_ICW && off < HDA_REG_ICW + 4) return (uint8_t)(d->icw >> ((off - HDA_REG_ICW) * 8));
     if (off >= HDA_REG_IRR && off < HDA_REG_IRR + 4) return (uint8_t)(d->irr >> ((off - HDA_REG_IRR) * 8));
-    if (off == HDA_REG_ICS) return (uint8_t)(d->ics & 0xFF); if (off == HDA_REG_ICS+1) return (uint8_t)((d->ics >> 8) & 0xFF);
+    if (off == HDA_REG_ICS) return (uint8_t)(d->ics & 0xFF);
+    if (off == HDA_REG_ICS+1) return (uint8_t)((d->ics >> 8) & 0xFF);
     if (off >= HDA_REG_DPLBASE && off < HDA_REG_DPLBASE + 4) return (uint8_t)(d->dp_base >> ((off - HDA_REG_DPLBASE) * 8));
     if (off >= HDA_REG_DPUBASE && off < HDA_REG_DPUBASE + 4) return (uint8_t)(d->dp_base >> (32 + (off - HDA_REG_DPUBASE) * 8));
     return 0;

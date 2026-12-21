@@ -159,7 +159,9 @@ static void ua_sync_streams(aerovm_usb_audio_t *a) {
 }
 static int16_t ua_clamp_vol(int16_t v, int16_t mn, int16_t mx) {
     if (v == UA_VOL_SILENCE) return v;
-    if (v < mn) return mn; if (v > mx) return mx; return v;
+    if (v < mn) return mn;
+    if (v > mx) return mx;
+    return v;
 }
 static double ua_vol_gain(int16_t v) {
     if (v == UA_VOL_SILENCE) return 0.0;
@@ -169,7 +171,9 @@ static double ua_vol_gain(int16_t v) {
 static int16_t ua_scale(int16_t s, double g) {
     if (g == 1.0) return s;
     long v = lround((double)s * g);
-    if (v > 32767) v = 32767; if (v < -32768) v = -32768; return (int16_t)v;
+    if (v > 32767) v = 32767;
+    if (v < -32768) v = -32768;
+    return (int16_t)v;
 }
 static int ua_truncate(const uint8_t *src, size_t srclen, int wlen, uint8_t *resp, size_t cap) {
     size_t n = (size_t)wlen;
@@ -684,7 +688,8 @@ static const uint8_t hid_device_desc_tab[18] = {18,1,0x00,0x02,0,0,0,64,0x27,0x0
 static int hid_trunc(const uint8_t *src, size_t len, int wlen, uint8_t *out, size_t cap) {
     if (!out || cap == 0) return 0;
     size_t n = len; if (wlen >= 0 && (size_t)wlen < n) n = (size_t)wlen; if (n > cap) n = cap;
-    if (n) memcpy(out, src, n); return (int)n;
+    if (n) memcpy(out, src, n);
+    return (int)n;
 }
 static int hid_config_desc(aerovm_usb_hid_t *h, uint8_t *out, size_t cap) {
     uint8_t d[34] = {

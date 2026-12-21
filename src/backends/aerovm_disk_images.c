@@ -85,7 +85,7 @@ static bool di_inflate_raw(const uint8_t *src, size_t len, uint8_t **out, size_t
             if (br.pos + 4 > len) { free(dst); return false; }
             uint16_t blen = di_le16(src + br.pos), nlen = di_le16(src + br.pos + 2);
             br.pos += 4;
-            if ((uint16_t)(blen ^ 0xFFFFU) != nlen || br.pos + blen > len) { free(dst); return false; }
+            if (((uint32_t)blen + (uint32_t)nlen) != 0xFFFFU || br.pos + blen > len) { free(dst); return false; }
             if (blen > max_out - dlen) { free(dst); return false; }
             if (dlen + blen > dcap) {
                 size_t nc = dcap ? dcap : 256; while (nc < dlen + blen) nc *= 2;

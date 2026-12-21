@@ -38,9 +38,25 @@ static bool jit_fetch_insn_at(aerovm_cpu_t *ctx, uint64_t pc, uint32_t flags,
         *out_len = 2U;
         return true;
     }
-    if (off + 4U > lim) return false;
     uint16_t high = 0U;
-    if (!zero) memcpy(&high, hp + off + 2U, 2U);
+    if (off + 4U <= lim) {
+        if (!zero) memcpy(&high, hp + off + 2U, 2U);
+    } else if (off == 0xFFEU && lim == 0x1000U) {
+        uint64_t pa2 = 0ULL, tc2 = 0ULL, tv2 = 0ULL;
+        const uint8_t *hp2 = NULL;
+        uint32_t p4k2 = 0U, lim2 = 0U;
+        bool zero2 = false;
+        if (!jit_resolve_fetch_page(ctx, (pc & ~0xFFFULL) + 0x1000ULL, flags,
+                                    &pa2, &hp2, &p4k2, &lim2, &zero2, &tc2, &tv2) || lim2 < 2U) {
+            return false;
+        }
+        if (!zero2) {
+            if (hp2 == NULL) return false;
+            memcpy(&high, hp2, 2U);
+        }
+    } else {
+        return false;
+    }
     *out_insn = (uint32_t)low | ((uint32_t)high << 16);
     *out_len = 4U;
     return true;
@@ -238,11 +254,19 @@ static bool jit_match_byte_scan_loop(const jit_insn_t *insns, unsigned count,
     return true;
 }
 
-/* Recognize the RV64GC SHA-256 one-round self-loop (51 instructions). */
+/* Recognize the RV64GC BusyBox SHA-256 one-round self-loop (51 instructions: GCC 12/13 v1 & GCC 14 Alpine v3.21 v2). */
 static bool jit_match_sha256_round_loop(const jit_insn_t *insns, unsigned count,
-                                        bool loop, uint64_t *exit_pc) {
+                                        bool loop, uint64_t *exit_pc, uint64_t *out_meta) {
     if (!loop || count != 51U) return false;
-    static const uint32_t pat[51] = {
+    for (unsigned i = 0U; i < 51U; ++i) {
+        if (insns[i].ikind != IKIND_INLINE) return false;
+    }
+    if (!insns[6].is_inlined_jal || insns[6].opcode != 0x6FU || insns[6].rd != 0U) return false;
+    if (insns[7].pc != insns[6].pc + (uint64_t)jit_imm_j(insns[6].insn)) return false;
+    if (insns[50].opcode != 0x63U || insns[50].f3 != 1U ||
+        insns[50].pc + (uint64_t)jit_imm_b(insns[50].insn) != insns[0].pc) return false;
+
+    static const uint32_t pat_v1[51] = {
         0x01c008b3u, 0x00a005b3u, 0x00f00e33u, 0x00e00533u, 0x018007b3u, 0x00d00733u,
         0xeffff06fu,
         0x0067d69bu, 0x01a79b1bu, 0x00db0b3bu, 0x00b7dc1bu, 0x0157969bu, 0x018686bbu,
@@ -254,66 +278,134 @@ static bool jit_match_sha256_round_loop(const jit_insn_t *insns, unsigned count,
         0x01777bb3u, 0x018bcbb3u, 0x017686bbu, 0x014b0c3bu, 0x00db06bbu, 0x00b00a33u,
         0x01100bb3u, 0x053a9963u
     };
-    for (unsigned i = 0U; i < 51U; ++i) {
-        const jit_insn_t *in = &insns[i];
-        if (in->ikind != IKIND_INLINE || in->insn != pat[i]) return false;
+    bool ok_v1 = (insns[50].rs1 == 21U && insns[50].rs2 == 19U);
+    for (unsigned i = 0U; ok_v1 && i < 50U; ++i) {
+        if (i == 6U) continue;
+        if (insns[i].insn != pat_v1[i]) ok_v1 = false;
     }
-    if (!insns[6].is_inlined_jal || insns[6].rd != 0U) return false;
-    if (insns[7].pc != insns[6].pc + (uint64_t)jit_imm_j(insns[6].insn)) return false;
-    if (insns[50].opcode != 0x63U ||
-        insns[50].pc + (uint64_t)jit_imm_b(insns[50].insn) != insns[0].pc) return false;
-    if (exit_pc != NULL) *exit_pc = insns[50].pc + insns[50].len;
-    return true;
+    if (ok_v1) {
+        if (exit_pc != NULL) *exit_pc = insns[50].pc + insns[50].len;
+        if (out_meta != NULL) *out_meta = 51ULL;
+        return true;
+    }
+
+    static const uint32_t pat_v2[51] = {
+        0x01c008b3u, 0x00a005b3u, 0x00f00e33u, 0x00d00533u, 0x017007b3u, 0x00e006b3u,
+        0xf01ff06fu,
+        0x01a79b9bu, 0x0067d71bu, 0x01776733u, 0x01579c1bu, 0x00b7db9bu, 0x018bebb3u,
+        0x01774733u, 0x00779c1bu, 0x0197db9bu, 0x018bebb3u, 0x01774733u, 0xfff7cb93u,
+        0x01c7fc33u, 0x011bfbb3u, 0x018bcbb3u, 0x0177073bu, 0x00062b83u, 0x01e69c1bu,
+        0x00890913u, 0x00eb873bu, 0xffc96b83u, 0x00460613u, 0x0177073bu, 0x01670b3bu,
+        0x01369b9bu, 0x00d6d71bu, 0x01776733u, 0x0026db9bu, 0x018bebb3u, 0x01774733u,
+        0x00a69c1bu, 0x0166db9bu, 0x018bebb3u, 0x01774733u, 0x00b54bb3u, 0x0176fbb3u,
+        0x00b57c33u, 0x018bcbb3u, 0x0177073bu, 0x00eb073bu, 0x014b0bbbu, 0x00b00a33u,
+        0x01100b33u, 0x052a9863u
+    };
+    bool ok_v2 = ((insns[50].rs1 == 21U && insns[50].rs2 == 18U) ||
+                  (insns[50].rs1 == 18U && insns[50].rs2 == 21U));
+    for (unsigned i = 0U; ok_v2 && i < 50U; ++i) {
+        if (i == 6U) continue;
+        if (insns[i].insn != pat_v2[i]) ok_v2 = false;
+    }
+    if (ok_v2) {
+        if (exit_pc != NULL) *exit_pc = insns[50].pc + insns[50].len;
+        if (out_meta != NULL) *out_meta = 51ULL | (1ULL << 16);
+        return true;
+    }
+    return false;
 }
 
 static bool jit_match_sha256_schedule_loop(const jit_insn_t *insns, unsigned count,
-                                           bool loop, uint64_t *exit_pc) {
+                                           bool loop, uint64_t *exit_pc, uint64_t *out_meta) {
     if (!loop || count != 28U) return false;
-    static const uint32_t pat[28] = {
+    for (unsigned i = 0U; i < 28U; ++i) {
+        if (insns[i].ikind != IKIND_INLINE) return false;
+    }
+    if (insns[27].opcode != 0x63U || insns[27].f3 != 1U ||
+        insns[27].pc + (uint64_t)jit_imm_b(insns[27].insn) != insns[0].pc) return false;
+    if (!((insns[27].rs1 == 16U && insns[27].rs2 == 13U) ||
+          (insns[27].rs1 == 13U && insns[27].rs2 == 16U))) return false;
+
+    static const uint32_t pat_v1[27] = {
         0x0386a703u, 0x0046a783u, 0x0117551bu, 0x00f7159bu, 0x0137589bu, 0x00a585bbu,
         0x00d7151bu, 0x0115053bu, 0x00a5c5b3u, 0x00a7571bu, 0x0246a503u, 0x00b74733u,
         0x0006a583u, 0x0127d89bu, 0x00468693u, 0x00a585bbu, 0x00b7073bu, 0x0077d51bu,
         0x0197959bu, 0x00a585bbu, 0x00e7951bu, 0x0115053bu, 0x00a5c5b3u, 0x0037d79bu,
-        0x00b7c7b3u, 0x00e787bbu, 0x02f6ae23u, 0xfad819e3u
+        0x00b7c7b3u, 0x00e787bbu, 0x02f6ae23u
     };
-    for (unsigned i = 0U; i < 28U; ++i) {
-        const jit_insn_t *in = &insns[i];
-        if (in->ikind != IKIND_INLINE || in->insn != pat[i]) return false;
+    bool ok_v1 = true;
+    for (unsigned i = 0U; i < 27U; ++i) {
+        if (insns[i].insn != pat_v1[i]) { ok_v1 = false; break; }
     }
-    if (insns[27].opcode != 0x63U ||
-        insns[27].pc + (uint64_t)jit_imm_b(insns[27].insn) != insns[0].pc) return false;
-    if (exit_pc != NULL) *exit_pc = insns[27].pc + insns[27].len;
-    return true;
+    if (ok_v1) {
+        if (exit_pc != NULL) *exit_pc = insns[27].pc + insns[27].len;
+        if (out_meta != NULL) *out_meta = 28ULL;
+        return true;
+    }
+
+    static const uint32_t pat_v2[27] = {
+        0x0386a703u, 0x0046a783u, 0x00f7151bu, 0x0117559bu, 0x00d7189bu, 0x00a5e5b3u,
+        0x0137551bu, 0x01156533u, 0x00a5c5b3u, 0x00a7571bu, 0x0246a503u, 0x00b74733u,
+        0x0006a583u, 0x00e7989bu, 0x00468693u, 0x00a585bbu, 0x00b7073bu, 0x0197951bu,
+        0x0077d59bu, 0x00a5e5b3u, 0x0127d51bu, 0x01156533u, 0x00a5c5b3u, 0x0037d79bu,
+        0x00b7c7b3u, 0x00e787bbu, 0x02f6ae23u
+    };
+    bool ok_v2 = true;
+    for (unsigned i = 0U; i < 27U; ++i) {
+        if (insns[i].insn != pat_v2[i]) { ok_v2 = false; break; }
+    }
+    if (ok_v2) {
+        if (exit_pc != NULL) *exit_pc = insns[27].pc + insns[27].len;
+        if (out_meta != NULL) *out_meta = 28ULL | (1ULL << 16);
+        return true;
+    }
+    return false;
+}
+
+static inline bool jit_sha_is_bswap_clobber(uint32_t r) {
+    return r == 0U || r == 1U || r == 10U || (r >= 12U && r <= 15U);
 }
 
 static bool jit_match_sha256_loadswap(aerovm_cpu_t *ctx, const jit_insn_t *insns,
                                       unsigned count, bool loop, uint32_t flags,
-                                      uint64_t *exit_pc) {
+                                      uint64_t *exit_pc, uint64_t *out_meta) {
     if (ctx == NULL || loop || count != 4U) return false;
-    static const uint32_t cont[4] = {
-        0x012987b3u, 0x00a7a023u, 0x00490913u, 0xff4917e3u
-    };
     for (unsigned i = 0U; i < 4U; ++i) {
-        if (insns[i].ikind != IKIND_INLINE || insns[i].insn != cont[i]) return false;
+        if (insns[i].ikind != IKIND_INLINE) return false;
     }
-    if (insns[3].opcode != 0x63U) return false;
+    const jit_insn_t *a_dst = &insns[0], *st = &insns[1], *ad = &insns[2], *br = &insns[3];
+    if (a_dst->opcode != 0x33U || a_dst->f3 != 0U || a_dst->f7 != 0U || a_dst->rd != 15U) return false;
+    if (st->insn != 0x00a7a023u) return false;
+    if (ad->opcode != 0x13U || ad->f3 != 0U || ad->rd != ad->rs1 || jit_imm_i(ad->insn) != 4) return false;
+    uint32_t idx_r = ad->rd;
+    uint32_t dst_r = (a_dst->rs1 == idx_r) ? a_dst->rs2 : (a_dst->rs2 == idx_r) ? a_dst->rs1 : 0U;
+    if (br->opcode != 0x63U || br->f3 != 1U) return false;
+    uint32_t end_r = (br->rs1 == idx_r) ? br->rs2 : (br->rs2 == idx_r) ? br->rs1 : 0U;
+    if (jit_sha_is_bswap_clobber(idx_r) || jit_sha_is_bswap_clobber(dst_r) || jit_sha_is_bswap_clobber(end_r)) {
+        return false;
+    }
+    if (idx_r == dst_r || idx_r == end_r || dst_r == end_r) return false;
+
     uint64_t cont_pc = insns[0].pc;
-    uint64_t loop_pc = insns[3].pc + (uint64_t)jit_imm_b(insns[3].insn);
-    static const uint32_t call_pat[3] = {
-        0x012407b3u, 0x0007a503u, 0x7ab090efu
-    };
+    uint64_t loop_pc = br->pc + (uint64_t)jit_imm_b(br->insn);
     uint64_t pc = loop_pc;
-    uint64_t jal_pc = 0ULL;
-    for (unsigned i = 0U; i < 3U; ++i) {
-        uint32_t w = 0U;
-        uint8_t len = 0U;
-        if (!jit_fetch_insn_at(ctx, pc, flags, &w, &len)) return false;
-        if (w != call_pat[i]) return false;
-        if (i == 2U) jal_pc = pc;
-        pc += len;
-    }
-    if (pc != cont_pc) return false;
-    uint64_t bswap_pc = jal_pc + (uint64_t)jit_imm_j(call_pat[2]);
+    uint32_t w0 = 0U, w1 = 0U, w2 = 0U;
+    uint8_t l0 = 0U, l1 = 0U, l2 = 0U;
+    if (!jit_fetch_insn_at(ctx, pc, flags, &w0, &l0)) return false;
+    uint64_t pc1 = pc + l0;
+    if (!jit_fetch_insn_at(ctx, pc1, flags, &w1, &l1)) return false;
+    uint64_t jal_pc = pc1 + l1;
+    if (!jit_fetch_insn_at(ctx, jal_pc, flags, &w2, &l2)) return false;
+    if (jal_pc + l2 != cont_pc) return false;
+
+    if ((w0 & 0xFE007FFFU) != 0x000007B3U) return false;
+    uint32_t w0_r1 = (w0 >> 15) & 0x1FU, w0_r2 = (w0 >> 20) & 0x1FU;
+    uint32_t src_r = (w0_r1 == idx_r) ? w0_r2 : (w0_r2 == idx_r) ? w0_r1 : 0U;
+    if (jit_sha_is_bswap_clobber(src_r) || src_r == idx_r || src_r == dst_r || src_r == end_r) return false;
+    if (w1 != 0x0007a503u) return false;
+    if ((w2 & 0xFFFU) != 0x0EFU) return false;
+
+    uint64_t bswap_pc = jal_pc + (uint64_t)jit_imm_j(w2);
     static const uint32_t bswap_pat[13] = {
         0x000106b7u, 0x0185161bu, 0x0185579bu, 0x0085571bu, 0xf0068693u,
         0x00d77733u, 0x00c7e7b3u, 0x00ff06b7u, 0x0085151bu, 0x00e7e7b3u,
@@ -327,7 +419,11 @@ static bool jit_match_sha256_loadswap(aerovm_cpu_t *ctx, const jit_insn_t *insns
         if (w != bswap_pat[i]) return false;
         pc += len;
     }
-    if (exit_pc != NULL) *exit_pc = insns[3].pc + insns[3].len;
+    if (exit_pc != NULL) *exit_pc = br->pc + br->len;
+    if (out_meta != NULL) {
+        *out_meta = 4ULL | ((uint64_t)src_r << 16) | ((uint64_t)dst_r << 24) |
+                    ((uint64_t)idx_r << 32) | ((uint64_t)end_r << 40);
+    }
     return true;
 }
 

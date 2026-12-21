@@ -192,6 +192,10 @@ static void tlb_flush_c_only(aerovm_cpu_t *ctx) {
         ctx->tlb_epoch = 1U;
     }
     ctx->tlb_super_cnt = 0U;
+    ctx->tlb_has_non_2m_super = 0U;
+    ctx->has_nonglobal_high_exec = 0U;
+    memset(ctx->tlb_super_bloom, 0, sizeof(ctx->tlb_super_bloom));
+    memset(ctx->tlb_super_asid_bits, 0, sizeof(ctx->tlb_super_asid_bits));
 }
 
 void rv64_softmmu_on_satp_change(aerovm_cpu_t *ctx) {
@@ -347,14 +351,20 @@ void rv64_tlb_flush_asid(aerovm_cpu_t *ctx, uint64_t asid) {
 bool rv64_tlb_flush_va_asid(aerovm_cpu_t *ctx, uint64_t va, uint64_t asid) {
     uint64_t vpn = va >> 12;
     uint32_t scnt = ctx->tlb_super_cnt;
-    if (scnt > RV_TLB_MAX_SUPER) {
-        tlb_flush(ctx);
-        return true;
-    }
-    for (uint32_t i = 0U; i < scnt; i++) {
-        if ((vpn & ctx->tlb_super_mask[i]) == ctx->tlb_super_base[i]) {
+    if (scnt != 0U) {
+        if (RV_UNLIKELY(scnt > RV_TLB_MAX_SUPER)) {
             tlb_flush(ctx);
             return true;
+        }
+        uint32_t bidx = rv64_super_2m_bloom_idx(vpn);
+        if (ctx->tlb_has_non_2m_super != 0U ||
+            ((ctx->tlb_super_bloom[bidx >> 6] >> (bidx & 63U)) & 1ULL) != 0ULL) {
+            for (uint32_t i = 0U; i < scnt; i++) {
+                if ((vpn & ctx->tlb_super_mask[i]) == ctx->tlb_super_base[i]) {
+                    tlb_flush(ctx);
+                    return true;
+                }
+            }
         }
     }
     uint32_t idx = (uint32_t)(vpn & RV_TLB_MASK);

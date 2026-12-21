@@ -412,7 +412,7 @@ bool aerovm_probe_device_spec_string(aerovm_machine_t *machine, aerovm_plic_t *p
     char node_nm[128];
     const char *short_nm = strchr(compat, ',');
     short_nm = (short_nm != NULL && short_nm[1] != '\0') ? (short_nm + 1) : compat;
-    snprintf(node_nm, sizeof(node_nm), "%s@%" PRIx64, short_nm, base);
+    snprintf(node_nm, sizeof(node_nm), "%.*s@%" PRIx64, (int)(sizeof(node_nm) - 20U), short_nm, base);
 
     aerovm_driver_probe_ctx_t pctx;
     memset(&pctx, 0, sizeof(pctx));

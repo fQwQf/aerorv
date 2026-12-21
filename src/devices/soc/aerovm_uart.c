@@ -499,7 +499,12 @@ bool aerovm_uart_host_write(aerovm_uart_t *u, const void *data, size_t len) {
     return query;
 }
 bool aerovm_uart_take_query_event(aerovm_uart_t *u) {
-    if (!u) return false; uart_lock(u); bool v = u->query_event; u->query_event = false; uart_unlock(u); return v;
+    if (!u) return false;
+    uart_lock(u);
+    bool v = u->query_event;
+    u->query_event = false;
+    uart_unlock(u);
+    return v;
 }
 bool aerovm_uart_export_state(const aerovm_uart_t *cu, aerovm_uart_state_t *out) {
     if (!cu || !out) return false;

@@ -2537,10 +2537,11 @@ static bool execute_privileged(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *next_
         if (rs1 == 0U) {
             if (all_asid) {
                 tlb_flush(ctx);
+                rv64_jit_invalidate_va_cache(ctx);
             } else {
                 rv64_tlb_flush_asid(ctx, asid);
+                rv64_jit_invalidate_va_asid(ctx, asid);
             }
-            rv64_jit_invalidate_va_cache(ctx);
         } else {
             uint64_t sf_va = ctx->regs[rs1];
             bool flushed_all = all_asid ? rv64_tlb_flush_va(ctx, sf_va)

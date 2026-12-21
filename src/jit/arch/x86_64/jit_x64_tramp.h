@@ -385,6 +385,15 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     emit_mov_m64_r64(&b, X64_R9, (int32_t)offsetof(rv64_l1_entry_t, tag), X64_RCX);
     emit_mov_r32_m32(&b, X64_RCX, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, flags));
     emit_mov_m32_r32(&b, X64_R9, (int32_t)offsetof(rv64_l1_entry_t, flags), X64_RCX);
+    emit_mov_r64_r64(&b, X64_RCX, X64_RAX);
+    emit_shift_r64_imm(&b, SH_EXT_SHR, X64_RCX, 12U);
+    emit_mov_r64_r64(&b, X64_R9, X64_RAX);
+    emit_shift_r64_imm(&b, SH_EXT_SHR, X64_R9, 23U);
+    emit_alu_r32_r32(&b, 0x33U, X64_RCX, X64_R9);
+    emit_alu_r32_imm(&b, ALU_EXT_AND, X64_RCX, 2047);
+    emit_alu_r64_m64(&b, 0x03U, X64_RCX, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, jit_ic_page_dirty));
+    emit_mov_m8_imm8(&b, X64_RCX, 0, 1U);
+    jit->has_ic_page_dirty = true;
     emit_alu_r64_imm(&b, ALU_EXT_AND, X64_RAX, -4096);
     emit_mov_m64_r64(&b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, cur_va_page), X64_RAX);
     emit_jmp_m64(&b, X64_RDX, (int32_t)offsetof(rv64_l1_entry_t, code));
@@ -449,6 +458,45 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
     emit_pop(&b, X64_R10);
     emit_pop(&b, X64_R9);
     /* Reload SoftMMU active banks preserving RAX. */
+    emit_mov_r64_m64(&b, X64_R14, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, softmmu_w_fast));
+    emit_ret(&b);
+
+    /* Fast FP-Free C-Helper Trampoline for TB-Prologue Idioms & Pure-Integer Helpers!
+     * Zero serializing stmxcsr/ldmxcsr, zero XMM slot spills (safe whenever no guest FPR
+     * slots are live in XMM3..5 and SSE sticky flags are not active).
+     * Entry after CALL: RSP%16==8; 5 pushes (40B) -> RSP%16==0; sub rsp, 32 -> RSP%16==0!
+     */
+    while ((b.pos & 15U) != 0U) {
+        emit_u8(&b, 0x90U);
+    }
+    jit->helper_call_fast_off = b.pos;
+    emit_push(&b, X64_R9);
+    emit_push(&b, X64_R10);
+    emit_push(&b, X64_R11);
+    emit_push(&b, X64_RSI);
+    emit_push(&b, X64_RDI);
+    emit_alu_r64_imm(&b, ALU_EXT_SUB, X64_RSP, 32);
+#if defined(_WIN32)
+    emit_mov_r64_r64(&b, X64_R10, X64_R8);
+    emit_mov_r64_r64(&b, X64_R9, X64_RDX);
+    emit_mov_r64_r64(&b, X64_R8, X64_RCX);
+    emit_mov_r64_r64(&b, X64_RDX, X64_RAX);
+    emit_mov_r64_r64(&b, X64_RCX, X64_RBX);
+#else
+    emit_mov_r64_r64(&b, X64_R10, X64_R8);
+    emit_mov_r64_r64(&b, X64_R11, X64_RCX);
+    emit_mov_r64_r64(&b, X64_RCX, X64_RDX);
+    emit_mov_r64_r64(&b, X64_RDX, X64_R11);
+    emit_mov_r64_r64(&b, X64_RSI, X64_RAX);
+    emit_mov_r64_r64(&b, X64_RDI, X64_RBX);
+#endif
+    emit_call_r64(&b, X64_R10);
+    emit_alu_r64_imm(&b, ALU_EXT_ADD, X64_RSP, 32);
+    emit_pop(&b, X64_RDI);
+    emit_pop(&b, X64_RSI);
+    emit_pop(&b, X64_R11);
+    emit_pop(&b, X64_R10);
+    emit_pop(&b, X64_R9);
     emit_mov_r64_m64(&b, X64_R14, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, softmmu_w_fast));
     emit_ret(&b);
 

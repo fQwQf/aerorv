@@ -9,7 +9,7 @@ static bool ib_read(aerovm_block_backend_t *be, uint64_t off, void *dst, size_t 
     return aerovm_block_backend_read(be, off, dst, len);
 }
 static bool ib_name_eq(const uint8_t *name, uint8_t nlen, const char *target) {
-    char tmp[256]; if (nlen >= sizeof(tmp)) return false;
+    char tmp[257];
     memcpy(tmp, name, nlen); tmp[nlen] = 0;
     char *semi = strchr(tmp, ';'); if (semi) *semi = 0;
     size_t len = strlen(tmp); while (len > 0 && (tmp[len-1] == '.' || tmp[len-1] == ' ')) tmp[--len] = 0;

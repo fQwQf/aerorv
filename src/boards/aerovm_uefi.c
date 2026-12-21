@@ -326,7 +326,7 @@ static int fat_list_raw(aerovm_fat_fs_t *fs, uint32_t start_cluster, bool root, 
         uint32_t cl = u16le(e + 26) | (((fs->type == 32) ? (uint32_t)u16le(e + 20) : 0U) << 16);
         if (out && count < max) {
             memset(&out[count], 0, sizeof(out[count]));
-            snprintf(out[count].name, sizeof(out[count].name), "%s", name);
+            snprintf(out[count].name, sizeof(out[count].name), "%.*s", (int)(sizeof(out[count].name) - 1U), name);
             out[count].directory = (attr & 0x10) != 0;
             out[count].first_cluster = cl & 0x0FFFFFFFU;
             out[count].size = u32le(e + 28);

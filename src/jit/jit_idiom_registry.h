@@ -41,11 +41,7 @@ static bool jit_builtin_match_sha256_rounds(void *cpu_ctx, const aerovm_jit_insn
         *out_meta = (uint64_t)count;
         return true;
     }
-    if (!jit_match_sha256_round_loop(insns, (unsigned)count, is_self_loop, out_exit_pc)) {
-        return false;
-    }
-    *out_meta = (uint64_t)count;
-    return true;
+    return jit_match_sha256_round_loop(insns, (unsigned)count, is_self_loop, out_exit_pc, out_meta);
 }
 
 static bool jit_builtin_match_sha256_schedule(void *cpu_ctx, const aerovm_jit_insn_t *insns,
@@ -58,11 +54,7 @@ static bool jit_builtin_match_sha256_schedule(void *cpu_ctx, const aerovm_jit_in
         *out_meta = (uint64_t)count;
         return true;
     }
-    if (!jit_match_sha256_schedule_loop(insns, (unsigned)count, is_self_loop, out_exit_pc)) {
-        return false;
-    }
-    *out_meta = (uint64_t)count;
-    return true;
+    return jit_match_sha256_schedule_loop(insns, (unsigned)count, is_self_loop, out_exit_pc, out_meta);
 }
 
 static bool jit_builtin_match_sha256_loadswap(void *cpu_ctx, const aerovm_jit_insn_t *insns,
@@ -74,12 +66,8 @@ static bool jit_builtin_match_sha256_loadswap(void *cpu_ctx, const aerovm_jit_in
         return jit_match_la64_sha256_loadswap(insns, (unsigned)count, is_self_loop, out_exit_pc, out_meta);
     }
     if (cpu_ctx == NULL) return false;
-    if (!jit_match_sha256_loadswap((aerovm_cpu_t *)cpu_ctx, insns, (unsigned)count,
-                                   is_self_loop, tb_flags, out_exit_pc)) {
-        return false;
-    }
-    *out_meta = (uint64_t)count;
-    return true;
+    return jit_match_sha256_loadswap((aerovm_cpu_t *)cpu_ctx, insns, (unsigned)count,
+                                     is_self_loop, tb_flags, out_exit_pc, out_meta);
 }
 
 static bool jit_builtin_match_mem_loop(void *cpu_ctx, const aerovm_jit_insn_t *insns,
@@ -256,13 +244,14 @@ static inline bool jit_match_registered_idiom(void *cpu_ctx,
         const bool is_la64 = (tb_flags & TB_FLAG_LA64) != 0U;
         if (!is_self_loop) {
             if (is_la64 || !has_sha || cpu_ctx == NULL) return false;
+            uint64_t ls_meta = 0ULL;
             if (jit_match_sha256_loadswap((aerovm_cpu_t *)cpu_ctx, insns, (unsigned)count,
-                                          false, tb_flags, &exit_pc)) {
+                                          false, tb_flags, &exit_pc, &ls_meta)) {
                 g_jit_idiom_slots[2].matches++;
                 if (out_match != NULL) {
                     out_match->fn_addr    = g_jit_idiom_slots[2].desc.raw_fn_addr;
                     out_match->exit_pc    = exit_pc;
-                    out_match->meta       = (uint64_t)count;
+                    out_match->meta       = ls_meta;
                     out_match->is_4arg_pc = true;
                 }
                 return true;
@@ -270,24 +259,26 @@ static inline bool jit_match_registered_idiom(void *cpu_ctx,
             return false;
         }
         if (has_sha) {
+            uint64_t rnd_meta = (uint64_t)count;
             if (is_la64 ? jit_match_la64_sha256_round_loop(insns, (unsigned)count, true, &exit_pc)
-                        : jit_match_sha256_round_loop(insns, (unsigned)count, true, &exit_pc)) {
+                        : jit_match_sha256_round_loop(insns, (unsigned)count, true, &exit_pc, &rnd_meta)) {
                 g_jit_idiom_slots[0].matches++;
                 if (out_match != NULL) {
                     out_match->fn_addr    = g_jit_idiom_slots[0].desc.raw_fn_addr;
                     out_match->exit_pc    = exit_pc;
-                    out_match->meta       = (uint64_t)count;
+                    out_match->meta       = rnd_meta;
                     out_match->is_4arg_pc = false;
                 }
                 return true;
             }
+            uint64_t sch_meta = (uint64_t)count;
             if (is_la64 ? jit_match_la64_sha256_schedule_loop(insns, (unsigned)count, true, &exit_pc)
-                        : jit_match_sha256_schedule_loop(insns, (unsigned)count, true, &exit_pc)) {
+                        : jit_match_sha256_schedule_loop(insns, (unsigned)count, true, &exit_pc, &sch_meta)) {
                 g_jit_idiom_slots[1].matches++;
                 if (out_match != NULL) {
                     out_match->fn_addr    = g_jit_idiom_slots[1].desc.raw_fn_addr;
                     out_match->exit_pc    = exit_pc;
-                    out_match->meta       = (uint64_t)count;
+                    out_match->meta       = sch_meta;
                     out_match->is_4arg_pc = false;
                 }
                 return true;

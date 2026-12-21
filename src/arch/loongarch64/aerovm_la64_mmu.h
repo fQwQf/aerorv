@@ -36,6 +36,23 @@ uint64_t aerovm_la64_mmu_context_key(const aerovm_cpu_t *ctx) {
     return (8ULL << 60) | (asid << 44) | root_mix;
 }
 
+uint64_t aerovm_la64_kernel_mmu_key(const aerovm_cpu_t *ctx) {
+    if (!la64_is_paged(ctx) || ctx->la64.has_nonglobal_high_tlb != 0U) {
+        return 0ULL;
+    }
+    uint64_t dmw_mix = ((ctx->la64.dmw[0] & 1ULL) ? (ctx->la64.dmw[0] * 0x9E3779B97F4A7C15ULL) : 0ULL) ^
+                       ((ctx->la64.dmw[1] & 1ULL) ? (ctx->la64.dmw[1] * 0xBF58476D1CE4E5B9ULL) : 0ULL) ^
+                       ((ctx->la64.dmw[2] & 1ULL) ? (ctx->la64.dmw[2] << 7) : 0ULL) ^
+                       ((ctx->la64.dmw[3] & 1ULL) ? (ctx->la64.dmw[3] << 13) : 0ULL);
+    uint64_t cfg_mix = (ctx->la64.pwcl * 0x94D049BB133111EBULL) ^
+                       (ctx->la64.pwch * 0xD6E8FEB86659FD93ULL) ^
+                       ((ctx->la64.stlbps & 0x3FULL) << 35);
+    uint64_t root_mix = (((ctx->la64.pgdh >> 12) << 5) ^ (dmw_mix >> 20) ^ (cfg_mix >> 20)) &
+                        0x00000FFFFFFFFFFFULL;
+    /* Sentinel ASID 0xFFFF (outside 10-bit 0..0x3FF LA64 ASIDs) isolates kernel key in satp_cache */
+    return (8ULL << 60) | (0xFFFFULL << 44) | (root_mix | 1ULL);
+}
+
 uint32_t aerovm_la64_jit_compute_flags(const aerovm_cpu_t *ctx) {
     uint32_t plv = la64_cur_plv(ctx);
     uint32_t f = TB_FLAG_LA64 | ((plv & 3U) << 5);
@@ -49,9 +66,7 @@ uint32_t aerovm_la64_jit_compute_flags(const aerovm_cpu_t *ctx) {
     if ((ctx->la64.euen & LA64_EUEN_FPE) != 0ULL) {
         f |= TB_FLAG_FP_ON;
     }
-    if (ctx->la64.cntc == 0ULL) {
-        f |= TB_FLAG_TIME_OK;
-    }
+    f |= TB_FLAG_TIME_OK;
     uint32_t la_rm = (ctx->la64.fcsr0 >> 8) & 3U;
     /* Map LA64 RM (0=RNE, 1=RZ, 2=RP/+inf, 3=RM/-inf) to canonical RM (0=RNE, 1=RTZ, 2=RDN, 3=RUP) */
     static const uint8_t k_rm_map[4] = { 0U, 1U, 3U, 2U };
@@ -230,6 +245,34 @@ static void la64_tlb_install_entry(aerovm_cpu_t *ctx, uint32_t arch_idx, uint64_
         if (ent->e) ctx->la64.mtlb_valid_mask |= bit;
         else        ctx->la64.mtlb_valid_mask &= ~bit;
     }
+    if (RV_UNLIKELY(ent->e && ps > 14U)) {
+        uint64_t canon_va = (uint64_t)(((int64_t)(ent->vppn << 16)) >> 16);
+        uint32_t span_ps = (uint32_t)ps + 1U;
+        if (span_ps > 31U) span_ps = 31U;
+        uint64_t smask = ~((1ULL << (span_ps - 12U)) - 1ULL);
+        uint64_t sbase = (canon_va >> 12) & smask;
+        rv64_ctx_record_superpage_mask(ctx, sbase, smask);
+        if (!ent->g) {
+            uint32_t a = (uint32_t)(ent->asid & 0x3FFU);
+            ctx->tlb_super_asid_bits[a >> 3] |= (uint8_t)(1U << (a & 7U));
+        }
+        rv64_jit_record_superpage_mask(ctx, sbase, smask);
+    }
+}
+
+static inline void la64_record_huge_mapping(aerovm_cpu_t *ctx, uint64_t va, uint32_t ps,
+                                            uint16_t asid, bool is_global) {
+    if (ps <= 14U) return;
+    if (ps > 31U) ps = 31U;
+    uint64_t canon_va = (uint64_t)(((int64_t)(va << 16)) >> 16);
+    uint64_t smask = ~((1ULL << (ps - 12U)) - 1ULL);
+    uint64_t sbase = (canon_va >> 12) & smask;
+    rv64_ctx_record_superpage_mask(ctx, sbase, smask);
+    if (!is_global) {
+        uint32_t a = (uint32_t)(asid & 0x3FFU);
+        ctx->tlb_super_asid_bits[a >> 3] |= (uint8_t)(1U << (a & 7U));
+    }
+    rv64_jit_record_superpage_mask(ctx, sbase, smask);
 }
 
 static inline uint32_t la64_tlb_choose_fill_arch_idx(aerovm_cpu_t *ctx, uint64_t vppn, uint8_t ps) {
@@ -356,14 +399,20 @@ static bool la64_walk_page_table(aerovm_cpu_t *ctx, uint64_t va, uint32_t cur_pl
         }
         /* Check Directory Huge-Page Leaf (bit 6 = HUGE) */
         if ((entry & LA64_TLBELO_HUGE) != 0ULL) {
-            ctx->la64.has_huge_ptw = 1U;
             uint64_t lo = entry & ~LA64_TLBELO_HGLOBAL;
-            if ((entry & LA64_TLBELO_HGLOBAL) != 0ULL) lo |= LA64_TLBELO_G;
+            bool is_global = (entry & LA64_TLBELO_HGLOBAL) != 0ULL;
+            if (is_global) lo |= LA64_TLBELO_G;
             else lo &= ~LA64_TLBELO_G;
             if (!la64_check_tlbelo_perms(lo, cur_plv, acc, out_cause)) {
                 return false;
             }
+            if (RV_UNLIKELY(acc == RV_ACC_FETCH && (va >> 63) != 0ULL && !is_global &&
+                            ctx->la64.has_nonglobal_high_tlb == 0U)) {
+                ctx->la64.has_nonglobal_high_tlb = 1U;
+                rv64_jit_on_satp_change(ctx);
+            }
             uint32_t ps = d_base[lvl];
+            la64_record_huge_mapping(ctx, va, ps, (uint16_t)(ctx->la64.asid & 0x3FFU), is_global);
             uint64_t page_off_mask = (1ULL << ps) - 1ULL;
             uint64_t pa_base = (lo & LA64_TLBELO_PPN_MASK) & ~page_off_mask;
             *out_pa = pa_base | (va & page_off_mask);
@@ -387,6 +436,12 @@ static bool la64_walk_page_table(aerovm_cpu_t *ctx, uint64_t va, uint32_t cur_pl
     uint64_t lo = ((pt_idx & 1ULL) != 0ULL) ? pte1 : pte0;
     if (!la64_check_tlbelo_perms(lo, cur_plv, acc, out_cause)) {
         return false;
+    }
+    if (RV_UNLIKELY(acc == RV_ACC_FETCH && (va >> 63) != 0ULL &&
+                    (lo & LA64_TLBELO_G) == 0ULL &&
+                    ctx->la64.has_nonglobal_high_tlb == 0U)) {
+        ctx->la64.has_nonglobal_high_tlb = 1U;
+        rv64_jit_on_satp_change(ctx);
     }
 
     /* Install validated pair into architectural STLB/MTLB (updating existing slot in-place if present) */
@@ -459,6 +514,12 @@ static bool aerovm_la64_mmu_translate(aerovm_cpu_t *ctx, uint64_t va, int acc,
                 *trap_cause = ec;
                 *trap_tval = va;
                 return false;
+            }
+            if (RV_UNLIKELY(acc == RV_ACC_FETCH && (va >> 63) != 0ULL && !ent->g &&
+                            ((lo & LA64_TLBELO_G) == 0ULL || (ctx->la64.pwch & LA64_PWCH_HPTW_EN) == 0ULL) &&
+                            ctx->la64.has_nonglobal_high_tlb == 0U)) {
+                ctx->la64.has_nonglobal_high_tlb = 1U;
+                rv64_jit_on_satp_change(ctx);
             }
             uint64_t page_off_mask = (1ULL << ent->ps) - 1ULL;
             uint64_t pa = ((lo & LA64_TLBELO_PPN_MASK) & ~page_off_mask) | (va & page_off_mask);
@@ -548,6 +609,47 @@ static uint8_t *aerovm_la64_softmmu_fill_r(aerovm_cpu_t *ctx, uint64_t va, uint6
     sc->r[bank][idx].addend = addend;
     __atomic_store_n(&sc->r[bank][idx].tag, va_page, __ATOMIC_RELEASE);
     __atomic_store_n(&sc->r_dirty[bank], sc->r_dirty[bank] | (1ULL << (idx >> 6)), __ATOMIC_RELEASE);
+
+    /* 64 KiB host-slot prefill (16 x 4 KiB) for direct physical (DA=1) & DMW0..DMW3 windows */
+    if (m->ram_size >= (1ULL << 16) && (m->ram_base & 0xFFFFULL) == 0ULL &&
+        pa_page >= m->ram_base && (pa_page - m->ram_base) < m->ram_size) {
+        bool is_direct = !la64_is_paged(ctx);
+        if (!is_direct) {
+            uint32_t cur_plv = la64_cur_plv(ctx);
+            uint64_t vseg = va >> 60;
+            for (int w = 0; w < 4; ++w) {
+                uint64_t dmw = ctx->la64.dmw[w];
+                if (((dmw >> cur_plv) & 1ULL) != 0ULL && (dmw >> 60) == vseg) {
+                    is_direct = true;
+                    break;
+                }
+            }
+        }
+        if (is_direct) {
+            uint64_t pa_slot = pa_page & ~0xFFFFULL;
+            uint64_t ram_off_slot = pa_slot - m->ram_base;
+            if (ram_off_slot <= m->ram_size - (1ULL << 16)) {
+                uint32_t slot_idx = (uint32_t)(ram_off_slot >> RV_RAM_PAGE_SHIFT);
+                if (slot_idx < m->page_count) {
+                    uint8_t *backing = __atomic_load_n(&m->pages[slot_idx], __ATOMIC_ACQUIRE);
+                    uint64_t va_slot = va_page & ~0xFFFFULL;
+                    if (backing != NULL && (intptr_t)((uintptr_t)backing - (uintptr_t)va_slot) == addend) {
+                        uint64_t dirty = sc->r_dirty[bank];
+                        for (uint32_t i = 0U; i < 16U; ++i) {
+                            uint64_t vs = va_slot + ((uint64_t)i << 12);
+                            uint64_t ps = pa_slot + ((uint64_t)i << 12);
+                            uint32_t idx_i = (uint32_t)((vs >> 12) & RV_SOFTMMU_MASK);
+                            sc->r_pa[bank][idx_i] = ps;
+                            sc->r[bank][idx_i].addend = addend;
+                            __atomic_store_n(&sc->r[bank][idx_i].tag, vs, __ATOMIC_RELEASE);
+                            dirty |= (1ULL << (idx_i >> 6));
+                        }
+                        __atomic_store_n(&sc->r_dirty[bank], dirty, __ATOMIC_RELEASE);
+                    }
+                }
+            }
+        }
+    }
     return hp + (va & 0xFFFULL);
 }
 
@@ -560,9 +662,20 @@ static uint8_t *aerovm_la64_softmmu_fill_w(aerovm_cpu_t *ctx, uint64_t va, uint6
         return NULL;
     }
     aerovm_vm_core_t *m = ctx->machine;
-    if (!is_sc && (ctx->res_valid != 0 ||
-                   (m->num_harts > 1U && __atomic_load_n(&m->smp_res_mask, __ATOMIC_ACQUIRE) != 0U))) {
+    if (RV_UNLIKELY(!is_sc && m->num_harts > 1U &&
+                    (ctx->res_valid != 0 || __atomic_load_n(&m->smp_res_mask, __ATOMIC_ACQUIRE) != 0U))) {
         return NULL;
+    }
+
+    uint32_t c = ctx->softmmu_ctx_cur;
+    rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
+    int bank = la64_softmmu_bank(ctx);
+    uint32_t idx = (uint32_t)((va_page >> 12) & RV_SOFTMMU_MASK);
+    if (RV_UNLIKELY(!is_sc && ctx->res_valid != 0)) {
+        if (__atomic_load_n(&sc->w[bank][idx].tag, __ATOMIC_ACQUIRE) == va_page &&
+            sc->w_pa[bank][idx] != (ctx->res_addr & ~0xFFFULL)) {
+            return (uint8_t *)((uintptr_t)va + sc->w[bank][idx].addend);
+        }
     }
 
     uint64_t pa = 0ULL, tc = 0ULL, tv = 0ULL;
@@ -574,6 +687,9 @@ static uint8_t *aerovm_la64_softmmu_fill_w(aerovm_cpu_t *ctx, uint64_t va, uint6
         return NULL;
     }
     uint64_t pa_page = pa & ~0xFFFULL;
+    if (RV_UNLIKELY(!is_sc && ctx->res_valid != 0 && pa_page == (ctx->res_addr & ~0xFFFULL))) {
+        return NULL;
+    }
     if (m->ram_size < 4096ULL || (pa_page - m->ram_base) > m->ram_size - 4096ULL) {
         if (!is_sc) {
             uint8_t *aux_hp = aux_mem_resolve_page_m(m, pa_page, true);
@@ -583,8 +699,11 @@ static uint8_t *aerovm_la64_softmmu_fill_w(aerovm_cpu_t *ctx, uint64_t va, uint6
     }
     uint64_t ram_off = pa_page - m->ram_base;
     uint32_t page4k = (uint32_t)(ram_off >> 12);
-    if (m->smc_code_page_4k != NULL && page4k < m->smc_code_page_4k_len &&
-        __atomic_load_n(&m->smc_code_page_4k[page4k], __ATOMIC_ACQUIRE) != 0U) {
+    if (RV_UNLIKELY(m->smc_code_page_4k != NULL && page4k < m->smc_code_page_4k_len &&
+                    __atomic_load_n(&m->smc_code_page_4k[page4k], __ATOMIC_ACQUIRE) != 0U)) {
+        sc->w_pa[bank][idx] = pa_page;
+        __atomic_store_n(&sc->w[bank][idx].tag, va_page | RV_SOFTMMU_SLOW_BIT, __ATOMIC_RELEASE);
+        __atomic_store_n(&sc->w_dirty[bank], sc->w_dirty[bank] | (1ULL << (idx >> 6)), __ATOMIC_RELEASE);
         return NULL;
     }
     if (hp == NULL) {
@@ -594,15 +713,62 @@ static uint8_t *aerovm_la64_softmmu_fill_w(aerovm_cpu_t *ctx, uint64_t va, uint6
         hp = backing + (ram_off & 0xF000ULL);
     }
 
-    uint32_t c = ctx->softmmu_ctx_cur;
-    rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
-    int bank = la64_softmmu_bank(ctx);
-    uint32_t idx = (uint32_t)((va_page >> 12) & RV_SOFTMMU_MASK);
     intptr_t addend = (intptr_t)((uintptr_t)hp - (uintptr_t)va_page);
     sc->w_pa[bank][idx] = pa_page;
     sc->w[bank][idx].addend = addend;
-    __atomic_store_n(&sc->w[bank][idx].tag, va_page, __ATOMIC_RELEASE);
-    __atomic_store_n(&sc->w_dirty[bank], sc->w_dirty[bank] | (1ULL << (idx >> 6)), __ATOMIC_RELEASE);
+    __atomic_store_n(&sc->w[bank][idx].tag, va_page, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&sc->w_dirty[bank], sc->w_dirty[bank] | (1ULL << (idx >> 6)), __ATOMIC_SEQ_CST);
+    if (m->num_harts > 1U && m->smc_code_page_4k != NULL && page4k < m->smc_code_page_4k_len &&
+        __atomic_load_n(&m->smc_code_page_4k[page4k], __ATOMIC_SEQ_CST) != 0U) {
+        __atomic_store_n(&sc->w[bank][idx].tag, va_page | RV_SOFTMMU_SLOW_BIT, __ATOMIC_SEQ_CST);
+        return NULL;
+    }
+
+    if (m->num_harts == 1U && !is_sc && ctx->res_valid == 0 &&
+        m->ram_size >= (1ULL << 16) && (m->ram_base & 0xFFFFULL) == 0ULL) {
+        bool is_direct = !la64_is_paged(ctx);
+        if (!is_direct) {
+            uint32_t cur_plv = la64_cur_plv(ctx);
+            uint64_t vseg = va >> 60;
+            for (int w = 0; w < 4; ++w) {
+                uint64_t dmw = ctx->la64.dmw[w];
+                if (((dmw >> cur_plv) & 1ULL) != 0ULL && (dmw >> 60) == vseg) {
+                    is_direct = true;
+                    break;
+                }
+            }
+        }
+        if (is_direct) {
+            uint64_t pa_slot = pa_page & ~0xFFFFULL;
+            uint64_t ram_off_slot = pa_slot - m->ram_base;
+            if (ram_off_slot <= m->ram_size - (1ULL << 16)) {
+                uint32_t slot_idx = (uint32_t)(ram_off_slot >> RV_RAM_PAGE_SHIFT);
+                if (slot_idx < m->page_count) {
+                    uint8_t *backing = __atomic_load_n(&m->pages[slot_idx], __ATOMIC_ACQUIRE);
+                    uint64_t va_slot = va_page & ~0xFFFFULL;
+                    if (backing != NULL && (intptr_t)((uintptr_t)backing - (uintptr_t)va_slot) == addend) {
+                        uint8_t *smc = m->smc_code_page_4k;
+                        uint32_t smc_len = m->smc_code_page_4k_len;
+                        uint64_t dirty = sc->w_dirty[bank];
+                        for (uint32_t i = 0U; i < 16U; ++i) {
+                            uint64_t vs = va_slot + ((uint64_t)i << 12);
+                            uint64_t ps = pa_slot + ((uint64_t)i << 12);
+                            uint32_t idx_i = (uint32_t)((vs >> 12) & RV_SOFTMMU_MASK);
+                            uint32_t pa4k = (uint32_t)((ps - m->ram_base) >> 12);
+                            bool code = (smc != NULL && pa4k < smc_len &&
+                                         __atomic_load_n(&smc[pa4k], __ATOMIC_ACQUIRE) != 0U);
+                            sc->w_pa[bank][idx_i] = ps;
+                            sc->w[bank][idx_i].addend = code ? 0 : addend;
+                            __atomic_store_n(&sc->w[bank][idx_i].tag,
+                                             code ? (vs | RV_SOFTMMU_SLOW_BIT) : vs, __ATOMIC_RELEASE);
+                            dirty |= (1ULL << (idx_i >> 6));
+                        }
+                        __atomic_store_n(&sc->w_dirty[bank], dirty, __ATOMIC_RELEASE);
+                    }
+                }
+            }
+        }
+    }
     return hp + (va & 0xFFFULL);
 }
 

@@ -20,6 +20,7 @@
 /* SBI v3.0 protocol handled by modular subsystem in native/src/sbi/ */
 
 #define MIP_SSIP (1ULL << 1)
+#define MIP_MSIP (1ULL << 3)
 #define MIP_STIP (1ULL << 5)
 #define MIP_MTIP (1ULL << 7)
 #define MIP_SEIP (1ULL << 9)
@@ -38,6 +39,7 @@ typedef struct control_mt_shared {
     uint32_t expected_workers;
     uint32_t ready_count;
     uint32_t pending_start_mask;
+    uint32_t wake_pending_mask;
     bool wallclock;
 } control_mt_shared_t;
 
@@ -578,10 +580,11 @@ static uint64_t control_mt_now_locked(aerovm_control_t *c, control_mt_shared_t *
 static bool control_mt_hart_wakeable_locked(aerovm_control_t *c, control_mt_shared_t *sh,
                                             uint32_t hart) {
     uint64_t pending = aerovm_get_mip(c->machine, hart) &
-                       (MIP_SSIP | MIP_STIP | MIP_MTIP | MIP_MEIP | MIP_SEIP);
+                       (MIP_SSIP | MIP_MSIP | MIP_STIP | MIP_MTIP | MIP_MEIP | MIP_SEIP);
     if (pending != 0ULL) return true;
     aerovm_clint_t *hc = control_clint_for(c, hart);
     if (hc != NULL) {
+        if (hc->msip != 0) return true;
         uint64_t now = control_mt_now_locked(c, sh);
         if (hc->mtimecmp != UINT64_MAX && hc->mtimecmp <= now) return true;
         if (hc->sbi_timer_armed && hc->stimecmp != UINT64_MAX && hc->stimecmp <= now) return true;
@@ -593,13 +596,17 @@ static void control_mt_wake_waiting_locked(aerovm_control_t *c, control_mt_share
     if (sh == NULL || sh->wfi_mask == 0U) return;
     if (sh->wallclock) (void)control_mt_now_locked(c, sh);
     uint32_t mask = sh->wfi_mask;
+    bool woke_any = false;
     for (uint32_t h = 0U; h < 8U; ++h) {
         if ((mask & (1U << h)) == 0U) continue;
         if (aerovm_get_hart_state(c->machine, h) == 2 &&
             control_mt_hart_wakeable_locked(c, sh, h)) {
-            pthread_cond_broadcast(&c->cv);
-            return;
+            sh->wake_pending_mask |= (1U << h);
+            woke_any = true;
         }
+    }
+    if (woke_any) {
+        pthread_cond_broadcast(&c->cv);
     }
 }
 
@@ -821,6 +828,18 @@ static void *control_mt_hart_main(void *arg) {
             pthread_mutex_unlock(&c->mu);
             break;
         }
+        bool had_my_wake = ((sh->wake_pending_mask & bit) != 0U);
+        if (had_my_wake) {
+            sh->wake_pending_mask &= ~bit;
+            pthread_cond_broadcast(&c->cv);
+        }
+        if (!had_my_wake &&
+            ((sh->wake_pending_mask & ~bit) & control_mt_started_mask_locked(c)) != 0U) {
+            pthread_cond_broadcast(&c->cv);
+            control_mt_cond_wait_ns(c, 1000000ULL);
+            pthread_mutex_unlock(&c->mu);
+            continue;
+        }
         sh->pending_start_mask &= ~bit;
         if ((sh->pending_start_mask & ~bit) != 0U) {
             uint32_t active_mask = control_mt_started_mask_locked(c);
@@ -930,6 +949,16 @@ static void *control_mt_hart_main(void *arg) {
                 pthread_mutex_unlock(&c->mu);
                 break;
             }
+            if (c->max_steps < INT64_MAX) {
+                uint32_t started = control_mt_started_mask_locked(c);
+                for (uint32_t h = 0U; h < sh->num_harts; ++h) {
+                    uint32_t hbit = 1U << h;
+                    if (h == hart || (started & hbit) == 0U) continue;
+                    if (control_mt_hart_wakeable_locked(c, sh, h)) {
+                        sh->wake_pending_mask |= hbit;
+                    }
+                }
+            }
             pthread_cond_broadcast(&c->cv);
             control_mt_wake_waiting_locked(c, sh);
             pthread_mutex_unlock(&c->mu);
@@ -958,6 +987,9 @@ static void *control_mt_hart_main(void *arg) {
                 }
                 if (control_mt_hart_wakeable_locked(c, sh, hart)) {
                     sh->wfi_mask &= ~bit;
+                    if (c->max_steps < INT64_MAX) {
+                        sh->wake_pending_mask |= bit;
+                    }
                     exit_wfi = true;
                     break;
                 }

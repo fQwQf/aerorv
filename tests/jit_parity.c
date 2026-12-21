@@ -2776,6 +2776,390 @@ static void check_cross_isa_tb_chaining_and_page_va(void) {
     aerovm_destroy(svm);
 }
 
+static void check_wave3_sha256_v2_and_res_store_fastpath(void) {
+    const uint64_t base = 0x80000000ULL, size = 1ULL << 20;
+
+    /* 1. Single-hart active LR reservation: cross-page store & mem_loop stay fast without clearing
+     *    unrelated reservation, while same-granule store MUST clear reservation! */
+    {
+        aerovm_vm_core_t *rm = create_machine(base, size, 1U);
+        aerovm_vm_core_t *jm = create_machine(base, size, 1U);
+        assert(rm && jm);
+        aerovm_cpu_t *ref = rm->harts[0], *jit = jm->harts[0];
+        const uint32_t prog[] = {
+            (0x02U << 27) | (0U << 20) | (6U << 15) | (3U << 12) | (10U << 7) | 0x2FU, /* lr.d x10, (x6) */
+            enc_s(0x23, 3, 7, 8, 0),            /* loop: sd x8, 0(x7) */
+            t_enc_i(0x13, 7, 0, 7, 8),          /* addi x7, x7, 8 */
+            enc_b(0x63, 1, 7, 9, (uint32_t)-8), /* bne x7, x9, loop */
+            enc_s(0x23, 3, 6, 8, 16),           /* sd x8, 16(x6) (disjoint granule on same page) */
+            (0x03U << 27) | (8U << 20) | (6U << 15) | (3U << 12) | (11U << 7) | 0x2FU, /* sc.d x11, x8, (x6) -> 0 */
+            (0x02U << 27) | (0U << 20) | (6U << 15) | (3U << 12) | (10U << 7) | 0x2FU, /* lr.d x10, (x6) */
+            enc_s(0x23, 2, 6, 8, 4),            /* sw x8, 4(x6) (same granule -> invalidates reservation!) */
+            (0x03U << 27) | (8U << 20) | (6U << 15) | (3U << 12) | (12U << 7) | 0x2FU, /* sc.d x12, x8, (x6) -> 1 */
+            enc_b(0x63, 0, 0, 0, 0U)
+        };
+        const unsigned n = (unsigned)(sizeof(prog) / sizeof(prog[0]));
+        for (unsigned i = 0; i < n; ++i) {
+            ram_write_u32_off(ref, i * 4U, prog[i]);
+            ram_write_u32_off(jit, i * 4U, prog[i]);
+        }
+        ref->regs[6] = jit->regs[6] = base + 0x2000ULL;
+        ref->regs[7] = jit->regs[7] = base + 0x4000ULL;
+        ref->regs[8] = jit->regs[8] = 0xCAFEBABE12345678ULL;
+        ref->regs[9] = jit->regs[9] = base + 0x4080ULL;
+        ref->pc = jit->pc = base;
+        for (unsigned step = 0; step < 60; ++step) {
+            uint32_t insn = ram_read_u32_off(ref, ref->pc - base);
+            uint64_t npc, tc, tv;
+            assert(execute_insn32(ref, insn, 4, &npc, &tc, &tv) == STEP_OK);
+            ref->pc = npc;
+        }
+        rv64_clint_live_t cl = { .jit_budget_base = 60 };
+        assert(rv64_jit_run(jit, 60, &cl) == 0);
+        assert(jit->pc == ref->pc);
+        assert(memcmp(ref->regs, jit->regs, sizeof(ref->regs)) == 0);
+        assert(jit->regs[11] == 0ULL && jit->regs[12] == 1ULL);
+        for (uint64_t off = 0x2000ULL; off < 0x4100ULL; off += 8ULL) {
+            assert(ram_read_u64_off(ref, off) == ram_read_u64_off(jit, off));
+        }
+        destroy_machine(jm);
+        destroy_machine(rm);
+    }
+
+#if RV_JIT_A64 || (defined(__x86_64__) && defined(__linux__))
+    if (rv64_host_has_sha2()) {
+        static const uint32_t sched_v2[28] = {
+            0x0386a703u, 0x0046a783u, 0x00f7151bu, 0x0117559bu, 0x00d7189bu, 0x00a5e5b3u,
+            0x0137551bu, 0x01156533u, 0x00a5c5b3u, 0x00a7571bu, 0x0246a503u, 0x00b74733u,
+            0x0006a583u, 0x00e7989bu, 0x00468693u, 0x00a585bbu, 0x00b7073bu, 0x0197951bu,
+            0x0077d59bu, 0x00a5e5b3u, 0x0127d51bu, 0x01156533u, 0x00a5c5b3u, 0x0037d79bu,
+            0x00b7c7b3u, 0x00e787bbu, 0x02f6ae23u, 0xfad819e3u
+        };
+        static const uint32_t round_v2_head[6] = {
+            0x01c008b3u, 0x00a005b3u, 0x00f00e33u, 0x00d00533u, 0x017007b3u, 0x00e006b3u
+        };
+        static const uint32_t round_v2_body[44] = {
+            0x01a79b9bu, 0x0067d71bu, 0x01776733u, 0x01579c1bu, 0x00b7db9bu, 0x018bebb3u,
+            0x01774733u, 0x00779c1bu, 0x0197db9bu, 0x018bebb3u, 0x01774733u, 0xfff7cb93u,
+            0x01c7fc33u, 0x011bfbb3u, 0x018bcbb3u, 0x0177073bu, 0x00062b83u, 0x01e69c1bu,
+            0x00890913u, 0x00eb873bu, 0xffc96b83u, 0x00460613u, 0x0177073bu, 0x01670b3bu,
+            0x01369b9bu, 0x00d6d71bu, 0x01776733u, 0x0026db9bu, 0x018bebb3u, 0x01774733u,
+            0x00a69c1bu, 0x0166db9bu, 0x018bebb3u, 0x01774733u, 0x00b54bb3u, 0x0176fbb3u,
+            0x00b57c33u, 0x018bcbb3u, 0x0177073bu, 0x00eb073bu, 0x014b0bbbu, 0x00b00a33u,
+            0x01100b33u, 0x052a9863u
+        };
+        const unsigned budgets[2] = { 500U, 5000U };
+        for (int trial = 0; trial < 2; ++trial) {
+            aerovm_vm_core_t *rm = create_machine(base, size, 1U);
+            aerovm_vm_core_t *jm = create_machine(base, size, 1U);
+            assert(rm && jm);
+            aerovm_cpu_t *ref = rm->harts[0], *jit = jm->harts[0];
+            for (unsigned i = 0; i < 27U; ++i) {
+                ram_write_u32_off(ref, i * 4U, sched_v2[i]);
+                ram_write_u32_off(jit, i * 4U, sched_v2[i]);
+            }
+            uint32_t sched_bne = enc_b(0x63, 1, 16, 13, (uint32_t)(-27 * 4));
+            ram_write_u32_off(ref, 27U * 4U, sched_bne);
+            ram_write_u32_off(jit, 27U * 4U, sched_bne);
+            ram_write_u32_off(ref, 28U * 4U, enc_b(0x63, 0, 0, 0, 0U));
+            ram_write_u32_off(jit, 28U * 4U, enc_b(0x63, 0, 0, 0, 0U));
+
+            for (unsigned i = 0; i < 43U; ++i) {
+                ram_write_u32_off(ref, 0x200U + i * 4U, round_v2_body[i]);
+                ram_write_u32_off(jit, 0x200U + i * 4U, round_v2_body[i]);
+            }
+            uint32_t bne_to_head = enc_b(0x63, 1, 21, 18, 8U);
+            ram_write_u32_off(ref, 0x2ACU, bne_to_head);
+            ram_write_u32_off(jit, 0x2ACU, bne_to_head);
+            ram_write_u32_off(ref, 0x2B0U, enc_b(0x63, 0, 0, 0, 0U));
+            ram_write_u32_off(jit, 0x2B0U, enc_b(0x63, 0, 0, 0, 0U));
+            for (unsigned i = 0; i < 6U; ++i) {
+                ram_write_u32_off(ref, 0x2B4U + i * 4U, round_v2_head[i]);
+                ram_write_u32_off(jit, 0x2B4U + i * 4U, round_v2_head[i]);
+            }
+            int32_t jdisp = -0xCC;
+            uint32_t jal_body = (((uint32_t)(jdisp >> 20) & 1U) << 31) |
+                                (((uint32_t)(jdisp >> 1) & 0x3FFU) << 21) |
+                                (((uint32_t)(jdisp >> 11) & 1U) << 20) |
+                                (((uint32_t)(jdisp >> 12) & 0xFFU) << 12) | 0x6FU;
+            ram_write_u32_off(ref, 0x2CCU, jal_body);
+            ram_write_u32_off(jit, 0x2CCU, jal_body);
+
+            for (unsigned i = 0; i < 16U; ++i) {
+                uint32_t wv = 0x13579BDFU ^ (i * 0x9E3779B9U);
+                ram_write_u32_off(ref, 0x4000U + i * 4U, wv);
+                ram_write_u32_off(jit, 0x4000U + i * 4U, wv);
+            }
+            for (unsigned i = 0; i < 64U; ++i) {
+                uint32_t kv = 0x428A2F98U + i * 0x11111113U;
+                ram_write_u32_off(ref, 0x5000U + i * 8U + 4U, kv);
+                ram_write_u32_off(jit, 0x5000U + i * 8U + 4U, kv);
+            }
+
+            ref->regs[13] = jit->regs[13] = base + 0x4000ULL;
+            ref->regs[16] = jit->regs[16] = base + 0x4000ULL + 48ULL * 4ULL;
+            ref->regs[18] = jit->regs[18] = 17ULL;
+            ref->regs[19] = jit->regs[19] = 19ULL;
+            ref->regs[20] = jit->regs[20] = 7ULL;
+            ref->regs[21] = jit->regs[21] = 18ULL;
+            ref->pc = jit->pc = base;
+
+            aerovm_jit_idiom_reset_stats();
+            unsigned bgt = budgets[trial];
+            for (unsigned s = 0; s < bgt; ++s) {
+                uint32_t insn = ram_read_u32_off(ref, ref->pc - base);
+                uint64_t npc, tc, tv;
+                assert(execute_insn32(ref, insn, 4, &npc, &tc, &tv) == STEP_OK);
+                ref->pc = npc;
+            }
+            rv64_clint_live_t cl1 = { .jit_budget_base = (int64_t)bgt };
+            assert(rv64_jit_run(jit, (int64_t)bgt, &cl1) == 0);
+            assert(jit->pc == ref->pc);
+            assert(memcmp(ref->regs, jit->regs, sizeof(ref->regs)) == 0);
+            for (unsigned i = 0; i < 64U; ++i) {
+                assert(ram_read_u32_off(ref, 0x4000U + i * 4U) == ram_read_u32_off(jit, 0x4000U + i * 4U));
+            }
+
+            static const uint32_t iv[8] = {
+                0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+            };
+            ref->regs[14] = jit->regs[14] = (uint64_t)(int64_t)(int32_t)iv[0];
+            ref->regs[13] = jit->regs[13] = (uint64_t)(int64_t)(int32_t)iv[1];
+            ref->regs[10] = jit->regs[10] = (uint64_t)(int64_t)(int32_t)iv[2];
+            ref->regs[20] = jit->regs[20] = (uint64_t)(int64_t)(int32_t)iv[3];
+            ref->regs[23] = jit->regs[23] = (uint64_t)(int64_t)(int32_t)iv[4];
+            ref->regs[15] = jit->regs[15] = (uint64_t)(int64_t)(int32_t)iv[5];
+            ref->regs[28] = jit->regs[28] = (uint64_t)(int64_t)(int32_t)iv[6];
+            ref->regs[22] = jit->regs[22] = (uint64_t)(int64_t)(int32_t)iv[7];
+            ref->regs[12] = jit->regs[12] = base + 0x4000ULL;
+            ref->regs[18] = jit->regs[18] = base + 0x5000ULL;
+            ref->regs[21] = jit->regs[21] = base + 0x5000ULL + 64ULL * 8ULL;
+            ref->regs[25] = jit->regs[25] = 6ULL;
+            ref->regs[26] = jit->regs[26] = 11ULL;
+            ref->regs[27] = jit->regs[27] = 25ULL;
+            ref->regs[8]  = jit->regs[8]  = 2ULL;
+            ref->regs[9]  = jit->regs[9]  = 13ULL;
+            ref->regs[16] = jit->regs[16] = 22ULL;
+            ref->pc = jit->pc = base + 0x2B4ULL;
+
+            unsigned rbgt = (trial == 0) ? 700U : 4000U;
+            for (unsigned s = 0; s < rbgt; ++s) {
+                uint32_t insn = ram_read_u32_off(ref, ref->pc - base);
+                uint64_t npc, tc, tv;
+                assert(execute_insn32(ref, insn, 4, &npc, &tc, &tv) == STEP_OK);
+                ref->pc = npc;
+            }
+            rv64_clint_live_t cl2 = { .jit_budget_base = (int64_t)rbgt };
+            assert(rv64_jit_run(jit, (int64_t)rbgt, &cl2) == 0);
+            assert(jit->pc == ref->pc);
+            assert(memcmp(ref->regs, jit->regs, sizeof(ref->regs)) == 0);
+            uint64_t total_matches = 0ULL;
+            for (size_t k = 0; k < aerovm_jit_idiom_count(); ++k) {
+                total_matches += aerovm_jit_idiom_matches(k);
+            }
+            assert(total_matches >= 2ULL);
+            destroy_machine(jm);
+            destroy_machine(rm);
+        }
+    }
+#endif
+}
+
+
+static void check_wave4_selective_inval_super_bloom_shared_kernel(void) {
+    const uint64_t base = 0x80000000ULL;
+    const uint64_t size = 16ULL << 20; /* 16 MiB RAM */
+    aerovm_machine_t *vm = aerovm_create(base, size, 1U);
+    assert(vm != NULL);
+    aerovm_set_jit_enabled(vm, true);
+    aerovm_cpu_t *c = vm->m->harts[0];
+    assert(rv64_jit_ensure_init(c));
+
+    /* Layout Sv39 page tables:
+     *   pgd1_pa (+0x010000, ASID 1) and pgd2_pa (+0x011000, ASID 2) SHARE identical upper-half kernel PGD!
+     *   pgd3_pa (+0x012000, ASID 3) has a DISTINCT upper-half kernel PGD!
+     *   High-half kernel code pages: VA 0xFFFFFFFF80000000 (+0x020000) -> cross-page JAL to 0xFFFFFFFF80001000 (+0x021000)
+     *   Also map 24 x 2 MiB global kernel megapages (RV_PTE_G) > old 16-entry cap!
+     *   Low-half user/supervisor code page: VA 0x0000000000040000 -> remapped from pa_a (+0x030000) to pa_b (+0x031000)
+     *   plus SMC physical modification on pa_b (+0x031000) -> must selectively invalidate with ZERO va_gen++!
+     */
+    const uint64_t pgd1_pa = base + 0x010000ULL;
+    const uint64_t pgd2_pa = base + 0x011000ULL;
+    const uint64_t pgd3_pa = base + 0x012000ULL;
+    const uint64_t kl1_pa  = base + 0x013000ULL;
+    const uint64_t kl0_pa  = base + 0x014000ULL;
+    const uint64_t kl1_alt = base + 0x015000ULL;
+    const uint64_t kl0_alt = base + 0x016000ULL;
+    const uint64_t ul1_1   = base + 0x017000ULL;
+    const uint64_t ul0_1   = base + 0x018000ULL;
+    const uint64_t ul1_2   = base + 0x019000ULL;
+    const uint64_t ul0_2   = base + 0x01A000ULL;
+
+    const uint64_t kcode0  = base + 0x020000ULL;
+    const uint64_t kcode1  = base + 0x021000ULL;
+    const uint64_t kcode_alt = base + 0x022000ULL;
+    const uint64_t ucode_a = base + 0x030000ULL;
+    const uint64_t ucode_b = base + 0x031000ULL;
+
+    for (uint64_t off = 0x010000ULL; off < 0x034000ULL; off += 8ULL) {
+        ram_write_u64_off(c, off, 0ULL);
+    }
+
+    const uint64_t pte_ptr = RV_PTE_V;
+    const uint64_t pte_krx = RV_PTE_V | RV_PTE_R | RV_PTE_X | RV_PTE_G | RV_PTE_A;
+    const uint64_t pte_krw_g = RV_PTE_V | RV_PTE_R | RV_PTE_W | RV_PTE_G | RV_PTE_A | RV_PTE_D;
+    const uint64_t pte_srx = RV_PTE_V | RV_PTE_R | RV_PTE_X | RV_PTE_A;
+
+    /* High-half 0xFFFFFFFF80000000: VPN2 = 510, VPN1 = 0, VPN0 = 0..1 */
+    ram_write_u64_off(c, kl1_pa - base + 0U * 8U, ((kl0_pa >> 12) << 10) | pte_ptr);
+    ram_write_u64_off(c, kl0_pa - base + 0U * 8U, ((kcode0 >> 12) << 10) | pte_krx);
+    ram_write_u64_off(c, kl0_pa - base + 1U * 8U, ((kcode1 >> 12) << 10) | pte_krx);
+    /* 24 x 2 MiB global kernel megapages at VPN2=510, VPN1=1..24 (> old 16 superpage cap!) */
+    for (uint32_t m = 1U; m <= 24U; ++m) {
+        uint64_t mp_pa = base + 0x200000ULL + ((uint64_t)((m - 1U) & 3U) << 21);
+        ram_write_u64_off(c, kl1_pa - base + (uint64_t)m * 8ULL, ((mp_pa >> 12) << 10) | pte_krw_g);
+    }
+
+    /* Alternate upper-half PGD for ASID 3 */
+    ram_write_u64_off(c, kl1_alt - base + 0U * 8U, ((kl0_alt >> 12) << 10) | pte_ptr);
+    ram_write_u64_off(c, kl0_alt - base + 0U * 8U, ((kcode_alt >> 12) << 10) | (pte_krx & ~RV_PTE_G));
+    ram_write_u64_off(c, kl0_alt - base + 1U * 8U, ((kcode1 >> 12) << 10) | (pte_krx & ~RV_PTE_G));
+
+    ram_write_u64_off(c, pgd1_pa - base + 510U * 8U, ((kl1_pa >> 12) << 10) | pte_ptr);
+    ram_write_u64_off(c, pgd2_pa - base + 510U * 8U, ((kl1_pa >> 12) << 10) | pte_ptr);
+    ram_write_u64_off(c, pgd3_pa - base + 510U * 8U, ((kl1_alt >> 12) << 10) | pte_ptr);
+
+    /* Low-half VA 0x40000 (VPN2=0, VPN1=0, VPN0=0x40): ASID 1 -> ucode_a, ASID 2 -> ucode_b */
+    ram_write_u64_off(c, pgd1_pa - base + 0U * 8U, ((ul1_1 >> 12) << 10) | pte_ptr);
+    ram_write_u64_off(c, ul1_1   - base + 0U * 8U, ((ul0_1 >> 12) << 10) | pte_ptr);
+    ram_write_u64_off(c, ul0_1   - base + 0x40U * 8U, ((ucode_a >> 12) << 10) | pte_srx);
+
+    ram_write_u64_off(c, pgd2_pa - base + 0U * 8U, ((ul1_2 >> 12) << 10) | pte_ptr);
+    ram_write_u64_off(c, ul1_2   - base + 0U * 8U, ((ul0_2 >> 12) << 10) | pte_ptr);
+    ram_write_u64_off(c, ul0_2   - base + 0x40U * 8U, ((ucode_b >> 12) << 10) | pte_srx);
+
+    /* Populate kcode0: touch all 24 global megapages, indirect-call 0x40000 via x6 (populates IC!),
+     * then cross-page JAL +0x1000 to kcode1! */
+    uint32_t k0[64];
+    unsigned kn = 0U;
+    for (unsigned m = 1U; m <= 24U; ++m) {
+        /* ld x7, 0(x15); add x15, x15, x16 (stride 2 MiB across 24 global superpages) */
+        k0[kn++] = t_enc_i(0x03, 7, 3, 15, 0);
+        k0[kn++] = enc_r(0x33, 15, 0, 15, 16, 0);
+    }
+    k0[kn++] = t_enc_i(0x67, 1, 0, 6, 0); /* jalr x1, 0(x6) -> calls VA 0x40000 via IC */
+    int32_t delta_k1 = (int32_t)(0x1000 - (int)(kn * 4U));
+    k0[kn++] = (((uint32_t)delta_k1 >> 20) & 1U) << 31 |
+               (((uint32_t)delta_k1 >> 1) & 0x3FFU) << 21 |
+               (((uint32_t)delta_k1 >> 11) & 1U) << 20 |
+               (((uint32_t)delta_k1 >> 12) & 0xFFU) << 12 | 0x6FU; /* jal x0, kcode1 */
+    for (unsigned i = 0U; i < kn; ++i) {
+        ram_write_u32_off(c, kcode0 - base + i * 4U, k0[i]);
+    }
+    /* kcode_alt adds 500 instead of calling ucode */
+    ram_write_u32_off(c, kcode_alt - base + 0U, t_enc_i(0x13, 10, 0, 10, 500));
+    ram_write_u32_off(c, kcode_alt - base + 4U, 0x00100073U); /* ebreak */
+
+    /* kcode1: addi x10, x10, 7; ebreak */
+    ram_write_u32_off(c, kcode1 - base + 0U, t_enc_i(0x13, 10, 0, 10, 7));
+    ram_write_u32_off(c, kcode1 - base + 4U, 0x00100073U);
+
+    /* ucode_a: addi x10, x10, 11; jalr x0, 0(x1) */
+    ram_write_u32_off(c, ucode_a - base + 0U, t_enc_i(0x13, 10, 0, 10, 11));
+    ram_write_u32_off(c, ucode_a - base + 4U, t_enc_i(0x67, 0, 0, 1, 0));
+    /* ucode_b: addi x10, x10, 29; jalr x0, 0(x1) */
+    ram_write_u32_off(c, ucode_b - base + 0U, t_enc_i(0x13, 10, 0, 10, 29));
+    ram_write_u32_off(c, ucode_b - base + 4U, t_enc_i(0x67, 0, 0, 1, 0));
+
+    const uint64_t satp1 = (8ULL << 60) | (1ULL << 44) | (pgd1_pa >> 12);
+    const uint64_t satp2 = (8ULL << 60) | (2ULL << 44) | (pgd2_pa >> 12);
+    const uint64_t satp3 = (8ULL << 60) | (3ULL << 44) | (pgd3_pa >> 12);
+
+    rv64_jit_flush(c);
+    rv64_tlb_flush_all(c);
+    c->privilege = RV_PRIV_S;
+    c->mstatus = RV_DEFAULT_MSTATUS;
+    c->stvec = 0xFFFFFFFF80001004ULL; /* ebreak target */
+    c->satp = satp1;
+
+    aerovm_slice_result_t sr;
+    /* Run twice under SATP1 to compile & link high-half kernel cross-page chain + IC */
+    for (int r = 0; r < 2; ++r) {
+        c->pc = 0xFFFFFFFF80000000ULL;
+        c->regs[6] = 0x40000ULL;
+        c->regs[10] = 0ULL;
+        c->regs[15] = 0xFFFFFFFF80200000ULL;
+        c->regs[16] = 1ULL << 21;
+        memset(&sr, 0, sizeof(sr));
+        (void)aerovm_run_slice(vm, 0U, 512, NULL, &sr);
+        assert(c->regs[10] == 18ULL);
+    }
+    assert(c->tlb_super_cnt == 24U);
+    uint64_t gen_before = c->jit->va_gen;
+    uint64_t ktag1 = c->jit_l1_tag_high;
+    assert(c->jit->cross_chain_cnt >= 1U);
+
+    /* Switch to SATP2 (shares kernel upper PGD): kernel tag & high-half cross-chain MUST survive! */
+    c->satp = satp2;
+    rv64_softmmu_on_satp_change(c);
+    rv64_jit_on_satp_change(c);
+    assert(c->jit_l1_tag_high == ktag1);
+    assert(c->jit->cross_chain_cnt >= 1U);
+    c->pc = 0xFFFFFFFF80000000ULL;
+    c->regs[6] = 0x40000ULL;
+    c->regs[10] = 0ULL;
+    c->regs[15] = 0xFFFFFFFF80200000ULL;
+    c->regs[16] = 1ULL << 21;
+    (void)aerovm_run_slice(vm, 0U, 512, NULL, &sr);
+    assert(c->regs[10] == 36ULL); /* 29 (ucode_b!) + 7 (kcode1) */
+
+    /* SFENCE.VMA zero, asid=2 MUST NOT trigger full flush despite 24 active global 2M superpages! */
+    rv64_tlb_flush_asid(c, 2ULL);
+    rv64_jit_invalidate_va_asid(c, 2ULL);
+    assert(c->tlb_super_cnt == 24U);
+    assert(c->jit->va_gen == gen_before);
+    assert(c->jit->cross_chain_cnt >= 1U);
+
+    /* Remap VA 0x40000 in ASID 2 from ucode_b -> ucode_a and run selective single-page invalidation! */
+    ram_write_u64_off(c, ul0_2 - base + 0x40U * 8U, ((ucode_a >> 12) << 10) | pte_srx);
+    assert(!rv64_tlb_flush_va_asid(c, 0x40000ULL, 2ULL));
+    rv64_jit_invalidate_va_page(c, 0x40000ULL);
+    assert(c->jit->va_gen == gen_before); /* ZERO global va_gen++ flush! */
+    c->pc = 0xFFFFFFFF80000000ULL;
+    c->regs[6] = 0x40000ULL;
+    c->regs[10] = 0ULL;
+    c->regs[15] = 0xFFFFFFFF80200000ULL;
+    c->regs[16] = 1ULL << 21;
+    (void)aerovm_run_slice(vm, 0U, 512, NULL, &sr);
+    assert(c->regs[10] == 18ULL); /* 11 (remapped ucode_a!) + 7 — IC & L1 selectively invalidated! */
+
+    /* Modify ucode_a in place via guest physical page write + selective rv64_jit_invalidate_phys_page! */
+    ram_write_u32_off(c, ucode_a - base + 0U, t_enc_i(0x13, 10, 0, 10, 53));
+    rv64_jit_invalidate_phys_page(c, (uint32_t)((ucode_a - base) >> 12));
+    assert(c->jit->va_gen == gen_before); /* O(k) selective phys invalidation kept va_gen intact! */
+    c->pc = 0xFFFFFFFF80000000ULL;
+    c->regs[6] = 0x40000ULL;
+    c->regs[10] = 0ULL;
+    c->regs[15] = 0xFFFFFFFF80200000ULL;
+    c->regs[16] = 1ULL << 21;
+    (void)aerovm_run_slice(vm, 0U, 512, NULL, &sr);
+    assert(c->regs[10] == 60ULL); /* 53 (modified ucode_a!) + 7 */
+
+    /* Switch to SATP3 (distinct upper-half PGD): MUST isolate kernel tag & unlink old kernel chain! */
+    c->satp = satp3;
+    rv64_softmmu_on_satp_change(c);
+    rv64_jit_on_satp_change(c);
+    assert(c->jit_l1_tag_high != ktag1);
+    assert(c->jit->cross_chain_cnt == 0U);
+    c->pc = 0xFFFFFFFF80000000ULL;
+    c->regs[10] = 0ULL;
+    (void)aerovm_run_slice(vm, 0U, 64, NULL, &sr);
+    assert(c->regs[10] == 500ULL);
+
+    aerovm_destroy(vm);
+}
+
 int main(void) {
     const uint64_t base = 0x80000000;
     aerovm_vm_core_t *m = create_machine(base, 1u << 20, 2);
@@ -2860,7 +3244,9 @@ int main(void) {
     check_isa_zicond_and_custom_parity();
     check_commit9_bottleneck_optimizations();
     check_cross_isa_tb_chaining_and_page_va();
-    printf("JIT directed fusion/SXTW/mem-widths + superpage prefill + SHA helpers OK\n");
+    check_wave3_sha256_v2_and_res_store_fastpath();
+    check_wave4_selective_inval_super_bloom_shared_kernel();
+    printf("JIT directed fusion/SXTW/mem-widths + superpage prefill + SHA helpers + Wave-4 OK\n");
     destroy_machine(m);
     return 0;
 }

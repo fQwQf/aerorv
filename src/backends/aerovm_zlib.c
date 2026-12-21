@@ -253,7 +253,7 @@ static bool zl_inflate_raw(const uint8_t *src, size_t len, uint8_t **out, size_t
             uint16_t blen = (uint16_t)(src[br.pos] | ((uint16_t)src[br.pos+1] << 8));
             uint16_t nlen = (uint16_t)(src[br.pos+2] | ((uint16_t)src[br.pos+3] << 8));
             br.pos += 4;
-            if ((uint16_t)(blen ^ 0xFFFFU) != nlen || br.pos + blen > len || blen > max_out - dlen) { free(dst); return false; }
+            if (((uint32_t)blen + (uint32_t)nlen) != 0xFFFFU || br.pos + blen > len || blen > max_out - dlen) { free(dst); return false; }
             if (dlen + blen > dcap) {
                 size_t nc = dcap ? dcap : 256; while (nc < dlen + blen) nc *= 2;
                 uint8_t *nb = (uint8_t *)realloc(dst, nc); if (!nb) { free(dst); return false; } dst = nb; dcap = nc;
@@ -263,8 +263,10 @@ static bool zl_inflate_raw(const uint8_t *src, size_t len, uint8_t **out, size_t
         zl_huff_t lit, dist;
         if (type == 1) {
             uint8_t ll[288], dl[32];
-            for (int i=0;i<=143;++i) ll[i]=8; for (int i=144;i<=255;++i) ll[i]=9;
-            for (int i=256;i<=279;++i) ll[i]=7; for (int i=280;i<=287;++i) ll[i]=8;
+            for (int i=0;i<=143;++i) ll[i]=8;
+            for (int i=144;i<=255;++i) ll[i]=9;
+            for (int i=256;i<=279;++i) ll[i]=7;
+            for (int i=280;i<=287;++i) ll[i]=8;
             for (int i=0;i<32;++i) dl[i]=5;
             zl_hbuild(&lit,ll,288); zl_hbuild(&dist,dl,32);
         } else if (type == 2) {

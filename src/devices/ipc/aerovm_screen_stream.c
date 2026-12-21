@@ -214,14 +214,16 @@ bool aerovm_screen_stream_decode(const uint8_t *payload, size_t len, int width, 
                 }
             }
             inf.copy_rects++;
-            if (dy < min_y) min_y = dy; if (dy + rh - 1 > max_y) max_y = dy + rh - 1;
+            if (dy < min_y) min_y = dy;
+            if (dy + rh - 1 > max_y) max_y = dy + rh - 1;
         } else if (op == SS_OP_SOLID) {
             int tx = raw[pos++], ty = raw[pos++]; uint32_t rgb = ((uint32_t)raw[pos] << 16) | ((uint32_t)raw[pos+1] << 8) | raw[pos+2]; pos += 3;
             int px = tx * SS_TILE, py = ty * SS_TILE;
             int tw = width - px < SS_TILE ? width - px : SS_TILE, th = height - py < SS_TILE ? height - py : SS_TILE;
             for (int r = 0; r < th; ++r) for (int c = 0; c < tw; ++c) pixels[(size_t)(py + r) * width + px + c] = 0xFF000000U | rgb;
             inf.solid_tiles++;
-            if (py < min_y) min_y = py; if (py + th - 1 > max_y) max_y = py + th - 1;
+            if (py < min_y) min_y = py;
+            if (py + th - 1 > max_y) max_y = py + th - 1;
         } else if (op == SS_OP_PALETTE) {
             int tx = raw[pos++], ty = raw[pos++], count = raw[pos++] + 1;
             int px = tx * SS_TILE, py = ty * SS_TILE;
@@ -242,7 +244,8 @@ bool aerovm_screen_stream_decode(const uint8_t *payload, size_t len, int width, 
                 }
                 inf.pal8_tiles++;
             }
-            if (py < min_y) min_y = py; if (py + th - 1 > max_y) max_y = py + th - 1;
+            if (py < min_y) min_y = py;
+            if (py + th - 1 > max_y) max_y = py + th - 1;
         } else if (op == SS_OP_XOR || op == SS_OP_RAW) {
             int tx = raw[pos++], ty = raw[pos++];
             int px = tx * SS_TILE, py = ty * SS_TILE;
@@ -254,7 +257,8 @@ bool aerovm_screen_stream_decode(const uint8_t *payload, size_t len, int width, 
                 else pixels[idx] = 0xFF000000U | rgb;
             }
             if (op == SS_OP_XOR) inf.xor_tiles++; else inf.raw_tiles++;
-            if (py < min_y) min_y = py; if (py + th - 1 > max_y) max_y = py + th - 1;
+            if (py < min_y) min_y = py;
+            if (py + th - 1 > max_y) max_y = py + th - 1;
         } else if (op == SS_OP_RGB565) {
             int tx = raw[pos++], ty = raw[pos++];
             int px = tx * SS_TILE, py = ty * SS_TILE;
@@ -266,7 +270,8 @@ bool aerovm_screen_stream_decode(const uint8_t *payload, size_t len, int width, 
                 pixels[(size_t)(py + r) * width + px + c] = 0xFF000000U | (rr << 16) | (gg << 8) | bb;
             }
             inf.rgb565_tiles++;
-            if (py < min_y) min_y = py; if (py + th - 1 > max_y) max_y = py + th - 1;
+            if (py < min_y) min_y = py;
+            if (py + th - 1 > max_y) max_y = py + th - 1;
         }
         applied++;
     }

@@ -120,7 +120,8 @@ static int16_t sb_scale(int16_t s, double g) {
     if (g == 1.0) return s;
     if (g <= 0.0) return 0;
     long v = lround((double)s * g);
-    if (v > 32767) v = 32767; if (v < -32768) v = -32768;
+    if (v > 32767) v = 32767;
+    if (v < -32768) v = -32768;
     return (int16_t)v;
 }
 static bool sb_host_open(const aerovm_sb16_t *sb) { return sb->host && (!sb->host->is_closed || !sb->host->is_closed(sb->host->user)); }

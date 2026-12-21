@@ -72,9 +72,10 @@ extern "C" {
 #define RV_JIT_L1_SIZE       32768U
 #define RV_JIT_L1_MASK       (RV_JIT_L1_SIZE - 1U)
 
-/* Exact 64-bit VPN code-page filter for selective SFENCE.VMA L1 preservation */
-#define RV_JIT_L1_FILTER_SIZE 8192U
-#define RV_JIT_L1_FILTER_MASK (RV_JIT_L1_FILTER_SIZE - 1U)
+/* 4-way set-associative bit-mixed 64-bit VPN code-page filter (2048 sets x 4 ways = 8192 slots) */
+#define RV_JIT_L1_FILTER_SETS 2048U
+#define RV_JIT_L1_FILTER_MASK (RV_JIT_L1_FILTER_SETS - 1U)
+#define RV_JIT_L1_FILTER_WAYS 4U
 
 /* Sentinel indicating a TB lies completely within a single 4 KiB physical page */
 #define RV_JIT_NO_PAGE2      UINT32_MAX
@@ -89,7 +90,9 @@ extern "C" {
 /* Cross-page direct chain tracking capacity (grows dynamically up to MAX_CAP) & SATP-to-ID cache */
 #define RV_JIT_MAX_CROSS_CHAINS     32768U
 #define RV_JIT_MAX_CROSS_CHAINS_CAP 262144U
-#define RV_JIT_SATP_CACHE_SIZE      64U
+#define RV_JIT_SATP_CACHE_SETS      64U
+#define RV_JIT_SATP_CACHE_MASK      (RV_JIT_SATP_CACHE_SETS - 1U)
+#define RV_JIT_SATP_CACHE_SIZE      (RV_JIT_SATP_CACHE_SETS * 4U)
 
 /* Sentinel indicating a physical page has been observed at >1 VA in the same SATP */
 #define RV_VA_PAGE_ALIASED          0xFFFFFFFFFFFFFFFEULL
@@ -130,7 +133,7 @@ typedef struct rv64_tb {
     uint8_t  valid;        /* 1 if live, 0 if invalidated by single-page SMC */
     uint8_t  tier;         /* 0 = Tier-0 cold compile, 1 = Tier-1 full compile */
     uint16_t hot_hits;     /* Tier-0 execution counter (upgrade trigger) */
-    uint16_t _pad;
+    uint16_t l1_slot_meta; /* 0=none, (0x8000|l1_idx)=single L1 slot, 1=multi-slot */
     int32_t  next_in_ht;    /* Next TB index in phys_ht bucket, or -1 */
     int32_t  next_on_page1; /* Next TB index on physical page pa_page1, or -1 */
     int32_t  next_on_page2; /* Next TB index on physical page pa_page2, or -1 */
@@ -143,7 +146,7 @@ typedef struct rv64_page_va {
 
 typedef struct rv64_cross_chain {
     uint32_t patch_off;
-    uint32_t _pad;
+    uint32_t target_code_off;
     uint64_t source_va_page;
     uint64_t target_va_page;
 } rv64_cross_chain_t;
@@ -151,7 +154,9 @@ typedef struct rv64_cross_chain {
 typedef struct rv64_satp_id_entry {
     uint64_t satp;
     uint32_t id;
-    uint32_t used;
+    uint16_t used;
+    uint8_t  shares_kernel_upper; /* 0 = unknown, 1 = matches kernel_pgd_upper, 2 = distinct */
+    uint8_t  _pad;
 } rv64_satp_id_entry_t;
 
 typedef struct rv64_ss_tb {
@@ -192,6 +197,7 @@ typedef struct rv64_jit_state {
     uint32_t l1_lookup_off;
     uint32_t ic_miss_off;
     uint32_t helper_call_off;
+    uint32_t helper_call_fast_off;
     uint32_t slow_mem_exit_off;
     rv64_jit_enter_fn enter_fn;
 
@@ -223,12 +229,28 @@ typedef struct rv64_jit_state {
     rv64_l1_entry_t *l1_cache;
     rv64_l1_entry_t *icache;
     uint32_t ic_used;
-    uint64_t l1_va_page_filter[RV_JIT_L1_FILTER_SIZE];
+    uint64_t l1_va_page_filter[RV_JIT_L1_FILTER_SETS][RV_JIT_L1_FILTER_WAYS];
+    uint8_t  l1_filter_overflow[RV_JIT_L1_FILTER_SETS];
+    uint8_t  ic_page_dirty[2048];
+    uint8_t *cross_repatch_cnt;
+    uint32_t cross_repatch_len;
+    uint64_t cross_chain_vpn_bloom[256];
+    bool     has_ic_page_dirty;
     uint32_t l1_super_cnt;
+    uint8_t  l1_has_non_2m_super;
+    uint8_t  kernel_pgd_valid;
+    uint16_t _l1_super_pad;
+    uint32_t kernel_satp_id;
+    uint64_t high_chain_domain;
     uint64_t l1_super_base[RV_TLB_MAX_SUPER];
     uint64_t l1_super_mask[RV_TLB_MAX_SUPER];
+    uint64_t l1_super_bloom[64];
+    uint64_t kernel_pgd_upper[256];
     uint64_t va_gen;
     uint32_t next_satp_id;
+    uint32_t compile_gpr_mask;
+    uint32_t compile_fpr_d_mask;
+    bool     compile_has_fp_op;
     rv64_satp_id_entry_t satp_cache[RV_JIT_SATP_CACHE_SIZE];
 
     /* Cross-page direct jmp rel32 unlink tracker */
@@ -264,8 +286,10 @@ bool rv64_jit_ensure_init(aerovm_cpu_t *ctx);
 void rv64_jit_destroy(aerovm_cpu_t *ctx);
 void rv64_jit_flush(aerovm_cpu_t *ctx);
 void rv64_jit_invalidate_va_cache(aerovm_cpu_t *ctx);
+void rv64_jit_invalidate_va_asid(aerovm_cpu_t *ctx, uint64_t asid);
 void rv64_jit_invalidate_va_page(aerovm_cpu_t *ctx, uint64_t va);
 void rv64_jit_record_superpage(aerovm_cpu_t *ctx, uint64_t vpn, uint8_t level);
+void rv64_jit_record_superpage_mask(aerovm_cpu_t *ctx, uint64_t sbase, uint64_t smask);
 void rv64_jit_invalidate_phys_page(aerovm_cpu_t *ctx, uint32_t ram_page_4k);
 void rv64_jit_on_satp_change(aerovm_cpu_t *ctx);
 void rv64_jit_on_ram_resize(aerovm_cpu_t *ctx);

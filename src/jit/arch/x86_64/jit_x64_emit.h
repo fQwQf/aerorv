@@ -645,6 +645,12 @@ static void emit_mov_r64_sib(jit_buf_t *b, int dst, int base, int idx, int scale
     emit_modrm_sib_disp(b, dst, base, idx, scale, disp);
 }
 
+static void emit_mov_r32_sib(jit_buf_t *b, int dst, int base, int idx, int scale, int32_t disp) {
+    emit_rex_opt(b, dst, idx, base);
+    emit_u8(b, 0x8BU);
+    emit_modrm_sib_disp(b, dst, base, idx, scale, disp);
+}
+
 static void emit_load_gpr_sib(jit_buf_t *b, int width, bool is_signed,
                               int dst, int base, int idx, int32_t disp) {
     if (width == 1) {
@@ -807,6 +813,13 @@ static void emit_not_r64(jit_buf_t *b, int dst) {
     emit_rex_w(b, 0, 0, dst);
     emit_u8(b, 0xF7U);
     emit_modrm_reg(b, 2, dst);
+}
+
+static void emit_cmp_m8_imm(jit_buf_t *b, int base, int32_t disp, uint8_t imm) {
+    emit_rex_opt(b, 0, 0, base);
+    emit_u8(b, 0x80U);
+    emit_modrm_disp(b, 7, base, disp);
+    emit_u8(b, imm);
 }
 
 static void emit_cmp_m32_imm(jit_buf_t *b, int base, int32_t disp, int32_t imm) {

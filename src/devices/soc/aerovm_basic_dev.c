@@ -70,7 +70,7 @@ struct aerovm_clint_dev {
 };
 
 static uint64_t clint_read32(aerovm_clint_dev_t *c, uint64_t off) {
-    if (off >= CLINT_MSIP_OFFSET && off < CLINT_MSIP_OFFSET + (uint64_t)c->num_harts * 4ULL && (off & 3ULL) == 0ULL) {
+    if (off < CLINT_MSIP_OFFSET + (uint64_t)c->num_harts * 4ULL && (off & 3ULL) == 0ULL) {
         uint32_t h = (uint32_t)((off - CLINT_MSIP_OFFSET) >> 2);
         return (uint64_t)(c->params[h].msip & 1);
     }
@@ -93,7 +93,7 @@ static uint64_t clint_read_op(void *ctx, uint64_t off, uint32_t width) {
     case 2U: return (clint_read32(c, off & ~3ULL) >> ((off & 2ULL) * 8ULL)) & 0xFFFFULL;
     case 4U: return clint_read32(c, off) & 0xFFFFFFFFULL;
     case 8U:
-        if (off >= CLINT_MSIP_OFFSET && off < CLINT_MSIP_OFFSET + (uint64_t)c->num_harts * 4ULL && (off & 3ULL) == 0ULL) {
+        if (off < CLINT_MSIP_OFFSET + (uint64_t)c->num_harts * 4ULL && (off & 3ULL) == 0ULL) {
             uint32_t h = (uint32_t)((off - CLINT_MSIP_OFFSET) >> 2);
             return (uint64_t)(c->params[h].msip & 1);
         }
@@ -108,7 +108,7 @@ static uint64_t clint_read_op(void *ctx, uint64_t off, uint32_t width) {
 }
 
 static void clint_write32(aerovm_clint_dev_t *c, uint64_t off, uint32_t value) {
-    if (off >= CLINT_MSIP_OFFSET && off < CLINT_MSIP_OFFSET + (uint64_t)c->num_harts * 4ULL && (off & 3ULL) == 0ULL) {
+    if (off < CLINT_MSIP_OFFSET + (uint64_t)c->num_harts * 4ULL && (off & 3ULL) == 0ULL) {
         uint32_t h = (uint32_t)((off - CLINT_MSIP_OFFSET) >> 2);
         c->params[h].msip = (int)(value & 1U);
         c->state_version++;
@@ -152,7 +152,7 @@ static void clint_write_op(void *ctx, uint64_t off, uint32_t width, uint64_t val
     }
     case 4U: clint_write32(c, off, (uint32_t)value); break;
     case 8U:
-        if (off >= CLINT_MSIP_OFFSET && off < CLINT_MSIP_OFFSET + (uint64_t)c->num_harts * 4ULL && (off & 3ULL) == 0ULL) {
+        if (off < CLINT_MSIP_OFFSET + (uint64_t)c->num_harts * 4ULL && (off & 3ULL) == 0ULL) {
             uint32_t h = (uint32_t)((off - CLINT_MSIP_OFFSET) >> 2);
             c->params[h].msip = (int)(value & 1ULL);
             c->state_version++;
@@ -751,7 +751,7 @@ static void fwcfg_execute_dma(aerovm_fwcfg_t *f, uint64_t desc_addr) {
 }
 
 static uint8_t fwcfg_read_byte_mmio(aerovm_fwcfg_t *f, uint64_t off) {
-    if (off >= FWCFG_REG_DATA && off < FWCFG_REG_SELECTOR) return fwcfg_next_byte(f);
+    if (off < FWCFG_REG_SELECTOR) return fwcfg_next_byte(f);
     if (off >= FWCFG_REG_DMA_ADDR && off < AEROVM_FWCFG_SIZE) {
         static const uint8_t sig[8] = { 'Q','E','M','U',' ','C','F','G' };
         return sig[(size_t)(off - FWCFG_REG_DMA_ADDR)];
@@ -763,7 +763,7 @@ static uint64_t fwcfg_read_op(void *ctx, uint64_t off, uint32_t width) {
     switch (width) {
     case 1U: return fwcfg_read_byte_mmio(f, off);
     case 2U: {
-        if (off >= FWCFG_REG_DATA && off + 2 <= FWCFG_REG_SELECTOR) {
+        if (off + 2 <= FWCFG_REG_SELECTOR) {
             uint32_t b0 = fwcfg_next_byte(f), b1 = fwcfg_next_byte(f);
             return b0 | (b1 << 8);
         }
@@ -775,7 +775,7 @@ static uint64_t fwcfg_read_op(void *ctx, uint64_t off, uint32_t width) {
         return 0;
     }
     case 4U: {
-        if (off >= FWCFG_REG_DATA && off + 4 <= FWCFG_REG_SELECTOR) {
+        if (off + 4 <= FWCFG_REG_SELECTOR) {
             uint32_t v = 0;
             for (unsigned i = 0; i < 4; ++i) v |= (uint32_t)fwcfg_next_byte(f) << (8U * i);
             return v;

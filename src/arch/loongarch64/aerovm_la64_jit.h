@@ -388,6 +388,10 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
             la64_jit_fill_canonical(in, cur_pc, page_base_va, 0x0FF0000FU);
             return;
         }
+        if (hi17_m == 0x70E5U) { /* IBAR -> canonical FENCE.I */
+            la64_jit_fill_canonical(in, cur_pc, page_base_va, 0x0000100FU);
+            return;
+        }
         if (hi17_m == 0x7058U) { /* PRELDX -> canonical NOP */
             la64_jit_fill_canonical(in, cur_pc, page_base_va, 0x00000013U);
             return;
@@ -457,10 +461,38 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
             la64_jit_fill_canonical(in, cur_pc, page_base_va, 0x00000013U);
             return;
         }
+        if (is_plv0 && insn == 0x06483800U) { /* PLV0 ERTN -> inline non-TLBR exception return! */
+            la64_jit_fill_canonical(in, cur_pc, page_base_va, 0x10200073U);
+            in->insn = insn;
+            in->jal_link_off = 0x8002U;
+            *out_is_term = true;
+            return;
+        }
         if (is_plv0 && op8 == 0x04U) {
             uint32_t csr = (insn >> 10) & 0x3FFFU;
             if (csr == LA64_CSR_CPUID && rj == 0U) {
                 la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x73U, rd, 2U, 0U, RV_CSR_MHARTID));
+                return;
+            }
+            if (csr == LA64_CSR_ESTAT && rj == 0U && (flags & TB_FLAG_CLINT_TICK) == 0U) {
+                la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x73U, rd, 2U, 0U, 0U));
+                in->jal_link_off = 0x8000U;
+                return;
+            }
+#if !RV_JIT_A64
+            if (csr == LA64_CSR_TICLR && rj >= 1U) {
+                if (rj == 1U) {
+                    la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x73U, rd, 1U, rd, 0U));
+                    in->jal_link_off = 0x8006U;
+                } else {
+                    la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x73U, rd, 3U, rj, rd, 0U));
+                    in->jal_link_off = 0x8007U;
+                }
+                return;
+            }
+#endif
+            if (csr == 0x300U || csr == 0x301U || csr == 0x380U || csr == 0x381U) {
+                la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x13U, rd, 0U, 0U, 0U));
                 return;
             }
             bool scratch_rw = false;
@@ -485,6 +517,15 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
                     la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x73U, rd, 5U, rj, rd, 0U));
                     in->jal_link_off = (uint16_t)(1U + (uint32_t)off);
                     *out_uses_slow = true;
+                    return;
+                }
+                if (csr == LA64_CSR_PRMD) { /* PLV0 CSRWR/CSRXCHG PRMD (& 0xFULL) */
+                    if (rj == 1U) {
+                        la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x73U, rd, 6U, rd, 0U));
+                    } else {
+                        la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x73U, rd, 7U, rj, rd, 0U));
+                    }
+                    in->jal_link_off = (uint16_t)(1U + (uint32_t)off);
                     return;
                 }
             }
@@ -595,6 +636,23 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
                 case 0x0452EU: /* MOVFR2GR.D -> FMV.X.D */
                     la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x53U, rd, 0U, rj, 0U, 0x71U));
                     *out_is_fp_op = true; return;
+#if !RV_JIT_A64
+                case 0x04532U: /* MOVFCSR2GR rd, fcsr[rj&3] */
+                    la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x73U, rd, 2U, 0U, 0U));
+                    in->rs3 = (uint8_t)(rj & 3U);
+                    in->jal_link_off = 0x8005U;
+                    *out_is_fp_op = true; return;
+                case 0x04536U: /* MOVGR2CF fcc[rd&7], rj */
+                    la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x73U, 0U, 1U, rj, 0U));
+                    in->rs3 = (uint8_t)(rd & 7U);
+                    in->jal_link_off = 0x8004U;
+                    *out_is_fp_op = true; return;
+                case 0x04537U: /* MOVCF2GR rd, fcc[rj&7] */
+                    la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x73U, rd, 2U, 0U, 0U));
+                    in->rs3 = (uint8_t)(rj & 7U);
+                    in->jal_link_off = 0x8003U;
+                    *out_is_fp_op = true; return;
+#endif
                 case 0x04646U: /* FCVT.S.D */
                     la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x53U, rd, 7U, rj, 1U, 0x20U));
                     *out_writes_fp = true; *out_is_fp_op = true; return;
@@ -695,8 +753,11 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
             if (op22 == 0x0DU) { la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x13U, rd, 2U, rj, 0U)); in->jal_link_off = 10U; return; } /* REVB.4H */
             if (op22 == 0x0EU) { la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x13U, rd, 2U, rj, 1U)); in->jal_link_off = 10U; return; } /* REVB.2W */
             if (op22 == 0x0FU) { la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x13U, rd, 5U, rj, 0x6B8U)); return; } /* REVB.D -> REV8 */
+            if (op22 == 0x10U) { la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x13U, rd, 2U, rj, 2U)); in->jal_link_off = 10U; return; } /* REVH.2W */
+            if (op22 == 0x11U) { la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x13U, rd, 2U, rj, 3U)); in->jal_link_off = 10U; return; } /* REVH.D */
             if (op22 == 0x16U) { la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x13U, rd, 1U, rj, 0x605U)); return; } /* EXT.W.H -> SEXT.H */
             if (op22 == 0x17U) { la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x13U, rd, 1U, rj, 0x604U)); return; } /* EXT.W.B -> SEXT.B */
+            if (op22 == 0x1BU) { la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x13U, rd, 2U, rj, 0U)); in->jal_link_off = 11U; return; } /* CPUCFG rd, rj */
             if (op22 == 0x1AU && (flags & TB_FLAG_TIME_OK) != 0U) { /* RDTIME.D rd, rj -> shared inline RV_CSR_TIME + optional TID */
                 if (rd == 0U) {
                     if (rj == 0U) {
@@ -745,6 +806,13 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
             return;
         }
 
+        if (hi17 == 0x0056U) { /* SYSCALL code -> inline PLV0 exception entry! */
+            la64_jit_fill_canonical(in, cur_pc, page_base_va, 0x00000073U);
+            in->insn = insn;
+            in->jal_link_off = 0x8001U;
+            *out_is_term = true;
+            return;
+        }
         switch (hi17) {
             case 0x0020U: la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x3BU, rd, 0U, rj, rk, 0x00U)); return; /* ADD.W */
             case 0x0021U: la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x33U, rd, 0U, rj, rk, 0x00U)); return; /* ADD.D */
@@ -774,6 +842,8 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
             case 0x0036U: la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x3BU, rd, 5U, rj, rk, 0x30U)); return; /* ROTR.W */
             case 0x0037U: la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x33U, rd, 5U, rj, rk, 0x30U)); return; /* ROTR.D */
             case 0x0038U: la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x3BU, rd, 0U, rj, rk, 0x01U)); return; /* MUL.W */
+            case 0x0039U: la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x3BU, rd, 5U, rj, rk, 0x02U)); return; /* MULH.W */
+            case 0x003AU: la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x3BU, rd, 6U, rj, rk, 0x02U)); return; /* MULH.WU */
             case 0x003BU: la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x33U, rd, 0U, rj, rk, 0x01U)); return; /* MUL.D */
             case 0x003CU: la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x33U, rd, 1U, rj, rk, 0x01U)); return; /* MULH.D */
             case 0x003DU: la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x33U, rd, 3U, rj, rk, 0x01U)); return; /* MULH.DU */

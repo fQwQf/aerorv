@@ -519,7 +519,12 @@ uint64_t aerovm_ipc_bridge_frames_dropped(const aerovm_ipc_bridge_t *b) { return
 bool aerovm_ipc_bridge_is_signal_subscribed(const aerovm_ipc_bridge_t *b) { return b && b->signal_subscribed; }
 size_t aerovm_ipc_bridge_queued_signal_count(const aerovm_ipc_bridge_t *b) { return b ? (size_t)b->sig_count : 0U; }
 size_t aerovm_ipc_bridge_pending_signal_wait_count(const aerovm_ipc_bridge_t *b) {
-    if (!b) return 0U; size_t n = 0U; for (int i = 0; i < (int)OCB_MAX_SIGNAL_WAITS; ++i) if (b->waits[i].used) n++; return n;
+    if (!b) return 0U;
+    size_t n = 0U;
+    for (int i = 0; i < (int)OCB_MAX_SIGNAL_WAITS; ++i) {
+        if (b->waits[i].used) n++;
+    }
+    return n;
 }
 int aerovm_ipc_bridge_pending_header_bytes(const aerovm_ipc_bridge_t *b) { return b ? b->header_pos : 0; }
 int aerovm_ipc_bridge_pending_payload_bytes(const aerovm_ipc_bridge_t *b) { return b && b->reading_payload ? (int)b->payload_pos : 0; }

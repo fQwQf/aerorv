@@ -2254,10 +2254,14 @@ static int test_disk_image_formats(void) {
         if(!aerovm_block_backend_read(be,0,pat,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
         uint8_t exp[4096]; dt_pat(exp,4096,0);
         if(memcmp(pat,exp,4096)!=0) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
-        if(!aerovm_block_backend_read(be,4096,rb,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0); for(int i=0;i<4096;++i) if(rb[i]) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
-        if(!aerovm_block_backend_read(be,8192,pat,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0); dt_pat(exp,4096,0x33); if(memcmp(pat,exp,4096)!=0) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
-        if(!aerovm_block_backend_read(be,12288,pat,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0); dt_pat(exp,4096,0); if(memcmp(pat,exp,4096)!=0) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
-        if(!aerovm_block_backend_read(be,16384,rb,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0); for(int i=0;i<4096;++i) if(rb[i]) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        if(!aerovm_block_backend_read(be,4096,rb,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        for(int i=0;i<4096;++i) if(rb[i]) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        if(!aerovm_block_backend_read(be,8192,pat,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        dt_pat(exp,4096,0x33); if(memcmp(pat,exp,4096)!=0) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        if(!aerovm_block_backend_read(be,12288,pat,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        dt_pat(exp,4096,0); if(memcmp(pat,exp,4096)!=0) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        if(!aerovm_block_backend_read(be,16384,rb,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        for(int i=0;i<4096;++i) if(rb[i]) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
         aerovm_block_backend_destroy(be);
     }
     /* VHD fixed */
@@ -2284,9 +2288,12 @@ static int test_disk_image_formats(void) {
         if(!aerovm_block_backend_read(be,0,pat,4096)||pat[0]!=7) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
         dt_pat(exp,4096,0); if(memcmp(pat,exp,4096)!=0) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
         if(!aerovm_block_backend_read(be,4096,pat,512)||memcmp(pat,exp+4096,0)!=0) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
-        if(!aerovm_block_backend_read(be,4096,pat,512)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0); dt_pat(exp,512,0x22); if(memcmp(pat,exp,512)!=0) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
-        if(!aerovm_block_backend_read(be,4608,rb,512)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0); for(int i=0;i<512;++i) if(rb[i]) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
-        if(!aerovm_block_backend_read(be,8192,rb,1024)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0); for(int i=0;i<1024;++i) if(rb[i]) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        if(!aerovm_block_backend_read(be,4096,pat,512)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        dt_pat(exp,512,0x22); if(memcmp(pat,exp,512)!=0) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        if(!aerovm_block_backend_read(be,4608,rb,512)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        for(int i=0;i<512;++i) if(rb[i]) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        if(!aerovm_block_backend_read(be,8192,rb,1024)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        for(int i=0;i<1024;++i) if(rb[i]) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
         aerovm_block_backend_destroy(be);
     }
     /* VDI */
@@ -2302,8 +2309,10 @@ static int test_disk_image_formats(void) {
         aerovm_disk_image_format_t fmt; aerovm_block_backend_t *be=aerovm_block_backend_open_image(paths[5],true,&fmt);
         if(!be||fmt!=AEROVM_DISK_IMG_VDI) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
         uint8_t exp[4096]; if(!aerovm_block_backend_read(be,0,pat,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0); dt_pat(exp,4096,0x11); if(memcmp(pat,exp,4096)!=0) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
-        if(!aerovm_block_backend_read(be,4096,rb,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0); for(int i=0;i<4096;++i) if(rb[i]) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
-        if(!aerovm_block_backend_read(be,8192,pat,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0); dt_pat(exp,4096,0x77); if(memcmp(pat,exp,4096)!=0) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        if(!aerovm_block_backend_read(be,4096,rb,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        for(int i=0;i<4096;++i) if(rb[i]) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        if(!aerovm_block_backend_read(be,8192,pat,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        dt_pat(exp,4096,0x77); if(memcmp(pat,exp,4096)!=0) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
         aerovm_block_backend_destroy(be);
     }
     /* VMDK sparse with compressed grain */
@@ -2320,10 +2329,14 @@ static int test_disk_image_formats(void) {
         aerovm_disk_image_format_t fmt; aerovm_block_backend_t *be=aerovm_block_backend_open_image(paths[6],true,&fmt);
         if(!be||fmt!=AEROVM_DISK_IMG_VMDK) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
         uint8_t exp[4096];
-        if(!aerovm_block_backend_read(be,0,pat,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0); dt_pat(exp,4096,0); if(memcmp(pat,exp,4096)!=0) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
-        if(!aerovm_block_backend_read(be,4096,rb,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0); for(int i=0;i<4096;++i) if(rb[i]) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
-        if(!aerovm_block_backend_read(be,8192,pat,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0); dt_pat(exp,4096,0); if(memcmp(pat,exp,4096)!=0) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
-        if(!aerovm_block_backend_read(be,12288,rb,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0); for(int i=0;i<4096;++i) if(rb[i]) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        if(!aerovm_block_backend_read(be,0,pat,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        dt_pat(exp,4096,0); if(memcmp(pat,exp,4096)!=0) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        if(!aerovm_block_backend_read(be,4096,rb,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        for(int i=0;i<4096;++i) if(rb[i]) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        if(!aerovm_block_backend_read(be,8192,pat,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        dt_pat(exp,4096,0); if(memcmp(pat,exp,4096)!=0) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        if(!aerovm_block_backend_read(be,12288,rb,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        for(int i=0;i<4096;++i) if(rb[i]) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
         aerovm_block_backend_destroy(be);
         remove(paths[6]);
     }
@@ -2364,7 +2377,8 @@ static int test_disk_image_formats(void) {
         aerovm_disk_image_format_t fmt; aerovm_block_backend_t *be=aerovm_block_backend_open_image(paths[7],true,&fmt);
         if(!be||fmt!=AEROVM_DISK_IMG_VHDX) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
         uint8_t exp[4096]; if(!aerovm_block_backend_read(be,0,exp,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0); dt_pat(pat,4096,0x66); if(memcmp(exp,pat,4096)!=0) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
-        if(!aerovm_block_backend_read(be,4096,rb,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0); for(int i=0;i<4096;++i) if(rb[i]) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        if(!aerovm_block_backend_read(be,4096,rb,4096)) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
+        for(int i=0;i<4096;++i) if(rb[i]) do { fprintf(stderr, "disk fail line %d\n", __LINE__); return 1; } while (0);
         aerovm_block_backend_destroy(be);
     }
     for (int i=0;i<8;++i) remove(paths[i]);
@@ -2441,8 +2455,8 @@ static int test_net_stack(void) {
     uint8_t frame[2048], out[2048];
     /* ARP request for gateway */
     memset(frame,0,42); memset(frame,0xFF,6); memcpy(frame+6,gmac,6); frame[12]=8; frame[13]=6;
-    uint8_t *a=frame+14; a[1]=1; a[2]=8; a[3]=0; a[4]=6; a[5]=4; a[7]=1; memcpy(a+8,gmac,6); a[14]=gip>>24; a[15]=gip>>16; a[16]=gip>>8; a[17]=gip;
-    a[24]=gwip>>24; a[25]=gwip>>16; a[26]=gwip>>8; a[27]=gwip;
+    uint8_t *a=frame+14; a[1]=1; a[2]=8; a[3]=0; a[4]=6; a[5]=4; a[7]=1; memcpy(a+8,gmac,6); a[14]=(uint8_t)(gip>>24); a[15]=(uint8_t)(gip>>16); a[16]=(uint8_t)(gip>>8); a[17]=(uint8_t)gip;
+    a[24]=(uint8_t)(gwip>>24); a[25]=(uint8_t)(gwip>>16); a[26]=(uint8_t)(gwip>>8); a[27]=(uint8_t)gwip;
     uint8_t arpf[42]; memcpy(arpf, frame, 42);
     if(aerovm_net_stack_handle_frame(s,frame,42)==0) return 1;
     size_t n=aerovm_net_stack_pop_frame(s,out,sizeof(out));
@@ -2450,7 +2464,8 @@ static int test_net_stack(void) {
        out[28]!=10||out[31]!=2||memcmp(out+32,gmac,6)!=0||out[38]!=10||out[41]!=15) { fprintf(stderr,"net arp n=%zu\n",n); return 1; }
     /* ICMP echo */
     uint8_t icmp[8+16]; memset(icmp,0,sizeof(icmp)); icmp[0]=8; icmp[4]=0x12; icmp[5]=0x34; icmp[6]=0; icmp[7]=1;
-    for(int i=0;i<16;++i) icmp[8+i]=(uint8_t)(i+1); uint16_t ic=nt_csum(icmp,24); icmp[2]=ic>>8; icmp[3]=ic;
+    for(int i=0;i<16;++i) icmp[8+i]=(uint8_t)(i+1);
+    uint16_t ic=nt_csum(icmp,24); icmp[2]=(uint8_t)(ic>>8); icmp[3]=(uint8_t)ic;
     size_t fl=nt_ip_frame(frame,gwmac,gmac,gip,gwip,1,icmp,sizeof(icmp));
     if(aerovm_net_stack_handle_frame(s,frame,fl)==0) return 1;
     n=aerovm_net_stack_pop_frame(s,out,sizeof(out));
@@ -2896,7 +2911,8 @@ static int test_screen_stream_codec(void) {
     if(!aerovm_screen_stream_decode(payload,plen,W,H,dst,&info)||memcmp(dst,cur,sizeof(cur))!=0) { fprintf(stderr,"ss decode key\n"); return 1; }
     if(info.dirty_min_y!=0||info.dirty_max_y!=H-1||info.solid_tiles<1||info.raw_tiles<1) { fprintf(stderr,"ss info %d %d %d %d\n",info.dirty_min_y,info.dirty_max_y,info.solid_tiles,info.raw_tiles); return 1; }
     int chunks=aerovm_screen_stream_chunk_count(plen);
-    if(chunks<1) return 1; uint8_t cbuf[24576];
+    if(chunks<1) return 1;
+    uint8_t cbuf[24576];
     for(int i=0;i<chunks;++i) { int n=aerovm_screen_stream_slice_chunk(payload,plen,i,cbuf,sizeof(cbuf)); if(n<=0) return 1; }
     memcpy(ref,cur,sizeof(cur)); memcpy(dst,cur,sizeof(cur));
     cur[40*W+40]=0xFFABCDEFu;
@@ -3133,7 +3149,7 @@ static int test_control_mt_atomic(void) {
     return 0;
 }
 
-static int test_control_mt_wfi_ipi(void) {
+static int test_control_mt_wfi_ipi_once(int64_t max_steps) {
     const uint64_t base = 0x80000000ULL;
     aerovm_machine_t *m = aerovm_create(base, 1ULL << 20, 2U);
     if (!m) return 1;
@@ -3158,7 +3174,7 @@ static int test_control_mt_wfi_ipi(void) {
     aerovm_control_options_t opts; memset(&opts, 0, sizeof(opts));
     opts.enable_uart = false; opts.enable_plic = false;
     opts.uart_base = 0; opts.plic_base = 0;
-    opts.max_steps = 1000000; opts.chunk_steps = 128;
+    opts.max_steps = max_steps; opts.chunk_steps = 128;
     opts.wfi_wait = false;
     aerovm_control_t *ctl = aerovm_control_create(m, &opts);
     if (!ctl) { aerovm_destroy(m); return 1; }
@@ -3178,6 +3194,13 @@ static int test_control_mt_wfi_ipi(void) {
                 (long long)res.steps_executed, (unsigned long long)dbg_pc0,
                 (unsigned long long)dbg_pc1);
         return 1;
+    }
+    return 0;
+}
+
+static int test_control_mt_wfi_ipi(void) {
+    for (int iter = 0; iter < 24; ++iter) {
+        if (test_control_mt_wfi_ipi_once((iter & 1) ? 4096 : 1000000) != 0) return 1;
     }
     return 0;
 }

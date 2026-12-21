@@ -5,27 +5,32 @@
 #include <string.h>
 
 static bool snapdev_plic_save(void *u, uint8_t **out, size_t *len) {
-    uint32_t pri[64], th[16];
-    uint64_t en[16], lev = 0ULL, pend = 0ULL, clm = 0ULL;
-    aerovm_plic_export_state((aerovm_plic_t *)u, pri, en, th, &lev, &pend, &clm);
+    aerovm_plic_t *p = (aerovm_plic_t *)u;
+    int nctx = aerovm_plic_num_contexts(p);
+    unsigned slots = (nctx > 16) ? 128U : 16U;
+    uint32_t pri[64], th[128];
+    uint64_t en[128], lev = 0ULL, pend = 0ULL, clm = 0ULL;
+    aerovm_plic_export_contexts(p, pri, en, th, slots, &lev, &pend, &clm);
     snapw_t w; memset(&w, 0, sizeof(w));
-    snapw_u32(&w, 0x504C4931U);
+    snapw_u32(&w, (slots == 16U) ? 0x504C4931U : 0x504C4932U);
     for (unsigned i = 0; i < 64; ++i) snapw_u32(&w, pri[i]);
-    for (unsigned i = 0; i < 16; ++i) snapw_u64(&w, en[i]);
-    for (unsigned i = 0; i < 16; ++i) snapw_u32(&w, th[i]);
+    for (unsigned i = 0; i < slots; ++i) snapw_u64(&w, en[i]);
+    for (unsigned i = 0; i < slots; ++i) snapw_u32(&w, th[i]);
     snapw_u64(&w, lev); snapw_u64(&w, pend); snapw_u64(&w, clm);
     return snapw_finish(&w, out, len);
 }
 static bool snapdev_plic_load(void *u, const uint8_t *data, size_t len) {
     snapr_t r; snapr_init(&r, data, len);
-    if (snapr_u32(&r) != 0x504C4931U) return false;
-    uint32_t pri[64], th[16]; uint64_t en[16];
+    uint32_t magic = snapr_u32(&r);
+    if (magic != 0x504C4931U && magic != 0x504C4932U) return false;
+    unsigned slots = (magic == 0x504C4932U) ? 128U : 16U;
+    uint32_t pri[64], th[128]; uint64_t en[128];
     for (unsigned i = 0; i < 64; ++i) pri[i] = snapr_u32(&r);
-    for (unsigned i = 0; i < 16; ++i) en[i] = snapr_u64(&r);
-    for (unsigned i = 0; i < 16; ++i) th[i] = snapr_u32(&r);
+    for (unsigned i = 0; i < slots; ++i) en[i] = snapr_u64(&r);
+    for (unsigned i = 0; i < slots; ++i) th[i] = snapr_u32(&r);
     uint64_t lev = snapr_u64(&r), pend = snapr_u64(&r), clm = snapr_u64(&r);
     if (r.fail) return false;
-    aerovm_plic_import_state((aerovm_plic_t *)u, pri, en, th, lev, pend, clm);
+    aerovm_plic_import_contexts((aerovm_plic_t *)u, pri, en, th, slots, lev, pend, clm);
     return true;
 }
 static bool snapdev_uart_save(void *u, uint8_t **out, size_t *len) {
@@ -99,8 +104,8 @@ static bool snapdev_clint_save(void *u, uint8_t **out, size_t *len) {
     aerovm_clint_state_t st; memset(&st, 0, sizeof(st));
     aerovm_clint_dev_export_state((aerovm_clint_dev_t *)u, &st);
     snapw_t w; memset(&w, 0, sizeof(w));
-    unsigned slots = (st.num_harts > 8U) ? 16U : 8U;
-    snapw_u32(&w, (slots == 16U) ? 0x434C4E32U : 0x434C4E31U);
+    unsigned slots = (st.num_harts > 16U) ? 64U : ((st.num_harts > 8U) ? 16U : 8U);
+    snapw_u32(&w, (slots == 64U) ? 0x434C4E33U : ((slots == 16U) ? 0x434C4E32U : 0x434C4E31U));
     snapw_u64(&w, st.mtime); snapw_u32(&w, st.num_harts);
     for (unsigned i = 0; i < slots; ++i) {
         snapw_u64(&w, st.mtimecmp[i]); snapw_u64(&w, st.stimecmp[i]);
@@ -111,8 +116,8 @@ static bool snapdev_clint_save(void *u, uint8_t **out, size_t *len) {
 static bool snapdev_clint_load(void *u, const uint8_t *data, size_t len) {
     snapr_t r; snapr_init(&r, data, len);
     uint32_t magic = snapr_u32(&r);
-    if (magic != 0x434C4E31U && magic != 0x434C4E32U) return false;
-    unsigned slots = (magic == 0x434C4E32U) ? 16U : 8U;
+    if (magic != 0x434C4E31U && magic != 0x434C4E32U && magic != 0x434C4E33U) return false;
+    unsigned slots = (magic == 0x434C4E33U) ? 64U : ((magic == 0x434C4E32U) ? 16U : 8U);
     aerovm_clint_state_t st; memset(&st, 0, sizeof(st));
     st.mtime = snapr_u64(&r); st.num_harts = snapr_u32(&r);
     for (unsigned i = 0; i < slots; ++i) {

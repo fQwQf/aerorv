@@ -64,8 +64,8 @@ void aerovm_syscon_clear_action(aerovm_syscon_t *syscon) {
 struct aerovm_clint_dev {
     aerovm_device_t dev;
     uint32_t num_harts;
-    aerovm_clint_t params[16];
-    bool sbi_ipi[16];
+    aerovm_clint_t params[64];
+    bool sbi_ipi[64];
     uint64_t state_version;
 };
 
@@ -197,7 +197,7 @@ static const aerovm_device_ops_t k_clint_ops = {
 
 aerovm_clint_dev_t *aerovm_clint_dev_create(uint32_t num_harts) {
     if (num_harts < 1U) num_harts = 1U;
-    if (num_harts > 16U) num_harts = 16U;
+    if (num_harts > 64U) num_harts = 64U;
     aerovm_clint_dev_t *c = (aerovm_clint_dev_t *)calloc(1, sizeof(*c));
     if (c == NULL) return NULL;
     c->num_harts = num_harts;
@@ -264,7 +264,7 @@ void aerovm_clint_dev_export_state(const aerovm_clint_dev_t *c, aerovm_clint_sta
     if (c == NULL) return;
     out->num_harts = c->num_harts;
     out->mtime = c->params[0].mtime;
-    for (uint32_t h = 0U; h < c->num_harts && h < 16U; ++h) {
+    for (uint32_t h = 0U; h < c->num_harts && h < 64U; ++h) {
         out->mtimecmp[h] = c->params[h].mtimecmp;
         out->stimecmp[h] = c->params[h].stimecmp;
         out->sbi_timer_armed[h] = c->params[h].sbi_timer_armed ? 1U : 0U;
@@ -275,7 +275,7 @@ void aerovm_clint_dev_export_state(const aerovm_clint_dev_t *c, aerovm_clint_sta
 bool aerovm_clint_dev_import_state(aerovm_clint_dev_t *c, const aerovm_clint_state_t *st) {
     if (c == NULL || st == NULL || st->num_harts != c->num_harts) return false;
     clint_set_shared_mtime(c, st->mtime);
-    for (uint32_t h = 0U; h < c->num_harts && h < 16U; ++h) {
+    for (uint32_t h = 0U; h < c->num_harts && h < 64U; ++h) {
         c->params[h].mtimecmp = st->mtimecmp[h];
         c->params[h].stimecmp = st->stimecmp[h];
         c->params[h].sbi_timer_armed = st->sbi_timer_armed[h] ? 1 : 0;
@@ -606,7 +606,7 @@ aerovm_fwcfg_t *aerovm_fwcfg_create(aerovm_machine_t *machine, int boot_menu_wai
     if (f == NULL) return NULL;
     f->machine = machine;
     f->nographic = nographic;
-    f->num_harts = num_harts < 1U ? 1U : (num_harts > 16U ? 16U : num_harts);
+    f->num_harts = num_harts < 1U ? 1U : (num_harts > 64U ? 64U : num_harts);
     if (boot_menu_wait_ms < 0) boot_menu_wait_ms = 0;
     if (boot_menu_wait_ms > 65535) boot_menu_wait_ms = 65535;
     f->boot_menu_wait_ms = boot_menu_wait_ms;
@@ -885,7 +885,7 @@ void aerovm_fwcfg_set_nographic(aerovm_fwcfg_t *f, bool nographic) {
 void aerovm_fwcfg_set_num_harts(aerovm_fwcfg_t *f, uint32_t num_harts) {
     if (f == NULL) return;
     if (num_harts < 1U) num_harts = 1U;
-    if (num_harts > 16U) num_harts = 16U;
+    if (num_harts > 64U) num_harts = 64U;
     f->num_harts = num_harts;
     fwcfg_put_le16(f->nb_cpus, (uint16_t)num_harts);
     fwcfg_put_le16(f->max_cpus, (uint16_t)num_harts);

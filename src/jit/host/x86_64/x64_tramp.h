@@ -576,12 +576,15 @@ static void jit_emit_trampoline(rv64_jit_state_t *jit) {
 
 static void jit_set_chain(rv64_jit_state_t *jit, uint32_t off, uint32_t target) {
     if (JIT_UNLIKELY((off & 63U) > 60U)) {
-        /* Aligned placeholder emitters prevent this; leave the original safe
-         * exit block unpatched rather than tearing a rel32 across cache lines. */
         return;
     }
-    if (target) patch_rel32(jit->code_buf, off, target);
-    else memset(jit->code_buf + off, 0, 4);
+    uint8_t *wbuf = (jit->writable != NULL) ? jit->writable : jit->code_buf;
+    int32_t rel = target ? (int32_t)((int64_t)target - (int64_t)(off + 4U)) : 0;
+    if (((uintptr_t)(wbuf + off) & 3U) == 0U) {
+        __atomic_store_n((int32_t *)(void *)(wbuf + off), rel, __ATOMIC_RELEASE);
+    } else {
+        memcpy(wbuf + off, &rel, 4U);
+    }
 }
 
 bool rv64_jit_rel32_alignment_selftest(void) {

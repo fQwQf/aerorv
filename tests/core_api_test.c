@@ -20,6 +20,18 @@ static uint32_t bne(unsigned rs1, unsigned rs2, int off) {
            (rs2 << 20) | (rs1 << 15) | (1u << 12) |
            (((u >> 1) & 0xfu) << 8) | (((u >> 11) & 1u) << 7) | 0x63u;
 }
+static uint32_t beq(unsigned rs1, unsigned rs2, int off) {
+    uint32_t u = (uint32_t)off;
+    return (((u >> 12) & 1u) << 31) | (((u >> 5) & 0x3fu) << 25) |
+           (rs2 << 20) | (rs1 << 15) | (0u << 12) |
+           (((u >> 1) & 0xfu) << 8) | (((u >> 11) & 1u) << 7) | 0x63u;
+}
+static uint32_t jal(unsigned rd, int off) {
+    uint32_t u = (uint32_t)off;
+    return (((u >> 20) & 1u) << 31) | (((u >> 1) & 0x3ffu) << 21) |
+           (((u >> 11) & 1u) << 20) | (((u >> 12) & 0xffu) << 12) |
+           ((rd & 0x1fu) << 7) | 0x6fu;
+}
 
 static uint32_t be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
@@ -603,6 +615,293 @@ static int test_cross_isa_smp_conformance(void) {
             return 1;
         }
     }
+
+    /* 4. 64-Hart Ceiling, 128-Context PLIC Routing & Export/Import, and 64-CPU FDT Uniqueness */
+    {
+        const uint64_t base = 0x80000000ULL;
+        aerovm_machine_t *m65 = aerovm_create(base, 2ULL << 20, 65U);
+        if (m65 == NULL || aerovm_num_harts(m65) != 64U) {
+            fprintf(stderr, "smp64: aerovm_create(65) should clamp to 64 harts\n");
+            if (m65) aerovm_destroy(m65);
+            return 1;
+        }
+        aerovm_destroy(m65);
+        aerovm_machine_t *m64 = aerovm_create(base, 4ULL << 20, 64U);
+        aerovm_machine_t *mla64 = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, 0ULL, 4ULL << 20, 64U);
+        if (m64 == NULL || aerovm_num_harts(m64) != 64U ||
+            mla64 == NULL || aerovm_num_harts(mla64) != 64U) {
+            fprintf(stderr, "smp64: 64-hart RV64/LA64 machine creation failed\n");
+            if (m64) aerovm_destroy(m64);
+            if (mla64) aerovm_destroy(mla64);
+            return 1;
+        }
+        aerovm_plic_t *p64 = aerovm_plic_create(64);
+        if (p64 == NULL || aerovm_plic_num_harts(p64) != 64 || aerovm_plic_num_contexts(p64) != 128) {
+            fprintf(stderr, "smp64: aerovm_plic_create(64) failed\n");
+            if (p64) aerovm_plic_destroy(p64);
+            aerovm_destroy(mla64);
+            aerovm_destroy(m64);
+            return 1;
+        }
+        /* Route IRQ 10 to context 127 (Hart 63 S-mode) */
+        const uint32_t ctx127 = 127U;
+        aerovm_plic_write32(p64, 10ULL * 4ULL, 5U);
+        aerovm_plic_write32(p64, 0x2000ULL + (uint64_t)ctx127 * 0x80ULL, (1U << 10));
+        aerovm_plic_write32(p64, 0x200000ULL + (uint64_t)ctx127 * 0x1000ULL, 1U);
+        aerovm_plic_set_irq_level(p64, 10, true);
+        if (!aerovm_plic_has_pending_for_context(p64, (int)ctx127) ||
+            (aerovm_plic_pending_mip_bits(p64, 63) & AEROVM_MIP_SEIP) == 0ULL) {
+            fprintf(stderr, "smp64: context 127 (hart 63 S-mode) IRQ routing failed\n");
+            aerovm_plic_destroy(p64);
+            aerovm_destroy(mla64);
+            aerovm_destroy(m64);
+            return 1;
+        }
+        /* Verify full 128-context PLIC state round-trip export/import */
+        uint32_t prio[64];
+        uint64_t exp_en[128];
+        uint32_t exp_th[128];
+        uint64_t lvl = 0ULL, pend = 0ULL, clm = 0ULL;
+        aerovm_plic_export_contexts(p64, prio, exp_en, exp_th, 128U, &lvl, &pend, &clm);
+        aerovm_plic_t *p64_restored = aerovm_plic_create(64);
+        if (p64_restored == NULL) {
+            aerovm_plic_destroy(p64);
+            aerovm_destroy(mla64);
+            aerovm_destroy(m64);
+            return 1;
+        }
+        aerovm_plic_import_contexts(p64_restored, prio, exp_en, exp_th, 128U, lvl, pend, clm);
+        if ((aerovm_plic_pending_mip_bits(p64_restored, 63) & AEROVM_MIP_SEIP) == 0ULL ||
+            aerovm_plic_read32(p64_restored, 0x200004ULL + (uint64_t)ctx127 * 0x1000ULL) != 10U) {
+            fprintf(stderr, "smp64: 128-context import/claim failed\n");
+            aerovm_plic_destroy(p64_restored);
+            aerovm_plic_destroy(p64);
+            aerovm_destroy(mla64);
+            aerovm_destroy(m64);
+            return 1;
+        }
+        aerovm_plic_destroy(p64_restored);
+
+        /* Verify 64-CPU FDT builds cleanly (>= 16 KiB, valid magic) */
+        aerovm_fdt_config_t fc64;
+        memset(&fc64, 0, sizeof(fc64));
+        fc64.ram_base = base;
+        fc64.ram_size = 4ULL << 20;
+        fc64.num_harts = 64U;
+        size_t fdt64_len = 0U;
+        uint8_t *fdt64 = aerovm_fdt_build_for_machine(m64, &fc64, &fdt64_len);
+        if (fdt64 == NULL || fdt64_len < 8192U || be32(fdt64) != 0xD00DFEEDU) {
+            fprintf(stderr, "smp64: 64-hart FDT build failed (len=%zu)\n", fdt64_len);
+            free(fdt64);
+            aerovm_plic_destroy(p64);
+            aerovm_destroy(mla64);
+            aerovm_destroy(m64);
+            return 1;
+        }
+        free(fdt64);
+        aerovm_plic_destroy(p64);
+        aerovm_destroy(mla64);
+        aerovm_destroy(m64);
+    }
+
+    /* 5. 32-Hart Overcommitted RV64 Parallel LR.W/SC.W + AMOADD.W + PAUSE & Shared TB Cache Reuse */
+    {
+        const uint32_t nharts = 32U;
+        const uint64_t base = 0x80000000ULL;
+        const uint64_t data_pa = base + 0x2000ULL;
+        const uint32_t iters = 300U;
+        aerovm_machine_t *m = aerovm_create(base, 2ULL << 20, nharts);
+        if (m == NULL) return 1;
+        uint32_t zeros[4] = {0, 0, 0, 0};
+        if (!aerovm_ram_write(m, data_pa, zeros, sizeof(zeros))) {
+            aerovm_destroy(m);
+            return 1;
+        }
+        uint32_t rv_prog32[] = {
+            0x00002297U,                      /* 0: auipc x5, 2 -> 0x80002000 */
+            addi(6, 0, (int32_t)iters),       /* 1: x6 = iters */
+            addi(11, 0, 1),                   /* 2: x11 = 1 */
+            addi(12, 0, (int32_t)nharts),     /* 3: x12 = 32 */
+            /* 4: retry_lrsc: */
+            rv_lr_w(7, 5),                    /* 4 */
+            addi(7, 7, 1),                    /* 5 */
+            rv_sc_w(8, 5, 7),                 /* 6 */
+            beq(8, 0, 12),                    /* 7: if (x8 == 0) goto insn 10 (+12 bytes) */
+            0x0100000FU,                      /* 8: pause (Zihintpause -> overcommit PLE) */
+            jal(0, -20),                      /* 9: goto insn 4 ((4 - 9) * 4 = -20 bytes) */
+            addi(9, 5, 4),                    /* 10: x9 = &cnt_amo */
+            rv_amoadd_w(0, 9, 11),            /* 11 */
+            addi(6, 6, -1),                   /* 12 */
+            bne(6, 0, -32),                   /* 13: if (x6 != 0) goto 5? Wait: 5-13=-8*4=-32 -> goto 4 is -36! */
+            addi(9, 5, 8),                    /* 14: x9 = &done_harts */
+            rv_amoadd_w(7, 9, 11),            /* 15 */
+            addi(7, 7, 1),                    /* 16 */
+            bne(7, 12, 24),                   /* 17: if (x7 != 32) goto 23 (wfi) */
+            lui(13, 0x100U),                  /* 18: syscon */
+            lui(14, 0x5U),                    /* 19 */
+            addi(14, 14, 0x555),              /* 20 */
+            sw(14, 13, 0),                    /* 21: poweroff */
+            0x0000006FU,                      /* 22: jal x0, 0 */
+            0x10500073U,                      /* 23: wfi */
+            jal(0, -4)                        /* 24: jal x0, -4 (back to wfi) */
+        };
+        rv_prog32[13] = bne(6, 0, -36);       /* 13 - 9 = 4 */
+        if (!aerovm_ram_write(m, base, rv_prog32, sizeof(rv_prog32))) {
+            aerovm_destroy(m);
+            return 1;
+        }
+        aerovm_control_options_t copts;
+        memset(&copts, 0, sizeof(copts));
+        copts.max_steps = 200000000LL;
+        copts.chunk_steps = 4096;
+        copts.wfi_wait = true;
+        copts.live_wallclock = true;
+        aerovm_control_t *ctl = aerovm_control_create(m, &copts);
+        if (ctl == NULL) { aerovm_destroy(m); return 1; }
+        aerovm_control_reset(ctl, base);
+        for (uint32_t h = 0U; h < nharts; ++h) {
+            aerovm_set_pc(m, h, base);
+            aerovm_set_hart_state(m, h, 2);
+        }
+        aerovm_control_result_t cres;
+        int rc = aerovm_control_run(ctl, &cres);
+        uint32_t out_vals[3] = {0, 0, 0};
+        (void)aerovm_ram_read(m, data_pa, out_vals, sizeof(out_vals));
+        int32_t total_compiled = 0;
+        for (uint32_t h = 0U; h < nharts; ++h) {
+            total_compiled += aerovm_jit_compiled_blocks(m, h);
+        }
+        aerovm_control_destroy(ctl);
+        aerovm_destroy(m);
+        if (rc != 0 || out_vals[0] != nharts * iters || out_vals[1] != nharts * iters || out_vals[2] != nharts) {
+            fprintf(stderr, "rv64_smp32 failed: rc=%d lrsc=%u amo=%u done=%u\n",
+                    rc, out_vals[0], out_vals[1], out_vals[2]);
+            return 1;
+        }
+#if defined(__x86_64__) || defined(_M_X64)
+        /* With Shared Physical TB Code Cache, 32 harts compile the shared kernel ONCE (<= 12 blocks total, not 32*5=160) */
+        if (total_compiled > 16) {
+            fprintf(stderr, "rv64_smp32 shared JIT TB reuse regression: total_compiled=%d (expected <= 16 across 32 harts)\n",
+                    (int)total_compiled);
+            return 1;
+        }
+#else
+        (void)total_compiled;
+#endif
+    }
+
+    /* 6. 32-Hart Overcommitted LoongArch64 Parallel IOCSR Bring-Up + LL.W/SC.W + AMCAS_DB.W & Shared TB Reuse */
+    {
+        const uint32_t nharts = 32U;
+        const uint64_t base = 0x00000000ULL;
+        const uint64_t boot_pa = 0x00001000ULL;
+        const uint64_t worker_pa = 0x00002000ULL;
+        const uint64_t data_pa = 0x00004000ULL;
+        const uint32_t iters = 300U;
+        aerovm_machine_t *m = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, base, 2ULL << 20, nharts);
+        if (m == NULL) return 1;
+        uint32_t zeros[4] = {0, 0, 0, 0};
+        if (!aerovm_ram_write(m, data_pa, zeros, sizeof(zeros))) {
+            aerovm_destroy(m);
+            return 1;
+        }
+        uint32_t la_worker32[] = {
+            la_lu12i_w(12, 0x4U),             /* 0: r12 = 0x4000 */
+            la_addi_d(13, 12, 4),             /* 1: r13 = 0x4004 */
+            la_addi_d(14, 12, 8),             /* 2: r14 = 0x4008 */
+            la_ori(15, 0, iters),             /* 3: r15 = iters */
+            la_ori(16, 0, nharts),            /* 4: r16 = 32 */
+            /* 5: retry_llsc: */
+            la_ll_w(4, 12, 0),                /* 5 */
+            la_addi_w(5, 4, 1),               /* 6 */
+            la_sc_w(5, 12, 0),                /* 7 */
+            la_bne(5, 0, 3),                  /* 8: if (r5 != 0) goto 11 */
+            0x38720000U,                      /* 9: dbar 0 (overcommit PLE yield hint) */
+            la_beq(0, 0, -5),                 /* 10: goto 5 */
+            /* 11: retry_cas: */
+            la_ld_w(4, 13, 0),                /* 11 */
+            la_ori(6, 4, 0),                  /* 12 */
+            la_addi_w(5, 4, 1),               /* 13 */
+            la_amcas_db_w(6, 5, 13),          /* 14 */
+            la_bne(6, 4, -4),                 /* 15: if (r6 != r4) goto 11 */
+            la_addi_w(15, 15, -1),            /* 16 */
+            la_bne(15, 0, -12),               /* 17: if (r15 != 0) goto 5 */
+            /* 18: done_harts++ */
+            la_ll_w(4, 14, 0),                /* 18 */
+            la_addi_w(5, 4, 1),               /* 19 */
+            la_ori(7, 5, 0),                  /* 20 */
+            la_sc_w(5, 14, 0),                /* 21 */
+            la_beq(5, 0, -4),                 /* 22: goto 18 */
+            la_bne(7, 16, 5),                 /* 23: if (r7 != 32) goto 28 (idle) */
+            la_lu12i_w(8, 0x100U),            /* 24 */
+            la_lu12i_w(9, 0x5U),              /* 25 */
+            la_ori(9, 9, 0x555U),             /* 26 */
+            la_st_w(9, 8, 0),                 /* 27: syscon poweroff */
+            0x06488000U,                      /* 28: idle 0 */
+            la_beq(0, 0, -1)                  /* 29 */
+        };
+        /* Hart 0 loops cpu = 1..31 waking all 31 secondary cores via IOCSR_MBUF_SEND + IOCSR_IPI_SEND */
+        uint32_t la_boot32[] = {
+            la_lu12i_w(10, 0x1U),             /* 0: r10 = 0x1000 */
+            la_ori(11, 10, 0x040U),           /* 1: r11 = 0x1040 (IOCSR_IPI_SEND) */
+            la_ori(10, 10, 0x048U),           /* 2: r10 = 0x1048 (IOCSR_MBUF_SEND) */
+            la_lu12i_w(12, 0x2U),             /* 3: r12 = 0x2000 */
+            la_slli_d(12, 12, 32),            /* 4: r12 = 0x2000ULL << 32 */
+            la_ori(15, 0, 1U),                /* 5: r15 = cpu = 1 */
+            la_ori(16, 0, nharts),            /* 6: r16 = 32 */
+            /* 7: wake_loop: */
+            la_slli_d(13, 15, 16),            /* 7: r13 = cpu << 16 */
+            la_or(14, 12, 13),                /* 8: r14 = (0x2000<<32) | (cpu<<16) */
+            la_iocsrwr_d(14, 10),             /* 9: iocsrwr.d r14, 0x1048 */
+            la_iocsrwr_w(13, 11),             /* 10: iocsrwr.w r13, 0x1040 */
+            la_addi_w(15, 15, 1),             /* 11: cpu++ */
+            la_bne(15, 16, -5),               /* 12: if (cpu != 32) goto 7 */
+            la_beq(0, 0, 1024 - 13)           /* 13: b 0x2000 */
+        };
+        if (!aerovm_ram_write(m, boot_pa, la_boot32, sizeof(la_boot32)) ||
+            !aerovm_ram_write(m, worker_pa, la_worker32, sizeof(la_worker32))) {
+            aerovm_destroy(m);
+            return 1;
+        }
+        aerovm_control_options_t copts;
+        memset(&copts, 0, sizeof(copts));
+        copts.max_steps = 200000000LL;
+        copts.chunk_steps = 4096;
+        copts.wfi_wait = true;
+        copts.live_wallclock = true;
+        aerovm_control_t *ctl = aerovm_control_create(m, &copts);
+        if (ctl == NULL) { aerovm_destroy(m); return 1; }
+        aerovm_control_reset(ctl, boot_pa);
+        aerovm_set_hart_state(m, 0U, 2);
+        for (uint32_t h = 1U; h < nharts; ++h) {
+            aerovm_set_hart_state(m, h, 0);
+        }
+        aerovm_control_result_t cres;
+        int rc = aerovm_control_run(ctl, &cres);
+        uint32_t out_vals[3] = {0, 0, 0};
+        (void)aerovm_ram_read(m, data_pa, out_vals, sizeof(out_vals));
+        int32_t total_compiled = 0;
+        for (uint32_t h = 0U; h < nharts; ++h) {
+            total_compiled += aerovm_jit_compiled_blocks(m, h);
+        }
+        aerovm_control_destroy(ctl);
+        aerovm_destroy(m);
+        if (rc != 0 || out_vals[0] != nharts * iters || out_vals[1] != nharts * iters || out_vals[2] != nharts) {
+            fprintf(stderr, "la64_smp32 failed: rc=%d llsc=%u amcas=%u done=%u\n",
+                    rc, out_vals[0], out_vals[1], out_vals[2]);
+            return 1;
+        }
+#if defined(__x86_64__) || defined(_M_X64)
+        if (total_compiled > 20) {
+            fprintf(stderr, "la64_smp32 shared JIT TB reuse regression: total_compiled=%d (expected <= 20 across 32 harts)\n",
+                    (int)total_compiled);
+            return 1;
+        }
+#else
+        (void)total_compiled;
+#endif
+    }
+
     return 0;
 }
 

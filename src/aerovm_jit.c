@@ -31,6 +31,7 @@
 #define _DEFAULT_SOURCE
 #endif
 
+#include "host/host_platform.h"
 #include "aerovm_jit.h"
 
 #include <stddef.h>
@@ -338,6 +339,119 @@ static inline void jit_update_l1_tag(aerovm_cpu_t *ctx) {
 static const aerovm_jit_backend_t *jit_resolve_active_backend_internal(bool *out_is_builtin);
 static const aerovm_jit_core_abi_t *jit_get_core_abi_internal(void);
 
+static inline void smp_jit_lock_acquire(aerovm_cpu_t *ctx, aerovm_vm_core_t *m) {
+    if (m == NULL) return;
+    uint32_t spins = 0U;
+    while (__atomic_exchange_n(&m->smp_jit_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {
+        if (ctx != NULL) rv64_jit_qsbr_enter(ctx);
+        rv_cpu_relax();
+        if (++spins >= 256U) {
+            rv_thread_yield();
+            spins = 0U;
+        }
+    }
+}
+
+static inline void smp_jit_lock_release(aerovm_vm_core_t *m) {
+    if (m == NULL) return;
+    __atomic_store_n(&m->smp_jit_lock, 0U, __ATOMIC_RELEASE);
+}
+
+static rv64_jit_state_t *rv64_jit_get_or_create_shared(aerovm_cpu_t *ctx, aerovm_vm_core_t *m,
+                                                       const aerovm_jit_backend_t *be) {
+    rv64_jit_state_t *existing = __atomic_load_n(&m->smp_shared_jit, __ATOMIC_ACQUIRE);
+    if (JIT_LIKELY(existing != NULL)) {
+        return existing;
+    }
+    smp_jit_lock_acquire(ctx, m);
+    existing = m->smp_shared_jit;
+    if (existing != NULL) {
+        smp_jit_lock_release(m);
+        return existing;
+    }
+    rv64_jit_state_t *sh = (rv64_jit_state_t *)calloc(1U, sizeof(rv64_jit_state_t));
+    if (sh == NULL) {
+        smp_jit_lock_release(m);
+        return NULL;
+    }
+    uint32_t code_alloc = RV_JIT_CODE_CAP;
+    sh->code_alloc_size = code_alloc;
+    if (!rv64_jit_os_alloc(sh, code_alloc)) {
+        free(sh);
+        smp_jit_lock_release(m);
+        return NULL;
+    }
+    uint32_t pages_4k = (m->smc_code_page_4k_len > 0U) ? m->smc_code_page_4k_len : calc_code_page_4k_len(m->ram_size);
+    sh->tb_pool = (rv64_tb_t *)calloc(RV_JIT_MAX_TBS, sizeof(rv64_tb_t));
+    sh->phys_ht_head = (int32_t *)malloc(RV_JIT_PHYS_HT_SIZE * sizeof(int32_t));
+    sh->ss_table = (rv64_ss_tb_t *)calloc(RV_JIT_SS_SIZE, sizeof(rv64_ss_tb_t));
+    sh->page_tb_head = (int32_t *)malloc(pages_4k * sizeof(int32_t));
+    if (sh->tb_pool == NULL || sh->phys_ht_head == NULL || sh->ss_table == NULL || sh->page_tb_head == NULL) {
+        free(sh->tb_pool);
+        free(sh->phys_ht_head);
+        free(sh->ss_table);
+        free(sh->page_tb_head);
+        rv64_jit_os_free(sh);
+        free(sh);
+        smp_jit_lock_release(m);
+        return NULL;
+    }
+    for (uint32_t i = 0U; i < RV_JIT_PHYS_HT_SIZE; i++) sh->phys_ht_head[i] = -1;
+    for (uint32_t i = 0U; i < pages_4k; i++) sh->page_tb_head[i] = -1;
+    sh->code_cap = code_alloc - RV_JIT_SS_CODE_CAP;
+    sh->ss_code_base = code_alloc - RV_JIT_SS_CODE_CAP;
+    sh->ss_code_used = 0U;
+    sh->page_tb_head_len = pages_4k;
+    sh->tb_alloc_used = 0U;
+    sh->compiled_blocks = 0;
+    sh->va_gen = 1ULL;
+    sh->flush_gen = 1ULL;
+    sh->smc_gen = 1ULL;
+    sh->is_smp = true;
+    sh->is_shared_smp = true;
+    sh->ple_poll_window = (m->num_harts >= 8U) ? 16U : 128U;
+    jit_detect_cpu_features(sh);
+    sh->backend = be;
+    sh->backend_is_builtin = true;
+    sh->max_tb_insns = (be->max_tb_insns > 0U && be->max_tb_insns <= AEROVM_JIT_IR_MAX_INSNS)
+        ? be->max_tb_insns : (uint16_t)RV_JIT_MAX_TB_INSNS;
+    sh->retry_insns = (be->retry_insns > 0U && be->retry_insns <= sh->max_tb_insns)
+        ? be->retry_insns : 1U;
+    sh->max_tb_bytes = (be->max_tb_bytes >= 4096U) ? be->max_tb_bytes : RV_JIT_MAX_TB_BYTES;
+    sh->supports_tier0 = false;
+    sh->allow_tail_self_loop = be->allow_tail_self_loop;
+    sh->tier0_entry_patch_disp = be->tier0_entry_patch_disp;
+    sh->arena.jit_handle = sh;
+    sh->arena.exec_base  = sh->code_buf;
+    sh->arena.write_base = sh->writable;
+    sh->arena.alloc_size = code_alloc;
+    sh->arena.main_cap   = sh->code_cap;
+    sh->arena.is_smp     = true;
+    sh->arena.host_caps  = sh->host_caps;
+    uint32_t tramp_end = 0U;
+    aerovm_jit_enter_fn enter_fn = NULL;
+    void *hart_priv = NULL;
+    if (!be->init_hart(&sh->arena, jit_get_core_abi_internal(), be->backend_user,
+                       &tramp_end, &enter_fn, &hart_priv) ||
+        enter_fn == NULL || tramp_end > sh->code_cap) {
+        free(sh->tb_pool);
+        free(sh->phys_ht_head);
+        free(sh->ss_table);
+        free(sh->page_tb_head);
+        rv64_jit_os_free(sh);
+        free(sh);
+        smp_jit_lock_release(m);
+        return NULL;
+    }
+    sh->trampoline_end = tramp_end;
+    sh->code_used = tramp_end;
+    sh->backend_priv = hart_priv;
+    memcpy(&sh->enter_fn, &enter_fn, sizeof(sh->enter_fn));
+    __atomic_store_n(&m->smp_shared_jit, sh, __ATOMIC_RELEASE);
+    smp_jit_lock_release(m);
+    return sh;
+}
+
 bool rv64_jit_ensure_init(aerovm_cpu_t *ctx) {
     if (ctx == NULL || ctx->machine == NULL || ctx->jit_enabled == 0 || ctx->jit_failed != 0) {
         return false;
@@ -360,6 +474,49 @@ bool rv64_jit_ensure_init(aerovm_cpu_t *ctx) {
         ctx->jit_failed = 1;
         return false;
     }
+
+#if RV_JIT_X64
+    if (m->num_harts > 1U && is_builtin_be) {
+        rv64_jit_state_t *sh = rv64_jit_get_or_create_shared(ctx, m, be);
+        if (sh == NULL) {
+            free(jit);
+            ctx->jit_failed = 1;
+            return false;
+        }
+        rv64_l1_entry_t *l1 = (rv64_l1_entry_t *)calloc(RV_JIT_L1_SIZE, sizeof(rv64_l1_entry_t));
+        rv64_l1_entry_t *ic = (rv64_l1_entry_t *)calloc(RV_JIT_IC_SIZE, sizeof(rv64_l1_entry_t));
+        if (l1 == NULL || ic == NULL) {
+            free(l1);
+            free(ic);
+            free(jit);
+            ctx->jit_failed = 1;
+            return false;
+        }
+        /* Copy read-only trampoline pointers, offsets, caps & shared table pointers from sh */
+        *jit = *sh;
+        jit->shared_owner = sh;
+        jit->is_smp = true;
+        jit->is_shared_smp = true;
+        jit->l1_cache = l1;
+        jit->icache = ic;
+        jit->compiled_blocks = 0;
+        jit->va_gen = 1ULL;
+        jit->next_satp_id = 0U;
+        jit->kernel_pgd_valid = 0U;
+        jit->high_chain_domain = 0ULL;
+        memset(jit->l1_va_page_filter, 0, sizeof(jit->l1_va_page_filter));
+        memset(jit->l1_filter_overflow, 0, sizeof(jit->l1_filter_overflow));
+        memset(jit->ic_page_dirty, 0, sizeof(jit->ic_page_dirty));
+        memset(jit->l1_super_bloom, 0, sizeof(jit->l1_super_bloom));
+        memset(jit->satp_cache, 0, sizeof(jit->satp_cache));
+        ctx->jit = jit;
+        ctx->jit_l1_cache = jit->l1_cache;
+        ctx->jit_icache = jit->icache;
+        ctx->jit_ic_page_dirty = jit->ic_page_dirty;
+        jit_update_l1_tag(ctx);
+        return true;
+    }
+#endif
 
     uint32_t code_alloc = (ctx->hart_id == 0U) ? RV_JIT_CODE_CAP : RV_JIT_SECONDARY_CODE_CAP;
     jit->code_alloc_size = code_alloc;
@@ -420,6 +577,7 @@ bool rv64_jit_ensure_init(aerovm_cpu_t *ctx) {
     jit->flush_gen = 1ULL;
     jit->smc_gen = 1ULL;
     jit->is_smp = (ctx->num_harts > 1U);
+    jit->ple_poll_window = (ctx->num_harts >= 8U) ? 16U : 128U;
     jit->flush_cnt = 0U;
     jit->flush_pending = false;
 
@@ -483,30 +641,36 @@ void rv64_jit_destroy(aerovm_cpu_t *ctx) {
     }
     rv64_jit_state_t *jit = ctx->jit;
     if (ctx->machine != NULL && ctx->machine->smc_code_page_4k != NULL) {
-        uint16_t my_bit = (uint16_t)(1U << ctx->hart_id);
-        uint16_t clear_mask = (uint16_t)~my_bit;
+        uint64_t my_bit = 1ULL << ctx->hart_id;
+        uint64_t clear_mask = ~my_bit;
         uint32_t n = ctx->machine->smc_code_page_4k_len;
-        uint16_t *smc_map = ctx->machine->smc_code_page_4k;
+        uint64_t *smc_map = ctx->machine->smc_code_page_4k;
         for (uint32_t i = 0U; i < n; i++) {
             if ((__atomic_load_n(&smc_map[i], __ATOMIC_RELAXED) & my_bit) != 0U) {
                 __atomic_fetch_and(&smc_map[i], clear_mask, __ATOMIC_SEQ_CST);
             }
         }
     }
-    if (jit->backend != NULL && jit->backend->destroy_hart != NULL) {
-        jit->backend->destroy_hart(jit->backend_priv, jit->backend->backend_user);
+    if (jit->shared_owner != NULL) {
+        free(jit->l1_cache);
+        free(jit->icache);
+        free(jit);
+    } else {
+        if (jit->backend != NULL && jit->backend->destroy_hart != NULL) {
+            jit->backend->destroy_hart(jit->backend_priv, jit->backend->backend_user);
+        }
+        rv64_jit_os_free(jit);
+        free(jit->tb_pool);
+        free(jit->phys_ht_head);
+        free(jit->l1_cache);
+        free(jit->icache);
+        free(jit->cross_chains);
+        free(jit->cross_repatch_cnt);
+        free(jit->ss_table);
+        free(jit->page_tb_head);
+        free(jit->page_va);
+        free(jit);
     }
-    rv64_jit_os_free(jit);
-    free(jit->tb_pool);
-    free(jit->phys_ht_head);
-    free(jit->l1_cache);
-    free(jit->icache);
-    free(jit->cross_chains);
-    free(jit->cross_repatch_cnt);
-    free(jit->ss_table);
-    free(jit->page_tb_head);
-    free(jit->page_va);
-    free(jit);
     ctx->jit = NULL;
     ctx->jit_l1_cache = NULL;
     ctx->jit_icache = NULL;
@@ -514,6 +678,23 @@ void rv64_jit_destroy(aerovm_cpu_t *ctx) {
     ctx->jit_l1_tag = 0ULL;
     ctx->jit_l1_tag_low = 0ULL;
     ctx->jit_l1_tag_high = 0ULL;
+}
+
+void rv64_jit_destroy_shared(aerovm_vm_core_t *m) {
+    if (m == NULL || m->smp_shared_jit == NULL) {
+        return;
+    }
+    rv64_jit_state_t *sh = m->smp_shared_jit;
+    m->smp_shared_jit = NULL;
+    if (sh->backend != NULL && sh->backend->destroy_hart != NULL) {
+        sh->backend->destroy_hart(sh->backend_priv, sh->backend->backend_user);
+    }
+    rv64_jit_os_free(sh);
+    free(sh->tb_pool);
+    free(sh->phys_ht_head);
+    free(sh->ss_table);
+    free(sh->page_tb_head);
+    free(sh);
 }
 
 void rv64_jit_invalidate_va_cache(aerovm_cpu_t *ctx) {
@@ -826,20 +1007,82 @@ void rv64_jit_invalidate_va_page(aerovm_cpu_t *ctx, uint64_t va) {
     }
 }
 
+void rv64_jit_invalidate_shared_phys_page(aerovm_vm_core_t *m, uint32_t ram_page_4k) {
+    if (m == NULL || m->smp_shared_jit == NULL || (ram_page_4k & RV_JIT_ROM_PAGE_FLAG) != 0U) {
+        return;
+    }
+    rv64_jit_state_t *sh = m->smp_shared_jit;
+    if (ram_page_4k >= sh->page_tb_head_len) {
+        return;
+    }
+    if (__atomic_load_n(&sh->page_tb_head[ram_page_4k], __ATOMIC_ACQUIRE) >= 0) {
+        smp_jit_lock_acquire(NULL, m);
+        int32_t tid_s = sh->page_tb_head[ram_page_4k];
+        if (tid_s >= 0) {
+            while (tid_s >= 0) {
+                rv64_tb_t *tb_s = &sh->tb_pool[tid_s];
+                int32_t next_s = (tb_s->pa_page1 == ram_page_4k) ? tb_s->next_on_page1 : tb_s->next_on_page2;
+                if (__atomic_load_n(&tb_s->valid, __ATOMIC_RELAXED) != 0U) {
+                    __atomic_store_n(&tb_s->valid, 0U, __ATOMIC_RELEASE);
+                    if (sh->compiled_blocks > 0) sh->compiled_blocks--;
+                }
+                tid_s = next_s;
+            }
+            __atomic_store_n(&sh->page_tb_head[ram_page_4k], -1, __ATOMIC_RELEASE);
+            (void)__atomic_add_fetch(&sh->smc_gen, 1ULL, __ATOMIC_RELEASE);
+        }
+        smp_jit_lock_release(m);
+    }
+}
+
 void rv64_jit_invalidate_phys_page(aerovm_cpu_t *ctx, uint32_t ram_page_4k) {
-    if (ctx == NULL || ctx->jit == NULL || ctx->machine == NULL ||
-        (ram_page_4k & RV_JIT_ROM_PAGE_FLAG) != 0U) {
+    if (ctx == NULL || ctx->machine == NULL || (ram_page_4k & RV_JIT_ROM_PAGE_FLAG) != 0U) {
+        return;
+    }
+    aerovm_vm_core_t *m = ctx->machine;
+    if (m->smp_shared_jit != NULL && (ctx->jit == NULL || ctx->jit->shared_owner != NULL)) {
+        rv64_jit_state_t *sh = m->smp_shared_jit;
+        if (ram_page_4k >= sh->page_tb_head_len) {
+            return;
+        }
+        uint64_t my_bit_s = 1ULL << ctx->hart_id;
+        if (m->smc_code_page_4k != NULL && ram_page_4k < m->smc_code_page_4k_len) {
+            (void)__atomic_fetch_and(&m->smc_code_page_4k[ram_page_4k], ~my_bit_s, __ATOMIC_SEQ_CST);
+        }
+        if (__atomic_load_n(&sh->page_tb_head[ram_page_4k], __ATOMIC_ACQUIRE) >= 0) {
+            smp_jit_lock_acquire(ctx, m);
+            int32_t tid_s = sh->page_tb_head[ram_page_4k];
+            if (tid_s >= 0) {
+                while (tid_s >= 0) {
+                    rv64_tb_t *tb_s = &sh->tb_pool[tid_s];
+                    int32_t next_s = (tb_s->pa_page1 == ram_page_4k) ? tb_s->next_on_page1 : tb_s->next_on_page2;
+                    if (__atomic_load_n(&tb_s->valid, __ATOMIC_RELAXED) != 0U) {
+                        __atomic_store_n(&tb_s->valid, 0U, __ATOMIC_RELEASE);
+                        if (sh->compiled_blocks > 0) sh->compiled_blocks--;
+                    }
+                    tid_s = next_s;
+                }
+                __atomic_store_n(&sh->page_tb_head[ram_page_4k], -1, __ATOMIC_RELEASE);
+                (void)__atomic_add_fetch(&sh->smc_gen, 1ULL, __ATOMIC_RELEASE);
+            }
+            smp_jit_lock_release(m);
+        }
+        if (ctx->jit != NULL) {
+            rv64_jit_invalidate_va_cache(ctx);
+        }
+        return;
+    }
+    if (ctx->jit == NULL) {
         return;
     }
     rv64_jit_state_t *jit = ctx->jit;
-    aerovm_vm_core_t *m = ctx->machine;
     if (ram_page_4k >= jit->page_tb_head_len) {
         return;
     }
-    uint16_t my_bit = (uint16_t)(1U << ctx->hart_id);
-    uint16_t prev = 0U;
+    uint64_t my_bit = 1ULL << ctx->hart_id;
+    uint64_t prev = 0ULL;
     if (m->smc_code_page_4k != NULL && ram_page_4k < m->smc_code_page_4k_len) {
-        prev = __atomic_fetch_and(&m->smc_code_page_4k[ram_page_4k], (uint16_t)~my_bit, __ATOMIC_SEQ_CST);
+        prev = __atomic_fetch_and(&m->smc_code_page_4k[ram_page_4k], ~my_bit, __ATOMIC_SEQ_CST);
     }
     int32_t tid = jit->page_tb_head[ram_page_4k];
     if (tid < 0 && (prev & my_bit) == 0U) {
@@ -944,8 +1187,60 @@ void rv64_jit_invalidate_phys_page(aerovm_cpu_t *ctx, uint32_t ram_page_4k) {
 
 static void rv64_jit_flush_body(aerovm_cpu_t *ctx);
 
+static void rv64_jit_flush_shared_locked(aerovm_cpu_t *ctx) {
+    aerovm_vm_core_t *m = ctx->machine;
+    rv64_jit_state_t *sh = m->smp_shared_jit;
+    if (sh == NULL) return;
+    rv64_jit_qsbr_begin(ctx);
+    for (uint32_t s = 0U; s < RV_MAX_PFLASH_SLOTS; s++) {
+        __atomic_store_n(&m->pflash[s].has_jit_tb, 0ULL, __ATOMIC_SEQ_CST);
+    }
+    for (uint32_t s = 0U; s < m->aux_mem_count; s++) {
+        __atomic_store_n(&m->aux_mem[s].has_jit_tb, 0ULL, __ATOMIC_SEQ_CST);
+    }
+    for (uint32_t i = 0U; i < RV_JIT_PHYS_HT_SIZE; i++) {
+        __atomic_store_n(&sh->phys_ht_head[i], -1, __ATOMIC_RELAXED);
+    }
+    if (sh->page_tb_head != NULL && sh->page_tb_head_len > 0U) {
+        for (uint32_t i = 0U; i < sh->page_tb_head_len; i++) sh->page_tb_head[i] = -1;
+    }
+    if (m->smc_code_page_4k != NULL && m->smc_code_page_4k_len > 0U) {
+        memset(m->smc_code_page_4k, 0, (size_t)m->smc_code_page_4k_len * sizeof(uint64_t));
+    }
+    sh->tb_alloc_used = 0U;
+    sh->code_used = sh->trampoline_end;
+    sh->ss_code_used = 0U;
+    if (sh->ss_table != NULL) {
+        memset(sh->ss_table, 0, RV_JIT_SS_SIZE * sizeof(rv64_ss_tb_t));
+    }
+    sh->compiled_blocks = 0;
+    sh->ic_used = 0U;
+    __atomic_add_fetch(&sh->flush_gen, 1ULL, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&sh->smc_gen, 1ULL, __ATOMIC_RELEASE);
+    for (uint32_t h = 0U; h < m->num_harts; ++h) {
+        if (m->harts[h] != NULL && m->harts[h]->jit != NULL &&
+            m->harts[h]->jit->shared_owner == sh) {
+            rv64_jit_state_t *hj = m->harts[h]->jit;
+            hj->compiled_blocks = 0;
+            hj->tb_alloc_used = 0U;
+            hj->code_used = sh->trampoline_end;
+            hj->ss_code_used = 0U;
+            hj->flush_gen = sh->flush_gen;
+            hj->smc_gen = sh->smc_gen;
+            rv64_jit_invalidate_va_cache(m->harts[h]);
+        }
+    }
+    rv64_jit_qsbr_end(ctx);
+}
+
 void rv64_jit_flush(aerovm_cpu_t *ctx) {
     if (ctx == NULL || ctx->machine == NULL) {
+        return;
+    }
+    if (ctx->jit != NULL && ctx->jit->shared_owner != NULL) {
+        smp_jit_lock_acquire(ctx, ctx->machine);
+        rv64_jit_flush_shared_locked(ctx);
+        smp_jit_lock_release(ctx->machine);
         return;
     }
     /* QSBR: reset/reuse of this hart's JIT code buffer and TB pool waits for all
@@ -960,7 +1255,7 @@ static void rv64_jit_flush_body(aerovm_cpu_t *ctx) {
         return;
     }
     aerovm_vm_core_t *m = ctx->machine;
-    uint16_t clear_mask = (uint16_t)~(1U << ctx->hart_id);
+    uint64_t clear_mask = ~(1ULL << ctx->hart_id);
     for (uint32_t s = 0U; s < RV_MAX_PFLASH_SLOTS; s++) {
         __atomic_fetch_and(&m->pflash[s].has_jit_tb, clear_mask, __ATOMIC_SEQ_CST);
     }
@@ -980,7 +1275,7 @@ static void rv64_jit_flush_body(aerovm_cpu_t *ctx) {
         jit->phys_ht_head[i] = -1;
     }
     if (jit->page_tb_head != NULL && jit->page_tb_head_len > 0U) {
-        uint16_t *smc_map = m->smc_code_page_4k;
+        uint64_t *smc_map = m->smc_code_page_4k;
         uint32_t smc_len = m->smc_code_page_4k_len;
         for (uint32_t i = 0U; i < jit->page_tb_head_len; i++) {
             if (jit->page_tb_head[i] >= 0) {
@@ -991,11 +1286,11 @@ static void rv64_jit_flush_body(aerovm_cpu_t *ctx) {
             }
         }
         if (m->num_harts == 1U && smc_map != NULL && smc_len > 0U) {
-            memset(smc_map, 0, (size_t)smc_len * sizeof(uint16_t));
+            memset(smc_map, 0, (size_t)smc_len * sizeof(uint64_t));
         } else if (smc_map != NULL && smc_len > 0U) {
             /* Also clear any single-step TB bits owned by this hart */
             for (uint32_t i = 0U; i < smc_len; i++) {
-                if ((__atomic_load_n(&smc_map[i], __ATOMIC_RELAXED) & (uint16_t)(1U << ctx->hart_id)) != 0U) {
+                if ((__atomic_load_n(&smc_map[i], __ATOMIC_RELAXED) & (1ULL << ctx->hart_id)) != 0U) {
                     __atomic_fetch_and(&smc_map[i], clear_mask, __ATOMIC_SEQ_CST);
                 }
             }
@@ -1030,6 +1325,31 @@ static void rv64_jit_flush_body(aerovm_cpu_t *ctx) {
 
 void rv64_jit_on_ram_resize(aerovm_cpu_t *ctx) {
     if (ctx == NULL || ctx->jit == NULL || ctx->machine == NULL) {
+        return;
+    }
+    if (ctx->jit->shared_owner != NULL) {
+        rv64_jit_state_t *sh = ctx->jit->shared_owner;
+        aerovm_vm_core_t *m = ctx->machine;
+        rv64_jit_flush(ctx);
+        smp_jit_lock_acquire(ctx, m);
+        uint32_t new_len = (m->smc_code_page_4k_len > 0U) ? m->smc_code_page_4k_len : calc_code_page_4k_len(m->ram_size);
+        if (new_len != sh->page_tb_head_len) {
+            int32_t *new_heads = (int32_t *)malloc(new_len * sizeof(int32_t));
+            if (new_heads != NULL) {
+                for (uint32_t i = 0U; i < new_len; i++) new_heads[i] = -1;
+                free(sh->page_tb_head);
+                sh->page_tb_head = new_heads;
+                sh->page_tb_head_len = new_len;
+                for (uint32_t h = 0U; h < m->num_harts; ++h) {
+                    if (m->harts[h] != NULL && m->harts[h]->jit != NULL &&
+                        m->harts[h]->jit->shared_owner == sh) {
+                        m->harts[h]->jit->page_tb_head = new_heads;
+                        m->harts[h]->jit->page_tb_head_len = new_len;
+                    }
+                }
+            }
+        }
+        smp_jit_lock_release(m);
         return;
     }
     rv64_jit_state_t *jit = ctx->jit;
@@ -2263,7 +2583,8 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
                                 bool is_single_step,
                                 rv64_tb_t **out_tb, uint8_t **out_ss_code,
                                 uint64_t *out_fetch_cause, uint64_t *out_fetch_tval) {
-    rv64_jit_state_t *jit = ctx->jit;
+    rv64_jit_state_t *hart_jit = ctx->jit;
+    rv64_jit_state_t *jit = (hart_jit->shared_owner != NULL) ? hart_jit->shared_owner : hart_jit;
 
     if (out_tb != NULL) *out_tb = NULL;
     if (out_ss_code != NULL) *out_ss_code = NULL;
@@ -2273,14 +2594,14 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
     if (max_insns > jit->max_tb_insns) {
         max_insns = jit->max_tb_insns;
     }
-    /* Pre-flush code cache if full BEFORE marking SMC code-page bits & fetching guest instructions
-     * so another hart cannot modify the page between Pass 1 fetch and TB installation! */
     if (!is_single_step) {
         uint32_t next_off = (jit->code_used + 15U) & ~15U;
         if (jit->code_used + jit->max_tb_bytes > jit->code_cap ||
             next_off + jit->max_tb_bytes > jit->code_cap ||
-            jit->tb_alloc_used >= RV_JIT_MAX_TBS) {
-            rv64_jit_flush(ctx);
+            jit->tb_alloc_used >= RV_JIT_MAX_TBS ||
+            (hart_jit != jit && hart_jit->tb_alloc_used >= RV_JIT_MAX_TBS)) {
+            if (jit->is_shared_smp) rv64_jit_flush_shared_locked(ctx);
+            else rv64_jit_flush(ctx);
         }
     }
     bool tb_tier0 = false;
@@ -2292,11 +2613,11 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
     }
     {
         aerovm_vm_core_t *m_pre = ctx->machine;
-        uint16_t my_bit_pre = (uint16_t)(1U << ctx->hart_id);
+        uint64_t my_bit_pre = (1ULL << ctx->hart_id);
         if ((ram_page_4k & RV_JIT_ROM_PAGE_FLAG) == 0U &&
             m_pre != NULL && m_pre->smc_code_page_4k != NULL &&
             ram_page_4k < m_pre->smc_code_page_4k_len) {
-            uint16_t prev = __atomic_fetch_or(&m_pre->smc_code_page_4k[ram_page_4k], my_bit_pre, __ATOMIC_SEQ_CST);
+            uint64_t prev = __atomic_fetch_or(&m_pre->smc_code_page_4k[ram_page_4k], my_bit_pre, __ATOMIC_SEQ_CST);
             if ((prev & my_bit_pre) == 0U) {
                 rv64_softmmu_mark_code_page(ctx, ram_page_4k);
             }
@@ -2430,8 +2751,8 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
                 if ((p4k2 & RV_JIT_ROM_PAGE_FLAG) == 0U &&
                     ctx->machine != NULL && ctx->machine->smc_code_page_4k != NULL &&
                     p4k2 < ctx->machine->smc_code_page_4k_len) {
-                    uint16_t my_bit2 = (uint16_t)(1U << ctx->hart_id);
-                    uint16_t prev2 = __atomic_fetch_or(&ctx->machine->smc_code_page_4k[p4k2], my_bit2, __ATOMIC_SEQ_CST);
+                    uint64_t my_bit2 = (1ULL << ctx->hart_id);
+                    uint64_t prev2 = __atomic_fetch_or(&ctx->machine->smc_code_page_4k[p4k2], my_bit2, __ATOMIC_SEQ_CST);
                     if ((prev2 & my_bit2) == 0U) {
                         rv64_softmmu_mark_code_page(ctx, p4k2);
                     }
@@ -2845,19 +3166,22 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
     uint32_t tb_buf_cap;
     if (is_single_step) {
         if (jit->ss_code_used + RV_JIT_SS_MAX_TB_BYTES > RV_JIT_SS_CODE_CAP) {
+            if (jit->is_shared_smp) rv64_jit_qsbr_begin(ctx);
             jit->ss_code_used = 0U;
             memset(jit->ss_table, 0, RV_JIT_SS_SIZE * sizeof(rv64_ss_tb_t));
+            if (jit->is_shared_smp) rv64_jit_qsbr_end(ctx);
         }
         tb_start_off = jit->ss_code_base + ((jit->ss_code_used + 15U) & ~15U);
         tb_buf_cap = jit->ss_code_base + RV_JIT_SS_CODE_CAP;
     } else {
-        /* Flush code cache if running low on code bytes or TB descriptors */
         if (jit->code_used + jit->max_tb_bytes > jit->code_cap || jit->tb_alloc_used >= RV_JIT_MAX_TBS) {
-            rv64_jit_flush(ctx);
+            if (jit->is_shared_smp) rv64_jit_flush_shared_locked(ctx);
+            else rv64_jit_flush(ctx);
         }
         tb_start_off = (jit->code_used + 15U) & ~15U;
         if (tb_start_off + jit->max_tb_bytes > jit->code_cap) {
-            rv64_jit_flush(ctx);
+            if (jit->is_shared_smp) rv64_jit_flush_shared_locked(ctx);
+            else rv64_jit_flush(ctx);
             tb_start_off = (jit->code_used + 15U) & ~15U;
         }
         tb_buf_cap = jit->code_cap;
@@ -2930,10 +3254,10 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
     if (!tb_end_off) return false;
     /* Mark shared physical code page hart-bitmask for cross-hart SMC invalidation! */
     aerovm_vm_core_t *m = ctx->machine;
-    uint16_t my_hart_bit = (uint16_t)(1U << ctx->hart_id);
+    uint64_t my_hart_bit = (1ULL << ctx->hart_id);
     if ((ram_page_4k & RV_JIT_ROM_PAGE_FLAG) == 0U) {
         if (m->smc_code_page_4k != NULL && ram_page_4k < m->smc_code_page_4k_len) {
-            uint16_t prev = __atomic_fetch_or(&m->smc_code_page_4k[ram_page_4k], my_hart_bit, __ATOMIC_SEQ_CST);
+            uint64_t prev = __atomic_fetch_or(&m->smc_code_page_4k[ram_page_4k], my_hart_bit, __ATOMIC_SEQ_CST);
             if ((prev & my_hart_bit) == 0U) {
                 rv64_softmmu_mark_code_page(ctx, ram_page_4k);
             }
@@ -2950,7 +3274,7 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
     if (is_cross_page_tb && ram_page_4k_2 != ram_page_4k) {
         if ((ram_page_4k_2 & RV_JIT_ROM_PAGE_FLAG) == 0U) {
             if (m->smc_code_page_4k != NULL && ram_page_4k_2 < m->smc_code_page_4k_len) {
-                uint16_t prev2 = __atomic_fetch_or(&m->smc_code_page_4k[ram_page_4k_2], my_hart_bit, __ATOMIC_SEQ_CST);
+                uint64_t prev2 = __atomic_fetch_or(&m->smc_code_page_4k[ram_page_4k_2], my_hart_bit, __ATOMIC_SEQ_CST);
                 if ((prev2 & my_hart_bit) == 0U) {
                     rv64_softmmu_mark_code_page(ctx, ram_page_4k_2);
                 }
@@ -2979,6 +3303,9 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
         ss->limit = max_insns;
         ss->smc_gen = jit->smc_gen;
         ss->valid = 1U;
+        if (hart_jit != jit) {
+            hart_jit->ss_code_used = jit->ss_code_used;
+        }
         if (out_ss_code != NULL) {
             *out_ss_code = ss->code;
         }
@@ -2995,14 +3322,9 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
     tb->pa_page1 = ram_page_4k;
     tb->pa_page2 = is_cross_page_tb ? ram_page_4k_2 : RV_JIT_NO_PAGE2;
     tb->insn_count = count;
-    tb->valid = 1U;
     tb->tier = tb_tier0 ? 0U : 1U;
     tb->hot_hits = 0U;
-    tb->l1_slot_meta = 0U;
-
-    uint32_t h = jit_phys_hash(start_pa, flags);
-    tb->next_in_ht = jit->phys_ht_head[h];
-    jit->phys_ht_head[h] = tid;
+    tb->l1_slot_meta = jit->is_shared_smp ? 1U : 0U;
 
     if ((ram_page_4k & RV_JIT_ROM_PAGE_FLAG) == 0U) {
         tb->next_on_page1 = jit->page_tb_head[ram_page_4k];
@@ -3019,7 +3341,19 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
         }
     }
 
+    uint32_t h = jit_phys_hash(start_pa, flags);
+    tb->next_in_ht = __atomic_load_n(&jit->phys_ht_head[h], __ATOMIC_RELAXED);
+    __atomic_store_n(&tb->valid, 1U, __ATOMIC_RELEASE);
+    __atomic_store_n(&jit->phys_ht_head[h], tid, __ATOMIC_RELEASE);
+
     jit->compiled_blocks++;
+    if (hart_jit != jit) {
+        hart_jit->compiled_blocks++;
+        hart_jit->tb_alloc_used = jit->tb_alloc_used;
+        hart_jit->code_used = jit->code_used;
+        hart_jit->flush_gen = __atomic_load_n(&jit->flush_gen, __ATOMIC_RELAXED);
+        hart_jit->smc_gen = __atomic_load_n(&jit->smc_gen, __ATOMIC_RELAXED);
+    }
     if (out_tb != NULL) {
         *out_tb = tb;
     }
@@ -3032,15 +3366,57 @@ static rv64_tb_t *jit_compile_tb(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t 
                                  uint64_t *out_fetch_cause, uint64_t *out_fetch_tval) {
     rv64_jit_state_t *jit = ctx->jit;
     rv64_tb_t *tb = NULL;
+    if (jit->shared_owner != NULL) {
+        rv64_jit_state_t *sh = jit->shared_owner;
+        aerovm_vm_core_t *m = ctx->machine;
+        smp_jit_lock_acquire(ctx, m);
+        /* Double-checked physical hash table lookup: avoid duplicate compilation if
+         * another hart just compiled (start_pa, flags) while we waited! */
+        uint32_t h = jit_phys_hash(start_pa, flags);
+        for (int32_t tid = __atomic_load_n(&sh->phys_ht_head[h], __ATOMIC_ACQUIRE);
+             tid >= 0; tid = sh->tb_pool[tid].next_in_ht) {
+            rv64_tb_t *cand = &sh->tb_pool[tid];
+            if (!__atomic_load_n(&cand->valid, __ATOMIC_ACQUIRE) ||
+                cand->pa_pc != start_pa || cand->flags != flags) {
+                continue;
+            }
+            if (JIT_UNLIKELY(cand->pa_page2 != RV_JIT_NO_PAGE2)) {
+                uint64_t next_va = (start_pc & ~0xFFFULL) + 0x1000ULL;
+                uint64_t pa2 = 0ULL, tc2 = 0ULL, tv2 = 0ULL;
+                const uint8_t *hp2 = NULL;
+                uint32_t p4k2 = 0U, lim2 = 0U;
+                bool is_zero2 = false;
+                if (!jit_resolve_fetch_page(ctx, next_va, flags, &pa2, &hp2, &p4k2, &lim2, &is_zero2, &tc2, &tv2) ||
+                    lim2 < 2U || p4k2 != cand->pa_page2) {
+                    continue;
+                }
+            }
+            jit->tb_alloc_used = sh->tb_alloc_used;
+            jit->code_used = sh->code_used;
+            smp_jit_lock_release(m);
+            return cand;
+        }
+        if (jit_compile_tb_core(ctx, start_pc, start_pa, host_page, ram_page_4k, limit_4k, flags,
+                                sh->max_tb_insns, false, &tb, NULL, out_fetch_cause, out_fetch_tval)) {
+            smp_jit_lock_release(m);
+            return tb;
+        }
+        if (out_fetch_cause != NULL && *out_fetch_cause != 0ULL) {
+            smp_jit_lock_release(m);
+            return NULL;
+        }
+        (void)jit_compile_tb_core(ctx, start_pc, start_pa, host_page, ram_page_4k, limit_4k, flags,
+                                  sh->retry_insns, false, &tb, NULL, out_fetch_cause, out_fetch_tval);
+        smp_jit_lock_release(m);
+        return tb;
+    }
     if (jit_compile_tb_core(ctx, start_pc, start_pa, host_page, ram_page_4k, limit_4k, flags,
                             jit->max_tb_insns, false, &tb, NULL, out_fetch_cause, out_fetch_tval)) {
         return tb;
     }
-    /* If fetch faulted on 0xFFE high16, propagate immediately */
     if (out_fetch_cause != NULL && *out_fetch_cause != 0ULL) {
         return NULL;
     }
-    /* Compile-overflow retry with a smaller block that is guaranteed to fit. */
     (void)jit_compile_tb_core(ctx, start_pc, start_pa, host_page, ram_page_4k, limit_4k, flags,
                               jit->retry_insns, false, &tb, NULL, out_fetch_cause, out_fetch_tval);
     return tb;
@@ -3084,7 +3460,10 @@ static uint8_t *jit_get_or_compile_ss_tb(aerovm_cpu_t *ctx, uint64_t start_pc, u
                                          uint32_t limit_4k, uint32_t base_flags,
                                          int64_t budget_limit,
                                          uint64_t *out_fetch_cause, uint64_t *out_fetch_tval) {
-    rv64_jit_state_t *jit = ctx->jit;
+    rv64_jit_state_t *hart_jit = ctx->jit;
+    rv64_jit_state_t *jit = (hart_jit->shared_owner != NULL) ? hart_jit->shared_owner : hart_jit;
+    bool locked_ss = (hart_jit->shared_owner != NULL);
+    if (locked_ss) smp_jit_lock_acquire(ctx, ctx->machine);
     uint32_t ss_flags = base_flags;
     uint32_t want = (budget_limit > 0) ? (uint32_t)budget_limit : 1U;
     if (want > jit->max_tb_insns) {
@@ -3112,15 +3491,19 @@ static uint8_t *jit_get_or_compile_ss_tb(aerovm_cpu_t *ctx, uint64_t start_pc, u
                 }
             }
             if (ok) {
-                return ss->code;
+                uint8_t *res_code = ss->code;
+                if (locked_ss) smp_jit_lock_release(ctx->machine);
+                return res_code;
             }
         }
         uint8_t *code = NULL;
         if (jit_compile_tb_core(ctx, start_pc, start_pa, host_page, ram_page_4k, limit_4k, ss_flags,
                                 (uint16_t)want, true, NULL, &code, out_fetch_cause, out_fetch_tval)) {
+            if (locked_ss) smp_jit_lock_release(ctx->machine);
             return code;
         }
         if ((out_fetch_cause != NULL && *out_fetch_cause != 0ULL) || want == 1U) {
+            if (locked_ss) smp_jit_lock_release(ctx->machine);
             return NULL;
         }
         want = 1U;
@@ -3285,10 +3668,13 @@ int64_t rv64_jit_run(aerovm_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint
             return budget;
         }
     }
+    ctx->qsbr_reclaimed = 0U;
     __atomic_store_n(&ctx->jit_in_run, 1U, __ATOMIC_RELEASE);
     rv64_jit_qsbr_enter(ctx);
+    ctx->qsbr_reclaimed = 0U;
 
     rv64_jit_state_t *jit = ctx->jit;
+    rv64_jit_state_t *sh = (jit->shared_owner != NULL) ? jit->shared_owner : jit;
     ctx->jit_clint_live = clint_live;
     ctx->softmmu_fault_pending = 0U;
     rv64_softmmu_sync_active(ctx);
@@ -3298,13 +3684,15 @@ int64_t rv64_jit_run(aerovm_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint
     uint32_t pending_patch_flags = 0U;
     uint32_t pending_patch_pa_page = 0U;
     uint8_t  pending_patch_is_cross = 0U;
-    uint64_t pending_flush_gen = jit->flush_gen;
-    uint64_t pending_smc_gen = jit->smc_gen;
+    uint64_t pending_flush_gen = __atomic_load_n(&sh->flush_gen, __ATOMIC_ACQUIRE);
+    uint64_t pending_smc_gen = __atomic_load_n(&sh->smc_gen, __ATOMIC_ACQUIRE);
     int64_t start_budget = budget;
 
     while (budget > 0) {
         /* 0. Process cross-hart async exit flags (SMC, RFENCE, VRAM flush, IRQ, PAUSE, STOP) */
-        if (JIT_UNLIKELY(__atomic_load_n(&ctx->async_exit_flags, __ATOMIC_ACQUIRE) != 0U)) {
+        rv64_jit_qsbr_enter(ctx);
+        if (JIT_UNLIKELY(__atomic_load_n(&ctx->async_exit_flags, __ATOMIC_ACQUIRE) != 0U ||
+                         ctx->qsbr_reclaimed != 0U)) {
             if (rv64_process_async_flags(ctx)) {
                 ctx->jit_need_interp = 0U;
                 break;
@@ -3312,7 +3700,6 @@ int64_t rv64_jit_run(aerovm_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint
             pending_patch_off = 0U;
             flags = jit_compute_flags(ctx);
         }
-        rv64_jit_qsbr_enter(ctx);
 
         /* 1. Handle inline CSRW satp (O(1) lazy SoftMMU + SATP-tagged L1 — ZERO flush!) */
         if (JIT_UNLIKELY(ctx->jit_satp_changed != 0U)) {
@@ -3396,7 +3783,7 @@ int64_t rv64_jit_run(aerovm_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint
             /* Direct branch target (same-page OR cross-page after SATP switch) is already
              * in the SATP-tagged L1 VA cache: patch/redirect in O(1) without re-walking
              * fetch translation or the physical TB hash table! */
-            jit_try_patch_chain(ctx, jit,
+            jit_try_patch_chain(ctx, sh,
                                 pending_patch_off, pending_patch_flags,
                                 pending_patch_pa_page, pending_patch_is_cross,
                                 pending_flush_gen, pending_smc_gen,
@@ -3422,10 +3809,12 @@ int64_t rv64_jit_run(aerovm_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint
 
             rv64_tb_t *tb = NULL;
             uint32_t h = jit_phys_hash(pa_pc, flags);
-            for (int32_t tid = jit->phys_ht_head[h]; tid >= 0; tid = jit->tb_pool[tid].next_in_ht) {
-                rv64_tb_t *cand = &jit->tb_pool[tid];
+            for (int32_t tid = __atomic_load_n(&sh->phys_ht_head[h], __ATOMIC_ACQUIRE);
+                 tid >= 0; tid = sh->tb_pool[tid].next_in_ht) {
+                rv64_tb_t *cand = &sh->tb_pool[tid];
                 /* VA-Independent match: (pa_pc, flags) ONLY — ZERO ASLR rejections! */
-                if (!cand->valid || cand->pa_pc != pa_pc || cand->flags != flags) {
+                if (!__atomic_load_n(&cand->valid, __ATOMIC_ACQUIRE) ||
+                    cand->pa_pc != pa_pc || cand->flags != flags) {
                     continue;
                 }
                 if (JIT_UNLIKELY(cand->pa_page2 != RV_JIT_NO_PAGE2)) {
@@ -3458,14 +3847,37 @@ int64_t rv64_jit_run(aerovm_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint
                 }
             }
 
-            /* Alias-safe per-physical-page Sv39 VA tracking (decoupled from straddling pa_page2!) */
-            bool fetch_sv39 = ((flags & 3U) != RV_PRIV_M) && ((flags & TB_FLAG_SV39) != 0U);
-            if (fetch_sv39) {
-                uint64_t cur_vp = pc & ~0xFFFULL;
-                jit_observe_sv39_page_va(ctx, jit, tb->pa_page1, cur_vp, &pending_patch_off);
-                if (JIT_UNLIKELY(tb->pa_page2 != RV_JIT_NO_PAGE2)) {
-                    jit_observe_sv39_page_va(ctx, jit, tb->pa_page2, cur_vp + 0x1000ULL,
-                                             &pending_patch_off);
+            if (jit->is_shared_smp) {
+                jit->tb_alloc_used = sh->tb_alloc_used;
+                jit->code_used = sh->code_used;
+                /* Record this hart's L1 residency bit in smc_code_page_4k when reusing a TB
+                 * compiled by another hart, so cross-hart SMC invalidates our private L1! */
+                aerovm_vm_core_t *m_sh = ctx->machine;
+                uint64_t my_bit_l1 = 1ULL << ctx->hart_id;
+                if (m_sh != NULL && m_sh->smc_code_page_4k != NULL) {
+                    uint32_t p1 = tb->pa_page1;
+                    if ((p1 & RV_JIT_ROM_PAGE_FLAG) == 0U && p1 < m_sh->smc_code_page_4k_len &&
+                        (__atomic_load_n(&m_sh->smc_code_page_4k[p1], __ATOMIC_RELAXED) & my_bit_l1) == 0ULL) {
+                        uint64_t pv1 = __atomic_fetch_or(&m_sh->smc_code_page_4k[p1], my_bit_l1, __ATOMIC_SEQ_CST);
+                        if ((pv1 & my_bit_l1) == 0ULL) rv64_softmmu_mark_code_page(ctx, p1);
+                    }
+                    uint32_t p2 = tb->pa_page2;
+                    if (JIT_UNLIKELY(p2 != RV_JIT_NO_PAGE2) &&
+                        (p2 & RV_JIT_ROM_PAGE_FLAG) == 0U && p2 < m_sh->smc_code_page_4k_len &&
+                        (__atomic_load_n(&m_sh->smc_code_page_4k[p2], __ATOMIC_RELAXED) & my_bit_l1) == 0ULL) {
+                        uint64_t pv2 = __atomic_fetch_or(&m_sh->smc_code_page_4k[p2], my_bit_l1, __ATOMIC_SEQ_CST);
+                        if ((pv2 & my_bit_l1) == 0ULL) rv64_softmmu_mark_code_page(ctx, p2);
+                    }
+                }
+            } else {
+                bool fetch_sv39 = ((flags & 3U) != RV_PRIV_M) && ((flags & TB_FLAG_SV39) != 0U);
+                if (fetch_sv39) {
+                    uint64_t cur_vp = pc & ~0xFFFULL;
+                    jit_observe_sv39_page_va(ctx, jit, tb->pa_page1, cur_vp, &pending_patch_off);
+                    if (JIT_UNLIKELY(tb->pa_page2 != RV_JIT_NO_PAGE2)) {
+                        jit_observe_sv39_page_va(ctx, jit, tb->pa_page2, cur_vp + 0x1000ULL,
+                                                 &pending_patch_off);
+                    }
                 }
             }
 
@@ -3476,16 +3888,18 @@ int64_t rv64_jit_run(aerovm_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint
             l1->flags = flags;
             l1->insn_count = (uint16_t)(tb->insn_count |
                 ((tb->pa_page2 != RV_JIT_NO_PAGE2) ? 0x8000U : 0U));
-            uint16_t want_meta = (uint16_t)(0x8000U | (l1_idx & 0x7FFFU));
-            if (tb->l1_slot_meta == 0U) {
-                tb->l1_slot_meta = want_meta;
-            } else if (tb->l1_slot_meta != 1U && tb->l1_slot_meta != want_meta) {
-                uint32_t prev_idx = (uint32_t)(tb->l1_slot_meta & 0x7FFFU);
-                const rv64_l1_entry_t *pl1 = &jit->l1_cache[prev_idx];
-                if (pl1->code != tb->code || pl1->tag == 0ULL || (pl1->tag >> 32) != jit->va_gen) {
+            if (!jit->is_shared_smp) {
+                uint16_t want_meta = (uint16_t)(0x8000U | (l1_idx & 0x7FFFU));
+                if (tb->l1_slot_meta == 0U) {
                     tb->l1_slot_meta = want_meta;
-                } else {
-                    tb->l1_slot_meta = 1U;
+                } else if (tb->l1_slot_meta != 1U && tb->l1_slot_meta != want_meta) {
+                    uint32_t prev_idx = (uint32_t)(tb->l1_slot_meta & 0x7FFFU);
+                    const rv64_l1_entry_t *pl1 = &jit->l1_cache[prev_idx];
+                    if (pl1->code != tb->code || pl1->tag == 0ULL || (pl1->tag >> 32) != jit->va_gen) {
+                        tb->l1_slot_meta = want_meta;
+                    } else {
+                        tb->l1_slot_meta = 1U;
+                    }
                 }
             }
             jit_l1_filter_record_va(jit, pc & ~0xFFFULL, l1_idx, false);
@@ -3493,9 +3907,9 @@ int64_t rv64_jit_run(aerovm_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint
                 jit_l1_filter_record_va(jit, (pc & ~0xFFFULL) + 0x1000ULL, l1_idx, true);
             }
 
-            /* Apply direct TB-to-TB chaining (same-page & unlinkable Bare + Sv39 cross-page!) */
+            /* Apply direct TB-to-TB chaining (same-page in shared SMP; same-page + cross-page in 1-hart!) */
             if (pending_patch_off != 0U) {
-                jit_try_patch_chain(ctx, jit,
+                jit_try_patch_chain(ctx, sh,
                                     pending_patch_off, pending_patch_flags,
                                     pending_patch_pa_page, pending_patch_is_cross,
                                     pending_flush_gen, pending_smc_gen,
@@ -3541,8 +3955,8 @@ int64_t rv64_jit_run(aerovm_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint
         ctx->cur_va_page = pc & ~0xFFFULL;
         ctx->jit_last_patch_off = 0U;
         ctx->jit_need_interp = 0U;
-        pending_flush_gen = jit->flush_gen;
-        pending_smc_gen = jit->smc_gen;
+        pending_flush_gen = __atomic_load_n(&sh->flush_gen, __ATOMIC_ACQUIRE);
+        pending_smc_gen = __atomic_load_n(&sh->smc_gen, __ATOMIC_ACQUIRE);
         rv64_jit_os_flush_icache(jit);
         rv64_jit_os_write_protect(true);
         int64_t next_budget = jit->enter_fn(ctx, budget, entry_code);
@@ -3553,10 +3967,14 @@ int64_t rv64_jit_run(aerovm_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint
         if (JIT_UNLIKELY(ctx->jit_exit_code != 0U)) {
             break;
         }
+        if (JIT_UNLIKELY(ctx->ple_yield_hint != 0U)) {
+            break;
+        }
         if (JIT_UNLIKELY(ctx->jit_need_interp != 0U)) {
             break;
         }
-        if (JIT_UNLIKELY(__atomic_load_n(&ctx->async_exit_flags, __ATOMIC_ACQUIRE) != 0U)) {
+        if (JIT_UNLIKELY(__atomic_load_n(&ctx->async_exit_flags, __ATOMIC_ACQUIRE) != 0U ||
+                         ctx->qsbr_reclaimed != 0U)) {
             if (rv64_process_async_flags(ctx)) {
                 break;
             }
@@ -3620,9 +4038,10 @@ bool rv64_jit_ensure_init(aerovm_cpu_t *ctx) {
 }
 
 void rv64_jit_destroy(aerovm_cpu_t *ctx) { (void)ctx; }
+void rv64_jit_destroy_shared(aerovm_vm_core_t *m) { (void)m; }
 void rv64_jit_flush(aerovm_cpu_t *ctx) {
     if (ctx != NULL && ctx->machine != NULL) {
-        uint16_t clear_mask = (uint16_t)~(1U << ctx->hart_id);
+        uint64_t clear_mask = ~(1ULL << ctx->hart_id);
         for (uint32_t s = 0U; s < RV_MAX_PFLASH_SLOTS; s++) {
             __atomic_fetch_and(&ctx->machine->pflash[s].has_jit_tb, clear_mask, __ATOMIC_SEQ_CST);
         }

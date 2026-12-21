@@ -35,7 +35,7 @@ extern "C" {
 #endif
 
 /* Executable code buffer sizes (lazy demand-paged on Linux & Windows; 0 extra RAM when secondary hart unused) */
-#define RV_JIT_CODE_CAP           (128U * 1024U * 1024U)
+#define RV_JIT_CODE_CAP           (256U * 1024U * 1024U)
 #define RV_JIT_SECONDARY_CODE_CAP (128U * 1024U * 1024U)
 #if RV_JIT_A64
 /* Allow 255 instructions, including worst-case atomic/vector slow exits. */
@@ -64,8 +64,8 @@ extern "C" {
 #define RV_JIT_IC_SIZE  32768U
 
 /* Physical-PC Translation Block pool & chained hash table (131,072 TBs) */
-#define RV_JIT_MAX_TBS       131072U
-#define RV_JIT_PHYS_HT_SIZE  131072U
+#define RV_JIT_MAX_TBS       262144U
+#define RV_JIT_PHYS_HT_SIZE  262144U
 #define RV_JIT_PHYS_HT_MASK  (RV_JIT_PHYS_HT_SIZE - 1U)
 
 /* O(1) L1 Virtual-PC Jump Cache (32,768 * 32B = 1 MiB, generation-tagged, bit-mixed hash) */
@@ -269,6 +269,9 @@ typedef struct rv64_jit_state {
 
     /* Host CPUID feature flags & SMP mode flag (detected once at JIT init) */
     bool is_smp;
+    bool is_shared_smp;
+    uint8_t ple_poll_window;
+    struct rv64_jit_state *shared_owner;
     bool has_bmi2;
     bool has_avx;
     bool has_fma3;
@@ -284,6 +287,7 @@ typedef struct rv64_jit_state {
 /* Lifecycle & management */
 bool rv64_jit_ensure_init(aerovm_cpu_t *ctx);
 void rv64_jit_destroy(aerovm_cpu_t *ctx);
+void rv64_jit_destroy_shared(aerovm_vm_core_t *m);
 void rv64_jit_flush(aerovm_cpu_t *ctx);
 void rv64_jit_invalidate_va_cache(aerovm_cpu_t *ctx);
 void rv64_jit_invalidate_va_asid(aerovm_cpu_t *ctx, uint64_t asid);
@@ -291,6 +295,7 @@ void rv64_jit_invalidate_va_page(aerovm_cpu_t *ctx, uint64_t va);
 void rv64_jit_record_superpage(aerovm_cpu_t *ctx, uint64_t vpn, uint8_t level);
 void rv64_jit_record_superpage_mask(aerovm_cpu_t *ctx, uint64_t sbase, uint64_t smask);
 void rv64_jit_invalidate_phys_page(aerovm_cpu_t *ctx, uint32_t ram_page_4k);
+void rv64_jit_invalidate_shared_phys_page(aerovm_vm_core_t *m, uint32_t ram_page_4k);
 void rv64_jit_on_satp_change(aerovm_cpu_t *ctx);
 void rv64_jit_on_ram_resize(aerovm_cpu_t *ctx);
 
@@ -313,7 +318,7 @@ static inline void rv64_jit_smc_write_range_machine(aerovm_vm_core_t *m, uint64_
     if (m == NULL || len == 0U) {
         return;
     }
-    uint16_t *map = m->smc_code_page_4k;
+    uint64_t *map = m->smc_code_page_4k;
     uint32_t map_len = m->smc_code_page_4k_len;
     if (map == NULL || map_len == 0U) {
         return;
@@ -337,7 +342,7 @@ static inline void rv64_jit_smc_write_range(aerovm_cpu_t *ctx, uint64_t ram_off,
         return;
     }
     aerovm_vm_core_t *m = ctx->machine;
-    uint16_t *map = m->smc_code_page_4k;
+    uint64_t *map = m->smc_code_page_4k;
     uint32_t map_len = m->smc_code_page_4k_len;
     if (map == NULL || map_len == 0U) {
         return;

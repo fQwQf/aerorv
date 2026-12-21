@@ -816,7 +816,7 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
             }
         }
     }
-    if (loop && !tier0 && !jit->is_smp) {
+    if (loop && !tier0) {
         unsigned load_sites = 0U;
         for (unsigned li = 0U; li < count; ++li) {
             if (insns[li].opcode == 0x03U) load_sites++;
@@ -1242,6 +1242,10 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
                 break; /* single-hart inline coherent FENCE.I */
             }
             if (in->f3 == 0U) {
+                if (in->insn == 0x0100000FU) {
+                    word(b, 0xd503203fu); /* yield (Zihintpause PAUSE) */
+                    break;
+                }
                 uint32_t pred = (in->insn >> 24) & 0xFU;
                 uint32_t succ = (in->insn >> 20) & 0xFU;
                 if (pred != 0U && succ != 0U) {

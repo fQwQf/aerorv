@@ -117,7 +117,7 @@ extern "C" {
 #define RV_ZICBOZ_BLOCK_SIZE 64U
 
 /* QEMU MTTCG Multi-Core SMP limits & states (pure C11, Linux .so & Windows MinGW .dll identical) */
-#define RV_MAX_HARTS                16U
+#define RV_MAX_HARTS                64U
 #define RV_HART_STATE_STOPPED       0U
 #define RV_HART_STATE_START_PENDING 1U
 #define RV_HART_STATE_STARTED       2U
@@ -131,6 +131,7 @@ extern "C" {
 #define RV_EXIT_FLAG_STOP       (1U << 4)
 #define RV_EXIT_FLAG_VRAM_FLUSH (1U << 5)
 #define RV_EXIT_FLAG_JIT_QSBR   (1U << 6)
+#define RV_EXIT_FLAG_PLE        (1U << 7)
 
 /* Remote fence request bits (aerovm_cpu_t.rfence_mask) */
 #define RV_RFENCE_FENCE_I        (1U << 0)
@@ -415,7 +416,7 @@ typedef struct rv64_pflash_slot {
     uint32_t  num_chunks;
     uint8_t   array_mode;   /* 1 = fast-path read & XIP; 0 = CFI query/ID/status -> MMIO_READ exit */
     uint8_t   _pad0;
-    uint16_t  has_jit_tb;   /* Hart bitmask if any JIT TB was compiled from this slot */
+    uint64_t  has_jit_tb;   /* 64-hart bitmask if any JIT TB was compiled from this slot */
 } rv64_pflash_slot_t;
 
 #define RV_MAX_AUX_MEM_SLOTS 4U
@@ -425,8 +426,8 @@ typedef struct rv64_aux_mem_slot {
     uint64_t size;
     uint8_t *data;
     uint8_t  read_only;
-    uint8_t  _pad0;
-    uint16_t has_jit_tb;
+    uint8_t  _pad0[7];
+    uint64_t has_jit_tb;
     char     name[32];
 } rv64_aux_mem_slot_t;
 
@@ -473,12 +474,16 @@ typedef struct aerovm_vm_core {
     /* Sparse 64 KiB PFlash0/PFlash1 read-array mirror slots (zero VM-exit read & XIP) */
     rv64_pflash_slot_t pflash[RV_MAX_PFLASH_SLOTS];
 
-    /* Shared per-4KiB physical RAM page 16-hart SMC & LR/LL reservation bitmasks */
-    uint16_t *smc_code_page_4k;
+    /* Shared per-4KiB physical RAM page 64-hart SMC & LR/LL reservation counters */
+    uint64_t *smc_code_page_4k;
     uint16_t *smp_res_page_4k;
     uint32_t *smp_w_slot_4k;
     uint32_t  smc_code_page_4k_len;
     uint32_t  config_lock;
+    uint8_t   is_overcommit;
+    uint8_t   _smp_cfg_pad[7];
+    struct rv64_jit_state *smp_shared_jit;
+    AEROVM_CACHELINE_ALIGNED uint32_t smp_jit_lock;
 
     /* Shared monotonic 10 MHz CLINT state (64B cacheline-isolated from config & locks) */
     AEROVM_CACHELINE_ALIGNED uint64_t mtime_anchor_ns;
@@ -542,7 +547,8 @@ typedef struct aerovm_vm_core {
     uint8_t  sbi_impl_id_set;
     uint8_t  _sbi_id_pad[7];
     uint32_t arch;
-    uint32_t _arch_pad;
+    uint8_t  qsbr_reclaimed;
+    uint8_t  _arch_pad[3];
 } aerovm_vm_core_t;
 
 #define RV_FAST_UART_RING_SIZE 131072U
@@ -604,7 +610,9 @@ typedef struct aerovm_cpu {
     uint64_t time_value;
     uint32_t clint_insn_accum;
     uint8_t  mtime_live_wallclock;
-    uint8_t  _mtime_pad[3];
+    uint8_t  ple_yield_hint;
+    uint8_t  ple_spin_cnt;
+    uint8_t  _mtime_pad[1];
     uint64_t mtime_anchor_ns;
     uint64_t mtime_anchor_val;
 
@@ -744,7 +752,8 @@ typedef struct aerovm_cpu {
 
     /* Modular multi-ISA selector & LoongArch64 architectural state */
     uint32_t arch;
-    uint32_t _arch_pad;
+    uint8_t  qsbr_reclaimed;
+    uint8_t  _arch_pad[3];
     aerovm_la64_state_t la64;
 } aerovm_cpu_t;
 

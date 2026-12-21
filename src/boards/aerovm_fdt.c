@@ -202,7 +202,7 @@ uint8_t *aerovm_fdt_build_for_machine(const aerovm_machine_t *machine,
     bool emit_rtc = edk2_mode || (c->flags & AEROVM_FDT_GOLDFISH_RTC) != 0U;
     uint32_t num_harts = c->num_harts;
     if (num_harts < 1U) num_harts = 1U;
-    if (num_harts > 16U) num_harts = 16U;
+    if (num_harts > 64U) num_harts = 64U;
     bool has_fb = (c->framebuffer_base != 0ULL && c->framebuffer_width > 0U && c->framebuffer_height > 0U);
     bool is_la64 = (machine != NULL && aerovm_get_arch(machine) == AEROVM_ARCH_LOONGARCH64);
     bool la64_low_ram = is_la64 && (c->ram_base < 0x10000000ULL);
@@ -262,8 +262,20 @@ uint8_t *aerovm_fdt_build_for_machine(const aerovm_machine_t *machine,
     snprintf(node, sizeof(node), "memory@%llx", (unsigned long long)c->ram_base);
     w_begin_node(&w, node);
     w_prop_string(&w, "device_type", "memory");
-    uint64_t mem_reg[2] = { c->ram_base, c->ram_size };
-    w_prop_u64_arr(&w, "reg", mem_reg, 2U);
+    if (la64_low_ram && (c->ram_base + c->ram_size) > 0x10000000ULL) {
+        uint64_t low_sz = 0x10000000ULL - c->ram_base;
+        uint64_t end_pa = c->ram_base + c->ram_size;
+        if (end_pa > 0x20000000ULL) {
+            uint64_t mem_reg4[4] = { c->ram_base, low_sz, 0x20000000ULL, end_pa - 0x20000000ULL };
+            w_prop_u64_arr(&w, "reg", mem_reg4, 4U);
+        } else {
+            uint64_t mem_reg2[2] = { c->ram_base, low_sz };
+            w_prop_u64_arr(&w, "reg", mem_reg2, 2U);
+        }
+    } else {
+        uint64_t mem_reg[2] = { c->ram_base, c->ram_size };
+        w_prop_u64_arr(&w, "reg", mem_reg, 2U);
+    }
     w_end_node(&w);
 
     if (emit_pflash) {
@@ -333,7 +345,7 @@ uint8_t *aerovm_fdt_build_for_machine(const aerovm_machine_t *machine,
         }
         snprintf(node, sizeof(node), "cpu@%u", h);
         w_begin_node(&w, node);
-        if (num_harts > 1U) w_prop_u32(&w, "phandle", 30U + h);
+        if (num_harts > 1U) w_prop_u32(&w, "phandle", 1000U + h);
         w_prop_string(&w, "device_type", "cpu");
         w_prop_u32(&w, "reg", h);
         w_prop_string(&w, "status", "okay");
@@ -344,7 +356,7 @@ uint8_t *aerovm_fdt_build_for_machine(const aerovm_machine_t *machine,
         w_prop_u32(&w, "#interrupt-cells", 1U);
         w_prop_empty(&w, "interrupt-controller");
         w_prop_string(&w, "compatible", "riscv,cpu-intc");
-        w_prop_u32(&w, "phandle", h == 0U ? 1U : 10U + h);
+        w_prop_u32(&w, "phandle", h == 0U ? 1U : 2000U + h);
         w_end_node(&w);
         w_end_node(&w);
     }
@@ -354,7 +366,7 @@ uint8_t *aerovm_fdt_build_for_machine(const aerovm_machine_t *machine,
         for (uint32_t h = 0; h < num_harts; ++h) {
             snprintf(node, sizeof(node), "core%u", h);
             w_begin_node(&w, node);
-            w_prop_u32(&w, "cpu", 30U + h);
+            w_prop_u32(&w, "cpu", 1000U + h);
             w_end_node(&w);
         }
         w_end_node(&w);
@@ -384,10 +396,10 @@ uint8_t *aerovm_fdt_build_for_machine(const aerovm_machine_t *machine,
         w_prop_u32(&w, "phandle", 2U);
         w_end_node(&w);
     } else {
-        uint32_t irq_ext[16 * 4];
+        uint32_t irq_ext[64 * 4];
         size_t irq_n = 0U;
         for (uint32_t h = 0; h < num_harts; ++h) {
-            uint32_t intc = (h == 0U) ? 1U : (10U + h);
+            uint32_t intc = (h == 0U) ? 1U : (2000U + h);
             irq_ext[irq_n++] = intc; irq_ext[irq_n++] = 3U;
             irq_ext[irq_n++] = intc; irq_ext[irq_n++] = 7U;
         }
@@ -401,7 +413,7 @@ uint8_t *aerovm_fdt_build_for_machine(const aerovm_machine_t *machine,
 
         irq_n = 0U;
         for (uint32_t h = 0; h < num_harts; ++h) {
-            uint32_t intc = (h == 0U) ? 1U : (10U + h);
+            uint32_t intc = (h == 0U) ? 1U : (2000U + h);
             irq_ext[irq_n++] = intc; irq_ext[irq_n++] = 11U;
             irq_ext[irq_n++] = intc; irq_ext[irq_n++] = 9U;
         }

@@ -478,7 +478,7 @@ static void softmmu_sp_prefill_w(aerovm_cpu_t *ctx, uint64_t va, uint64_t va_pag
         return;
     }
     uint64_t pa_slot = pa_page - (va_page - va_slot);
-    uint16_t *smc = m->smc_code_page_4k;
+    uint64_t *smc = m->smc_code_page_4k;
     uint16_t *res_map = m->smp_res_page_4k;
     uint32_t smc_len = m->smc_code_page_4k_len;
     uint64_t dirty = sc->w_dirty[bank];
@@ -489,7 +489,7 @@ static void softmmu_sp_prefill_w(aerovm_cpu_t *ctx, uint64_t va, uint64_t va_pag
             uint32_t idx_i = (uint32_t)((vs >> 12) & RV_SOFTMMU_MASK);
             uint32_t pa4k = (uint32_t)((ps - m->ram_base) >> 12);
             bool code = (smc != NULL && pa4k < smc_len &&
-                         __atomic_load_n(&smc[pa4k], __ATOMIC_ACQUIRE) != 0U);
+                         __atomic_load_n(&smc[pa4k], __ATOMIC_ACQUIRE) != 0ULL);
             sc->w_pa[bank][idx_i] = ps;
             sc->w[bank][idx_i].addend = code ? 0 : addend;
             __atomic_store_n(&sc->w[bank][idx_i].tag,
@@ -504,7 +504,7 @@ static void softmmu_sp_prefill_w(aerovm_cpu_t *ctx, uint64_t va, uint64_t va_pag
             uint32_t idx_i = (uint32_t)((vs >> 12) & RV_SOFTMMU_MASK);
             uint32_t pa4k = (uint32_t)((ps - m->ram_base) >> 12);
             bool slow_i = (smc != NULL && pa4k < smc_len &&
-                           __atomic_load_n(&smc[pa4k], __ATOMIC_ACQUIRE) != 0U) ||
+                           __atomic_load_n(&smc[pa4k], __ATOMIC_ACQUIRE) != 0ULL) ||
                           (res_map != NULL && pa4k < smc_len &&
                            __atomic_load_n(&res_map[pa4k], __ATOMIC_ACQUIRE) != 0U);
             if (!slow_i) {
@@ -517,7 +517,7 @@ static void softmmu_sp_prefill_w(aerovm_cpu_t *ctx, uint64_t va, uint64_t va_pag
             __atomic_store_n(&sc->w[bank][idx_i].tag,
                              slow_i ? (vs | RV_SOFTMMU_SLOW_BIT) : vs, __ATOMIC_SEQ_CST);
             if (!slow_i && pa4k < smc_len) {
-                if ((smc != NULL && __atomic_load_n(&smc[pa4k], __ATOMIC_SEQ_CST) != 0U) ||
+                if ((smc != NULL && __atomic_load_n(&smc[pa4k], __ATOMIC_SEQ_CST) != 0ULL) ||
                     (res_map != NULL && __atomic_load_n(&res_map[pa4k], __ATOMIC_SEQ_CST) != 0U)) {
                     sc->w[bank][idx_i].addend = 0;
                     __atomic_store_n(&sc->w[bank][idx_i].tag, vs | RV_SOFTMMU_SLOW_BIT, __ATOMIC_SEQ_CST);

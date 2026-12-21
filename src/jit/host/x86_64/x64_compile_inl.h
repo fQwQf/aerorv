@@ -424,6 +424,8 @@ static uint32_t x64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
     jc.is_self_loop = is_self_loop;
     jc.is_single_step = is_single_step;
     jc.is_smp = (ctx->num_harts > 1U);
+    jc.is_shared_smp = jit->is_shared_smp;
+    jc.is_overcommit = (ctx->machine != NULL && ctx->machine->is_overcommit != 0U);
     jc.tb_uses_fp_flags = tb_uses_fp_flags;
     jc.tb_writes_fp = tb_writes_fp;
     jc.fp_dirty_inline = has_slow_before_first_fp_write;
@@ -514,6 +516,40 @@ static uint32_t x64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
     const uint8_t *omit_ext = plan_ptr->has_omit_ext ? plan_ptr->omit_ext : k_jit_zero_u8;
     const uint8_t *state_arr = plan_ptr->has_state ? plan_ptr->state : k_jit_zero_u8;
     const jit_load_burst_t *burst_arr = plan_ptr->has_burst ? plan_ptr->burst : k_jit_zero_burst;
+
+    if (jc.is_self_loop && jc.is_overcommit && !is_single_step &&
+        count <= 10U && !tb_writes_fp) {
+        /* Exact compiler theorem for pure memory-polling spin-wait loops (e.g. LA64/RV64
+         * csd_lock_wait, qspinlock, smp_cond_load_relaxed where LA64 cpu_relax() is empty):
+         * if all ops are inline, there are >=1 loads and 0 stores/AMOs/system writes, and
+         * no GPR is both read-before-write and written ((rbw_mask & wr_mask) == 0), then
+         * iteration k+1 cannot terminate unless another thread modifies memory! */
+        uint32_t rbw_mask = 0U, wr_mask = 0U;
+        bool has_ld = false, pure_poll = true;
+        for (uint16_t pi = 0U; pi < count; pi++) {
+            const jit_insn_t *pin = &insns[pi];
+            if (pin->ikind != IKIND_INLINE) { pure_poll = false; break; }
+            uint32_t pop = pin->opcode;
+            if (pop == 0x23U || pop == 0x27U || pop == 0x2FU || pop == 0x73U || pop == 0x07U || pop == 0x57U) {
+                pure_poll = false;
+                break;
+            }
+            if (pop == 0x03U) has_ld = true;
+            if (pin->rs1 != 0U && (wr_mask & (1U << pin->rs1)) == 0U) rbw_mask |= (1U << pin->rs1);
+            if (pin->rs2 != 0U && (wr_mask & (1U << pin->rs2)) == 0U &&
+                (pop == 0x33U || pop == 0x3BU || pop == 0x63U)) {
+                rbw_mask |= (1U << pin->rs2);
+            }
+            if (pin->rd != 0U && pop != 0x63U) {
+                wr_mask |= (1U << pin->rd);
+            }
+        }
+        if (pure_poll && has_ld && (rbw_mask & wr_mask) == 0U) {
+            jc.is_poll_spin_loop = true;
+            uint8_t ple_win = (jit->ple_poll_window != 0U) ? jit->ple_poll_window : 16U;
+            emit_mov_m8_imm8(&jc.b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, ple_spin_cnt), ple_win);
+        }
+    }
 
     if (jc.is_self_loop) {
         /* Pre-decrement r12 by count for iteration 0; back-edge becomes single `sub+jge`! */
@@ -2424,14 +2460,40 @@ static uint32_t x64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
                 break;
             }
 
-            case 0x0FU: /* FENCE / FENCE.I */
+            case 0x0FU: /* FENCE / FENCE.I / PAUSE */
                 if (jc.is_smp) {
                     if (f3 == 0U) {
-                        /* On x86-64 TSO, any StoreLoad ({W,O} -> {R,I}) ordering requires MFENCE! */
-                        uint32_t pred = (insn >> 24) & 0xFU;
-                        uint32_t succ = (insn >> 20) & 0xFU;
-                        if ((pred & 5U) != 0U && (succ & 10U) != 0U) {
-                            emit_mfence(b);
+                        bool is_pause_hint = (insn == 0x0100000FU);
+                        if (is_pause_hint) {
+                            emit_u8(b, 0xF3U);
+                            emit_u8(b, 0x90U); /* x86 PAUSE */
+                        } else {
+                            /* On x86-64 TSO, any StoreLoad ({W,O} -> {R,I}) ordering requires MFENCE! */
+                            uint32_t pred = (insn >> 24) & 0xFU;
+                            uint32_t succ = (insn >> 20) & 0xFU;
+                            if ((pred & 5U) != 0U && (succ & 10U) != 0U) {
+                                emit_mfence(b);
+                            }
+                        }
+                        if (jc.is_overcommit && (is_pause_hint || in->jal_link_off == 0x800DU)) {
+                            /* Optimistically spin 64 PAUSE/DBAR hints (~150 ns), then atomically raise
+                             * RV_EXIT_FLAG_PLE so the current self-loop or next chained TB header exits
+                             * cleanly with 100% intact slot/const state and bit-exact R12! */
+                            emit_u8(b, 0x80U);
+                            emit_u8(b, 0xABU);
+                            emit_u32(b, (uint32_t)offsetof(aerovm_cpu_t, ple_spin_cnt));
+                            emit_u8(b, (jit->ple_poll_window == 16U) ? 16U : 4U);
+                            uint32_t jae_skip_ple = emit_jcc_rel32_placeholder(b, X64_CC_AE);
+                            /* lock or dword ptr [rbx + async_exit_flags], RV_EXIT_FLAG_PLE (F0 81 8B disp32 imm32) */
+                            emit_u8(b, 0xF0U);
+                            emit_u8(b, 0x81U);
+                            emit_u8(b, 0x8BU);
+                            emit_u32(b, (uint32_t)offsetof(aerovm_cpu_t, async_exit_flags));
+                            emit_u32(b, (uint32_t)RV_EXIT_FLAG_PLE);
+                            if (JIT_LIKELY(!b->overflow)) {
+                                patch_rel32(b->buf, jae_skip_ple, b->pos);
+                            }
+                            jit_inval_zf(&jc);
                         }
                     } else if (f3 == 1U) {
                         /* SMP FENCE.I: exit TB so rv64_jit_run drains any pending cross-hart SMC! */

@@ -116,7 +116,7 @@ RV_INLINE uint64_t sext32_to_64(uint32_t val) {
     return (uint64_t)(int64_t)(int32_t)val;
 }
 
-static uint64_t rv_host_monotonic_ns(void) {
+static inline uint64_t rv_host_monotonic_ns(void) {
 #if defined(_WIN32)
     static uint64_t cached_freq = 0ULL;
     uint64_t f = __atomic_load_n(&cached_freq, __ATOMIC_ACQUIRE);
@@ -154,6 +154,32 @@ static inline void rv_thread_yield(void) {
 #else
     sched_yield();
 #endif
+}
+
+static inline void rv_cpu_relax(void) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    __asm__ volatile("pause" ::: "memory");
+#elif defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#else
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+static inline uint32_t rv_host_online_cpus(void) {
+    static uint32_t cached = 0U;
+    uint32_t n = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (RV_LIKELY(n != 0U)) return n;
+#if defined(_WIN32)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    n = (si.dwNumberOfProcessors >= 1U) ? (uint32_t)si.dwNumberOfProcessors : 1U;
+#else
+    long sc = sysconf(_SC_NPROCESSORS_ONLN);
+    n = (sc >= 1L) ? (uint32_t)sc : 1U;
+#endif
+    __atomic_store_n(&cached, n, __ATOMIC_RELAXED);
+    return n;
 }
 
 

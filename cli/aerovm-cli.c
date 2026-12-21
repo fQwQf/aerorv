@@ -171,7 +171,7 @@ static void usage(FILE *out, const char *prog) {
         "  --sram BASE:SIZE  attach auxiliary 4K-aligned SRAM region (up to 4)\n"
         "  --rom BASE:SIZE   attach auxiliary 4K-aligned read-only BootROM region\n"
         "  --dma             attach SoC scatter/CRC32 DMA engine (0x10014000, IRQ 22)\n"
-        "  --harts N         hart count 1..16 (default 1)\n"
+        "  --harts N         hart count 1..64 (default 1)\n"
         "  --no-jit          disable the JIT and use the C interpreter\n"
         "  --jit-list-passes     list built-in + plugin Pass-1.5 JIT optimization passes\n"
         "  --jit-disable-pass P  disable comma-separated optimization pass(es) (or 'all')\n"
@@ -656,7 +656,7 @@ static bool parse_args(int argc, char **argv, cli_opts_t *o) {
             else if (strcmp(a, "--dtb") == 0) o->dtb_path = v;
             else if (strcmp(a, "--bootargs") == 0) o->bootargs = v;
             else if (strcmp(a, "--harts") == 0) {
-                uint64_t hv = 0; if (!parse_u64(v, &hv) || hv < 1ULL || hv > 16ULL) return false;
+                uint64_t hv = 0; if (!parse_u64(v, &hv) || hv < 1ULL || hv > 64ULL) return false;
                 o->num_harts = (uint32_t)hv; o->harts_explicit = true;
             } else if (strcmp(a, "--virtio-blk") == 0) {
                 uint64_t bv = 0; if (!parse_u64(v, &bv) || bv > 16ULL) return false;
@@ -1577,7 +1577,13 @@ int main(int argc, char **argv) {
     }
     }
 
-    aerovm_machine_t *m = aerovm_create_arch(opts.arch, opts.base, opts.ram_size, opts.num_harts);
+    uint64_t primary_ram_size = opts.ram_size;
+    if (opts.arch == AEROVM_ARCH_LOONGARCH64 && opts.base < 0x10000000ULL &&
+        opts.base + opts.ram_size > 0x10000000ULL) {
+        /* Cap low-base LA64 primary DDR below the 0x10000000 SoC/VirtIO MMIO aperture */
+        primary_ram_size = 0x10000000ULL - opts.base;
+    }
+    aerovm_machine_t *m = aerovm_create_arch(opts.arch, opts.base, primary_ram_size, opts.num_harts);
     if (m == NULL) {
         fprintf(stderr, "aerovm: failed to allocate guest RAM (base=%016" PRIx64 " size=%" PRIu64 ")\n",
                 opts.base, opts.ram_size);

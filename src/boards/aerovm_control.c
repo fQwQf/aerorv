@@ -25,7 +25,7 @@
 #define MIP_MTIP (1ULL << 7)
 #define MIP_SEIP (1ULL << 9)
 #define MIP_MEIP (1ULL << 11)
-#define CONTROL_MAX_HARTS 16U
+#define CONTROL_MAX_HARTS 64U
 
 typedef struct control_mt_shared {
     uint32_t num_harts;
@@ -37,12 +37,12 @@ typedef struct control_mt_shared {
     int64_t budget_remaining;
     int inflight;
     int budget_waiters;
-    uint32_t wfi_mask;
-    uint32_t sleeping_mask;
+    uint64_t wfi_mask;
+    uint64_t sleeping_mask;
     uint32_t expected_workers;
     uint32_t ready_count;
-    uint32_t pending_start_mask;
-    uint32_t wake_pending_mask;
+    uint64_t pending_start_mask;
+    uint64_t wake_pending_mask;
     uint64_t last_poll_ns;
     bool wallclock;
 #if !defined(_WIN32)
@@ -425,15 +425,15 @@ static void control_mt_on_hart_wake(void *user, uint32_t target_hart) {
     if (sh == NULL) return;
     /* Dekker fast-path: waker already stored IRQ / hart_state with SEQ_CST; if target hart
      * is not sleeping in cond_wait and max_steps is unbounded, zero mutex locks needed! */
-    uint32_t smask = __atomic_load_n(&sh->sleeping_mask, __ATOMIC_SEQ_CST);
+    uint64_t smask = __atomic_load_n(&sh->sleeping_mask, __ATOMIC_SEQ_CST);
     const bool lf_mode = (sh->wallclock && c->gdb == NULL && c->max_steps >= 10000000LL);
-    if ((smask & (1U << target_hart)) == 0U && lf_mode) {
+    if ((smask & (1ULL << target_hart)) == 0ULL && lf_mode) {
         return;
     }
     pthread_mutex_lock(&c->mu);
     if (c->mt == sh) {
         if (c->max_steps < INT64_MAX) {
-            sh->wake_pending_mask |= (1U << target_hart);
+            sh->wake_pending_mask |= (1ULL << target_hart);
         }
         control_mt_signal_hart_locked(c, sh, target_hart);
     }
@@ -445,14 +445,14 @@ static void control_mt_on_hart_wake(void *user, uint32_t target_hart) {
  * original direct-flush behavior.  Under MTTCG (mt && lock held) remote harts receive queued
  * RFENCE requests through the async-exit path; the mutex is released while waiting for acks so
  * target vCPUs can keep servicing slices/MMIO without deadlocking. */
-static void control_apply_fences(aerovm_control_t *c, uint32_t self, uint32_t selected,
+static void control_apply_fences(aerovm_control_t *c, uint32_t self, uint64_t selected,
                                  uint32_t rmask, uint64_t va, uint64_t size, bool mt) {
     if (c == NULL) return;
     aerovm_machine_t *m = c->machine;
     uint32_t nh = aerovm_num_harts(m);
     if (!mt) {
         for (uint32_t h = 0; h < nh; ++h) {
-            if ((selected & (1U << h)) == 0U) continue;
+            if ((selected & (1ULL << h)) == 0ULL) continue;
             if ((rmask & AEROVM_RFENCE_FENCE_I) != 0U) aerovm_flush_jit(m, h);
             if ((rmask & (AEROVM_RFENCE_SFENCE_VMA_ALL | AEROVM_RFENCE_SFENCE_VMA_VA)) != 0U)
                 aerovm_flush_tlb(m, h);
@@ -464,7 +464,7 @@ static void control_apply_fences(aerovm_control_t *c, uint32_t self, uint32_t se
     uint64_t wait_seq[CONTROL_MAX_HARTS];
     uint32_t nwait = 0U;
     for (uint32_t h = 0; h < nh && h < CONTROL_MAX_HARTS; ++h) {
-        if ((selected & (1U << h)) == 0U) continue;
+        if ((selected & (1ULL << h)) == 0ULL) continue;
         if (h == self) {
             if ((rmask & AEROVM_RFENCE_FENCE_I) != 0U) aerovm_flush_jit(m, h);
             if ((rmask & (AEROVM_RFENCE_SFENCE_VMA_ALL | AEROVM_RFENCE_SFENCE_VMA_VA)) != 0U)
@@ -537,7 +537,7 @@ static int control_sbi_cb_getc(void *u) {
     }
     return -1;
 }
-static void control_sbi_cb_rfence(void *u, uint32_t self, uint32_t selected,
+static void control_sbi_cb_rfence(void *u, uint32_t self, uint64_t selected,
                                   uint32_t rmask, uint64_t va, uint64_t size) {
     control_sbi_bridge_t *br = (control_sbi_bridge_t *)u;
     control_apply_fences(br->ctl, self, selected, rmask, va, size, br->mt);
@@ -547,8 +547,8 @@ static void control_sbi_cb_hart_started(void *u, uint32_t target) {
 #if !defined(_WIN32)
     aerovm_control_t *c = br->ctl;
     if (br->mt && c != NULL) {
-        if (c->mt != NULL && c->max_steps < INT64_MAX && target < 32U) {
-            c->mt->pending_start_mask |= (1U << target);
+        if (c->mt != NULL && c->max_steps < INT64_MAX && target < CONTROL_MAX_HARTS) {
+            c->mt->pending_start_mask |= (1ULL << target);
         }
         control_mt_signal_hart_locked(c, c->mt, target);
     }
@@ -660,12 +660,13 @@ static void control_mt_add_step_locked(control_mt_shared_t *sh) {
     if (sh->budget_remaining > 0) sh->budget_remaining--;
 }
 
-static uint32_t control_mt_started_mask_locked(aerovm_control_t *c) {
+static uint64_t control_mt_started_mask_locked(aerovm_control_t *c) {
     uint32_t nh = aerovm_num_harts(c->machine);
     if (nh > CONTROL_MAX_HARTS) nh = CONTROL_MAX_HARTS;
-    uint32_t mask = 0U;
+    uint64_t mask = 0ULL;
     for (uint32_t h = 0U; h < nh; ++h) {
-        if (aerovm_get_hart_state(c->machine, h) == 2) mask |= (1U << h);
+        int st = aerovm_get_hart_state(c->machine, h);
+        if (st == 2 || st == 1) mask |= (1ULL << h);
     }
     return mask;
 }
@@ -708,14 +709,14 @@ static bool control_mt_hart_wakeable_locked(aerovm_control_t *c, control_mt_shar
 }
 
 static void control_mt_wake_waiting_locked(aerovm_control_t *c, control_mt_shared_t *sh) {
-    if (sh == NULL || sh->wfi_mask == 0U) return;
+    if (sh == NULL || sh->wfi_mask == 0ULL) return;
     if (sh->wallclock) (void)control_mt_now_locked(c, sh);
-    uint32_t mask = sh->wfi_mask;
+    uint64_t mask = sh->wfi_mask;
     for (uint32_t h = 0U; h < sh->num_harts && h < CONTROL_MAX_HARTS; ++h) {
-        if ((mask & (1U << h)) == 0U) continue;
+        if ((mask & (1ULL << h)) == 0ULL) continue;
         if (aerovm_get_hart_state(c->machine, h) == 2 &&
             control_mt_hart_wakeable_locked(c, sh, h)) {
-            sh->wake_pending_mask |= (1U << h);
+            sh->wake_pending_mask |= (1ULL << h);
             control_mt_signal_hart_locked(c, sh, h);
         }
     }
@@ -845,7 +846,7 @@ static void *control_mt_hart_main(void *arg) {
     control_mt_shared_t *sh = w->sh;
     uint32_t hart = w->hart;
     aerovm_machine_t *m = c->machine;
-    uint32_t bit = 1U << hart;
+    uint64_t bit = 1ULL << hart;
 
     pthread_mutex_lock(&c->mu);
     sh->ready_count++;
@@ -878,8 +879,8 @@ static void *control_mt_hart_main(void *arg) {
                 pthread_mutex_unlock(&c->mu);
                 continue;
             }
-            uint32_t started = control_mt_started_mask_locked(c);
-            if (started == 0U && sh->wfi_mask == 0U) {
+            uint64_t started = control_mt_started_mask_locked(c);
+            if (started == 0ULL && sh->wfi_mask == 0ULL) {
                 __atomic_fetch_and(&sh->sleeping_mask, ~bit, __ATOMIC_SEQ_CST);
                 control_mt_set_exit_locked(c, sh, 0, 0ULL, false, false, false);
                 pthread_mutex_unlock(&c->mu);
@@ -909,7 +910,15 @@ static void *control_mt_hart_main(void *arg) {
             }
             pthread_mutex_unlock(&c->mu);
 
+            uint32_t host_cpus = aerovm_host_online_cpus();
+            bool is_overcommit = (sh->num_harts > host_cpus);
             int32_t lf_chunk = (c->chunk_steps < 524288) ? 524288 : c->chunk_steps;
+            if (is_overcommit) {
+                uint32_t ratio = (sh->num_harts + host_cpus - 1U) / host_cpus;
+                if (ratio > 32U) ratio = 32U;
+                lf_chunk = 524288 / (int32_t)ratio;
+                if (lf_chunk < 16384) lf_chunk = 16384;
+            }
             bool hit_lf_max = false;
             bool lf_timer_valid = false;
             for (;;) {
@@ -949,6 +958,12 @@ static void *control_mt_hart_main(void *arg) {
                         pthread_mutex_unlock(&c->mu);
                     }
                 }
+                if (has_hc) {
+                    uint64_t live_mt = 0ULL;
+                    if (aerovm_get_live_mtime(m, &live_mt) && live_mt > cl_copy.mtime) {
+                        cl_copy.mtime = live_mt;
+                    }
+                }
                 memset(&res, 0, sizeof(res));
                 rc = aerovm_run_slice(m, hart, step_budget, has_hc ? &cl_copy : NULL, &res);
                 if (res.steps_executed > 0) {
@@ -966,6 +981,9 @@ static void *control_mt_hart_main(void *arg) {
                     }
                 }
                 if (rc != AEROVM_EXIT_BUDGET || hit_lf_max) break;
+                if (is_overcommit && aerovm_consume_ple_yield(m, hart)) {
+                    sched_yield();
+                }
             }
             pthread_mutex_lock(&c->mu);
             (void)control_drain_input_locked(c);
@@ -1037,25 +1055,25 @@ static void *control_mt_hart_main(void *arg) {
                 pthread_mutex_unlock(&c->mu);
                 break;
             }
-            bool had_my_wake = ((sh->wake_pending_mask & bit) != 0U);
+            bool had_my_wake = ((sh->wake_pending_mask & bit) != 0ULL);
             if (had_my_wake) {
                 sh->wake_pending_mask &= ~bit;
                 control_mt_broadcast_all_locked(c, sh);
             }
             if (!had_my_wake &&
-                ((sh->wake_pending_mask & ~bit) & control_mt_started_mask_locked(c)) != 0U) {
+                ((sh->wake_pending_mask & ~bit) & control_mt_started_mask_locked(c)) != 0ULL) {
                 control_mt_broadcast_all_locked(c, sh);
                 control_mt_cond_wait_ns(c, sh, hart, 1000000ULL);
                 pthread_mutex_unlock(&c->mu);
                 continue;
             }
             sh->pending_start_mask &= ~bit;
-            if ((sh->pending_start_mask & ~bit) != 0U) {
-                uint32_t active_mask = control_mt_started_mask_locked(c);
+            if ((sh->pending_start_mask & ~bit) != 0ULL) {
+                uint64_t active_mask = control_mt_started_mask_locked(c);
                 sh->pending_start_mask &= active_mask;
                 int64_t floor_steps = (int64_t)c->chunk_steps * 2;
                 if (floor_steps < 2048) floor_steps = 2048;
-                if ((sh->pending_start_mask & ~bit) != 0U && sh->budget_remaining <= floor_steps) {
+                if ((sh->pending_start_mask & ~bit) != 0ULL && sh->budget_remaining <= floor_steps) {
                     control_mt_broadcast_all_locked(c, sh);
                     control_mt_cond_wait_ns(c, sh, hart, 2000000ULL);
                     pthread_mutex_unlock(&c->mu);
@@ -1154,9 +1172,9 @@ static void *control_mt_hart_main(void *arg) {
                 break;
             }
             if (c->max_steps < INT64_MAX) {
-                uint32_t started = control_mt_started_mask_locked(c);
+                uint64_t started = control_mt_started_mask_locked(c);
                 for (uint32_t h = 0U; h < sh->num_harts; ++h) {
-                    uint32_t hbit = 1U << h;
+                    uint64_t hbit = 1ULL << h;
                     if (h == hart || (started & hbit) == 0U) continue;
                     if (control_mt_hart_wakeable_locked(c, sh, h)) {
                         sh->wake_pending_mask |= hbit;
@@ -1183,7 +1201,7 @@ static void *control_mt_hart_main(void *arg) {
                     (void)control_sync_plic_mips(c);
                     control_mt_wake_waiting_locked(c, sh);
                 }
-                uint32_t started = control_mt_started_mask_locked(c);
+                uint64_t started = control_mt_started_mask_locked(c);
                 if (started == 0U) {
                     control_mt_set_exit_locked(c, sh, 0, 0ULL, false, true, false);
                     stop_here = true;
@@ -1205,12 +1223,12 @@ static void *control_mt_hart_main(void *arg) {
                 if (sh->wallclock) {
                     uint64_t now = control_mt_now_locked(c, sh);
                     uint64_t self_next = control_hart_earliest_deadline(c, hart);
-                    bool all_waiting = (started != 0U && (sh->wfi_mask & started) == started);
+                    bool all_waiting = (started != 0ULL && (sh->wfi_mask & started) == started);
                     uint64_t next = self_next;
                     if (all_waiting) {
                         next = UINT64_MAX;
                         for (uint32_t h = 0U; h < sh->num_harts && h < CONTROL_MAX_HARTS; ++h) {
-                            if ((started & (1U << h)) == 0U) continue;
+                            if ((started & (1ULL << h)) == 0ULL) continue;
                             uint64_t hd = control_hart_earliest_deadline(c, h);
                             if (hd < next) next = hd;
                         }
@@ -1226,7 +1244,14 @@ static void *control_mt_hart_main(void *arg) {
                     }
                     if (next <= now) {
                         control_mt_wake_waiting_locked(c, sh);
-                        continue;
+                        if (control_mt_hart_wakeable_locked(c, sh, hart)) {
+                            continue;
+                        }
+                        if (self_next == UINT64_MAX) {
+                            control_mt_hart_wait_locked(c, sh, hart);
+                            continue;
+                        }
+                        next = (self_next > now) ? self_next : (now + 1000ULL);
                     }
                     uint64_t wait_ticks = next - now;
                     uint64_t wait_ns = wait_ticks > (UINT64_MAX / 100ULL)
@@ -1241,11 +1266,11 @@ static void *control_mt_hart_main(void *arg) {
                     (void)control_sync_plic_mips(c);
                     continue;
                 }
-                if (c->wfi_wait && started != 0U && (sh->wfi_mask & started) == started) {
+                if (c->wfi_wait && started != 0ULL && (sh->wfi_mask & started) == started) {
                     uint64_t now = control_global_mtime(c);
                     uint64_t next = UINT64_MAX;
                     for (uint32_t h = 0U; h < sh->num_harts && h < CONTROL_MAX_HARTS; ++h) {
-                        if ((started & (1U << h)) == 0U) continue;
+                        if ((started & (1ULL << h)) == 0ULL) continue;
                         uint64_t hd = control_hart_earliest_deadline(c, h);
                         if (hd < next) next = hd;
                     }
@@ -1307,6 +1332,7 @@ static int control_run_mt(aerovm_control_t *control, aerovm_control_result_t *ou
     sh.budget_remaining = control->max_steps;
     sh.result_set = false;
     sh.wallclock = control_wallclock_requested(control);
+    aerovm_set_overcommit_hint(control->machine, nh > aerovm_host_online_cpus());
     sh.last_poll_ns = aerovm_host_monotonic_ns();
     for (uint32_t h = 0U; h < nh; ++h) {
         if (pthread_cond_init(&sh.hart_cv[h], NULL) == 0) {

@@ -919,12 +919,12 @@ static inline bool rv64_sbi_try_fast_ecall(aerovm_cpu_t *ctx, uint64_t insn_len,
             return true;
         }
         uint32_t nh = m->num_harts;
-        uint32_t selected = 0U;
+        uint64_t selected = 0ULL;
         if (eid == AEROVM_SBI_EID_SPI) {
             uint64_t hmask = ctx->regs[10];
             uint64_t hbase = ctx->regs[11];
             if (hbase == ~0ULL) {
-                selected = (nh >= 32U) ? 0xFFFFFFFFU : ((1U << nh) - 1U);
+                selected = (nh >= 64U) ? ~0ULL : ((1ULL << nh) - 1ULL);
             } else if (hmask != 0ULL) {
                 if (hbase >= (uint64_t)nh) {
                     ctx->regs[10] = (uint64_t)AEROVM_SBI_ERR_INVALID_PARAM;
@@ -941,8 +941,9 @@ static inline bool rv64_sbi_try_fast_ecall(aerovm_cpu_t *ctx, uint64_t insn_len,
                     ctx->sbi.fastpath_calls++;
                     return true;
                 }
-                for (uint32_t b = 0U; b < max_b && b < 32U; ++b) {
-                    if (((hmask >> b) & 1ULL) != 0ULL) selected |= (1U << ((uint32_t)hbase + b));
+                for (uint32_t b = 0U; b < max_b && b < 64U; ++b) {
+                    uint32_t th = (uint32_t)hbase + b;
+                    if (((hmask >> b) & 1ULL) != 0ULL && th < 64U) selected |= (1ULL << th);
                 }
             }
         } else {
@@ -958,14 +959,14 @@ static inline bool rv64_sbi_try_fast_ecall(aerovm_cpu_t *ctx, uint64_t insn_len,
                 mask = 0ULL;
                 for (unsigned bi = 0U; bi < 8U; ++bi) mask |= (uint64_t)mb[bi] << (8U * bi);
             }
-            for (uint32_t h = 0U; h < nh && h < 32U; ++h) {
-                if (((mask >> h) & 1ULL) != 0ULL) selected |= (1U << h);
+            for (uint32_t h = 0U; h < nh && h < 64U; ++h) {
+                if (((mask >> h) & 1ULL) != 0ULL) selected |= (1ULL << h);
             }
         }
-        if (selected != 0U) {
+        if (selected != 0ULL) {
             rv64_sbi_record_pmu_fw_event(ctx, AEROVM_SBI_PMU_FW_IPI_SENT);
             for (uint32_t h = 0U; h < nh; ++h) {
-                if ((selected & (1U << h)) == 0U || m->harts[h] == NULL) continue;
+                if (h >= 64U || (selected & (1ULL << h)) == 0ULL || m->harts[h] == NULL) continue;
                 aerovm_cpu_t *dst = m->harts[h];
                 rv64_mip_update_atomic(dst, RV_MIP_SSIP, 0ULL);
                 if (h == ctx->hart_id) {
@@ -995,7 +996,7 @@ static inline bool rv64_sbi_try_fast_ecall(aerovm_cpu_t *ctx, uint64_t insn_len,
         if (nh > 1U && __atomic_load_n(&m->mttcg_active, __ATOMIC_ACQUIRE) == 0U) {
             return false; /* Single-threaded multi-hart harness: let control_apply_fences flush directly */
         }
-        uint32_t selected = 0U;
+        uint64_t selected = 0ULL;
         uint32_t rmask = 0U;
         uint64_t rva = 0ULL, rsize = 0ULL;
         uint32_t sent_ev = AEROVM_SBI_PMU_FW_SFENCE_VMA_SENT;
@@ -1010,7 +1011,7 @@ static inline bool rv64_sbi_try_fast_ecall(aerovm_cpu_t *ctx, uint64_t insn_len,
             }
             uint64_t a0 = ctx->regs[10], a1 = ctx->regs[11], a2 = ctx->regs[12], a3 = ctx->regs[13], a4 = ctx->regs[14];
             if (a1 == ~0ULL) {
-                selected = (nh >= 32U) ? 0xFFFFFFFFU : ((1U << nh) - 1U);
+                selected = (nh >= 64U) ? ~0ULL : ((1ULL << nh) - 1ULL);
             } else if (a0 != 0ULL) {
                 if (a1 >= (uint64_t)nh || ((nh - (uint32_t)a1) < 64U && (a0 >> (nh - (uint32_t)a1)) != 0ULL)) {
                     ctx->regs[10] = (uint64_t)AEROVM_SBI_ERR_INVALID_PARAM;
@@ -1020,13 +1021,14 @@ static inline bool rv64_sbi_try_fast_ecall(aerovm_cpu_t *ctx, uint64_t insn_len,
                     return true;
                 }
                 uint32_t max_b = nh - (uint32_t)a1;
-                for (uint32_t b = 0U; b < max_b && b < 32U; ++b) {
-                    if (((a0 >> b) & 1ULL) != 0ULL) selected |= (1U << ((uint32_t)a1 + b));
+                for (uint32_t b = 0U; b < max_b && b < 64U; ++b) {
+                    uint32_t th = (uint32_t)a1 + b;
+                    if (((a0 >> b) & 1ULL) != 0ULL && th < 64U) selected |= (1ULL << th);
                 }
             }
             if (fid >= 3ULL) {
                 for (uint32_t h = 0U; h < nh; ++h) {
-                    if (selected != 0U && (selected & (1U << h)) == 0U) continue;
+                    if (selected != 0ULL && (h >= 64U || (selected & (1ULL << h)) == 0ULL)) continue;
                     if (m->harts[h] == NULL || (m->harts[h]->misa & (1ULL << 7)) == 0ULL) {
                         ctx->regs[10] = (uint64_t)AEROVM_SBI_ERR_NOT_SUPPORTED;
                         ctx->regs[11] = 0ULL;
@@ -1077,8 +1079,8 @@ static inline bool rv64_sbi_try_fast_ecall(aerovm_cpu_t *ctx, uint64_t insn_len,
                 mask = 0ULL;
                 for (unsigned bi = 0U; bi < 8U; ++bi) mask |= (uint64_t)mb[bi] << (8U * bi);
             }
-            for (uint32_t h = 0U; h < nh && h < 32U; ++h) {
-                if (((mask >> h) & 1ULL) != 0ULL) selected |= (1U << h);
+            for (uint32_t h = 0U; h < nh && h < 64U; ++h) {
+                if (((mask >> h) & 1ULL) != 0ULL) selected |= (1ULL << h);
             }
             rmask = RV_RFENCE_SFENCE_VMA_ALL |
                     ((eid == AEROVM_SBI_EID_LEGACY_REMOTE_FENCE_I) ? RV_RFENCE_FENCE_I : 0U);
@@ -1089,13 +1091,13 @@ static inline bool rv64_sbi_try_fast_ecall(aerovm_cpu_t *ctx, uint64_t insn_len,
                                  : AEROVM_SBI_PMU_FW_SFENCE_VMA_ASID_SENT);
         }
 
-        if (selected != 0U) {
+        if (selected != 0ULL) {
             rv64_sbi_record_pmu_fw_event(ctx, sent_ev);
             uint32_t wait_hart[RV_MAX_HARTS];
             uint64_t wait_seq[RV_MAX_HARTS];
             uint32_t nwait = 0U;
             for (uint32_t h = 0U; h < nh; ++h) {
-                if ((selected & (1U << h)) == 0U || m->harts[h] == NULL) continue;
+                if (h >= 64U || (selected & (1ULL << h)) == 0ULL || m->harts[h] == NULL) continue;
                 aerovm_cpu_t *dst = m->harts[h];
                 rv64_sbi_record_pmu_fw_event(dst, sent_ev + 1U);
                 if (h == ctx->hart_id) {

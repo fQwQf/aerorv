@@ -122,6 +122,9 @@ typedef struct {
     bool is_self_loop;
     bool is_single_step;
     bool is_smp;
+    bool is_shared_smp;
+    bool is_overcommit;
+    bool is_poll_spin_loop;
     uint8_t fused_lr_sc[AEROVM_JIT_IR_MAX_INSNS]; /* 1=fused LR/LL, 2=fused SC */
 
     /* Dynamic GPR allocator state (7 slots) */

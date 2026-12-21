@@ -397,6 +397,7 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
                 }
             }
             la64_jit_fill_canonical(in, cur_pc, page_base_va, fence_ir);
+            if (hint == 0U) in->jal_link_off = 0x800DU;
             return;
         }
         if (hi17_m == 0x70E5U) { /* IBAR -> canonical FENCE.I */

@@ -97,19 +97,17 @@ uint64_t aerovm_sbi_probe_extension(const aerovm_machine_t *machine, uint64_t ei
  * ========================================================================== */
 
 int64_t aerovm_sbi_resolve_hart_mask(uint64_t hart_mask, uint64_t hart_mask_base,
-                                      uint32_t num_harts, uint32_t *out_selected_mask) {
-    if (out_selected_mask != NULL) *out_selected_mask = 0U;
+                                      uint32_t num_harts, uint64_t *out_selected_mask) {
+    if (out_selected_mask != NULL) *out_selected_mask = 0ULL;
     if (num_harts == 0U) return AEROVM_SBI_ERR_INVALID_PARAM;
 
     if (hart_mask_base == ~0ULL) {
         if (out_selected_mask != NULL) {
-            *out_selected_mask = (num_harts >= 32U) ? 0xFFFFFFFFU : ((1U << num_harts) - 1U);
+            *out_selected_mask = (num_harts >= 64U) ? ~0ULL : ((1ULL << num_harts) - 1ULL);
         }
         return AEROVM_SBI_SUCCESS;
     }
 
-    /* binary-encoding.adoc §3.3: when hart_mask == 0, no hartids are constructed,
-     * so hart_mask_base does not need to be a valid hartid. */
     if (hart_mask == 0ULL) {
         return AEROVM_SBI_SUCCESS;
     }
@@ -124,11 +122,11 @@ int64_t aerovm_sbi_resolve_hart_mask(uint64_t hart_mask, uint64_t hart_mask_base
     }
 
     if (out_selected_mask != NULL) {
-        uint32_t sel = 0U;
-        for (uint32_t b = 0U; b < max_valid_bits && b < 32U; ++b) {
+        uint64_t sel = 0ULL;
+        for (uint32_t b = 0U; b < max_valid_bits && b < 64U; ++b) {
             if (((hart_mask >> b) & 1ULL) != 0ULL) {
                 uint32_t h = (uint32_t)hart_mask_base + b;
-                if (h < 32U) sel |= (1U << h);
+                if (h < 64U) sel |= (1ULL << h);
             }
         }
         *out_selected_mask = sel;
@@ -148,12 +146,12 @@ static bool sbi_is_valid_exec_pa(const aerovm_machine_t *machine, uint32_t targe
 }
 
 static void sbi_record_pmu_to_mask(aerovm_machine_t *machine, uint32_t calling_hart,
-                                   uint32_t selected_mask, uint32_t sent_ev, uint32_t recv_ev) {
-    if (selected_mask == 0U) return;
+                                   uint64_t selected_mask, uint32_t sent_ev, uint32_t recv_ev) {
+    if (selected_mask == 0ULL) return;
     aerovm_sbi_record_pmu_fw_internal(machine, calling_hart, sent_ev);
     uint32_t nh = aerovm_num_harts(machine);
-    for (uint32_t h = 0U; h < nh && h < 32U; ++h) {
-        if ((selected_mask & (1U << h)) != 0U) {
+    for (uint32_t h = 0U; h < nh && h < 64U; ++h) {
+        if ((selected_mask & (1ULL << h)) != 0ULL) {
             aerovm_sbi_record_pmu_fw_internal(machine, h, recv_ev);
         }
     }
@@ -205,11 +203,11 @@ static aerovm_sbi_outcome_t sbi_handle_legacy(aerovm_machine_t *machine, uint32_
                 for (unsigned i = 0U; i < 8U; ++i) mask |= (uint64_t)b[i] << (8U * i);
             }
             uint32_t nh = aerovm_num_harts(machine);
-            uint32_t sel = 0U;
-            for (uint32_t h = 0U; h < nh && h < 32U; ++h) {
+            uint64_t sel = 0ULL;
+            for (uint32_t h = 0U; h < nh && h < 64U; ++h) {
                 if (((mask >> h) & 1ULL) != 0ULL) {
                     aerovm_update_mip_bits(machine, h, MIP_SSIP, 0ULL);
-                    sel |= (1U << h);
+                    sel |= (1ULL << h);
                 }
             }
             sbi_record_pmu_to_mask(machine, hart, sel,
@@ -230,9 +228,9 @@ static aerovm_sbi_outcome_t sbi_handle_legacy(aerovm_machine_t *machine, uint32_
                 for (unsigned i = 0U; i < 8U; ++i) mask |= (uint64_t)b[i] << (8U * i);
             }
             uint32_t nh = aerovm_num_harts(machine);
-            uint32_t sel = 0U;
-            for (uint32_t h = 0U; h < nh && h < 32U; ++h) {
-                if (((mask >> h) & 1ULL) != 0ULL) sel |= (1U << h);
+            uint64_t sel = 0ULL;
+            for (uint32_t h = 0U; h < nh && h < 64U; ++h) {
+                if (((mask >> h) & 1ULL) != 0ULL) sel |= (1ULL << h);
             }
             uint32_t rmask = AEROVM_RFENCE_SFENCE_VMA_ALL |
                              ((eid == AEROVM_SBI_EID_LEGACY_REMOTE_FENCE_I) ? AEROVM_RFENCE_FENCE_I : 0U);
@@ -266,17 +264,15 @@ static void sbi_handle_rfnc(aerovm_machine_t *machine, uint32_t hart, uint64_t f
         return;
     }
     uint32_t nh = aerovm_num_harts(machine);
-    uint32_t selected = 0U;
+    uint64_t selected = 0ULL;
     int64_t merr = aerovm_sbi_resolve_hart_mask(a0, a1, nh, &selected);
     if (merr != AEROVM_SBI_SUCCESS) {
         *out_err = merr;
         return;
     }
-    /* ext-rfence.adoc Tables 4..7: HFENCE.GVMA* / HFENCE.VVMA* (FID 3..6) require
-     * Hypervisor extension ('H', misa bit 7) on target harts; return NOT_SUPPORTED when absent. */
     if (fid >= 3ULL) {
-        for (uint32_t h = 0U; h < nh && h < 32U; ++h) {
-            if (selected != 0U && (selected & (1U << h)) == 0U) continue;
+        for (uint32_t h = 0U; h < nh && h < 64U; ++h) {
+            if (selected != 0ULL && (selected & (1ULL << h)) == 0ULL) continue;
             uint64_t misa = aerovm_read_csr_debug(machine, h, 0x301U);
             if ((misa & (1ULL << 7)) == 0ULL) {
                 *out_err = AEROVM_SBI_ERR_NOT_SUPPORTED;
@@ -309,7 +305,7 @@ static void sbi_handle_rfnc(aerovm_machine_t *machine, uint32_t hart, uint64_t f
     } else {
         rmask = AEROVM_RFENCE_SFENCE_VMA_ALL;
     }
-    if (ops && ops->apply_rfence && selected != 0U) {
+    if (ops && ops->apply_rfence && selected != 0ULL) {
         ops->apply_rfence(ops->platform_user, hart, selected, rmask, a2, a3);
     }
 
@@ -605,13 +601,13 @@ aerovm_sbi_outcome_t aerovm_sbi_dispatch(aerovm_machine_t *machine, uint32_t har
             if (fid != 0ULL) {
                 ret_err = AEROVM_SBI_ERR_NOT_SUPPORTED;
             } else {
-                uint32_t selected = 0U;
+                uint64_t selected = 0ULL;
                 ret_err = aerovm_sbi_resolve_hart_mask(a0, a1, aerovm_num_harts(machine), &selected);
                 if (ret_err == AEROVM_SBI_SUCCESS) {
                     const uint64_t MIP_SSIP = (1ULL << 1);
                     uint32_t nh = aerovm_num_harts(machine);
-                    for (uint32_t h = 0U; h < nh && h < 32U; ++h) {
-                        if ((selected & (1U << h)) != 0U) {
+                    for (uint32_t h = 0U; h < nh && h < 64U; ++h) {
+                        if ((selected & (1ULL << h)) != 0ULL) {
                             aerovm_update_mip_bits(machine, h, MIP_SSIP, 0ULL);
                         }
                     }

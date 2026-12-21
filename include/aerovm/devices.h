@@ -39,6 +39,12 @@ void aerovm_plic_export_state(const aerovm_plic_t *plic, uint32_t priorities[64]
 void aerovm_plic_import_state(aerovm_plic_t *plic, const uint32_t priorities[64],
                                const uint64_t enables[16], const uint32_t thresholds[16],
                                uint64_t levels, uint64_t pending, uint64_t claimed);
+void aerovm_plic_export_contexts(const aerovm_plic_t *plic, uint32_t priorities[64],
+                                  uint64_t *enables, uint32_t *thresholds, size_t max_contexts,
+                                  uint64_t *levels, uint64_t *pending, uint64_t *claimed);
+void aerovm_plic_import_contexts(aerovm_plic_t *plic, const uint32_t priorities[64],
+                                  const uint64_t *enables, const uint32_t *thresholds, size_t max_contexts,
+                                  uint64_t levels, uint64_t pending, uint64_t claimed);
 
 /* Loongson LIOINTC 32-source local I/O interrupt controller & LA64 low-RAM-safe SoC MMIO map */
 #define AEROVM_LIOINTC_BASE_ADDR     0x1FE01400ULL
@@ -215,11 +221,11 @@ void aerovm_clint_dev_tick(aerovm_clint_dev_t *clint, uint64_t delta_ticks);
 typedef struct aerovm_clint_state {
     uint64_t mtime;
     uint32_t num_harts;
-    uint64_t mtimecmp[16];
-    uint64_t stimecmp[16];
-    uint8_t sbi_timer_armed[16];
-    uint8_t msip[16];
-    uint8_t sbi_ipi[16];
+    uint64_t mtimecmp[64];
+    uint64_t stimecmp[64];
+    uint8_t sbi_timer_armed[64];
+    uint8_t msip[64];
+    uint8_t sbi_ipi[64];
 } aerovm_clint_state_t;
 void aerovm_clint_dev_export_state(const aerovm_clint_dev_t *clint, aerovm_clint_state_t *out);
 bool aerovm_clint_dev_import_state(aerovm_clint_dev_t *clint, const aerovm_clint_state_t *st);

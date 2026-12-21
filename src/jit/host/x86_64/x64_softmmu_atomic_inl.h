@@ -138,7 +138,22 @@ static void jit_emit_self_loop_backedge(jit_ctx_t *jc) {
     emit_alu_r64_imm(b, ALU_EXT_SUB, X64_R12, (int32_t)jc->tb_count);
     uint32_t jl_exit = emit_jcc_rel32_placeholder(b, X64_CC_L);
     emit_cmp_m32_imm(b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, async_exit_flags), 0);
-    emit_jcc_to(b, X64_CC_E, jc->tb_body_off);
+    if (jc->is_poll_spin_loop) {
+        uint32_t jne_async = emit_jcc_rel32_placeholder(b, X64_CC_NE);
+        /* sub byte ptr [rbx + ple_spin_cnt], 1 (80 AB disp32 01); jnz tb_body_off */
+        emit_u8(b, 0x80U);
+        emit_u8(b, 0xABU);
+        emit_u32(b, (uint32_t)offsetof(aerovm_cpu_t, ple_spin_cnt));
+        emit_u8(b, 1U);
+        emit_jcc_to(b, X64_CC_NE, jc->tb_body_off);
+        /* 16 invariant spin iterations elapsed without memory change: request directed host yield! */
+        emit_mov_m8_imm8(b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, ple_yield_hint), 1U);
+        if (JIT_LIKELY(!b->overflow)) {
+            patch_rel32(b->buf, jne_async, b->pos);
+        }
+    } else {
+        emit_jcc_to(b, X64_CC_E, jc->tb_body_off);
+    }
     if (JIT_LIKELY(!b->overflow)) {
         patch_rel32(b->buf, jl_exit, b->pos);
     }
@@ -192,6 +207,17 @@ static void jit_emit_chainable_exit_delta(jit_ctx_t *jc, int64_t target_delta, b
 
     bool same_page = !jc->is_cross_page_tb && (target_delta >= 0LL && target_delta < 4096LL);
     if (same_page) {
+        if (jc->is_shared_smp) {
+            /* Pad so the 20B exit sequence sits within one 64B cacheline AND the 4-byte
+             * rel32 operand after 0xE9 is naturally 4-byte aligned for atomic patching! */
+            uint32_t rem64 = 64U - (b->pos & 63U);
+            if (JIT_UNLIKELY(rem64 < 24U)) {
+                for (uint32_t pad = 0U; pad < rem64; ++pad) emit_u8(b, 0x90U);
+            }
+            while (((b->pos + 1U) & 3U) != 0U) {
+                emit_u8(b, 0x90U);
+            }
+        }
         (void)emit_jmp_rel32_placeholder(b); /* patch_off is at (ret_addr - code_buf - 19)! */
         uint32_t packed = (jc->tb_flags << 12) | (uint32_t)(target_delta & 0xFFFLL);
         emit_mov_r32_imm32(b, X64_RAX, packed);       /* 5B */
@@ -203,7 +229,8 @@ static void jit_emit_chainable_exit_delta(jit_ctx_t *jc, int64_t target_delta, b
     bool fetch_sv39 = (jc->priv != RV_PRIV_M) && ((jc->tb_flags & TB_FLAG_SV39) != 0U);
     int64_t page_delta = target_delta & ~0xFFFLL;
     uint32_t page_off = (uint32_t)(target_delta & 0xFFFLL);
-    bool allow_cross_chain = (!fetch_sv39 || (jc->pa_page1 & RV_JIT_ROM_PAGE_FLAG) == 0U) &&
+    bool allow_cross_chain = !jc->is_shared_smp &&
+                             (!fetch_sv39 || (jc->pa_page1 & RV_JIT_ROM_PAGE_FLAG) == 0U) &&
                              fit_i32((uint64_t)page_delta);
     if (allow_cross_chain) {
         if (page_delta != 0LL) {

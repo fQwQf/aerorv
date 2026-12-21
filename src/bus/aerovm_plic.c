@@ -6,8 +6,8 @@
 #include <string.h>
 
 #define PLIC_NUM_SOURCES 64
-#define PLIC_MAX_HARTS 16
-#define PLIC_NUM_CONTEXTS 32
+#define PLIC_MAX_HARTS 64
+#define PLIC_NUM_CONTEXTS 128
 #define PLIC_PENDING_OFFSET 0x0001000ULL
 #define PLIC_PENDING_HI_OFFSET 0x0001004ULL
 #define PLIC_ENABLE_BASE_OFFSET 0x0002000ULL
@@ -285,27 +285,29 @@ void aerovm_plic_reset(aerovm_plic_t *plic) {
     plic->state_version++;
 }
 
-void aerovm_plic_export_state(const aerovm_plic_t *plic, uint32_t priorities[64],
-                               uint64_t enables[16], uint32_t thresholds[16],
-                               uint64_t *levels, uint64_t *pending, uint64_t *claimed) {
+void aerovm_plic_export_contexts(const aerovm_plic_t *plic, uint32_t priorities[64],
+                                  uint64_t *enables, uint32_t *thresholds, size_t max_contexts,
+                                  uint64_t *levels, uint64_t *pending, uint64_t *claimed) {
     if (plic == NULL) return;
     if (priorities != NULL) memcpy(priorities, plic->priorities, sizeof(plic->priorities));
-    if (enables != NULL) memset(enables, 0, 16U * sizeof(uint64_t));
-    if (enables != NULL) {
-        for (int i = 0; i < plic->num_contexts; ++i) enables[i] = plic->enables[i];
+    size_t lim = (size_t)plic->num_contexts;
+    if (lim > max_contexts) lim = max_contexts;
+    if (enables != NULL && max_contexts > 0U) {
+        memset(enables, 0, max_contexts * sizeof(uint64_t));
+        for (size_t i = 0U; i < lim; ++i) enables[i] = plic->enables[i];
     }
-    if (thresholds != NULL) memset(thresholds, 0, 16U * sizeof(uint32_t));
-    if (thresholds != NULL) {
-        for (int i = 0; i < plic->num_contexts; ++i) thresholds[i] = plic->thresholds[i];
+    if (thresholds != NULL && max_contexts > 0U) {
+        memset(thresholds, 0, max_contexts * sizeof(uint32_t));
+        for (size_t i = 0U; i < lim; ++i) thresholds[i] = plic->thresholds[i];
     }
     if (levels != NULL) *levels = plic->irq_levels;
     if (pending != NULL) *pending = plic->irq_pending;
     if (claimed != NULL) *claimed = plic->irq_claimed;
 }
 
-void aerovm_plic_import_state(aerovm_plic_t *plic, const uint32_t priorities[64],
-                               const uint64_t enables[16], const uint32_t thresholds[16],
-                               uint64_t levels, uint64_t pending, uint64_t claimed) {
+void aerovm_plic_import_contexts(aerovm_plic_t *plic, const uint32_t priorities[64],
+                                  const uint64_t *enables, const uint32_t *thresholds, size_t max_contexts,
+                                  uint64_t levels, uint64_t pending, uint64_t claimed) {
     if (plic == NULL) return;
     memset(plic->priorities, 0, sizeof(plic->priorities));
     if (priorities != NULL) {
@@ -314,17 +316,31 @@ void aerovm_plic_import_state(aerovm_plic_t *plic, const uint32_t priorities[64]
     }
     memset(plic->enables, 0, sizeof(plic->enables));
     memset(plic->thresholds, 0, sizeof(plic->thresholds));
+    size_t lim = (size_t)plic->num_contexts;
+    if (lim > max_contexts) lim = max_contexts;
     if (enables != NULL) {
-        for (int i = 0; i < plic->num_contexts; ++i) plic->enables[i] = enables[i] & ~1ULL;
+        for (size_t i = 0U; i < lim; ++i) plic->enables[i] = enables[i] & ~1ULL;
     }
     if (thresholds != NULL) {
-        for (int i = 0; i < plic->num_contexts; ++i) plic->thresholds[i] = thresholds[i];
+        for (size_t i = 0U; i < lim; ++i) plic->thresholds[i] = thresholds[i];
     }
     memset(plic->last_mip, 0, sizeof(plic->last_mip));
     plic->irq_levels = levels & ~1ULL;
     plic->irq_pending = pending & ~1ULL;
     plic->irq_claimed = claimed & ~1ULL;
     plic->state_version++;
+}
+
+void aerovm_plic_export_state(const aerovm_plic_t *plic, uint32_t priorities[64],
+                               uint64_t enables[16], uint32_t thresholds[16],
+                               uint64_t *levels, uint64_t *pending, uint64_t *claimed) {
+    aerovm_plic_export_contexts(plic, priorities, enables, thresholds, 16U, levels, pending, claimed);
+}
+
+void aerovm_plic_import_state(aerovm_plic_t *plic, const uint32_t priorities[64],
+                               const uint64_t enables[16], const uint32_t thresholds[16],
+                               uint64_t levels, uint64_t pending, uint64_t claimed) {
+    aerovm_plic_import_contexts(plic, priorities, enables, thresholds, 16U, levels, pending, claimed);
 }
 
 /* ========================================================================== */
@@ -378,6 +394,7 @@ static void liointc_write32(aerovm_plic_t *p, uint64_t off, uint32_t val) {
         p->liointc_route[base + 1U] = (uint8_t)(val >> 8);
         p->liointc_route[base + 2U] = (uint8_t)(val >> 16);
         p->liointc_route[base + 3U] = (uint8_t)(val >> 24);
+        p->state_version++;
         return;
     }
     switch (off & ~3ULL) {
@@ -394,7 +411,10 @@ static void liointc_mmio_write(void *ctx, uint64_t off, uint32_t width, uint64_t
     aerovm_liointc_t *l = (aerovm_liointc_t *)ctx;
     if (l == NULL || l->plic == NULL) return;
     if (width == 1U && off < 0x20ULL) {
-        l->plic->liointc_route[off] = (uint8_t)value;
+        if (l->plic->liointc_route[off] != (uint8_t)value) {
+            l->plic->liointc_route[off] = (uint8_t)value;
+            l->plic->state_version++;
+        }
         return;
     }
     if (width == 4U) {

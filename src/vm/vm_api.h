@@ -219,6 +219,24 @@ uint32_t aerovm_num_harts(const aerovm_machine_t *machine) {
     return (machine != NULL && machine->m != NULL) ? machine->m->num_harts : 0U;
 }
 
+void aerovm_set_overcommit_hint(aerovm_machine_t *machine, bool overcommit) {
+    if (machine != NULL && machine->m != NULL) {
+        __atomic_store_n(&machine->m->is_overcommit, overcommit ? 1U : 0U, __ATOMIC_RELEASE);
+    }
+}
+
+bool aerovm_consume_ple_yield(aerovm_machine_t *machine, uint32_t hart) {
+    if (machine == NULL || machine->m == NULL || hart >= machine->m->num_harts) return false;
+    aerovm_cpu_t *ctx = machine->m->harts[hart];
+    if (ctx == NULL || ctx->ple_yield_hint == 0U) return false;
+    ctx->ple_yield_hint = 0U;
+    return true;
+}
+
+uint32_t aerovm_host_online_cpus(void) {
+    return rv_host_online_cpus();
+}
+
 void aerovm_reset(aerovm_machine_t *machine, uint32_t hart, uint64_t entry_pc) {
     aerovm_cpu_t *ctx = aerovm_hart_ptr(machine, hart);
     if (ctx == NULL) {

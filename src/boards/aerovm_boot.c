@@ -29,7 +29,7 @@ static void wr64(uint8_t *p, uint64_t v) { wr32(p, (uint32_t)v); wr32(p + 4, (ui
  * in one 4 KiB page at `efi_page_pa` so both EFI-stubbed and direct FDT LA64 kernels boot! */
 static bool la64_write_efi_boot_page(aerovm_machine_t *machine, uint64_t efi_page_pa,
                                      uint64_t dtb_pa, uint64_t initrd_start, uint64_t initrd_end,
-                                     const char *bootargs,
+                                     uint64_t high_ram_end, const char *bootargs,
                                      uint64_t *out_cmdline_pa, uint64_t *out_systab_pa) {
     uint8_t page[4096];
     memset(page, 0, sizeof(page));
@@ -88,19 +88,35 @@ static bool la64_write_efi_boot_page(aerovm_machine_t *machine, uint64_t efi_pag
     /* 0x580: efi_rt_properties_table_t { version=1, length=8, runtime_services_supported=0 } */
     wr32(page + 0x580, 0x00080001U);
     wr32(page + 0x584, 0x00000000U);
-    /* 0x600: linux_efi_memmap header + 1 EFI_CONVENTIONAL_MEMORY (type=7, WB=0x8) descriptor */
+    /* 0x600: linux_efi_memmap header + primary Low RAM + non-RO High RAM aux regions */
+    (void)high_ram_end;
     uint64_t ram_base = aerovm_ram_base(machine);
     uint64_t ram_pages = (efi_page_pa > ram_base) ? ((efi_page_pa - ram_base) >> 12) : 0ULL;
-    wr64(page + 0x600, 40ULL);              /* map_size = 1 * 40 */
-    wr64(page + 0x608, 40ULL);              /* desc_size = 40 */
-    wr32(page + 0x610, 1U);                 /* desc_ver = 1 */
-    wr64(page + 0x618, 0ULL);               /* map_key = 0 */
-    wr64(page + 0x620, 40ULL);              /* alloc_size = 40 (40-byte linux_efi_memmap hdr) */
-    wr32(page + 0x628 + 0x00, 7U);          /* EFI_CONVENTIONAL_MEMORY */
+    wr32(page + 0x628 + 0x00, 7U);          /* EFI_CONVENTIONAL_MEMORY (Low RAM < 256 MiB) */
     wr64(page + 0x628 + 0x08, ram_base);    /* phys_addr */
     wr64(page + 0x628 + 0x10, 0ULL);        /* virt_addr */
     wr64(page + 0x628 + 0x18, ram_pages);   /* num_pages */
     wr64(page + 0x628 + 0x20, 0x8ULL);      /* EFI_MEMORY_WB */
+    uint64_t ndesc = 1ULL;
+    size_t n_aux = aerovm_machine_memory_region_count(machine);
+    for (size_t ai = 0U; ai < n_aux && ndesc < 8ULL; ++ai) {
+        uint64_t ab = 0ULL, asz = 0ULL;
+        bool aro = true;
+        if (aerovm_machine_memory_region_at(machine, ai, &ab, &asz, &aro, NULL) && !aro && asz >= 4096ULL) {
+            size_t doff = 0x628U + (size_t)ndesc * 40U;
+            wr32(page + doff + 0x00, 7U);
+            wr64(page + doff + 0x08, ab);
+            wr64(page + doff + 0x10, 0ULL);
+            wr64(page + doff + 0x18, asz >> 12);
+            wr64(page + doff + 0x20, 0x8ULL);
+            ndesc++;
+        }
+    }
+    wr64(page + 0x600, ndesc * 40ULL);      /* map_size = ndesc * 40 */
+    wr64(page + 0x608, 40ULL);              /* desc_size = 40 */
+    wr32(page + 0x610, 1U);                 /* desc_ver = 1 */
+    wr64(page + 0x618, 0ULL);               /* map_key = 0 */
+    wr64(page + 0x620, ndesc * 40ULL);      /* alloc_size */
     if (!aerovm_ram_write(machine, efi_page_pa, page, sizeof(page))) return false;
     *out_cmdline_pa = efi_page_pa;
     *out_systab_pa = systab_pa;
@@ -227,7 +243,7 @@ static bool aerovm_boot_linux_image_inner(aerovm_machine_t *machine, uint32_t ha
     }
     uint32_t num_harts = cfg->num_harts ? cfg->num_harts : aerovm_num_harts(machine);
     if (num_harts < 1) num_harts = 1;
-    if (num_harts > 16) num_harts = 16;
+    if (num_harts > 64) num_harts = 64;
     bool has_initrd = (cfg->initrd != NULL && cfg->initrd_len > 0);
     aerovm_fdt_config_t fdt;
     memset(&fdt, 0, sizeof(fdt));
@@ -247,8 +263,13 @@ static bool aerovm_boot_linux_image_inner(aerovm_machine_t *machine, uint32_t ha
     uint8_t *probe = aerovm_fdt_build_for_machine(machine, &fdt, &probe_len);
     if (probe == NULL) return false;
     uint64_t boot_align = detected_la64 ? 0x10000ULL : PAGE_SIZE;
+    /* Keep LA64 boot artifacts (DTB, EFI page, initrd) inside the 0..256 MiB low-RAM window
+     * so they never collide with the 0x10000000..0x1FFFFFFF SoC MMIO aperture when RAM > 256 MiB! */
+    uint64_t low_ram_top = (detected_la64 && ram_base < 0x10000000ULL && ram_end > 0x10000000ULL)
+                               ? 0x10000000ULL
+                               : ram_end;
     uint64_t dtb_reserve = align_up(probe_len, boot_align);
-    uint64_t dtb_addr = align_down(ram_end - dtb_reserve, boot_align);
+    uint64_t dtb_addr = align_down(low_ram_top - dtb_reserve, boot_align);
     uint64_t top_reserved = detected_la64 ? (dtb_addr - boot_align) : dtb_addr;
     free(probe);
     uint64_t initrd_start = 0, initrd_end = 0;
@@ -265,14 +286,14 @@ static bool aerovm_boot_linux_image_inner(aerovm_machine_t *machine, uint32_t ha
     size_t dtb_len = 0;
     uint8_t *dtb = aerovm_fdt_build_for_machine(machine, &fdt, &dtb_len);
     if (dtb == NULL) return false;
-    if ((uint64_t)dtb_len > ram_end - dtb_addr) { free(dtb); return false; }
+    if ((uint64_t)dtb_len > low_ram_top - dtb_addr) { free(dtb); return false; }
     if (has_initrd && !aerovm_ram_write(machine, initrd_start, cfg->initrd, cfg->initrd_len)) { free(dtb); return false; }
     if (!aerovm_ram_write(machine, dtb_addr, dtb, dtb_len)) { free(dtb); return false; }
     free(dtb);
     aerovm_boot_supervisor(machine, hart, entry_pc, dtb_addr);
     if (detected_la64) {
         uint64_t cmdline_pa = 0ULL, systab_pa = 0ULL;
-        if (!la64_write_efi_boot_page(machine, top_reserved, dtb_addr, initrd_start, initrd_end, cfg->bootargs, &cmdline_pa, &systab_pa)) {
+        if (!la64_write_efi_boot_page(machine, top_reserved, dtb_addr, initrd_start, initrd_end, ram_end, cfg->bootargs, &cmdline_pa, &systab_pa)) {
             return false;
         }
         /* LoongArch64 New-World Linux entry ABI: a0=1 (efi_boot), a1=cmdline_pa, a2=efi_systab_pa */

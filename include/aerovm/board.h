@@ -47,7 +47,7 @@ uint8_t *aerovm_fdt_build_for_machine(const aerovm_machine_t *machine,
 
 /* Pure-C SiFive PLIC core (QEMU virt: 63 sources, 2 contexts per hart). */
 #define AEROVM_PLIC_NUM_SOURCES 64
-#define AEROVM_PLIC_MAX_HARTS   16
+#define AEROVM_PLIC_MAX_HARTS   64
 #define AEROVM_PLIC_BASE_ADDR   0x0C000000ULL
 #define AEROVM_PLIC_SIZE        0x04000000ULL
 #define AEROVM_MIP_SEIP         (1ULL << 9)

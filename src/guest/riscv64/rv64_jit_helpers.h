@@ -839,6 +839,7 @@ static void destroy_machine(aerovm_vm_core_t *m) {
             m->harts[h] = NULL;
         }
     }
+    rv64_jit_destroy_shared(m);
     vram_destroy_m(m);
     pflash_destroy_all_m(m);
     aux_mem_destroy_all_m(m);
@@ -882,7 +883,7 @@ static aerovm_vm_core_t *create_machine(uint64_t ramBase, uint64_t ramSize, uint
         }
     }
     m->smc_code_page_4k_len = smc_page_count_for_size(ramSize);
-    m->smc_code_page_4k = (uint16_t *)calloc(m->smc_code_page_4k_len, sizeof(uint16_t));
+    m->smc_code_page_4k = (uint64_t *)calloc(m->smc_code_page_4k_len, sizeof(uint64_t));
     m->smp_res_page_4k  = (uint16_t *)calloc(m->smc_code_page_4k_len, sizeof(uint16_t));
     m->smp_w_slot_4k    = (uint32_t *)malloc((size_t)m->smc_code_page_4k_len * sizeof(uint32_t));
     if (m->smc_code_page_4k == NULL || m->smp_res_page_4k == NULL || m->smp_w_slot_4k == NULL) {

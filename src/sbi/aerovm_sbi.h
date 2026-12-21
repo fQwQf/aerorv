@@ -30,7 +30,7 @@ typedef struct aerovm_sbi_platform_ops {
     void (*console_putc)(void *platform_user, uint8_t ch);
     int  (*console_getc)(void *platform_user);
     void (*apply_rfence)(void *platform_user, uint32_t calling_hart,
-                         uint32_t selected_hart_mask, uint32_t rfence_flags,
+                         uint64_t selected_hart_mask, uint32_t rfence_flags,
                          uint64_t start_addr, uint64_t size);
     void (*on_hart_started)(void *platform_user, uint32_t target_hart);
     void (*on_hart_stopped)(void *platform_user, uint32_t stopped_hart);
@@ -42,7 +42,7 @@ typedef struct aerovm_sbi_platform_ops {
  *   - Otherwise every set bit b in hart_mask must satisfy (hart_mask_base + b) < num_harts,
  *     else returns AEROVM_SBI_ERR_INVALID_PARAM (-3). */
 int64_t aerovm_sbi_resolve_hart_mask(uint64_t hart_mask, uint64_t hart_mask_base,
-                                      uint32_t num_harts, uint32_t *out_selected_mask);
+                                      uint32_t num_harts, uint64_t *out_selected_mask);
 
 /* Probe whether `eid` is supported by built-in SBI v3.0 or any registered custom SBI extension.
  * Returns 0 if unsupported, or a non-zero probe value (1 for standard extensions). */

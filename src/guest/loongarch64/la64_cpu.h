@@ -59,13 +59,89 @@ static void aerovm_la64_reset(aerovm_cpu_t *ctx, uint64_t entry_pc) {
     rv64_jit_invalidate_va_cache(ctx);
 }
 
+static inline void la64_extioi_lock(aerovm_vm_core_t *m) {
+    while (__atomic_exchange_n(&m->extioi_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {}
+}
+static inline void la64_extioi_unlock(aerovm_vm_core_t *m) {
+    __atomic_store_n(&m->extioi_lock, 0U, __ATOMIC_RELEASE);
+}
+
+static inline void la64_extioi_refresh_sw_ipmap_locked(aerovm_vm_core_t *m) {
+    for (uint32_t g = 0U; g < 8U; ++g) {
+        uint8_t val = (uint8_t)((m->extioi_ipmap[g >> 2] >> ((g & 3U) * 8U)) & 0xFFU);
+        /* EXTIOI_IPMAP byte bits[3:0] select HWI0..HWI3 (or bits[7:0] HWI0..HWI7); default HWI0 */
+        m->extioi_sw_ipmap[g] = (val != 0U) ? (uint8_t)__builtin_ctz((uint32_t)val) : 0U;
+    }
+}
+
+static inline uint32_t la64_extioi_decode_cpu_locked(const aerovm_vm_core_t *m, uint8_t val) {
+    if ((m->extioi_virt_config & (1U << 2)) != 0U) { /* EXTIOI_ENABLE_CPU_ENCODE (0..63+) */
+        return (uint32_t)val;
+    }
+    uint32_t core = (uint32_t)(val & 0x0FU);
+    uint32_t node = (uint32_t)((val >> 4) & 0x0FU);
+    uint32_t cid  = (core != 0U) ? (uint32_t)__builtin_ctz(core) : 0U;
+    uint32_t nid  = (node != 0U) ? (uint32_t)__builtin_ctz(node) : 0U;
+    return nid * 4U + cid;
+}
+
+static inline void la64_extioi_recompute_hwi_locked(aerovm_vm_core_t *m, aerovm_cpu_t *caller_ctx) {
+    if (m == NULL) return;
+    la64_extioi_refresh_sw_ipmap_locked(m);
+    for (uint32_t h = 0U; h < m->num_harts; ++h) {
+        aerovm_cpu_t *dst = m->harts[h];
+        if (dst == NULL) continue;
+        uint8_t mask = 0U;
+        for (uint32_t g = 0U; g < 8U; ++g) {
+            if ((m->extioi_coreisr[h][g] & m->extioi_en[g]) != 0U) {
+                mask |= (uint8_t)(1U << (m->extioi_sw_ipmap[g] & 7U));
+            }
+        }
+        uint8_t prev = __atomic_exchange_n(&dst->la64.extioi_hwi_mask, mask, __ATOMIC_SEQ_CST);
+        if (mask != prev) {
+            if (dst == caller_ctx) {
+                uint64_t hwi_bits = ((uint64_t)mask) << 2;
+                uint64_t mip = rv64_mip_load_atomic(dst);
+                if ((mip & (RV_MIP_MEIP | RV_MIP_SEIP)) != 0ULL) hwi_bits |= LA64_ESTAT_IS_HWI0;
+                dst->la64.estat = (dst->la64.estat & ~(0xFFULL << 2)) | hwi_bits;
+            } else {
+                __atomic_fetch_or(&dst->async_exit_flags, RV_EXIT_FLAG_IRQ, __ATOMIC_SEQ_CST);
+                if (caller_ctx != NULL && (mask & ~prev) != 0U && m->on_hart_wake != NULL) {
+                    m->on_hart_wake(m->on_hart_wake_user, h);
+                }
+            }
+        }
+    }
+}
+
+static void la64_extioi_set_irq_internal(aerovm_vm_core_t *m, uint32_t irq, bool high) {
+    if (m == NULL || irq >= 256U) return;
+    uint32_t w = irq >> 5;
+    uint32_t bit = 1U << (irq & 31U);
+    la64_extioi_lock(m);
+    uint32_t old_lvl = m->extioi_irq_levels[w];
+    if (high) {
+        m->extioi_irq_levels[w] |= bit;
+        uint32_t cpu = m->extioi_sw_coremap[irq];
+        if (cpu >= m->num_harts) cpu = 0U;
+        m->extioi_isr[w] |= bit;
+        m->extioi_coreisr[cpu][w] |= bit;
+    } else {
+        m->extioi_irq_levels[w] &= ~bit;
+    }
+    if (m->extioi_irq_levels[w] != old_lvl || high) {
+        la64_extioi_recompute_hwi_locked(m, NULL);
+    }
+    la64_extioi_unlock(m);
+}
+
 static inline void la64_sync_ext_irq_from_mip(aerovm_cpu_t *ctx) {
+    uint64_t hwi_bits = ((uint64_t)__atomic_load_n(&ctx->la64.extioi_hwi_mask, __ATOMIC_ACQUIRE)) << 2;
     uint64_t mip = rv64_mip_load_atomic(ctx);
     if ((mip & (RV_MIP_MEIP | RV_MIP_SEIP)) != 0ULL) {
-        ctx->la64.estat |= LA64_ESTAT_IS_HWI0;
-    } else {
-        ctx->la64.estat &= ~LA64_ESTAT_IS_HWI0;
+        hwi_bits |= LA64_ESTAT_IS_HWI0;
     }
+    ctx->la64.estat = (ctx->la64.estat & ~(0xFFULL << 2)) | hwi_bits;
     uint32_t ipi_st = __atomic_load_n(&ctx->la64.ipi_status, __ATOMIC_ACQUIRE);
     if ((ipi_st & ctx->la64.ipi_enable) != 0U) {
         ctx->la64.estat |= LA64_ESTAT_IS_IPI;
@@ -414,9 +490,10 @@ static uint32_t la64_cpucfg_read(uint32_t idx) {
         case 0x01U: /* LA64(2) | PGMMU | IOCSR | PALEN=47 | VALEN=47 | UAL | RI | EP | RPLV | HP | CRC32 */
             return 2U | (1U << 2) | (1U << 3) | (47U << 4) | (47U << 12) |
                    (1U << 20) | (1U << 21) | (1U << 22) | (1U << 23) | (1U << 24) | (1U << 25);
-        case 0x02U: /* FP | FP_SP | FP_DP | FP_VER=1 | LLFTP | LLFTP_VER=1 | LAM | PTW (bit 24) */
+        case 0x02U: /* FP | FP_SP | FP_DP | FP_VER=1 | LLFTP | LAM | PTW | FRECIPE | LAM_BH | LAMCAS | LLACQ_SCREL | SCQ */
             return (1U << 0) | (1U << 1) | (1U << 2) | (1U << 3) |
-                   (1U << 14) | (1U << 15) | (1U << 22) | (1U << 24);
+                   (1U << 14) | (1U << 15) | (1U << 22) | (1U << 24) |
+                   (1U << 25) | (1U << 27) | (1U << 28) | (1U << 29) | (1U << 30);
         case 0x03U: /* SFB | UCACC | LLEXC | SCDLY | LLDBAR | ITLBHMC | ICHMC | SPW_LVL=4 | SPW_HP_HF */
             return (1U << 1) | (1U << 2) | (1U << 3) | (1U << 4) | (1U << 5) |
                    (1U << 6) | (1U << 7) | (4U << 17) | (1U << 20);
@@ -451,24 +528,40 @@ static inline void la64_mailbuf_update_atomic(uint64_t *slot_ptr, uint64_t mask6
 }
 
 static uint64_t la64_iocsr_read(aerovm_cpu_t *ctx, uint32_t addr, int width) {
+    aerovm_vm_core_t *m = ctx->machine;
     uint64_t v = 0ULL;
     uint32_t base = addr & ~7U;
-    if (base >= 0x1600U && base < 0x1620U) {
-        uint32_t idx = base - 0x1600U;
-        memcpy(&v, &ctx->la64.extioi_en[idx >> 2], 8U);
-    } else if (base >= 0x1680U && base < 0x16A0U) {
-        uint32_t idx = base - 0x1680U;
-        memcpy(&v, &ctx->la64.extioi_bounce[idx >> 2], 8U);
-    } else if (base >= 0x1800U && base < 0x1820U) {
-        uint32_t idx = base - 0x1800U;
-        memcpy(&v, &ctx->la64.extioi_isr[idx >> 2], 8U);
-    } else if (base >= 0x14A0U && base < 0x14C0U) {
-        memcpy(&v, &ctx->la64.extioi_nodemap[base - 0x14A0U], 8U);
-    } else if (base >= 0x1C00U && base < 0x1D00U) {
-        memcpy(&v, &ctx->la64.extioi_route[base - 0x1C00U], 8U);
+    if (m != NULL && base >= 0x14A0U && base < 0x1D00U) {
+        la64_extioi_lock(m);
+        if (base >= 0x14A0U && base < 0x14C0U) {
+            memcpy(&v, &m->extioi_nodetype[(base - 0x14A0U) >> 2], 8U);
+        } else if (base == 0x14C0U) {
+            memcpy(&v, &m->extioi_ipmap[0], 8U);
+        } else if (base >= 0x1600U && base < 0x1620U) {
+            memcpy(&v, &m->extioi_en[(base - 0x1600U) >> 2], 8U);
+        } else if (base >= 0x1680U && base < 0x16A0U) {
+            memcpy(&v, &m->extioi_bounce[(base - 0x1680U) >> 2], 8U);
+        } else if (base >= 0x1700U && base < 0x1720U) {
+            memcpy(&v, &m->extioi_isr[(base - 0x1700U) >> 2], 8U);
+        } else if (base >= 0x1800U && base < 0x1C00U) {
+            uint32_t rel = base - 0x1800U;
+            uint32_t cpu = ((rel & 0xFFU) < 0x20U) ? ((rel >> 8) ? (rel >> 8) : ctx->hart_id) : RV_MAX_HARTS;
+            if ((rel >> 8) > 0U) cpu = rel >> 8;
+            else cpu = ctx->hart_id;
+            if (cpu < RV_MAX_HARTS && (rel & 0xFFU) < 0x20U) {
+                memcpy(&v, &m->extioi_coreisr[cpu][(rel & 0x1FU) >> 2], 8U);
+            }
+        } else if (base >= 0x1C00U && base < 0x1D00U) {
+            memcpy(&v, &m->extioi_coremap[base - 0x1C00U], 8U);
+        }
+        la64_extioi_unlock(m);
+    } else if (m != NULL && base == 0x40000000U) {
+        la64_extioi_lock(m);
+        v = (uint64_t)m->extioi_virt_features | ((uint64_t)m->extioi_virt_config << 32);
+        la64_extioi_unlock(m);
     } else {
         switch (base) {
-            case 0x0000U: v = (1ULL << 1) | (1ULL << 2) | (1ULL << 3) | (1ULL << 7) | (1ULL << 9); break;
+            case 0x0000U: v = (1ULL << 1) | (1ULL << 2) | (1ULL << 3) | (1ULL << 7) | (1ULL << 9) | (1ULL << 11); break;
             case 0x0008U: v = 0x0014C010ULL; break;
             case 0x0010U: memcpy(&v, "Loongson", 8); break;
             case 0x0020U: memcpy(&v, "3A5000\0\0", 8); break;
@@ -496,37 +589,114 @@ static uint64_t la64_iocsr_read(aerovm_cpu_t *ctx, uint32_t addr, int width) {
 static void la64_iocsr_write_target(aerovm_cpu_t *ctx, aerovm_cpu_t *caller_ctx,
                                     uint32_t addr, uint64_t val, int width) {
     aerovm_vm_core_t *m = ctx->machine;
-    if (addr >= 0x1600U && addr < 0x1620U) {
-        uint32_t off = addr - 0x1600U;
-        uint8_t *p = (uint8_t *)ctx->la64.extioi_en + off;
-        int n = (width <= (int)(0x20U - off)) ? width : (int)(0x20U - off);
-        memcpy(p, &val, (size_t)n);
-        return;
-    }
-    if (addr >= 0x1680U && addr < 0x16A0U) {
-        uint32_t off = addr - 0x1680U;
-        uint8_t *p = (uint8_t *)ctx->la64.extioi_bounce + off;
-        int n = (width <= (int)(0x20U - off)) ? width : (int)(0x20U - off);
-        memcpy(p, &val, (size_t)n);
-        return;
-    }
-    if (addr >= 0x1800U && addr < 0x1820U) {
-        uint32_t idx = (addr - 0x1800U) >> 2;
-        if (idx < 8U) ctx->la64.extioi_isr[idx] &= ~(uint32_t)val;
-        return;
-    }
-    if (addr >= 0x14A0U && addr < 0x14C8U) {
-        if (addr < 0x14C0U) {
+    if (m != NULL && addr >= 0x14A0U && addr < 0x1D00U) {
+        la64_extioi_lock(m);
+        if (addr >= 0x14A0U && addr < 0x14C0U) {
             uint32_t off = addr - 0x14A0U;
             int n = (width <= (int)(0x20U - off)) ? width : (int)(0x20U - off);
-            memcpy(&ctx->la64.extioi_nodemap[off], &val, (size_t)n);
+            memcpy((uint8_t *)m->extioi_nodetype + off, &val, (size_t)n);
+        } else if (addr >= 0x14C0U && addr < 0x14C8U) {
+            uint32_t off = addr - 0x14C0U;
+            int n = (width <= (int)(8U - off)) ? width : (int)(8U - off);
+            memcpy((uint8_t *)m->extioi_ipmap + off, &val, (size_t)n);
+            la64_extioi_recompute_hwi_locked(m, caller_ctx);
+        } else if (addr >= 0x1600U && addr < 0x1620U) {
+            uint32_t off = addr - 0x1600U;
+            int n = (width <= (int)(0x20U - off)) ? width : (int)(0x20U - off);
+            memcpy((uint8_t *)m->extioi_en + off, &val, (size_t)n);
+            la64_extioi_recompute_hwi_locked(m, caller_ctx);
+        } else if (addr >= 0x1680U && addr < 0x16A0U) {
+            uint32_t off = addr - 0x1680U;
+            int n = (width <= (int)(0x20U - off)) ? width : (int)(0x20U - off);
+            memcpy((uint8_t *)m->extioi_bounce + off, &val, (size_t)n);
+        } else if (addr >= 0x1800U && addr < 0x1C00U) {
+            uint32_t rel = addr - 0x1800U;
+            uint32_t cpu = ((rel >> 8) > 0U) ? (rel >> 8) : ctx->hart_id;
+            uint32_t idx = (rel & 0xFFU) >> 2;
+            if (cpu < m->num_harts && (rel & 0xFFU) < 0x20U && idx < 8U) {
+                uint32_t clr0 = (uint32_t)val;
+                m->extioi_coreisr[cpu][idx] &= ~clr0;
+                m->extioi_isr[idx] &= ~clr0;
+                uint32_t reassert0 = m->extioi_irq_levels[idx] & clr0;
+                if (reassert0 != 0U) {
+                    /* Re-latch still-high level-sensitive sources on their mapped core */
+                    uint32_t rm = reassert0;
+                    while (rm != 0U) {
+                        uint32_t b = (uint32_t)__builtin_ctz(rm);
+                        rm &= rm - 1U;
+                        uint32_t irq_id = (idx << 5) | b;
+                        uint32_t dst_c = m->extioi_sw_coremap[irq_id];
+                        if (dst_c >= m->num_harts) dst_c = 0U;
+                        m->extioi_isr[idx] |= (1U << b);
+                        m->extioi_coreisr[dst_c][idx] |= (1U << b);
+                    }
+                }
+                if (width == 8 && idx + 1U < 8U) {
+                    uint32_t clr1 = (uint32_t)(val >> 32);
+                    m->extioi_coreisr[cpu][idx + 1U] &= ~clr1;
+                    m->extioi_isr[idx + 1U] &= ~clr1;
+                    uint32_t reassert1 = m->extioi_irq_levels[idx + 1U] & clr1;
+                    if (reassert1 != 0U) {
+                        uint32_t rm = reassert1;
+                        while (rm != 0U) {
+                            uint32_t b = (uint32_t)__builtin_ctz(rm);
+                            rm &= rm - 1U;
+                            uint32_t irq_id = ((idx + 1U) << 5) | b;
+                            uint32_t dst_c = m->extioi_sw_coremap[irq_id];
+                            if (dst_c >= m->num_harts) dst_c = 0U;
+                            m->extioi_isr[idx + 1U] |= (1U << b);
+                            m->extioi_coreisr[dst_c][idx + 1U] |= (1U << b);
+                        }
+                    }
+                }
+                la64_extioi_recompute_hwi_locked(m, caller_ctx);
+            }
+        } else if (addr >= 0x1C00U && addr < 0x1D00U) {
+            uint32_t off = addr - 0x1C00U;
+            int n = (width <= (int)(0x100U - off)) ? width : (int)(0x100U - off);
+            for (int k = 0; k < n; ++k) {
+                uint32_t irq = off + (uint32_t)k;
+                uint8_t byte_v = (uint8_t)((val >> (k * 8)) & 0xFFULL);
+                m->extioi_coremap[irq] = byte_v;
+                uint32_t old_cpu = m->extioi_sw_coremap[irq];
+                uint32_t new_cpu = la64_extioi_decode_cpu_locked(m, byte_v);
+                if (new_cpu >= m->num_harts) new_cpu = 0U;
+                m->extioi_sw_coremap[irq] = (uint8_t)new_cpu;
+                if (old_cpu != new_cpu && old_cpu < RV_MAX_HARTS) {
+                    uint32_t w = irq >> 5;
+                    uint32_t bit = 1U << (irq & 31U);
+                    if ((m->extioi_coreisr[old_cpu][w] & bit) != 0U) {
+                        m->extioi_coreisr[old_cpu][w] &= ~bit;
+                        m->extioi_coreisr[new_cpu][w] |= bit;
+                    }
+                }
+            }
+            la64_extioi_recompute_hwi_locked(m, caller_ctx);
         }
+        la64_extioi_unlock(m);
         return;
     }
-    if (addr >= 0x1C00U && addr < 0x1D00U) {
-        uint32_t off = addr - 0x1C00U;
-        int n = (width <= (int)(0x100U - off)) ? width : (int)(0x100U - off);
-        memcpy(&ctx->la64.extioi_route[off], &val, (size_t)n);
+    if (m != NULL && (addr == 0x40000004U || (addr == 0x40000000U && width == 8))) {
+        uint32_t cfg_w = (addr == 0x40000004U) ? (uint32_t)val : (uint32_t)(val >> 32);
+        la64_extioi_lock(m);
+        /* Once ENABLED (bit 1) or CPU_ENCODE (bit 2) is set, update sw_coremap decoding */
+        m->extioi_virt_config |= (cfg_w & 0x06U);
+        for (uint32_t irq = 0U; irq < 256U; ++irq) {
+            uint32_t old_cpu = m->extioi_sw_coremap[irq];
+            uint32_t new_cpu = la64_extioi_decode_cpu_locked(m, m->extioi_coremap[irq]);
+            if (new_cpu >= m->num_harts) new_cpu = 0U;
+            m->extioi_sw_coremap[irq] = (uint8_t)new_cpu;
+            if (old_cpu != new_cpu && old_cpu < RV_MAX_HARTS) {
+                uint32_t w = irq >> 5;
+                uint32_t bit = 1U << (irq & 31U);
+                if ((m->extioi_coreisr[old_cpu][w] & bit) != 0U) {
+                    m->extioi_coreisr[old_cpu][w] &= ~bit;
+                    m->extioi_coreisr[new_cpu][w] |= bit;
+                }
+            }
+        }
+        la64_extioi_recompute_hwi_locked(m, caller_ctx);
+        la64_extioi_unlock(m);
         return;
     }
     switch (addr) {
@@ -849,13 +1019,13 @@ static int aerovm_la64_exec_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *io_
         if (!aerovm_la64_mmu_translate(ctx, addr, (op8 & 1U) ? RV_ACC_STORE : RV_ACC_LOAD, &pa, NULL, trap_cause, trap_tval)) {
             return STEP_TRAP;
         }
-        if (!ram_in_bounds(ctx, pa, (uint64_t)width)) {
+        uint64_t off = 0ULL;
+        if (!ram_gpa_to_offset_m(ctx->machine, pa, (uint64_t)width, &off)) {
             *trap_cause = LA64_CAUSE_ADEM; *trap_tval = addr; return STEP_TRAP;
         }
-        uint64_t off = pa - ctx->machine->ram_base;
         if ((op8 & 1U) == 0U) { /* LL.W / LL.D */
             uint64_t val = (width == 4) ? sext32_to_64(ram_read_u32_off(ctx, off)) : ram_read_u64_off(ctx, off);
-            arm_reservation(ctx, pa, val);
+            arm_reservation_ex(ctx, pa, val, width == 8);
             if (rd != 0U) ctx->regs[rd] = val;
             return STEP_OK;
         } else { /* SC.W / SC.D (LA64 writes 1 on success, 0 on failure into rd!) */
@@ -934,6 +1104,106 @@ static int aerovm_la64_exec_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *io_
                 return guest_store(ctx, addr, width, ctx->regs[rd], seq_pc, trap_cause, trap_tval);
             }
         }
+        /* LA64 v1.10 LLACQ.{W,D} & SCREL.{W,D} (op22 = 0x0E15E0..0x0E15E3) */
+        uint32_t op22_at = insn >> 10;
+        if (op22_at >= 0x0E15E0U && op22_at <= 0x0E15E3U) {
+            int width = ((op22_at & 2U) != 0U) ? 8 : 4;
+            bool is_sc_op = ((op22_at & 1U) != 0U);
+            uint64_t addr = ctx->regs[rj];
+            if ((addr & ((uint64_t)width - 1ULL)) != 0ULL) {
+                *trap_cause = LA64_EXCCODE_ALE; *trap_tval = addr; return STEP_TRAP;
+            }
+            uint64_t pa = 0ULL;
+            if (!aerovm_la64_mmu_translate(ctx, addr, is_sc_op ? RV_ACC_STORE : RV_ACC_LOAD, &pa, NULL, trap_cause, trap_tval)) {
+                return STEP_TRAP;
+            }
+            uint64_t off = 0ULL;
+            if (!ram_gpa_to_offset_m(ctx->machine, pa, (uint64_t)width, &off)) {
+                *trap_cause = LA64_CAUSE_ADEM; *trap_tval = addr; return STEP_TRAP;
+            }
+            if (!is_sc_op) { /* LLACQ.W / LLACQ.D */
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                uint64_t val = (width == 4) ? sext32_to_64(ram_read_u32_off(ctx, off)) : ram_read_u64_off(ctx, off);
+                arm_reservation_ex(ctx, pa, val, width == 8);
+                if (rd != 0U) ctx->regs[rd] = val;
+                return STEP_OK;
+            } else { /* SCREL.W / SCREL.D */
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+                bool ok = (ctx->res_valid != 0) && (ctx->res_addr == pa);
+                set_reservation_valid(ctx, 0);
+                uint64_t store_val = ctx->regs[rd];
+                if (ok) {
+                    if (ctx->machine->num_harts > 1U) {
+                        uint8_t *page = ram_get_or_alloc_page_m(ctx->machine, ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
+                        if (page == NULL) { ok = false; }
+                        else if (width == 4) {
+                            uint32_t exp32 = (uint32_t)ctx->lr_res_val;
+                            ok = __atomic_compare_exchange_n((uint32_t *)(page + (off & RV_RAM_PAGE_MASK)), &exp32,
+                                                             (uint32_t)store_val, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+                        } else {
+                            uint64_t exp64 = ctx->lr_res_val;
+                            ok = __atomic_compare_exchange_n((uint64_t *)(page + (off & RV_RAM_PAGE_MASK)), &exp64,
+                                                             store_val, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+                        }
+                        if (ok) {
+                            invalidate_reservation(ctx, pa, (uint64_t)width);
+                            rv64_jit_smc_write_range(ctx, off, (uint32_t)width);
+                        }
+                    } else {
+                        if (width == 4) ram_write_u32_off(ctx, off, (uint32_t)store_val);
+                        else            ram_write_u64_off(ctx, off, store_val);
+                    }
+                }
+                if (rd != 0U) ctx->regs[rd] = ok ? 1ULL : 0ULL;
+                return STEP_OK;
+            }
+        }
+        /* LA64 v1.10 SC.Q rd, rk, rj (hi17 = 0x70AE: 16-byte atomic quadword store-conditional) */
+        if (hi17 == 0x70AEU) {
+            uint64_t addr = ctx->regs[rj];
+            if ((addr & 0xFULL) != 0ULL) {
+                *trap_cause = LA64_EXCCODE_ALE; *trap_tval = addr; return STEP_TRAP;
+            }
+            uint64_t pa = 0ULL;
+            if (!aerovm_la64_mmu_translate(ctx, addr, RV_ACC_STORE, &pa, NULL, trap_cause, trap_tval)) {
+                return STEP_TRAP;
+            }
+            uint64_t off = 0ULL;
+            if (!ram_gpa_to_offset_m(ctx->machine, pa, 16ULL, &off)) {
+                *trap_cause = LA64_CAUSE_ADEM; *trap_tval = addr; return STEP_TRAP;
+            }
+            uint64_t val_lo = ctx->regs[rd];
+            uint64_t val_hi = ctx->regs[rk];
+            uint64_t exp_lo = ctx->lr_res_val;
+            uint64_t exp_hi = ctx->la64.scq_val_hi;
+            bool ok = (ctx->res_valid != 0) && (ctx->la64.scq_valid != 0U) && (ctx->res_addr == pa);
+            set_reservation_valid(ctx, 0);
+            if (ok) {
+                aerovm_vm_core_t *m = ctx->machine;
+                uint8_t *page = ram_get_or_alloc_page_m(m, ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
+                if (page == NULL) {
+                    ok = false;
+                } else {
+                    while (__atomic_exchange_n(&m->smp_res_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {}
+                    uint64_t *p64 = (uint64_t *)(page + (off & RV_RAM_PAGE_MASK));
+                    uint64_t cur_lo = __atomic_load_n(&p64[0], __ATOMIC_SEQ_CST);
+                    uint64_t cur_hi = __atomic_load_n(&p64[1], __ATOMIC_SEQ_CST);
+                    if (cur_lo == exp_lo && cur_hi == exp_hi) {
+                        __atomic_store_n(&p64[0], val_lo, __ATOMIC_SEQ_CST);
+                        __atomic_store_n(&p64[1], val_hi, __ATOMIC_SEQ_CST);
+                    } else {
+                        ok = false;
+                    }
+                    __atomic_store_n(&m->smp_res_lock, 0U, __ATOMIC_RELEASE);
+                    if (ok) {
+                        invalidate_reservation(ctx, pa, 16ULL);
+                        rv64_jit_smc_write_range(ctx, off, 16U);
+                    }
+                }
+            }
+            if (rd != 0U) ctx->regs[rd] = ok ? 1ULL : 0ULL;
+            return STEP_OK;
+        }
         /* AMCAS[_DB].{B,H,W,D} (hi17 = 0x70B0..0x70B7) */
         if (hi17 >= 0x70B0U && hi17 <= 0x70B7U) {
             int width = 1 << (hi17 & 3U);
@@ -943,8 +1213,8 @@ static int aerovm_la64_exec_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *io_
             }
             uint64_t pa = 0ULL;
             if (!aerovm_la64_mmu_translate(ctx, addr, RV_ACC_STORE, &pa, NULL, trap_cause, trap_tval)) return STEP_TRAP;
-            if (!ram_in_bounds(ctx, pa, (uint64_t)width)) { *trap_cause = LA64_CAUSE_ADEM; *trap_tval = addr; return STEP_TRAP; }
-            uint64_t off = pa - ctx->machine->ram_base;
+            uint64_t off = 0ULL;
+            if (!ram_gpa_to_offset_m(ctx->machine, pa, (uint64_t)width, &off)) { *trap_cause = LA64_CAUSE_ADEM; *trap_tval = addr; return STEP_TRAP; }
             uint8_t *page = ram_get_or_alloc_page_m(ctx->machine, ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
             if (page == NULL) { *trap_cause = LA64_CAUSE_ADEM; *trap_tval = addr; return STEP_TRAP; }
             uint8_t *ptr = page + (off & RV_RAM_PAGE_MASK);
@@ -987,8 +1257,8 @@ static int aerovm_la64_exec_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *io_
             }
             uint64_t pa = 0ULL;
             if (!aerovm_la64_mmu_translate(ctx, addr, RV_ACC_STORE, &pa, NULL, trap_cause, trap_tval)) return STEP_TRAP;
-            if (!ram_in_bounds(ctx, pa, (uint64_t)width)) { *trap_cause = LA64_CAUSE_ADEM; *trap_tval = addr; return STEP_TRAP; }
-            uint64_t off = pa - ctx->machine->ram_base;
+            uint64_t off = 0ULL;
+            if (!ram_gpa_to_offset_m(ctx->machine, pa, (uint64_t)width, &off)) { *trap_cause = LA64_CAUSE_ADEM; *trap_tval = addr; return STEP_TRAP; }
             uint8_t *page = ram_get_or_alloc_page_m(ctx->machine, ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
             if (page == NULL) { *trap_cause = LA64_CAUSE_ADEM; *trap_tval = addr; return STEP_TRAP; }
             uint64_t src = ctx->regs[rk];
@@ -1551,10 +1821,26 @@ static int aerovm_la64_exec_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *io_
                     ctx->fregs[rd] = (a < 0.0) ? RV_CANONICAL_NAN_D : f64_to_bits(__builtin_sqrt(a));
                     return STEP_OK;
                 }
-                case 0x04515U: ctx->fregs[rd] = f32_to_bits(1.0f / bits_to_f32((uint32_t)ctx->fregs[rj])); return STEP_OK;
-                case 0x04516U: ctx->fregs[rd] = f64_to_bits(1.0 / bits_to_f64(ctx->fregs[rj])); return STEP_OK;
-                case 0x04519U: ctx->fregs[rd] = f32_to_bits(1.0f / (float)__builtin_sqrt((double)bits_to_f32((uint32_t)ctx->fregs[rj]))); return STEP_OK;
-                case 0x0451AU: ctx->fregs[rd] = f64_to_bits(1.0 / __builtin_sqrt(bits_to_f64(ctx->fregs[rj]))); return STEP_OK;
+                case 0x04515U: /* FRECIP.S */
+                case 0x0451DU: /* FRECIPE.S (LA64 v1.10) */
+                    ctx->fregs[rd] = (uint64_t)f32_to_bits(1.0f / bits_to_f32((uint32_t)ctx->fregs[rj]));
+                    return STEP_OK;
+                case 0x04516U: /* FRECIP.D */
+                case 0x0451EU: /* FRECIPE.D (LA64 v1.10) */
+                    ctx->fregs[rd] = f64_to_bits(1.0 / bits_to_f64(ctx->fregs[rj]));
+                    return STEP_OK;
+                case 0x04519U: /* FRSQRT.S */
+                case 0x04521U: { /* FRSQRTE.S (LA64 v1.10) */
+                    float a = bits_to_f32((uint32_t)ctx->fregs[rj]);
+                    ctx->fregs[rd] = (a < 0.0f) ? RV_CANONICAL_NAN_F : (uint64_t)f32_to_bits(1.0f / (float)__builtin_sqrt((double)a));
+                    return STEP_OK;
+                }
+                case 0x0451AU: /* FRSQRT.D */
+                case 0x04522U: { /* FRSQRTE.D (LA64 v1.10) */
+                    double a = bits_to_f64(ctx->fregs[rj]);
+                    ctx->fregs[rd] = (a < 0.0) ? RV_CANONICAL_NAN_D : f64_to_bits(1.0 / __builtin_sqrt(a));
+                    return STEP_OK;
+                }
                 case 0x04525U: ctx->fregs[rd] = (uint32_t)ctx->fregs[rj]; return STEP_OK; /* FMOV.S */
                 case 0x04526U: ctx->fregs[rd] = ctx->fregs[rj]; return STEP_OK;           /* FMOV.D */
                 case 0x04529U: ctx->fregs[rd] = (uint32_t)ctx->regs[rj]; return STEP_OK;  /* MOVGR2FR.W */
@@ -1869,8 +2155,9 @@ static bool la64_fetch_insn32(aerovm_cpu_t *ctx, uint32_t *out_insn,
         *out_insn = read_le32(hp + (pc & 0xFFFULL));
         return true;
     }
-    if (ram_in_bounds(ctx, pa, 4ULL)) {
-        *out_insn = ram_read_u32_off(ctx, pa - ctx->machine->ram_base);
+    uint64_t f_off = 0ULL;
+    if (ram_gpa_to_offset_m(ctx->machine, pa, 4ULL, &f_off)) {
+        *out_insn = ram_read_u32_off(ctx, f_off);
         return true;
     }
     const uint8_t *pf_page = pflash_resolve_read_page(ctx, pa & ~0xFFFULL);
@@ -1924,6 +2211,22 @@ int64_t aerovm_la64_jit_helper_fp_conv(aerovm_cpu_t *ctx, uint64_t insn64) {
                          (fv >= 9223372036854775808.0f) ? INT64_MAX :
                          (fv < -9223372036854775808.0f) ? INT64_MIN : (int64_t)fv;
             ctx->fregs[rd] = (uint64_t)lv;
+            break;
+        }
+        case 8U: /* FRECIP.S / FRECIPE.S */
+            ctx->fregs[rd] = (uint64_t)f32_to_bits(1.0f / bits_to_f32((uint32_t)ctx->fregs[rj]));
+            break;
+        case 9U: /* FRECIP.D / FRECIPE.D */
+            ctx->fregs[rd] = f64_to_bits(1.0 / bits_to_f64(ctx->fregs[rj]));
+            break;
+        case 10U: { /* FRSQRT.S / FRSQRTE.S */
+            float a = bits_to_f32((uint32_t)ctx->fregs[rj]);
+            ctx->fregs[rd] = (a < 0.0f) ? RV_CANONICAL_NAN_F : (uint64_t)f32_to_bits(1.0f / (float)__builtin_sqrt((double)a));
+            break;
+        }
+        case 11U: { /* FRSQRT.D / FRSQRTE.D */
+            double a = bits_to_f64(ctx->fregs[rj]);
+            ctx->fregs[rd] = (a < 0.0) ? RV_CANONICAL_NAN_D : f64_to_bits(1.0 / __builtin_sqrt(a));
             break;
         }
         default: break;

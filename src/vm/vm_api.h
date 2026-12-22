@@ -33,11 +33,28 @@ static const aerovm_cpu_t *aerovm_hart_ptr_const(const aerovm_machine_t *machine
 static bool sbi_v3_snapshot_save(void *user, uint8_t **out_data, size_t *out_len);
 static bool sbi_v3_snapshot_load(void *user, const uint8_t *data, size_t len);
 
+typedef struct la64_extioi_snap_tail {
+    uint32_t magic;
+    uint32_t virt_features;
+    uint32_t virt_config;
+    uint32_t nodetype[8];
+    uint32_t ipmap[2];
+    uint32_t en[8];
+    uint32_t bounce[8];
+    uint32_t isr[8];
+    uint32_t irq_levels[8];
+    uint32_t coreisr[RV_MAX_HARTS][8];
+    uint8_t  coremap[256];
+    uint8_t  sw_coremap[256];
+    uint8_t  sw_ipmap[8];
+} la64_extioi_snap_tail_t;
+
 static bool la64_arch_snapshot_save(void *user, uint8_t **out_data, size_t *out_len) {
     aerovm_machine_t *machine = (aerovm_machine_t *)user;
     if (machine == NULL || machine->m == NULL || out_data == NULL || out_len == NULL) return false;
     aerovm_vm_core_t *m = machine->m;
-    size_t sz = 8U + (size_t)m->num_harts * sizeof(aerovm_la64_state_t);
+    size_t base_sz = 8U + (size_t)m->num_harts * sizeof(aerovm_la64_state_t);
+    size_t sz = base_sz + sizeof(la64_extioi_snap_tail_t);
     uint8_t *buf = (uint8_t *)calloc(1U, sz);
     if (buf == NULL) return false;
     write_le32(buf + 0, m->arch);
@@ -47,6 +64,22 @@ static bool la64_arch_snapshot_save(void *user, uint8_t **out_data, size_t *out_
             memcpy(buf + 8U + (size_t)h * sizeof(aerovm_la64_state_t), &m->harts[h]->la64, sizeof(aerovm_la64_state_t));
         }
     }
+    la64_extioi_snap_tail_t tail;
+    memset(&tail, 0, sizeof(tail));
+    tail.magic = 0x45584931U; /* "EXI1" */
+    tail.virt_features = m->extioi_virt_features;
+    tail.virt_config = m->extioi_virt_config;
+    memcpy(tail.nodetype, m->extioi_nodetype, sizeof(tail.nodetype));
+    memcpy(tail.ipmap, m->extioi_ipmap, sizeof(tail.ipmap));
+    memcpy(tail.en, m->extioi_en, sizeof(tail.en));
+    memcpy(tail.bounce, m->extioi_bounce, sizeof(tail.bounce));
+    memcpy(tail.isr, m->extioi_isr, sizeof(tail.isr));
+    memcpy(tail.irq_levels, m->extioi_irq_levels, sizeof(tail.irq_levels));
+    memcpy(tail.coreisr, m->extioi_coreisr, sizeof(tail.coreisr));
+    memcpy(tail.coremap, m->extioi_coremap, sizeof(tail.coremap));
+    memcpy(tail.sw_coremap, m->extioi_sw_coremap, sizeof(tail.sw_coremap));
+    memcpy(tail.sw_ipmap, m->extioi_sw_ipmap, sizeof(tail.sw_ipmap));
+    memcpy(buf + base_sz, &tail, sizeof(tail));
     *out_data = buf;
     *out_len = sz;
     return true;
@@ -59,8 +92,28 @@ static bool la64_arch_snapshot_load(void *user, const uint8_t *data, size_t len)
     uint32_t arch = read_le32(data + 0);
     uint32_t nh = read_le32(data + 4);
     if (arch > (uint32_t)AEROVM_ARCH_LOONGARCH64) return false;
-    if (len < 8U + (size_t)nh * sizeof(aerovm_la64_state_t)) return false;
+    size_t base_sz = 8U + (size_t)nh * sizeof(aerovm_la64_state_t);
+    if (len < base_sz) return false;
     m->arch = arch;
+    ram_refresh_split_layout_m(m);
+    if (len >= base_sz + sizeof(la64_extioi_snap_tail_t)) {
+        la64_extioi_snap_tail_t tail;
+        memcpy(&tail, data + base_sz, sizeof(tail));
+        if (tail.magic == 0x45584931U) {
+            m->extioi_virt_features = tail.virt_features;
+            m->extioi_virt_config = tail.virt_config;
+            memcpy(m->extioi_nodetype, tail.nodetype, sizeof(tail.nodetype));
+            memcpy(m->extioi_ipmap, tail.ipmap, sizeof(tail.ipmap));
+            memcpy(m->extioi_en, tail.en, sizeof(tail.en));
+            memcpy(m->extioi_bounce, tail.bounce, sizeof(tail.bounce));
+            memcpy(m->extioi_isr, tail.isr, sizeof(tail.isr));
+            memcpy(m->extioi_irq_levels, tail.irq_levels, sizeof(tail.irq_levels));
+            memcpy(m->extioi_coreisr, tail.coreisr, sizeof(tail.coreisr));
+            memcpy(m->extioi_coremap, tail.coremap, sizeof(tail.coremap));
+            memcpy(m->extioi_sw_coremap, tail.sw_coremap, sizeof(tail.sw_coremap));
+            memcpy(m->extioi_sw_ipmap, tail.sw_ipmap, sizeof(tail.sw_ipmap));
+        }
+    }
     for (uint32_t h = 0U; h < m->num_harts && h < nh; ++h) {
         aerovm_cpu_t *c = m->harts[h];
         if (c != NULL) {
@@ -124,6 +177,22 @@ bool aerovm_set_arch(aerovm_machine_t *machine, aerovm_arch_t arch) {
     if (arch != AEROVM_ARCH_RISCV64 && arch != AEROVM_ARCH_LOONGARCH64) return false;
     aerovm_vm_core_t *m = machine->m;
     m->arch = (uint32_t)arch;
+    ram_refresh_split_layout_m(m);
+    if (arch == AEROVM_ARCH_LOONGARCH64) {
+        m->extioi_ipmap[0] = 0x01010101U;
+        m->extioi_ipmap[1] = 0x01010101U;
+        m->extioi_virt_features = 0x0BU;
+        m->extioi_virt_config = 0U;
+        memset(m->extioi_nodetype, 0, sizeof(m->extioi_nodetype));
+        memset(m->extioi_en, 0, sizeof(m->extioi_en));
+        memset(m->extioi_bounce, 0, sizeof(m->extioi_bounce));
+        memset(m->extioi_isr, 0, sizeof(m->extioi_isr));
+        memset(m->extioi_irq_levels, 0, sizeof(m->extioi_irq_levels));
+        memset(m->extioi_coreisr, 0, sizeof(m->extioi_coreisr));
+        memset(m->extioi_coremap, 0, sizeof(m->extioi_coremap));
+        memset(m->extioi_sw_coremap, 0, sizeof(m->extioi_sw_coremap));
+        memset(m->extioi_sw_ipmap, 0, sizeof(m->extioi_sw_ipmap));
+    }
     for (uint32_t h = 0U; h < m->num_harts; ++h) {
         aerovm_cpu_t *c = m->harts[h];
         if (c != NULL) {
@@ -197,6 +266,11 @@ void aerovm_la64_set_fcsr0(aerovm_machine_t *machine, uint32_t hart, uint32_t fc
     if (ctx != NULL && ctx->arch == AEROVM_ARCH_LOONGARCH64) ctx->la64.fcsr0 = fcsr0 & 0x1F1F031FU;
 }
 
+void aerovm_la64_extioi_set_irq(aerovm_machine_t *machine, uint32_t irq, bool high) {
+    if (machine == NULL || machine->m == NULL || machine->m->arch != (uint32_t)AEROVM_ARCH_LOONGARCH64) return;
+    la64_extioi_set_irq_internal(machine->m, irq, high);
+}
+
 void aerovm_destroy(aerovm_machine_t *machine) {
     if (machine == NULL) {
         return;
@@ -253,7 +327,8 @@ bool aerovm_ram_read(const aerovm_machine_t *machine, uint64_t phys_addr, void *
     if (len == 0U) {
         return ram_in_bounds_m(m, phys_addr, 0ULL) || len == 0U;
     }
-    if (!ram_in_bounds_m(m, phys_addr, (uint64_t)len)) {
+    uint64_t cur = 0ULL;
+    if (!ram_gpa_to_offset_m(m, phys_addr, (uint64_t)len, &cur)) {
         const rv64_aux_mem_slot_t *asl = aux_mem_find_const_m(m, phys_addr, (uint64_t)len);
         if (asl == NULL) {
             return false;
@@ -262,7 +337,6 @@ bool aerovm_ram_read(const aerovm_machine_t *machine, uint64_t phys_addr, void *
         return true;
     }
     uint8_t *out = (uint8_t *)dst;
-    uint64_t cur = phys_addr - m->ram_base;
     size_t remaining = len;
     while (remaining > 0U) {
         uint32_t page_idx = (uint32_t)(cur >> RV_RAM_PAGE_SHIFT);
@@ -290,7 +364,8 @@ bool aerovm_ram_write(aerovm_machine_t *machine, uint64_t phys_addr, const void 
     if (len == 0U) {
         return ram_in_bounds_m(m, phys_addr, 0ULL) || aux_mem_find_const_m(m, phys_addr, 0ULL) != NULL;
     }
-    if (!ram_in_bounds_m(m, phys_addr, (uint64_t)len)) {
+    uint64_t base_off = 0ULL;
+    if (!ram_gpa_to_offset_m(m, phys_addr, (uint64_t)len, &base_off)) {
         rv64_aux_mem_slot_t *asl = aux_mem_find_m(m, phys_addr, (uint64_t)len);
         if (asl == NULL) {
             return false;
@@ -301,7 +376,7 @@ bool aerovm_ram_write(aerovm_machine_t *machine, uint64_t phys_addr, const void 
     }
     aerovm_cpu_t *single_ctx = (m->num_harts == 1U) ? m->harts[0] : NULL;
     const uint8_t *in = (const uint8_t *)src;
-    uint64_t cur = phys_addr - m->ram_base;
+    uint64_t cur = base_off;
     size_t remaining = len;
     while (remaining > 0U) {
         uint32_t page_idx = (uint32_t)(cur >> RV_RAM_PAGE_SHIFT);
@@ -317,7 +392,7 @@ bool aerovm_ram_write(aerovm_machine_t *machine, uint64_t phys_addr, const void 
         cur += chunk;
         remaining -= chunk;
     }
-    uint64_t off = phys_addr - m->ram_base;
+    uint64_t off = base_off;
     size_t left = len;
     while (left > 0U) {
         uint32_t chunk = (left > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)left;
@@ -336,7 +411,8 @@ bool aerovm_ram_zero(aerovm_machine_t *machine, uint64_t phys_addr, size_t len) 
     if (len == 0U) {
         return ram_in_bounds_m(m, phys_addr, 0ULL) || aux_mem_find_const_m(m, phys_addr, 0ULL) != NULL;
     }
-    if (!ram_in_bounds_m(m, phys_addr, (uint64_t)len)) {
+    uint64_t base_off = 0ULL;
+    if (!ram_gpa_to_offset_m(m, phys_addr, (uint64_t)len, &base_off)) {
         rv64_aux_mem_slot_t *asl = aux_mem_find_m(m, phys_addr, (uint64_t)len);
         if (asl == NULL) {
             return false;
@@ -346,7 +422,7 @@ bool aerovm_ram_zero(aerovm_machine_t *machine, uint64_t phys_addr, size_t len) 
         return true;
     }
     aerovm_cpu_t *single_ctx = (m->num_harts == 1U) ? m->harts[0] : NULL;
-    uint64_t cur = phys_addr - m->ram_base;
+    uint64_t cur = base_off;
     size_t remaining = len;
     while (remaining > 0U) {
         uint32_t page_idx = (uint32_t)(cur >> RV_RAM_PAGE_SHIFT);
@@ -361,9 +437,107 @@ bool aerovm_ram_zero(aerovm_machine_t *machine, uint64_t phys_addr, size_t len) 
         cur += chunk;
         remaining -= chunk;
     }
-    rv64_jit_smc_write_range_machine(m, phys_addr - m->ram_base,
+    rv64_jit_smc_write_range_machine(m, base_off,
                                      (uint32_t)((len > (size_t)UINT32_MAX) ? UINT32_MAX : len));
     return true;
+}
+
+#ifndef AEROVM_IOV_SEG_DEFINED
+#define AEROVM_IOV_SEG_DEFINED
+struct aerovm_iov_seg {
+    void *base;
+    size_t len;
+};
+#endif
+
+/* Map a guest physical range [phys_addr, phys_addr + len) directly to host memory iovec segments
+ * for zero-copy VirtIO DMA (`preadv`/`pwritev`), allocating backing pages & notifying SMC on writes! */
+size_t aerovm_ram_map_iov_internal(aerovm_machine_t *machine, uint64_t phys_addr,
+                                   size_t len, bool write_to_ram,
+                                   struct aerovm_iov_seg *out_segs, size_t max_segs) {
+    if (machine == NULL || machine->m == NULL || len == 0U || out_segs == NULL || max_segs == 0U) {
+        return 0U;
+    }
+    aerovm_vm_core_t *m = machine->m;
+    uint64_t base_off = 0ULL;
+    if (!ram_gpa_to_offset_m(m, phys_addr, (uint64_t)len, &base_off)) {
+        if (write_to_ram) {
+            rv64_aux_mem_slot_t *asl = aux_mem_find_m(m, phys_addr, (uint64_t)len);
+            if (asl == NULL || asl->read_only) return 0U;
+            out_segs[0].base = asl->data + (phys_addr - asl->base);
+            out_segs[0].len = len;
+            aux_mem_flush_jit_m(m, asl);
+            return 1U;
+        } else {
+            const rv64_aux_mem_slot_t *asl = aux_mem_find_const_m(m, phys_addr, (uint64_t)len);
+            if (asl == NULL) return 0U;
+            out_segs[0].base = asl->data + (phys_addr - asl->base);
+            out_segs[0].len = len;
+            return 1U;
+        }
+    }
+    aerovm_cpu_t *single_ctx = (m->num_harts == 1U) ? m->harts[0] : NULL;
+    uint64_t cur = base_off;
+    size_t remaining = len;
+    size_t nseg = 0U;
+    while (remaining > 0U) {
+        uint32_t page_idx = (uint32_t)(cur >> RV_RAM_PAGE_SHIFT);
+        uint32_t page_off = (uint32_t)(cur & RV_RAM_PAGE_MASK);
+        size_t chunk = (size_t)RV_RAM_PAGE_SIZE - page_off;
+        if (chunk > remaining) chunk = remaining;
+        if (write_to_ram) {
+            uint8_t *page = ram_get_or_alloc_page_m(m, single_ctx, page_idx);
+            if (page == NULL) return 0U;
+            uint8_t *ptr = page + page_off;
+            if (nseg > 0U && (uint8_t *)out_segs[nseg - 1U].base + out_segs[nseg - 1U].len == ptr) {
+                out_segs[nseg - 1U].len += chunk;
+            } else {
+                if (nseg >= max_segs) return 0U;
+                out_segs[nseg].base = ptr;
+                out_segs[nseg].len = chunk;
+                nseg++;
+            }
+        } else {
+            const uint8_t *page = __atomic_load_n(&m->pages[page_idx], __ATOMIC_ACQUIRE);
+            if (page != NULL) {
+                uint8_t *ptr = (uint8_t *)(uintptr_t)(page + page_off);
+                if (nseg > 0U && (uint8_t *)out_segs[nseg - 1U].base + out_segs[nseg - 1U].len == ptr) {
+                    out_segs[nseg - 1U].len += chunk;
+                } else {
+                    if (nseg >= max_segs) return 0U;
+                    out_segs[nseg].base = ptr;
+                    out_segs[nseg].len = chunk;
+                    nseg++;
+                }
+            } else {
+                size_t zrem = chunk;
+                while (zrem > 0U) {
+                    if (nseg >= max_segs) return 0U;
+                    size_t ztake = zrem > 4096U ? 4096U : zrem;
+                    out_segs[nseg].base = (void *)(uintptr_t)k_zero_page_4k;
+                    out_segs[nseg].len = ztake;
+                    nseg++;
+                    zrem -= ztake;
+                }
+            }
+        }
+        cur += chunk;
+        remaining -= chunk;
+    }
+    if (write_to_ram) {
+        if (m->harts[0] != NULL) {
+            invalidate_reservation(m->harts[0], phys_addr, (uint64_t)len);
+        }
+        uint64_t off = base_off;
+        size_t left = len;
+        while (left > 0U) {
+            uint32_t chunk = (left > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)left;
+            rv64_jit_smc_write_range_machine(m, off, chunk);
+            off += chunk;
+            left -= chunk;
+        }
+    }
+    return nseg;
 }
 
 uint64_t aerovm_get_reg(const aerovm_machine_t *machine, uint32_t hart, uint32_t index) {
@@ -511,7 +685,8 @@ void aerovm_update_mip_bits(aerovm_machine_t *machine, uint32_t hart,
         return;
     }
     rv64_mip_update_atomic(ctx, set_bits, clear_bits);
-    if (RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64)) {
+    if (RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64) &&
+        (ctx->num_harts <= 1U || __atomic_load_n(&ctx->in_slice, __ATOMIC_ACQUIRE) == 0U)) {
         la64_sync_ext_irq_from_mip(ctx);
     }
     if (set_bits != 0ULL && ctx->num_harts > 1U) {
@@ -1215,10 +1390,17 @@ bool aerovm_machine_add_memory_region(aerovm_machine_t *machine, uint64_t base, 
     if (size < 4096ULL || (base & 0xFFFULL) != 0ULL || (size & 0xFFFULL) != 0ULL) return false;
     if (base + size < base || size > (256ULL * 1024ULL * 1024ULL)) return false;
 
-    /* Check non-overlap with primary DDR and existing auxiliary slots */
+    /* Check non-overlap with primary DDR (including LA64 split low/high RAM) and auxiliary slots */
     if (m->ram_size > 0ULL) {
-        uint64_t r0 = m->ram_base, r1 = m->ram_base + m->ram_size;
-        if (base < r1 && (base + size) > r0) return false;
+        if (m->la64_split_ram != 0U) {
+            uint64_t low_sz = AEROVM_LA64_LOW_RAM_LIMIT - m->ram_base;
+            uint64_t high_sz = m->ram_size - low_sz;
+            if (base < AEROVM_LA64_LOW_RAM_LIMIT && (base + size) > m->ram_base) return false;
+            if (base < (AEROVM_LA64_HIGH_RAM_BASE + high_sz) && (base + size) > AEROVM_LA64_HIGH_RAM_BASE) return false;
+        } else {
+            uint64_t r0 = m->ram_base, r1 = m->ram_base + m->ram_size;
+            if (base < r1 && (base + size) > r0) return false;
+        }
     }
     for (uint32_t i = 0U; i < m->aux_mem_count; ++i) {
         uint64_t s0 = m->aux_mem[i].base, s1 = s0 + m->aux_mem[i].size;

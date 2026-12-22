@@ -99,8 +99,8 @@ static bool rv64_sbi_phys_read_m(aerovm_cpu_t *ctx, uint64_t pa, void *dst, size
     if (dst == NULL || !rv64_sbi_phys_check_range_m(m, pa, (uint64_t)len, false)) return false;
 
     uint8_t *out = (uint8_t *)dst;
-    if (ram_in_bounds_m(m, pa, (uint64_t)len)) {
-        uint64_t off = pa - m->ram_base;
+    uint64_t off = 0ULL;
+    if (ram_gpa_to_offset_m(m, pa, (uint64_t)len, &off)) {
         size_t rem = len;
         while (rem > 0U) {
             uint32_t pidx = (uint32_t)(off >> RV_RAM_PAGE_SHIFT);
@@ -153,8 +153,8 @@ static bool rv64_sbi_phys_write_m(aerovm_cpu_t *ctx, uint64_t pa, const void *sr
     if (src == NULL || !rv64_sbi_phys_check_range_m(m, pa, (uint64_t)len, true)) return false;
 
     const uint8_t *in = (const uint8_t *)src;
-    if (ram_in_bounds_m(m, pa, (uint64_t)len)) {
-        uint64_t off = pa - m->ram_base;
+    uint64_t off = 0ULL;
+    if (ram_gpa_to_offset_m(m, pa, (uint64_t)len, &off)) {
         size_t rem = len;
         while (rem > 0U) {
             uint32_t pidx = (uint32_t)(off >> RV_RAM_PAGE_SHIFT);

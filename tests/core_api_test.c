@@ -1,7 +1,11 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "aerovm.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static uint32_t addi(unsigned rd, unsigned rs1, int imm) {
     return (((uint32_t)imm & 0xfffu) << 20) | (rs1 << 15) | (0u << 12) | (rd << 7) | 0x13u;
@@ -905,6 +909,264 @@ static int test_cross_isa_smp_conformance(void) {
     return 0;
 }
 
+
+static void vblk_test_put16(aerovm_machine_t *m, uint64_t pa, uint16_t v) {
+    uint8_t b[2] = { (uint8_t)(v & 0xFFU), (uint8_t)(v >> 8) };
+    (void)aerovm_ram_write(m, pa, b, 2U);
+}
+static void vblk_test_put32(aerovm_machine_t *m, uint64_t pa, uint32_t v) {
+    uint8_t b[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
+    (void)aerovm_ram_write(m, pa, b, 4U);
+}
+static void vblk_test_put64(aerovm_machine_t *m, uint64_t pa, uint64_t v) {
+    vblk_test_put32(m, pa, (uint32_t)v);
+    vblk_test_put32(m, pa + 4U, (uint32_t)(v >> 32));
+}
+static void vblk_test_desc(aerovm_machine_t *m, uint64_t desc_pa, uint64_t addr,
+                           uint32_t len, uint16_t flags, uint16_t next) {
+    vblk_test_put64(m, desc_pa + 0U, addr);
+    vblk_test_put32(m, desc_pa + 8U, len);
+    vblk_test_put16(m, desc_pa + 12U, flags);
+    vblk_test_put16(m, desc_pa + 14U, next);
+}
+
+static int test_wave6_virtio_blk_and_64hart_res(void) {
+    const uint64_t base = 0x80000000ULL;
+
+    /* A. 64-Hart uint64_t smp_res_page_4k reservation test on Hart 37 & Hart 63 (>= 16) */
+    {
+        aerovm_machine_t *m64 = aerovm_create(base, 2ULL << 20, 64U);
+        if (m64 == NULL) return 1;
+        const uint64_t lock_pa = base + 0x10000ULL;
+        const uint64_t p63_pa  = base + 0x01000ULL;
+        const uint64_t p37_pa  = base + 0x02000ULL;
+        uint32_t init_val = 10U;
+        (void)aerovm_ram_write(m64, lock_pa, &init_val, 4U);
+
+        /* Step 1: Hart 63 executes LR.W x5, (x10) then pauses at ECALL (leaving bit 63 armed in smp_res_page_4k!) */
+        uint32_t h63_arm[] = {
+            0x100222AFU, /* lr.w x5, (x10) [opcode=0x2F, funct3=2, funct5=0x02] -> Wait: rs1=10 is (10<<15)=0x00050000: 0x100522AF */
+            0x00000073U  /* ecall */
+        };
+        h63_arm[0] = (0x02U << 27) | (0U << 20) | (10U << 15) | (2U << 12) | (5U << 7) | 0x2FU;
+        /* Step 2: Hart 37 stores 99 to (x10), invalidating Hart 63's page-scoped reservation! */
+        uint32_t h37_clobber[] = {
+            addi(6, 0, 99),
+            sw(6, 10, 0),
+            0x00000073U
+        };
+        /* Step 3: Hart 63 tries SC.W x7, x8, (x10) (must FAIL: x7 != 0), then re-arms LR.W + SC.W +1 (must SUCCEED: mem=100, x9=0) */
+        uint32_t h63_sc[] = {
+            addi(8, 0, 55),
+            (0x03U << 27) | (8U << 20) | (10U << 15) | (2U << 12) | (7U << 7) | 0x2FU, /* sc.w x7, x8, (x10) */
+            (0x02U << 27) | (0U << 20) | (10U << 15) | (2U << 12) | (5U << 7) | 0x2FU, /* lr.w x5, (x10) */
+            addi(5, 5, 1),
+            (0x03U << 27) | (5U << 20) | (10U << 15) | (2U << 12) | (9U << 7) | 0x2FU, /* sc.w x9, x5, (x10) */
+            0x00000073U
+        };
+        (void)aerovm_ram_write(m64, p63_pa, h63_arm, sizeof(h63_arm));
+        (void)aerovm_ram_write(m64, p37_pa, h37_clobber, sizeof(h37_clobber));
+        (void)aerovm_ram_write(m64, p63_pa + 0x100ULL, h63_sc, sizeof(h63_sc));
+
+        aerovm_reset(m64, 63U, p63_pa);
+        aerovm_reset(m64, 37U, p37_pa);
+        aerovm_set_reg(m64, 63U, 10U, lock_pa);
+        aerovm_set_reg(m64, 37U, 10U, lock_pa);
+
+        aerovm_slice_result_t sr;
+        if (aerovm_run_slice(m64, 63U, 16, NULL, &sr) != AEROVM_EXIT_ECALL) { aerovm_destroy(m64); return 1; }
+        if (aerovm_run_slice(m64, 37U, 16, NULL, &sr) != AEROVM_EXIT_ECALL) { aerovm_destroy(m64); return 1; }
+        aerovm_set_pc(m64, 63U, p63_pa + 0x100ULL);
+        if (aerovm_run_slice(m64, 63U, 32, NULL, &sr) != AEROVM_EXIT_ECALL) { aerovm_destroy(m64); return 1; }
+
+        uint32_t final_mem = 0U;
+        (void)aerovm_ram_read(m64, lock_pa, &final_mem, 4U);
+        uint64_t sc_fail_rd = aerovm_get_reg(m64, 63U, 7U);
+        uint64_t sc_ok_rd   = aerovm_get_reg(m64, 63U, 9U);
+        aerovm_destroy(m64);
+        if (sc_fail_rd == 0ULL || sc_ok_rd != 0ULL || final_mem != 100U) {
+            fprintf(stderr, "wave6 64-hart reservation failed: fail_rd=%llu ok_rd=%llu mem=%u\n",
+                    (unsigned long long)sc_fail_rd, (unsigned long long)sc_ok_rd, final_mem);
+            return 1;
+        }
+    }
+
+    /* B. VirtIO-BLK Wave-6: MQ (4 queues), INDIRECT_DESC, CONFIG_WCE, preadv/pwritev contiguous batching & VBK2 snapshot */
+    {
+        char tmp_path[] = "/tmp/aerovm_vblk_wave6_XXXXXX";
+        int fd = mkstemp(tmp_path);
+        if (fd < 0) return 1;
+        uint8_t zero64k[65536];
+        memset(zero64k, 0x5AU, sizeof(zero64k));
+        if (write(fd, zero64k, sizeof(zero64k)) != (ssize_t)sizeof(zero64k)) {
+            close(fd); unlink(tmp_path); return 1;
+        }
+        close(fd);
+
+        aerovm_machine_t *m = aerovm_create(base, 2ULL << 20, 2U);
+        aerovm_plic_t *plic = aerovm_plic_create(2U);
+        aerovm_block_backend_t *be = aerovm_block_backend_file_create(tmp_path, false, 65536);
+        if (!m || !plic || !be) { unlink(tmp_path); return 1; }
+        aerovm_virtio_block_t *vb = aerovm_virtio_block_create(
+            m, plic, 0, AEROVM_VIRTIO_BLK_BASE_ADDR, AEROVM_VIRTIO_BLK_BASE_IRQ, be);
+        if (!vb) { unlink(tmp_path); return 1; }
+        aerovm_virtio_block_set_num_queues(vb, 4U);
+        aerovm_machine_add_device(m, aerovm_virtio_block_device(vb));
+        uint64_t b = AEROVM_VIRTIO_BLK_BASE_ADDR;
+
+        /* Verify feature bits: BLK_F_CONFIG_WCE (bit 11), BLK_F_MQ (bit 12), INDIRECT_DESC (bit 28), VERSION_1 (bit 32) */
+        uint64_t f_lo = 0ULL, f_hi = 0ULL;
+        (void)aerovm_machine_mmio_write(m, b + 0x14ULL, 4, 0U);
+        (void)aerovm_machine_mmio_read(m, b + 0x10ULL, 4, &f_lo);
+        (void)aerovm_machine_mmio_write(m, b + 0x14ULL, 4, 1U);
+        (void)aerovm_machine_mmio_read(m, b + 0x10ULL, 4, &f_hi);
+        if ((f_lo & ((1ULL << 11) | (1ULL << 12) | (1ULL << 28))) != ((1ULL << 11) | (1ULL << 12) | (1ULL << 28)) ||
+            (f_hi & 1ULL) == 0ULL) {
+            fprintf(stderr, "wave6 vblk features mismatch: lo=%llx hi=%llx\n",
+                    (unsigned long long)f_lo, (unsigned long long)f_hi);
+            unlink(tmp_path); return 1;
+        }
+
+        /* Verify num_queues == 4 at config+34 and writable WCE byte at config+32 */
+        uint64_t mq_val = 0ULL, wce_val = 0ULL;
+        if (!aerovm_machine_mmio_read(m, b + 0x100ULL + 34ULL, 2, &mq_val) || mq_val != 4ULL) {
+            fprintf(stderr, "wave6 vblk num_queues=%llu\n", (unsigned long long)mq_val);
+            unlink(tmp_path); return 1;
+        }
+        if (!aerovm_machine_mmio_read(m, b + 0x100ULL + 32ULL, 1, &wce_val) || wce_val != 1ULL) {
+            unlink(tmp_path); return 1;
+        }
+        if (!aerovm_machine_mmio_write(m, b + 0x100ULL + 32ULL, 1, 0ULL) ||
+            !aerovm_machine_mmio_read(m, b + 0x100ULL + 32ULL, 1, &wce_val) || wce_val != 0ULL) {
+            fprintf(stderr, "wave6 vblk WCE write 0 failed\n");
+            unlink(tmp_path); return 1;
+        }
+        (void)aerovm_machine_mmio_write(m, b + 0x100ULL + 32ULL, 1, 1ULL);
+
+        /* Setup Queue 0 and Queue 3 */
+        uint64_t q0_desc = base + 0x10000ULL, q0_av = base + 0x11000ULL, q0_us = base + 0x12000ULL;
+        uint64_t q3_desc = base + 0x13000ULL, q3_av = base + 0x14000ULL, q3_us = base + 0x15000ULL;
+        const uint32_t qsz = 16U;
+        uint64_t qbases[2][3] = { {q0_desc, q0_av, q0_us}, {q3_desc, q3_av, q3_us} };
+        uint32_t qids[2] = { 0U, 3U };
+        for (int qi = 0; qi < 2; ++qi) {
+            (void)aerovm_machine_mmio_write(m, b + 0x30ULL, 4, qids[qi]);
+            (void)aerovm_machine_mmio_write(m, b + 0x38ULL, 4, qsz);
+            (void)aerovm_machine_mmio_write(m, b + 0x80ULL, 4, (uint32_t)qbases[qi][0]);
+            (void)aerovm_machine_mmio_write(m, b + 0x84ULL, 4, (uint32_t)(qbases[qi][0] >> 32));
+            (void)aerovm_machine_mmio_write(m, b + 0x90ULL, 4, (uint32_t)qbases[qi][1]);
+            (void)aerovm_machine_mmio_write(m, b + 0x94ULL, 4, (uint32_t)(qbases[qi][1] >> 32));
+            (void)aerovm_machine_mmio_write(m, b + 0xA0ULL, 4, (uint32_t)qbases[qi][2]);
+            (void)aerovm_machine_mmio_write(m, b + 0xA4ULL, 4, (uint32_t)(qbases[qi][2] >> 32));
+            (void)aerovm_machine_mmio_write(m, b + 0x44ULL, 4, 1U);
+        }
+        (void)aerovm_machine_mmio_write(m, b + 0x70ULL, 4, 1U | 2U | 8U | 4U);
+
+        /* Enqueue 4 contiguous sector writes (sectors 2, 3, 4, 5) on Queue 0 BEFORE notify -> coalesced pwritev! */
+        uint8_t src_data[2048];
+        for (size_t i = 0; i < sizeof(src_data); ++i) src_data[i] = (uint8_t)((i * 7U + 0x23U) & 0xFFU);
+        (void)aerovm_ram_write(m, base + 0x20000ULL, src_data, sizeof(src_data));
+
+        for (uint32_t r = 0U; r < 4U; ++r) {
+            uint64_t hdr_pa = base + 0x18000ULL + r * 32ULL;
+            uint64_t st_pa  = hdr_pa + 16ULL;
+            uint8_t st_init = 0xFFU;
+            vblk_test_put32(m, hdr_pa + 0U, 1U); /* VBLK_T_OUT */
+            vblk_test_put32(m, hdr_pa + 4U, 0U);
+            vblk_test_put64(m, hdr_pa + 8U, 2ULL + r);
+            (void)aerovm_ram_write(m, st_pa, &st_init, 1U);
+
+            uint16_t d0 = (uint16_t)(r * 3U);
+            vblk_test_desc(m, q0_desc + (uint64_t)d0 * 16ULL, hdr_pa, 16U, 1U, (uint16_t)(d0 + 1U));
+            vblk_test_desc(m, q0_desc + (uint64_t)(d0 + 1U) * 16ULL, base + 0x20000ULL + r * 512ULL, 512U, 1U, (uint16_t)(d0 + 2U));
+            vblk_test_desc(m, q0_desc + (uint64_t)(d0 + 2U) * 16ULL, st_pa, 1U, 2U, 0U);
+            vblk_test_put16(m, q0_av + 4ULL + r * 2ULL, d0);
+        }
+        vblk_test_put16(m, q0_av + 2ULL, 4U);
+        (void)aerovm_machine_mmio_write(m, b + 0x50ULL, 4, 0U); /* Notify Queue 0! */
+
+        for (uint32_t r = 0U; r < 4U; ++r) {
+            uint8_t st = 0xFFU;
+            (void)aerovm_ram_read(m, base + 0x18000ULL + r * 32ULL + 16ULL, &st, 1U);
+            if (st != 0U) {
+                fprintf(stderr, "wave6 vblk batch write %u failed st=%u\n", r, st);
+                unlink(tmp_path); return 1;
+            }
+        }
+
+        /* Read back all 2048 bytes on Queue 3 via a single VIRTIO_DESC_F_INDIRECT (flag=4) 4-entry table! */
+        uint64_t ind_tbl = base + 0x30000ULL;
+        uint64_t rhdr_pa = base + 0x31000ULL;
+        uint64_t rst_pa  = base + 0x31010ULL;
+        uint64_t dst_a   = base + 0x40000ULL; /* first 1024B */
+        uint64_t dst_b   = base + 0x41000ULL; /* second 1024B */
+        uint8_t rst_init = 0xFFU;
+        vblk_test_put32(m, rhdr_pa + 0U, 0U); /* VBLK_T_IN */
+        vblk_test_put32(m, rhdr_pa + 4U, 0U);
+        vblk_test_put64(m, rhdr_pa + 8U, 2ULL);
+        (void)aerovm_ram_write(m, rst_pa, &rst_init, 1U);
+
+        vblk_test_desc(m, ind_tbl + 0ULL,  rhdr_pa, 16U,   1U, 1U);
+        vblk_test_desc(m, ind_tbl + 16ULL, dst_a,   1024U, 2U | 1U, 2U);
+        vblk_test_desc(m, ind_tbl + 32ULL, dst_b,   1024U, 2U | 1U, 3U);
+        vblk_test_desc(m, ind_tbl + 48ULL, rst_pa,  1U,    2U, 0U);
+        /* Top-level descriptor 0 on Queue 3 points to ind_tbl with VIRTIO_DESC_F_INDIRECT (4) */
+        vblk_test_desc(m, q3_desc + 0ULL, ind_tbl, 64U, 4U, 0U);
+        vblk_test_put16(m, q3_av + 4ULL, 0U);
+        vblk_test_put16(m, q3_av + 2ULL, 1U);
+        (void)aerovm_machine_mmio_write(m, b + 0x50ULL, 4, 3U); /* Notify Queue 3! */
+
+        uint8_t rst = 0xFFU, readback[2048];
+        (void)aerovm_ram_read(m, rst_pa, &rst, 1U);
+        (void)aerovm_ram_read(m, dst_a, readback, 1024U);
+        (void)aerovm_ram_read(m, dst_b, readback + 1024U, 1024U);
+        if (rst != 0U || memcmp(readback, src_data, sizeof(src_data)) != 0) {
+            fprintf(stderr, "wave6 vblk MQ+INDIRECT+preadv readback failed: rst=%u\n", rst);
+            unlink(tmp_path); return 1;
+        }
+
+        /* Test VBK2 snapshot export + import round-trip preserving Queue 3 state & WCE */
+        size_t snap_len = 0U;
+        uint8_t *snap_buf = aerovm_snapshot_export(m, &snap_len);
+        if (snap_buf == NULL || snap_len < 64U) {
+            fprintf(stderr, "wave6 vblk VBK2 export failed\n");
+            free(snap_buf); unlink(tmp_path); return 1;
+        }
+        (void)aerovm_machine_mmio_write(m, b + 0x70ULL, 4, 0U); /* Reset device! */
+        (void)aerovm_machine_mmio_write(m, b + 0x100ULL + 32ULL, 1, 0ULL);
+        if (!aerovm_snapshot_import(m, snap_buf, snap_len) || aerovm_virtio_block_writeback(vb) != 1U) {
+            fprintf(stderr, "wave6 vblk VBK2 import failed\n");
+            free(snap_buf); unlink(tmp_path); return 1;
+        }
+        free(snap_buf);
+
+        /* Submit VBLK_T_FLUSH (type=4) on Queue 3 after VBK2 restore (avail idx=2) */
+        vblk_test_put32(m, rhdr_pa + 0U, 4U); /* VBLK_T_FLUSH */
+        vblk_test_put32(m, rhdr_pa + 4U, 0U);
+        vblk_test_put64(m, rhdr_pa + 8U, 0ULL);
+        rst_init = 0xFFU;
+        (void)aerovm_ram_write(m, rst_pa, &rst_init, 1U);
+        vblk_test_desc(m, q3_desc + 16ULL, rhdr_pa, 16U, 1U, 2U);
+        vblk_test_desc(m, q3_desc + 32ULL, rst_pa,  1U,  2U, 0U);
+        vblk_test_put16(m, q3_av + 4ULL + 2ULL, 1U);
+        vblk_test_put16(m, q3_av + 2ULL, 2U);
+        (void)aerovm_machine_mmio_write(m, b + 0x50ULL, 4, 3U);
+        (void)aerovm_ram_read(m, rst_pa, &rst, 1U);
+        if (rst != 0U || aerovm_virtio_block_completed_requests(vb) != 6ULL) {
+            fprintf(stderr, "wave6 vblk post-VBK2 flush failed: rst=%u completed=%llu\n",
+                    rst, (unsigned long long)aerovm_virtio_block_completed_requests(vb));
+            unlink(tmp_path); return 1;
+        }
+
+        aerovm_virtio_block_destroy(vb);
+        aerovm_block_backend_destroy(be);
+        aerovm_plic_destroy(plic);
+        aerovm_destroy(m);
+        unlink(tmp_path);
+    }
+    return 0;
+}
+
 int main(void) {
     const uint64_t base = 0x80000000ULL;
     aerovm_machine_t *m = aerovm_create(base, 1ULL << 20, 1U);
@@ -980,7 +1242,8 @@ int main(void) {
     }
     aerovm_destroy(m);
     if (test_plic() != 0 || test_fdt() != 0 || test_control_loop() != 0 ||
-        test_cross_isa_smp_conformance() != 0) {
+        test_cross_isa_smp_conformance() != 0 ||
+        test_wave6_virtio_blk_and_64hart_res() != 0) {
         return 1;
     }
     printf("CORE_API_TEST_OK\n");

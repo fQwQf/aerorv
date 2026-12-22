@@ -1880,6 +1880,405 @@ static void test_la64_wave4_cpucfg_estat_syscall_ertn_movcf_ticlr(void) {
     printf("LA64_WAVE4_CPUCFG_ESTAT_SYSCALL_ERTN_MOVCF_TICLR_OK\n");
 }
 
+
+static void la64_vblk_put16(aerovm_machine_t *m, uint64_t pa, uint16_t v) {
+    uint8_t b[2] = { (uint8_t)(v & 0xFFU), (uint8_t)(v >> 8) };
+    ASSERT_TRUE(aerovm_ram_write(m, pa, b, 2U));
+}
+static void la64_vblk_put32(aerovm_machine_t *m, uint64_t pa, uint32_t v) {
+    uint8_t b[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
+    ASSERT_TRUE(aerovm_ram_write(m, pa, b, 4U));
+}
+static void la64_vblk_put64(aerovm_machine_t *m, uint64_t pa, uint64_t v) {
+    la64_vblk_put32(m, pa, (uint32_t)v);
+    la64_vblk_put32(m, pa + 4U, (uint32_t)(v >> 32));
+}
+static void la64_vblk_desc(aerovm_machine_t *m, uint64_t desc_pa, uint64_t addr,
+                           uint32_t len, uint16_t flags, uint16_t next) {
+    la64_vblk_put64(m, desc_pa + 0U, addr);
+    la64_vblk_put32(m, desc_pa + 8U, len);
+    la64_vblk_put16(m, desc_pa + 12U, flags);
+    la64_vblk_put16(m, desc_pa + 14U, next);
+}
+
+static void test_la64_wave6_extioi_highram_v110(void) {
+    /* ----------------------------------------------------------------------
+     * Part A: LA64 v1.10 Instructions (CPUCFG2, llacq.{w,d}, screl.{w,d},
+     *         sc.q [same-TB + cross-TB + high-half clobber], frecipe.{s,d},
+     *         frsqrte.{s,d}) across Interpreter, 1-Hart JIT & 2-Hart SMP JIT
+     * ---------------------------------------------------------------------- */
+    {
+        const uint64_t base = 0x00000000ULL;
+        const uint64_t ram_sz = 4ULL * 1024ULL * 1024ULL;
+        aerovm_machine_t *m_jit = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, base, ram_sz, 1U);
+        aerovm_machine_t *m_int = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, base, ram_sz, 1U);
+        aerovm_machine_t *m_smp = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, base, ram_sz, 2U);
+        ASSERT_TRUE(m_jit != NULL && m_int != NULL && m_smp != NULL);
+        aerovm_set_jit_enabled(m_jit, true);
+        aerovm_set_jit_enabled(m_int, false);
+        aerovm_set_jit_enabled(m_smp, true);
+        aerovm_machine_t *vms[3] = { m_jit, m_int, m_smp };
+
+        const uint64_t data_pa = 0x00020000ULL;
+        uint64_t init_q[6] = {
+            0x0000000000000011ULL, /* +0x00: llacq.w / screl.w slot */
+            0x2222333344445555ULL, /* +0x08: llacq.d / screl.d slot */
+            0xAAAABBBBCCCCDDDDULL, /* +0x10: 16B-aligned sc.q lo (test 1: same-TB success) */
+            0x1111222233334444ULL, /* +0x18: 16B-aligned sc.q hi */
+            0x5555666677778888ULL, /* +0x20: 16B-aligned sc.q lo (test 2: hi-clobber fail + cross-TB success) */
+            0x99990000AAAABBBBULL  /* +0x28: 16B-aligned sc.q hi */
+        };
+
+        uint32_t prog[160];
+        size_t n = 0U;
+        /* Enable FPE in CSR.EUEN */
+        prog[n++] = LA_ORI(12, 0, 1);
+        prog[n++] = LA_CSRWR(12, 0x002U);
+
+        /* 1. CPUCFG(2) -> r20 */
+        prog[n++] = LA_ORI(12, 0, 2);
+        prog[n++] = 0x00006C00U | (12U << 5) | 20U; /* cpucfg r20, r12 */
+
+        /* 2. LLACQ.W / SCREL.W at [data_pa + 0] */
+        n = emit_li64(prog, n, 12, 0x9000000000000000ULL | data_pa);
+        prog[n++] = 0x38578000U | (12U << 5) | 13U;  /* llacq.w r13, r12 */
+        prog[n++] = LA_ADDI_W(14, 13, 5);
+        prog[n++] = 0x38578400U | (12U << 5) | 14U;  /* screl.w r14, r12 (succeeds -> r14=1) */
+        prog[n++] = LA_ORI(21, 14, 0);               /* r21 = 1 */
+
+        /* 3. LLACQ.D / SCREL.D at [data_pa + 8] */
+        prog[n++] = LA_ADDI_D(15, 12, 8);
+        prog[n++] = 0x38578800U | (15U << 5) | 13U;  /* llacq.d r13, r15 */
+        prog[n++] = LA_ADDI_D(14, 13, 9);
+        prog[n++] = 0x38578C00U | (15U << 5) | 14U;  /* screl.d r14, r15 (succeeds -> r14=1) */
+        prog[n++] = LA_ORI(22, 14, 0);               /* r22 = 1 */
+
+        /* 4. Same-TB LL.D + SC.Q success at 16B-aligned [data_pa + 0x10] */
+        prog[n++] = LA_ADDI_D(15, 12, 0x10);
+        n = emit_li64(prog, n, 16, 0xCAFEBABE12345678ULL);
+        n = emit_li64(prog, n, 17, 0xFEEDFACE87654321ULL);
+        prog[n++] = (0x22U << 24) | (0U << 10) | (15U << 5) | 13U;          /* ll.d r13, r15, 0 */
+        prog[n++] = LA_ORI(18, 16, 0);
+        prog[n++] = 0x38570000U | (17U << 10) | (15U << 5) | 18U;           /* sc.q r18, r17, r15 */
+        prog[n++] = LA_ORI(23, 18, 0);                                      /* r23 = 1 */
+
+        /* 5. LL.D at [data_pa + 0x20], intervening ST.D to [data_pa + 0x28] (high 64 bits!) -> SC.Q MUST FAIL (r24 = 0)! */
+        prog[n++] = LA_ADDI_D(15, 12, 0x20);
+        prog[n++] = (0x22U << 24) | (0U << 10) | (15U << 5) | 13U;          /* ll.d r13, r15, 0 */
+        prog[n++] = LA_ORI(19, 0, 0x77);
+        prog[n++] = LA_ST_D(19, 15, 8);                                     /* clobber high half [pa + 8]! */
+        prog[n++] = LA_ORI(18, 16, 0);
+        prog[n++] = 0x38570000U | (17U << 10) | (15U << 5) | 18U;           /* sc.q r18, r17, r15 -> must fail (r18=0)! */
+        prog[n++] = LA_ORI(24, 18, 0);                                      /* r24 = 0 */
+
+        /* 6. Cross-TB LL.D -> unconditional branch (ends TB!) -> SC.Q at [data_pa + 0x20] -> MUST SUCCEED (r25 = 1)! */
+        prog[n++] = (0x22U << 24) | (0U << 10) | (15U << 5) | 13U;          /* ll.d r13, r15, 0 */
+        prog[n++] = LA_B(2);                                                /* jump over NOP into next TB! */
+        prog[n++] = LA_ORI(0, 0, 0);
+        prog[n++] = LA_ORI(18, 16, 0);
+        prog[n++] = 0x38570000U | (17U << 10) | (15U << 5) | 18U;           /* sc.q r18, r17, r15 (cross-TB!) */
+        prog[n++] = LA_ORI(25, 18, 0);                                      /* r25 = 1 */
+
+        /* 7. FRECIPE.S, FRECIPE.D, FRSQRTE.S (pos & neg), FRSQRTE.D (pos & neg) */
+        n = emit_li64(prog, n, 13, 0x40800000ULL);                          /* 4.0f */
+        prog[n++] = (0x04529U << 10) | (13U << 5) | 1U;                     /* movgr2fr.w $f1, r13 */
+        prog[n++] = (0x0451DU << 10) | (1U << 5) | 2U;                      /* frecipe.s $f2, $f1 -> 0.25f (0x3E800000) */
+        prog[n++] = (0x04521U << 10) | (1U << 5) | 3U;                      /* frsqrte.s $f3, $f1 -> 0.5f  (0x3F000000) */
+        n = emit_li64(prog, n, 13, 0xBF800000ULL);                          /* -1.0f */
+        prog[n++] = (0x04529U << 10) | (13U << 5) | 4U;                     /* movgr2fr.w $f4, r13 */
+        prog[n++] = (0x04521U << 10) | (4U << 5) | 5U;                      /* frsqrte.s $f5, $f4 -> canonical NaN (0x7FC00000) */
+
+        n = emit_li64(prog, n, 13, 0x4030000000000000ULL);                  /* 16.0 */
+        prog[n++] = (0x0452AU << 10) | (13U << 5) | 6U;                     /* movgr2fr.d $f6, r13 */
+        prog[n++] = (0x0451EU << 10) | (6U << 5) | 7U;                      /* frecipe.d $f7, $f6 -> 0.0625 (0x3FB0000000000000) */
+        prog[n++] = (0x04522U << 10) | (6U << 5) | 8U;                      /* frsqrte.d $f8, $f6 -> 0.25   (0x3FD0000000000000) */
+        n = emit_li64(prog, n, 13, 0xC010000000000000ULL);                  /* -4.0 */
+        prog[n++] = (0x0452AU << 10) | (13U << 5) | 9U;                     /* movgr2fr.d $f9, r13 */
+        prog[n++] = (0x04522U << 10) | (9U << 5) | 10U;                     /* frsqrte.d $f10, $f9 -> canonical NaN (0x7FF8000000000000) */
+        prog[n++] = LA_IDLE(0);
+
+        for (int vi = 0; vi < 3; ++vi) {
+            ASSERT_TRUE(aerovm_ram_write(vms[vi], data_pa, init_q, sizeof(init_q)));
+            ASSERT_TRUE(aerovm_ram_write(vms[vi], 0x00010000ULL, prog, n * 4U));
+            aerovm_boot_supervisor(vms[vi], 0U, 0x9000000000010000ULL, 0x9000000000300000ULL);
+            aerovm_slice_result_t sr;
+            memset(&sr, 0, sizeof(sr));
+            ASSERT_EQ64(aerovm_run_slice(vms[vi], 0U, 50000, NULL, &sr), AEROVM_EXIT_WFI);
+        }
+
+        const uint64_t need_cpucfg2 = (1ULL << 25) | (1ULL << 27) | (1ULL << 28) | (1ULL << 29) | (1ULL << 30);
+        ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 20U) & need_cpucfg2, need_cpucfg2);
+        ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 21U), 1ULL);
+        ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 22U), 1ULL);
+        ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 23U), 1ULL);
+        ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 24U), 0ULL);
+        ASSERT_EQ64(aerovm_get_reg(m_jit, 0U, 25U), 1ULL);
+
+        for (int vi = 0; vi < 3; ++vi) {
+            for (uint32_t r = 0U; r < 32U; ++r) {
+                ASSERT_EQ64(aerovm_get_reg(vms[vi], 0U, r), aerovm_get_reg(m_int, 0U, r));
+                ASSERT_EQ64(aerovm_get_freg(vms[vi], 0U, r), aerovm_get_freg(m_int, 0U, r));
+            }
+            uint64_t out_q[6];
+            ASSERT_TRUE(aerovm_ram_read(vms[vi], data_pa, out_q, sizeof(out_q)));
+            ASSERT_EQ64(out_q[0], 0x16ULL);
+            ASSERT_EQ64(out_q[1], 0x222233334444555EULL);
+            ASSERT_EQ64(out_q[2], 0xCAFEBABE12345678ULL);
+            ASSERT_EQ64(out_q[3], 0xFEEDFACE87654321ULL);
+            ASSERT_EQ64(out_q[4], 0xCAFEBABE12345678ULL);
+            ASSERT_EQ64(out_q[5], 0xFEEDFACE87654321ULL);
+        }
+        ASSERT_EQ64(aerovm_get_freg(m_jit, 0U, 2U),  0x3E800000ULL);
+        ASSERT_EQ64(aerovm_get_freg(m_jit, 0U, 3U),  0x3F000000ULL);
+        ASSERT_EQ64(aerovm_get_freg(m_jit, 0U, 5U),  0x7FC00000ULL);
+        ASSERT_EQ64(aerovm_get_freg(m_jit, 0U, 7U),  0x3FB0000000000000ULL);
+        ASSERT_EQ64(aerovm_get_freg(m_jit, 0U, 8U),  0x3FD0000000000000ULL);
+        ASSERT_EQ64(aerovm_get_freg(m_jit, 0U, 10U), 0x7FF8000000000000ULL);
+
+        aerovm_destroy(m_jit);
+        aerovm_destroy(m_int);
+        aerovm_destroy(m_smp);
+    }
+
+    /* ----------------------------------------------------------------------
+     * Part B: LoongArch64 512 MiB Split High-RAM ([0, 256M) + [0x90000000, 0xA0000000))
+     *         FDT Dual Memory Nodes, High-RAM JIT Execution, & VirtIO-BLK DMA
+     * ---------------------------------------------------------------------- */
+    {
+        const uint64_t ram_sz = 512ULL * 1024ULL * 1024ULL;
+        aerovm_machine_t *mh = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, 0x00000000ULL, ram_sz, 1U);
+        ASSERT_TRUE(mh != NULL);
+        aerovm_set_jit_enabled(mh, true);
+
+        /* Verify FDT emits BOTH memory@0 and memory@90000000 and rejects MMIO hole 0x10000000..0x8FFFFFFF */
+        aerovm_fdt_config_t fcfg;
+        memset(&fcfg, 0, sizeof(fcfg));
+        fcfg.ram_base = 0x00000000ULL;
+        fcfg.ram_size = ram_sz;
+        fcfg.num_harts = 1;
+        size_t dtb_len = 0U;
+        uint8_t *dtb = aerovm_fdt_build_for_machine(mh, &fcfg, &dtb_len);
+        ASSERT_TRUE(dtb != NULL && dtb_len > 0U);
+        bool saw_mem0 = false, saw_mem9 = false;
+        for (size_t i = 0; i + 16U < dtb_len; ++i) {
+            if (memcmp(dtb + i, "memory@0", 9U) == 0) saw_mem0 = true;
+            if (memcmp(dtb + i, "memory@90000000", 16U) == 0) saw_mem9 = true;
+        }
+        free(dtb);
+        ASSERT_TRUE(saw_mem0 && saw_mem9);
+        uint64_t hole_tmp = 0ULL;
+        ASSERT_TRUE(!aerovm_ram_read(mh, 0x20000000ULL, &hole_tmp, 8U));
+
+        /* Execute native JIT code directly from high physical RAM PA 0x98000000 reading/writing PA 0x9F000000 */
+        const uint64_t hi_code_pa = 0x98000000ULL;
+        const uint64_t hi_data_pa = 0x9F000000ULL;
+        uint64_t seed_val = 0x123456789ABCDEF0ULL;
+        ASSERT_TRUE(aerovm_ram_write(mh, hi_data_pa, &seed_val, 8U));
+        uint32_t hiprog[32];
+        size_t hn = 0U;
+        hn = emit_li64(hiprog, hn, 12, 0x9000000000000000ULL | hi_data_pa);
+        hiprog[hn++] = LA_LD_D(20, 12, 0);
+        hiprog[hn++] = LA_ADDI_D(21, 20, 0x10);
+        hiprog[hn++] = LA_ST_D(21, 12, 8);
+        hiprog[hn++] = LA_IDLE(0);
+        ASSERT_TRUE(aerovm_ram_write(mh, hi_code_pa, hiprog, hn * 4U));
+        aerovm_boot_supervisor(mh, 0U, 0x9000000000000000ULL | hi_code_pa, 0x9000000098100000ULL);
+        aerovm_slice_result_t sr;
+        memset(&sr, 0, sizeof(sr));
+        ASSERT_EQ64(aerovm_run_slice(mh, 0U, 10000, NULL, &sr), AEROVM_EXIT_WFI);
+        uint64_t hi_out = 0ULL;
+        ASSERT_TRUE(aerovm_ram_read(mh, hi_data_pa + 8ULL, &hi_out, 8U));
+        ASSERT_EQ64(hi_out, seed_val + 0x10ULL);
+
+        /* VirtIO-BLK zero-copy DMA directly from/into high physical RAM (0x98200000 -> disk -> 0x98300000)! */
+        uint8_t mem_disk[16384];
+        memset(mem_disk, 0, sizeof(mem_disk));
+        aerovm_plic_t *plic = aerovm_plic_create(1); aerovm_plic_bind_machine(plic, mh);
+        aerovm_block_backend_t *be = aerovm_block_backend_memory_create(mem_disk, sizeof(mem_disk), false, false);
+        aerovm_virtio_block_t *vb = aerovm_virtio_block_create(mh, plic, 0, AEROVM_VIRTIO_BLK_BASE_ADDR, 3, be);
+        ASSERT_TRUE(plic != NULL && be != NULL && vb != NULL);
+        aerovm_machine_add_device(mh, aerovm_virtio_block_device(vb));
+        uint64_t b = AEROVM_VIRTIO_BLK_BASE_ADDR;
+        uint64_t qd = 0x98110000ULL, qa = 0x98111000ULL, qu = 0x98112000ULL;
+        (void)aerovm_machine_mmio_write(mh, b + 0x30ULL, 4, 0U);
+        (void)aerovm_machine_mmio_write(mh, b + 0x38ULL, 4, 16U);
+        (void)aerovm_machine_mmio_write(mh, b + 0x80ULL, 4, (uint32_t)qd);
+        (void)aerovm_machine_mmio_write(mh, b + 0x84ULL, 4, (uint32_t)(qd >> 32));
+        (void)aerovm_machine_mmio_write(mh, b + 0x90ULL, 4, (uint32_t)qa);
+        (void)aerovm_machine_mmio_write(mh, b + 0x94ULL, 4, (uint32_t)(qa >> 32));
+        (void)aerovm_machine_mmio_write(mh, b + 0xA0ULL, 4, (uint32_t)qu);
+        (void)aerovm_machine_mmio_write(mh, b + 0xA4ULL, 4, (uint32_t)(qu >> 32));
+        (void)aerovm_machine_mmio_write(mh, b + 0x44ULL, 4, 1U);
+        (void)aerovm_machine_mmio_write(mh, b + 0x70ULL, 4, 1U | 2U | 8U | 4U);
+
+        uint8_t dma_pat[512], dma_rb[512];
+        for (int i = 0; i < 512; ++i) dma_pat[i] = (uint8_t)(0xC3U ^ (uint8_t)i);
+        ASSERT_TRUE(aerovm_ram_write(mh, 0x98200000ULL, dma_pat, 512U));
+        /* Write request (type=1, sector=1) */
+        la64_vblk_put32(mh, 0x98120000ULL, 1U);
+        la64_vblk_put32(mh, 0x98120004ULL, 0U);
+        la64_vblk_put64(mh, 0x98120008ULL, 1ULL);
+        la64_vblk_desc(mh, qd + 0ULL,  0x98120000ULL, 16U,  1U, 1U);
+        la64_vblk_desc(mh, qd + 16ULL, 0x98200000ULL, 512U, 1U, 2U);
+        la64_vblk_desc(mh, qd + 32ULL, 0x98120010ULL, 1U,   2U, 0U);
+        /* Read request (type=0, sector=1) into 0x98300000 */
+        la64_vblk_put32(mh, 0x98120020ULL, 0U);
+        la64_vblk_put32(mh, 0x98120024ULL, 0U);
+        la64_vblk_put64(mh, 0x98120028ULL, 1ULL);
+        la64_vblk_desc(mh, qd + 48ULL, 0x98120020ULL, 16U,  1U, 4U);
+        la64_vblk_desc(mh, qd + 64ULL, 0x98300000ULL, 512U, 2U | 1U, 5U);
+        la64_vblk_desc(mh, qd + 80ULL, 0x98120030ULL, 1U,   2U, 0U);
+        la64_vblk_put16(mh, qa + 4ULL, 0U);
+        la64_vblk_put16(mh, qa + 6ULL, 3U);
+        la64_vblk_put16(mh, qa + 2ULL, 2U);
+        (void)aerovm_machine_mmio_write(mh, b + 0x50ULL, 4, 0U);
+
+        ASSERT_TRUE(aerovm_ram_read(mh, 0x98300000ULL, dma_rb, 512U));
+        ASSERT_TRUE(memcmp(dma_pat, dma_rb, 512U) == 0);
+
+        aerovm_virtio_block_destroy(vb);
+        aerovm_block_backend_destroy(be);
+        aerovm_plic_destroy(plic);
+        aerovm_destroy(mh);
+    }
+
+    /* ----------------------------------------------------------------------
+     * Part C: LoongArch64 Machine-Wide 256-Source EXTIOI + EXTIOI_VIRT 64-Core
+     *         Routing (IRQ 5 -> Core 37 HWI1, IRQ 140 -> Core 63 HWI2) + EXI1 Snapshot
+     * ---------------------------------------------------------------------- */
+    {
+        aerovm_machine_t *me = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, 0x00000000ULL, 8ULL << 20, 64U);
+        ASSERT_TRUE(me != NULL);
+        aerovm_set_jit_enabled(me, true);
+
+        /* Hart 0 programs EXTIOI via IOCSR:
+         * - 0x40000004 (EXTIOI_VIRT_CONFIG) = 4 (EXTIOI_ENABLE_CPU_ENCODE)
+         * - 0x14C0 (IPMAP): byte 0 (IRQs 0..31) = 0x02 (IP1 -> HWI1), byte 4 (IRQs 128..159) = 0x04 (IP2 -> HWI2)
+         * - 0x1A00 + 5   = 37 (route IRQ 5 to Core 37)
+         * - 0x1A00 + 140 = 63 (route IRQ 140 to Core 63)
+         * - 0x1600 (EN word 0) = (1 << 5); 0x1610 (EN word 4) = (1 << 12) [IRQ 140 = 128 + 12]
+         * - 0x14A0 (NODETYPE0) = 0x0101
+         */
+        uint32_t cfg_prog[64];
+        size_t cn = 0U;
+        cn = emit_li64(cfg_prog, cn, 12, 0x40000004ULL);
+        cfg_prog[cn++] = LA_ORI(13, 0, 4);
+        cfg_prog[cn++] = 0x06480400U | (12U << 5) | 13U; /* iocsrwr.w r13, r12 */
+
+        cn = emit_li64(cfg_prog, cn, 12, 0x14C0ULL);
+        cn = emit_li64(cfg_prog, cn, 13, 0x0000000400000002ULL); /* byte0=0x02 (IP1), byte4=0x04 (IP2) */
+        cfg_prog[cn++] = 0x06480600U | (12U << 5) | 13U; /* iocsrwr.d r13, r12 */
+
+        cn = emit_li64(cfg_prog, cn, 12, 0x1C05ULL);
+        cfg_prog[cn++] = LA_ORI(13, 0, 37);
+        cfg_prog[cn++] = 0x06480000U | (12U << 5) | 13U; /* iocsrwr.b r13, r12 */
+
+        cn = emit_li64(cfg_prog, cn, 12, 0x1C00ULL + 140ULL);
+        cfg_prog[cn++] = LA_ORI(13, 0, 63);
+        cfg_prog[cn++] = 0x06480000U | (12U << 5) | 13U; /* iocsrwr.b r13, r12 */
+
+        cn = emit_li64(cfg_prog, cn, 12, 0x1600ULL);
+        cfg_prog[cn++] = LA_ORI(13, 0, (1U << 5));
+        cfg_prog[cn++] = 0x06480400U | (12U << 5) | 13U; /* iocsrwr.w r13, r12 */
+
+        cn = emit_li64(cfg_prog, cn, 12, 0x1610ULL);
+        cfg_prog[cn++] = LA_LU12I_W(13, 1);
+        cfg_prog[cn++] = 0x06480400U | (12U << 5) | 13U; /* iocsrwr.w r13, r12 */
+        cfg_prog[cn++] = LA_IDLE(0);
+
+        /* Core 37 & Core 63 verification code: read ESTAT -> r20, COREISR[0] -> r21, COREISR[4] -> r22, W1C clear, read ESTAT -> r23 */
+        uint32_t chk_prog[48];
+        size_t kn = 0U;
+        chk_prog[kn++] = LA_CSRRD(20, 0x005U);           /* ESTAT before W1C */
+        kn = emit_li64(chk_prog, kn, 12, 0x1800ULL);
+        chk_prog[kn++] = 0x06480400U ^ 0x00000400U;      /* placeholder overwritten below */
+        kn--;
+        chk_prog[kn++] = 0x06480400U & 0U;               /* overwrite cleanly: iocsrrd.w = 0x06480400? Wait: check encoding! */
+        kn--;
+        /* Exact LA64 IOCSR encodings: iocsrrd.w = 0x06480400? No: 0x06480000|(0<<10)=iocsrrd.b, (2<<10)=0x06480800? Wait:
+         * Let's use 0x06480800? Wait: in la64_cpu.h:
+         * (insn >> 10) == 0x19200U -> 0x19200<<10 = 0x06480000 (iocsrrd.b)
+         * 0x19201<<10 = 0x06480400 (iocsrrd.h)
+         * 0x19202<<10 = 0x06480800 (iocsrrd.w)
+         * 0x19203<<10 = 0x06480C00 (iocsrrd.d)
+         * 0x19204<<10 = 0x06481000 (iocsrwr.b)
+         * 0x19206<<10 = 0x06481800 (iocsrwr.w)
+         * 0x19207<<10 = 0x06481C00 (iocsrwr.d) */
+        chk_prog[kn++] = 0x06480800U | (12U << 5) | 21U; /* iocsrrd.w r21, r12 (0x1C00) */
+        chk_prog[kn++] = 0x06481800U | (12U << 5) | 21U; /* iocsrwr.w r21, r12 (W1C!) */
+        kn = emit_li64(chk_prog, kn, 12, 0x1810ULL);
+        chk_prog[kn++] = 0x06480800U | (12U << 5) | 22U; /* iocsrrd.w r22, r12 (0x1C10) */
+        chk_prog[kn++] = 0x06481800U | (12U << 5) | 22U; /* iocsrwr.w r22, r12 (W1C!) */
+        chk_prog[kn++] = LA_CSRRD(23, 0x005U);           /* ESTAT after deassert + W1C */
+        chk_prog[kn++] = LA_IDLE(0);
+
+        /* Fix iocsrwr encodings in cfg_prog as well! */
+        cn = 0U;
+        cn = emit_li64(cfg_prog, cn, 12, 0x40000004ULL);
+        cfg_prog[cn++] = LA_ORI(13, 0, 4);
+        cfg_prog[cn++] = 0x06481800U | (12U << 5) | 13U; /* iocsrwr.w */
+        cn = emit_li64(cfg_prog, cn, 12, 0x14C0ULL);
+        cn = emit_li64(cfg_prog, cn, 13, 0x0000000400000002ULL);
+        cfg_prog[cn++] = 0x06481C00U | (12U << 5) | 13U; /* iocsrwr.d */
+        cn = emit_li64(cfg_prog, cn, 12, 0x1C05ULL);
+        cfg_prog[cn++] = LA_ORI(13, 0, 37);
+        cfg_prog[cn++] = 0x06481000U | (12U << 5) | 13U; /* iocsrwr.b */
+        cn = emit_li64(cfg_prog, cn, 12, 0x1C00ULL + 140ULL);
+        cfg_prog[cn++] = LA_ORI(13, 0, 63);
+        cfg_prog[cn++] = 0x06481000U | (12U << 5) | 13U; /* iocsrwr.b */
+        cn = emit_li64(cfg_prog, cn, 12, 0x1600ULL);
+        cfg_prog[cn++] = LA_ORI(13, 0, (1U << 5));
+        cfg_prog[cn++] = 0x06481800U | (12U << 5) | 13U; /* iocsrwr.w */
+        cn = emit_li64(cfg_prog, cn, 12, 0x1610ULL);
+        cfg_prog[cn++] = LA_LU12I_W(13, 1);
+        cfg_prog[cn++] = 0x06481800U | (12U << 5) | 13U; /* iocsrwr.w */
+        cfg_prog[cn++] = LA_IDLE(0);
+
+        ASSERT_TRUE(aerovm_ram_write(me, 0x00010000ULL, cfg_prog, cn * 4U));
+        ASSERT_TRUE(aerovm_ram_write(me, 0x00020000ULL, chk_prog, kn * 4U));
+        aerovm_boot_supervisor(me, 0U,  0x9000000000010000ULL, 0x9000000000100000ULL);
+        aerovm_boot_supervisor(me, 37U, 0x9000000000020000ULL, 0x9000000000200000ULL);
+        aerovm_boot_supervisor(me, 63U, 0x9000000000020000ULL, 0x9000000000300000ULL);
+
+        aerovm_slice_result_t sr;
+        ASSERT_EQ64(aerovm_run_slice(me, 0U, 10000, NULL, &sr), AEROVM_EXIT_WFI);
+
+        /* Assert IRQ 5 (Core 37 HWI1 = ESTAT bit 3) and IRQ 140 (Core 63 HWI2 = ESTAT bit 4),
+         * then drop source lines so W1C clears COREISR cleanly! Also round-trip EXI1 snapshot! */
+        aerovm_la64_extioi_set_irq(me, 5U, true);
+        aerovm_la64_extioi_set_irq(me, 140U, true);
+
+        size_t snap_len = 0U;
+        uint8_t *snap_buf = aerovm_snapshot_export(me, &snap_len);
+        ASSERT_TRUE(snap_buf != NULL && snap_len > 0U);
+        aerovm_machine_t *me2 = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, 0x00000000ULL, 8ULL << 20, 64U);
+        ASSERT_TRUE(me2 != NULL);
+        ASSERT_TRUE(aerovm_snapshot_import(me2, snap_buf, snap_len));
+        free(snap_buf);
+        aerovm_destroy(me);
+
+        aerovm_la64_extioi_set_irq(me2, 5U, false);
+        aerovm_la64_extioi_set_irq(me2, 140U, false);
+
+        ASSERT_EQ64(aerovm_run_slice(me2, 37U, 10000, NULL, &sr), AEROVM_EXIT_WFI);
+        ASSERT_EQ64(aerovm_run_slice(me2, 63U, 10000, NULL, &sr), AEROVM_EXIT_WFI);
+
+        /* Core 37 saw HWI1 (bit 3 = 0x8) and COREISR[0] == (1<<5), then cleared to 0! */
+        ASSERT_EQ64(aerovm_get_reg(me2, 37U, 20U) & (1ULL << 3), (1ULL << 3));
+        ASSERT_EQ64(aerovm_get_reg(me2, 37U, 21U), (1ULL << 5));
+        ASSERT_EQ64(aerovm_get_reg(me2, 37U, 23U) & (0xFFULL << 2), 0ULL);
+
+        /* Core 63 saw HWI2 (bit 4 = 0x10) and COREISR[4] == (1<<12), then cleared to 0! */
+        ASSERT_EQ64(aerovm_get_reg(me2, 63U, 20U) & (1ULL << 4), (1ULL << 4));
+        ASSERT_EQ64(aerovm_get_reg(me2, 63U, 22U), (1ULL << 12));
+        ASSERT_EQ64(aerovm_get_reg(me2, 63U, 23U) & (0xFFULL << 2), 0ULL);
+
+        aerovm_destroy(me2);
+    }
+
+    printf("LA64_WAVE6_EXTIOI_HIGHRAM_V110_OK\n");
+}
+
 int main(int argc, char **argv) {
     const char *cli_bin = (argc > 1) ? argv[1] : NULL;
     test_la64_jit_differential_parity();
@@ -1890,6 +2289,7 @@ int main(int argc, char **argv) {
     test_la64_chaining_plt_straddle_invtlb();
     test_la64_wave3_revh_mulh_prmd_cntc_huge_invtlb();
     test_la64_wave4_cpucfg_estat_syscall_ertn_movcf_ticlr();
+    test_la64_wave6_extioi_highram_v110();
     printf("LOONGARCH64_FULL_SUITE_OK\n");
     return 0;
 }

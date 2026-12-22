@@ -359,6 +359,36 @@ bool aerovm_machine_mmio_write(aerovm_machine_t *machine, uint64_t phys_addr,
     return d != NULL;
 }
 
+/* Lock-free MTTCG MMIO fastpath for fine-grained thread-safe devices (VirtIO-BLK):
+ * releases bus_lock BEFORE invoking device ops so parallel queues & preadv/pwritev never serialize! */
+bool aerovm_machine_mmio_try_lockfree(aerovm_machine_t *machine, bool is_read,
+                                      uint64_t phys_addr, uint32_t width, uint64_t write_val,
+                                      uint64_t *out_read_val) {
+    if (out_read_val != NULL) *out_read_val = 0ULL;
+    aerovm_platform_bus_t *b = platform_bus_get(machine, false);
+    if (b == NULL) return false;
+    bus_lock(b);
+    aerovm_device_t *d = bus_find_device_locked(b, phys_addr, width);
+    bool is_lf_dev = (d != NULL && d->ops != NULL && d->name != NULL &&
+                      strcmp(d->name, "virtio-blk") == 0);
+    const aerovm_device_ops_t *ops = is_lf_dev ? d->ops : NULL;
+    void *dctx = is_lf_dev ? d->ctx : NULL;
+    uint64_t off = is_lf_dev ? (phys_addr - d->base) : 0ULL;
+    bus_unlock(b);
+    if (!is_lf_dev) return false;
+    if (is_read) {
+        if (ops->read != NULL) {
+            uint64_t v = ops->read(dctx, off, width);
+            if (out_read_val != NULL) *out_read_val = v;
+        }
+    } else {
+        if (ops->write != NULL) {
+            ops->write(dctx, off, width, write_val);
+        }
+    }
+    return true;
+}
+
 size_t aerovm_machine_device_count(const aerovm_machine_t *machine) {
     aerovm_platform_bus_t *b = platform_bus_get((aerovm_machine_t *)machine, false);
     if (b == NULL) return 0U;

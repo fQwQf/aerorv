@@ -282,11 +282,15 @@ typedef struct aerovm_la64_state {
     uint32_t fcsr0;
     uint32_t cpucfg[0x14]; /* Cached CPUCFG words 0x00..0x13 for inline JIT reads */
 
-    /* Per-core IOCSR IPI, mailbox, MISC_FUNC & EXTIOI shadow registers */
+    /* Per-core IOCSR IPI, mailbox, MISC_FUNC, SC.Q pair & EXTIOI HWI summary */
     uint32_t ipi_status;
     uint32_t ipi_enable;
     uint64_t mailbuf[4];
     uint64_t iocsr_misc_func;
+    uint64_t scq_val_hi;      /* High 64-bit snapshot at [pa+8] captured by 16B-aligned LL.D */
+    uint8_t  scq_valid;       /* 1 if current reservation is 16B-aligned LL.D eligible for SC.Q */
+    uint8_t  extioi_hwi_mask; /* Active EXTIOI HWI0..HWI7 summary bits for this core */
+    uint8_t  _la64_ext_pad[6];
     uint32_t extioi_en[8];
     uint32_t extioi_bounce[8];
     uint32_t extioi_isr[8];

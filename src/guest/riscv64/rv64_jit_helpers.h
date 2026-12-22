@@ -7,8 +7,9 @@
 
 RV_INLINE bool fetch16_phys(const aerovm_cpu_t *ctx, uint64_t pa, uint16_t *out_half,
                             uint64_t *trap_cause, uint64_t *trap_tval) {
-    if (RV_LIKELY(ram_in_bounds(ctx, pa, 2ULL))) {
-        *out_half = ram_read_u16_off(ctx, pa - ctx->machine->ram_base);
+    uint64_t f16_off = 0ULL;
+    if (RV_LIKELY(ram_gpa_to_offset_m(ctx->machine, pa, 2ULL, &f16_off))) {
+        *out_half = ram_read_u16_off(ctx, f16_off);
         return true;
     }
     if ((pa & 1ULL) == 0ULL) {
@@ -40,8 +41,8 @@ RV_INLINE bool fetch_insn(aerovm_cpu_t *ctx, uint32_t *out_insn, int *out_len,
     if (ctx->privilege == RV_PRIV_M || ctx->satp == 0ULL) {
         /* Ultra-fast M-mode / Bare RAM fetch path */
         const aerovm_vm_core_t *m = ctx->machine;
-        uint64_t off = pc - m->ram_base;
-        if (RV_LIKELY(m->ram_size >= 4ULL && off <= m->ram_size - 4ULL &&
+        uint64_t off = 0ULL;
+        if (RV_LIKELY(ram_gpa_to_offset_m(m, pc, 4ULL, &off) &&
                       (off & RV_RAM_PAGE_MASK) <= RV_RAM_PAGE_SIZE - 4U)) {
             const uint8_t *page = __atomic_load_n(&m->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)], __ATOMIC_ACQUIRE);
             uint32_t poff = (uint32_t)(off & RV_RAM_PAGE_MASK);
@@ -300,9 +301,9 @@ uint8_t *rv64_jit_translate_ram(aerovm_cpu_t *ctx, uint64_t guest_va, bool is_wr
             return NULL;
         }
     }
-    uint64_t pa_page_base = pa & ~0xFFFULL;
-    if (!ram_in_bounds(ctx, pa_page_base, 1ULL)) return NULL;
-    uint64_t ram_off = pa - m->ram_base;
+    uint64_t page_ram_off = 0ULL;
+    if (!ram_gpa_to_offset_m(m, pa & ~0xFFFULL, 4096ULL, &page_ram_off)) return NULL;
+    uint64_t ram_off = page_ram_off | (pa & 0xFFFULL);
     if (is_write) {
         uint32_t p4k = (uint32_t)(ram_off >> 12);
         if (m->smc_code_page_4k != NULL && p4k < m->smc_code_page_4k_len &&
@@ -874,6 +875,11 @@ static aerovm_vm_core_t *create_machine(uint64_t ramBase, uint64_t ramSize, uint
     m->num_harts = numHarts;
     m->ram_base = ramBase;
     m->ram_size = ramSize;
+    m->extioi_ipmap[0] = 0x01010101U;
+    m->extioi_ipmap[1] = 0x01010101U;
+    for (uint32_t i = 0U; i < 8U; ++i) m->extioi_sw_ipmap[i] = 0U;
+    m->extioi_virt_features = 0x0BU; /* HAS_VIRT_EXTENSION | HAS_ENABLE_OPTION | HAS_CPU_ENCODE */
+    m->extioi_virt_config = 0U;
     m->page_count = ram_page_count_for_size(ramSize);
     if (m->page_count > 0U) {
         m->pages = (uint8_t **)calloc(m->page_count, sizeof(uint8_t *));
@@ -884,7 +890,7 @@ static aerovm_vm_core_t *create_machine(uint64_t ramBase, uint64_t ramSize, uint
     }
     m->smc_code_page_4k_len = smc_page_count_for_size(ramSize);
     m->smc_code_page_4k = (uint64_t *)calloc(m->smc_code_page_4k_len, sizeof(uint64_t));
-    m->smp_res_page_4k  = (uint16_t *)calloc(m->smc_code_page_4k_len, sizeof(uint16_t));
+    m->smp_res_page_4k  = (uint64_t *)calloc(m->smc_code_page_4k_len, sizeof(uint64_t));
     m->smp_w_slot_4k    = (uint32_t *)malloc((size_t)m->smc_code_page_4k_len * sizeof(uint32_t));
     if (m->smc_code_page_4k == NULL || m->smp_res_page_4k == NULL || m->smp_w_slot_4k == NULL) {
         destroy_machine(m);

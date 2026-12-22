@@ -10,8 +10,10 @@ extern "C" {
 typedef struct aerovm_fdt_writer aerovm_fdt_writer_t;
 
 typedef struct aerovm_plic aerovm_plic_t;
+typedef struct aerovm_machine aerovm_machine_t;
 
 aerovm_plic_t *aerovm_plic_create(int num_harts);
+void aerovm_plic_bind_machine(aerovm_plic_t *plic, aerovm_machine_t *machine);
 void aerovm_plic_destroy(aerovm_plic_t *plic);
 int aerovm_plic_num_harts(const aerovm_plic_t *plic);
 int aerovm_plic_num_contexts(const aerovm_plic_t *plic);
@@ -398,6 +400,9 @@ void aerovm_virtio_block_set_interrupt_sink(aerovm_virtio_block_t *dev, aerovm_v
 uint64_t aerovm_virtio_block_read_reg(aerovm_virtio_block_t *dev, uint64_t offset, uint32_t width);
 void aerovm_virtio_block_write_reg(aerovm_virtio_block_t *dev, uint64_t offset, uint32_t width, uint64_t value);
 void aerovm_virtio_block_reset(aerovm_virtio_block_t *dev);
+void aerovm_virtio_block_set_num_queues(aerovm_virtio_block_t *dev, uint16_t num_queues);
+uint16_t aerovm_virtio_block_num_queues(const aerovm_virtio_block_t *dev);
+uint8_t aerovm_virtio_block_writeback(const aerovm_virtio_block_t *dev);
 
 /* --- VirtIO console / net / input devices --- */
 #define AEROVM_VIRTIO_CONSOLE_BASE_ADDR 0x1000B000ULL

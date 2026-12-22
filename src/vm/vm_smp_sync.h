@@ -432,7 +432,9 @@ bool rv64_tlb_flush_va(aerovm_cpu_t *ctx, uint64_t va) {
         for (uint32_t c = 0U; c < RV_SOFTMMU_CONTEXTS; c++) {
             rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
             if (!sc->valid) continue;
+            uint8_t amask = __atomic_load_n(&sc->bank_alloc_mask, __ATOMIC_ACQUIRE);
             for (uint32_t b = 0U; b < RV_SOFTMMU_BANKS; b++) {
+                if ((amask & (1U << b)) == 0U) continue;
                 __atomic_store_n(&sc->r[b][idx].tag, RV_SOFTMMU_INVALID, __ATOMIC_RELEASE);
                 __atomic_store_n(&sc->w[b][idx].tag, RV_SOFTMMU_INVALID, __ATOMIC_RELEASE);
             }
@@ -468,15 +470,11 @@ RV_INLINE uint32_t ram_page_length_m(const aerovm_vm_core_t *m, uint32_t page_id
 }
 
 RV_INLINE bool ram_in_bounds_m(const aerovm_vm_core_t *m, uint64_t phys_addr, uint64_t width) {
-    if (RV_UNLIKELY(m->ram_size == 0ULL || width > m->ram_size)) {
-        return false;
-    }
-    uint64_t offset = phys_addr - m->ram_base;
-    return offset <= m->ram_size - width;
+    return ram_gpa_to_offset_m(m, phys_addr, width, NULL);
 }
 
 RV_INLINE bool ram_in_bounds(const aerovm_cpu_t *ctx, uint64_t phys_addr, uint64_t width) {
-    return ram_in_bounds_m(ctx->machine, phys_addr, width);
+    return ram_gpa_to_offset_m(ctx->machine, phys_addr, width, NULL);
 }
 
 #endif /* AEROVM_CORE_SMP_QSBR_H */

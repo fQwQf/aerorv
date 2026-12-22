@@ -114,7 +114,7 @@ RV_INLINE int guest_load(aerovm_cpu_t *ctx, uint64_t va, int width, bool is_sign
             if (all_ram) {
                 uint64_t raw = 0ULL;
                 for (int i = 0; i < width; i++) {
-                    raw |= ((uint64_t)ram_read_u8_off(ctx, pas[i] - m->ram_base)) << (i * 8);
+                    raw |= ((uint64_t)ram_read_u8_off(ctx, ram_gpa_offset_fast_m(m, pas[i]))) << (i * 8);
                 }
                 *out_val = raw;
                 return STEP_OK;
@@ -135,7 +135,7 @@ RV_INLINE int guest_load(aerovm_cpu_t *ctx, uint64_t va, int width, bool is_sign
                     uint8_t b;
                     uint64_t voff = 0ULL;
                     if (ram_in_bounds(ctx, pas[i], 1ULL)) {
-                        b = ram_read_u8_off(ctx, pas[i] - m->ram_base);
+                        b = ram_read_u8_off(ctx, ram_gpa_offset_fast_m(m, pas[i]));
                     } else if (vram_resolve_offset(ctx, pas[i], 1ULL, &voff)) {
                         b = (uint8_t)vram_read(ctx, voff, 1);
                     } else {
@@ -166,7 +166,7 @@ RV_INLINE int guest_load(aerovm_cpu_t *ctx, uint64_t va, int width, bool is_sign
     }
 
     if (RV_LIKELY(ram_in_bounds(ctx, pa, (uint64_t)width))) {
-        uint64_t off = pa - ctx->machine->ram_base;
+        uint64_t off = ram_gpa_offset_fast_m(ctx->machine, pa);
         switch (width) {
             case 1: *out_val = ram_read_u8_off(ctx, off); break;
             case 2: *out_val = ram_read_u16_off(ctx, off); break;
@@ -254,7 +254,7 @@ RV_INLINE int guest_store(aerovm_cpu_t *ctx, uint64_t va, int width, uint64_t va
                     case 4: write_le32(hp + page_off, (uint32_t)val); break;
                     default: write_le64(hp + page_off, val); break;
                 }
-                rv64_jit_smc_write_range(ctx, pa - ctx->machine->ram_base, (uint32_t)width);
+                rv64_jit_smc_write_range(ctx, ram_gpa_offset_fast_m(ctx->machine, pa), (uint32_t)width);
                 return STEP_OK;
             }
         } else {
@@ -277,7 +277,7 @@ RV_INLINE int guest_store(aerovm_cpu_t *ctx, uint64_t va, int width, uint64_t va
             if (all_ram) {
                 for (int i = 0; i < width; i++) {
                     invalidate_reservation(ctx, pas[i], 1ULL);
-                    ram_write_u8_off(ctx, pas[i] - m->ram_base,
+                    ram_write_u8_off(ctx, ram_gpa_offset_fast_m(m, pas[i]),
                                      (uint8_t)((val >> (i * 8)) & 0xFFULL));
                 }
                 return STEP_OK;
@@ -310,7 +310,7 @@ RV_INLINE int guest_store(aerovm_cpu_t *ctx, uint64_t va, int width, uint64_t va
 
     if (RV_LIKELY(ram_in_bounds(ctx, pa, (uint64_t)width))) {
         invalidate_reservation(ctx, pa, (uint64_t)width);
-        uint64_t off = pa - ctx->machine->ram_base;
+        uint64_t off = ram_gpa_offset_fast_m(ctx->machine, pa);
         switch (width) {
             case 1: ram_write_u8_off(ctx, off, (uint8_t)val); break;
             case 2: ram_write_u16_off(ctx, off, (uint16_t)val); break;
@@ -423,7 +423,7 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
                 *trap_tval = is_la64 ? addr : pa;
                 return false;
             }
-            uint64_t off = pa - m->ram_base;
+            uint64_t off = ram_gpa_offset_fast_m(m, pa);
             uint32_t val;
             if (smp) {
                 uint8_t *page = ram_get_or_alloc_page_m(m, ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
@@ -454,7 +454,7 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
                     *trap_tval = is_la64 ? addr : pa;
                     return false;
                 }
-                uint64_t off = pa - m->ram_base;
+                uint64_t off = ram_gpa_offset_fast_m(m, pa);
                 if (smp) {
                     uint8_t *page = ram_get_or_alloc_page_m(m, ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
                     if (RV_UNLIKELY(page == NULL)) {
@@ -490,7 +490,7 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
             *trap_tval = is_la64 ? addr : pa;
             return false;
         }
-        uint64_t off = pa - m->ram_base;
+        uint64_t off = ram_gpa_offset_fast_m(m, pa);
         uint32_t src_u = (uint32_t)ctx->regs[rs2];
         uint32_t old_u;
         if (smp) {
@@ -567,7 +567,7 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
                 *trap_tval = is_la64 ? addr : pa;
                 return false;
             }
-            uint64_t off = pa - m->ram_base;
+            uint64_t off = ram_gpa_offset_fast_m(m, pa);
             uint64_t val;
             if (smp) {
                 uint8_t *page = ram_get_or_alloc_page_m(m, ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
@@ -581,7 +581,7 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
             } else {
                 val = ram_read_u64_off(ctx, off);
             }
-            arm_reservation(ctx, pa, val);
+            arm_reservation_ex(ctx, pa, val, is_la64);
             if (rd != 0U) ctx->regs[rd] = val;
             return true;
         }
@@ -598,7 +598,7 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
                     *trap_tval = is_la64 ? addr : pa;
                     return false;
                 }
-                uint64_t off = pa - m->ram_base;
+                uint64_t off = ram_gpa_offset_fast_m(m, pa);
                 if (smp) {
                     uint8_t *page = ram_get_or_alloc_page_m(m, ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
                     if (RV_UNLIKELY(page == NULL)) {
@@ -634,7 +634,7 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
             *trap_tval = is_la64 ? addr : pa;
             return false;
         }
-        uint64_t off = pa - m->ram_base;
+        uint64_t off = ram_gpa_offset_fast_m(m, pa);
         uint64_t src_u = ctx->regs[rs2];
         uint64_t old_u;
         if (smp) {

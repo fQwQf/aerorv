@@ -9,6 +9,9 @@ uint64_t aerovm_host_epoch_ns(void);
 void aerovm_platform_machine_cleanup(aerovm_machine_t *machine);
 void *aerovm_machine_get_platform_bus(const aerovm_machine_t *machine);
 void aerovm_machine_set_platform_bus(aerovm_machine_t *machine, void *bus);
+bool aerovm_machine_mmio_try_lockfree(aerovm_machine_t *machine, bool is_read,
+                                      uint64_t phys_addr, uint32_t width, uint64_t write_val,
+                                      uint64_t *out_read_val);
 
 uint32_t aerovm_machine_configure_vram(aerovm_machine_t *machine, uint64_t base_addr,
                                         uint32_t width, uint32_t height, uint32_t aperture_bytes,

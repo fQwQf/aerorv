@@ -1577,13 +1577,9 @@ int main(int argc, char **argv) {
     }
     }
 
-    uint64_t primary_ram_size = opts.ram_size;
-    if (opts.arch == AEROVM_ARCH_LOONGARCH64 && opts.base < 0x10000000ULL &&
-        opts.base + opts.ram_size > 0x10000000ULL) {
-        /* Cap low-base LA64 primary DDR below the 0x10000000 SoC/VirtIO MMIO aperture */
-        primary_ram_size = 0x10000000ULL - opts.base;
-    }
-    aerovm_machine_t *m = aerovm_create_arch(opts.arch, opts.base, primary_ram_size, opts.num_harts);
+    /* LoongArch64 Virt split RAM (> 256 MiB) seamlessly maps [base, 0x10000000) to low DDR
+     * and [0x90000000, 0x90000000 + high_sz) to high DDR across SoftMMU, DMA, EFI & FDT! */
+    aerovm_machine_t *m = aerovm_create_arch(opts.arch, opts.base, opts.ram_size, opts.num_harts);
     if (m == NULL) {
         fprintf(stderr, "aerovm: failed to allocate guest RAM (base=%016" PRIx64 " size=%" PRIu64 ")\n",
                 opts.base, opts.ram_size);

@@ -16,8 +16,10 @@
 #define PLIC_CONTEXT_STRIDE 0x00001000ULL
 
 struct aerovm_plic {
+    volatile int lock;
     int num_harts;
     int num_contexts;
+    aerovm_machine_t *bound_machine;
     uint32_t priorities[PLIC_NUM_SOURCES];
     uint64_t enables[PLIC_NUM_CONTEXTS];
     uint32_t thresholds[PLIC_NUM_CONTEXTS];
@@ -44,6 +46,19 @@ aerovm_plic_t *aerovm_plic_create(int num_harts) {
     return p;
 }
 
+static inline void plic_lock(aerovm_plic_t *p) {
+    while (__atomic_exchange_n(&p->lock, 1, __ATOMIC_ACQUIRE) != 0) {}
+}
+static inline void plic_unlock(aerovm_plic_t *p) {
+    __atomic_store_n(&p->lock, 0, __ATOMIC_RELEASE);
+}
+void aerovm_plic_bind_machine(aerovm_plic_t *plic, aerovm_machine_t *machine) {
+    if (plic != NULL && machine != NULL) {
+        plic_lock(plic);
+        plic->bound_machine = machine;
+        plic_unlock(plic);
+    }
+}
 void aerovm_plic_destroy(aerovm_plic_t *plic) { free(plic); }
 int aerovm_plic_num_harts(const aerovm_plic_t *plic) { return plic != NULL ? plic->num_harts : 0; }
 int aerovm_plic_num_contexts(const aerovm_plic_t *plic) { return plic != NULL ? plic->num_contexts : 0; }
@@ -89,12 +104,15 @@ static uint32_t liointc_core_status(const aerovm_plic_t *p, int hart) {
 
 uint64_t aerovm_plic_pending_mip_bits(const aerovm_plic_t *plic, int hart) {
     if (plic == NULL || hart < 0 || hart >= plic->num_harts) return 0ULL;
+    aerovm_plic_t *mp = (aerovm_plic_t *)(uintptr_t)plic;
+    plic_lock(mp);
     uint64_t bits = 0ULL;
     if (plic_find_highest_pending(plic, hart * 2) != 0) bits |= AEROVM_MIP_MEIP;
     if (plic_find_highest_pending(plic, hart * 2 + 1) != 0) bits |= AEROVM_MIP_SEIP;
     if (hart < 4 && liointc_core_status(plic, hart) != 0U) {
         bits |= AEROVM_MIP_MEIP;
     }
+    plic_unlock(mp);
     return bits;
 }
 
@@ -109,6 +127,7 @@ void aerovm_plic_set_last_mip_bits(aerovm_plic_t *plic, int hart, uint64_t bits)
 
 void aerovm_plic_set_irq_level(aerovm_plic_t *plic, int irq, bool high) {
     if (plic == NULL || irq < 1 || irq >= PLIC_NUM_SOURCES) return;
+    plic_lock(plic);
     uint64_t bit = 1ULL << irq;
     uint64_t old_levels = plic->irq_levels;
     uint64_t old_pending = plic->irq_pending;
@@ -120,6 +139,11 @@ void aerovm_plic_set_irq_level(aerovm_plic_t *plic, int irq, bool high) {
         plic->irq_pending &= ~bit;
     }
     if (plic->irq_levels != old_levels || plic->irq_pending != old_pending) plic->state_version++;
+    aerovm_machine_t *bm = plic->bound_machine;
+    plic_unlock(plic);
+    if (bm != NULL) {
+        aerovm_la64_extioi_set_irq(bm, (uint32_t)irq, high);
+    }
 }
 
 bool aerovm_plic_is_irq_pending(const aerovm_plic_t *plic, int irq) {
@@ -157,8 +181,7 @@ static void plic_complete(aerovm_plic_t *plic, int irq) {
     if (plic->irq_claimed != old_claimed || plic->irq_pending != old_pending) plic->state_version++;
 }
 
-uint32_t aerovm_plic_read32(aerovm_plic_t *plic, uint64_t offset) {
-    if (plic == NULL) return 0U;
+static uint32_t plic_read32_unlocked(aerovm_plic_t *plic, uint64_t offset) {
     if (offset < (uint64_t)PLIC_NUM_SOURCES * 4ULL && (offset & 3ULL) == 0ULL) {
         uint32_t irq = (uint32_t)(offset >> 2);
         return irq == 0U ? 0U : plic->priorities[irq];
@@ -186,6 +209,14 @@ uint32_t aerovm_plic_read32(aerovm_plic_t *plic, uint64_t offset) {
     return 0U;
 }
 
+uint32_t aerovm_plic_read32(aerovm_plic_t *plic, uint64_t offset) {
+    if (plic == NULL) return 0U;
+    plic_lock(plic);
+    uint32_t v = plic_read32_unlocked(plic, offset);
+    plic_unlock(plic);
+    return v;
+}
+
 uint32_t aerovm_plic_read8(aerovm_plic_t *plic, uint64_t offset) {
     uint32_t w = aerovm_plic_read32(plic, offset & ~3ULL);
     return (w >> ((uint32_t)(offset & 3ULL) * 8U)) & 0xFFU;
@@ -202,8 +233,7 @@ uint64_t aerovm_plic_read64(aerovm_plic_t *plic, uint64_t offset) {
     return lo | (hi << 32);
 }
 
-void aerovm_plic_write32(aerovm_plic_t *plic, uint64_t offset, uint32_t value) {
-    if (plic == NULL) return;
+static void plic_write32_unlocked(aerovm_plic_t *plic, uint64_t offset, uint32_t value) {
     if (offset < (uint64_t)PLIC_NUM_SOURCES * 4ULL && (offset & 3ULL) == 0ULL) {
         uint32_t irq = (uint32_t)(offset >> 2);
         if (irq > 0U) {
@@ -245,6 +275,13 @@ void aerovm_plic_write32(aerovm_plic_t *plic, uint64_t offset, uint32_t value) {
             plic_complete(plic, (int)value);
         }
     }
+}
+
+void aerovm_plic_write32(aerovm_plic_t *plic, uint64_t offset, uint32_t value) {
+    if (plic == NULL) return;
+    plic_lock(plic);
+    plic_write32_unlocked(plic, offset, value);
+    plic_unlock(plic);
 }
 
 void aerovm_plic_write64(aerovm_plic_t *plic, uint64_t offset, uint64_t value) {
@@ -377,13 +414,20 @@ static uint32_t liointc_read32(aerovm_plic_t *p, uint64_t off) {
 static uint64_t liointc_mmio_read(void *ctx, uint64_t off, uint32_t width) {
     aerovm_liointc_t *l = (aerovm_liointc_t *)ctx;
     if (l == NULL || l->plic == NULL) return 0ULL;
-    if (width == 1U && off < 0x20ULL) return l->plic->liointc_route[off];
-    uint32_t w = liointc_read32(l->plic, off & ~3ULL);
-    uint32_t sh = (uint32_t)(off & 3ULL) * 8U;
-    if (width == 1U) return (w >> sh) & 0xFFU;
-    if (width == 2U) return (w >> sh) & 0xFFFFU;
-    if (width == 8U) return (uint64_t)w | ((uint64_t)liointc_read32(l->plic, (off & ~3ULL) + 4ULL) << 32);
-    return w;
+    plic_lock(l->plic);
+    uint64_t ret;
+    if (width == 1U && off < 0x20ULL) {
+        ret = l->plic->liointc_route[off];
+    } else {
+        uint32_t w = liointc_read32(l->plic, off & ~3ULL);
+        uint32_t sh = (uint32_t)(off & 3ULL) * 8U;
+        if (width == 1U) ret = (w >> sh) & 0xFFU;
+        else if (width == 2U) ret = (w >> sh) & 0xFFFFU;
+        else if (width == 8U) ret = (uint64_t)w | ((uint64_t)liointc_read32(l->plic, (off & ~3ULL) + 4ULL) << 32);
+        else ret = w;
+    }
+    plic_unlock(l->plic);
+    return ret;
 }
 
 static void liointc_write32(aerovm_plic_t *p, uint64_t off, uint32_t val) {
@@ -410,11 +454,13 @@ static void liointc_write32(aerovm_plic_t *p, uint64_t off, uint32_t val) {
 static void liointc_mmio_write(void *ctx, uint64_t off, uint32_t width, uint64_t value) {
     aerovm_liointc_t *l = (aerovm_liointc_t *)ctx;
     if (l == NULL || l->plic == NULL) return;
+    plic_lock(l->plic);
     if (width == 1U && off < 0x20ULL) {
         if (l->plic->liointc_route[off] != (uint8_t)value) {
             l->plic->liointc_route[off] = (uint8_t)value;
             l->plic->state_version++;
         }
+        plic_unlock(l->plic);
         return;
     }
     if (width == 4U) {
@@ -429,6 +475,7 @@ static void liointc_mmio_write(void *ctx, uint64_t off, uint32_t width, uint64_t
         uint32_t cur = liointc_read32(l->plic, aligned);
         liointc_write32(l->plic, aligned, (cur & ~mask) | (((uint32_t)value << sh) & mask));
     }
+    plic_unlock(l->plic);
 }
 
 static void liointc_mmio_reset(void *ctx) {

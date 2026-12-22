@@ -408,6 +408,22 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
             la64_jit_fill_canonical(in, cur_pc, page_base_va, 0x00000013U);
             return;
         }
+        /* LA64 v1.10 LLACQ.{W,D} / SCREL.{W,D} (op22 = 0x0E15E0..0x0E15E3) -> inline 0x2FU LR/SC.aqrl */
+        {
+            uint32_t op22_m = insn >> 10;
+            if (op22_m >= 0x0E15E0U && op22_m <= 0x0E15E3U) {
+                uint32_t f3 = ((op22_m & 2U) != 0U) ? 3U : 2U;
+                if ((op22_m & 1U) == 0U) {
+                    la64_jit_fill_canonical(in, cur_pc, page_base_va,
+                                            la64_enc_r(0x2FU, rd, f3, rj, 0U, (0x02U << 2) | 3U));
+                } else {
+                    la64_jit_fill_canonical(in, cur_pc, page_base_va,
+                                            la64_enc_r(0x2FU, rd, f3, rj, rd, (0x03U << 2) | 3U));
+                }
+                *out_uses_slow = true;
+                return;
+            }
+        }
         if ((hi17_m & 0x7U) == 0U) {
             uint32_t sub_m = (hi17_m >> 3);
             if (sub_m >= 0xE00U && sub_m <= 0xE03U) { /* LDX.B, LDX.H, LDX.W, LDX.D */
@@ -641,6 +657,23 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
                 case 0x04512U: /* FSQRT.D */
                     la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x53U, rd, 7U, rj, 0U, 0x2DU));
                     *out_writes_fp = true; *out_is_fp_op = true; return;
+                case 0x04515U: /* FRECIP.S */
+                case 0x0451DU: /* FRECIPE.S */
+                case 0x04516U: /* FRECIP.D */
+                case 0x0451EU: /* FRECIPE.D */
+                case 0x04519U: /* FRSQRT.S */
+                case 0x04521U: /* FRSQRTE.S */
+                case 0x0451AU: /* FRSQRT.D */
+                case 0x04522U: { /* FRSQRTE.D */
+                    uint32_t sub = (op22_fp == 0x04515U || op22_fp == 0x0451DU) ? 8U :
+                                   (op22_fp == 0x04516U || op22_fp == 0x0451EU) ? 9U :
+                                   (op22_fp == 0x04519U || op22_fp == 0x04521U) ? 10U : 11U;
+                    la64_jit_fill_canonical(in, cur_pc, page_base_va,
+                                            la64_enc_r4(0x53U, rd, 0U, rj, 0U, 3U, sub));
+                    in->f7 = 0x56U;
+                    in->rs3 = (uint8_t)sub;
+                    *out_writes_fp = true; *out_is_fp_op = true; return;
+                }
                 case 0x04525U: /* FMOV.S -> FSGNJ.S */
                     la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x53U, rd, 0U, rj, rj, 0x10U));
                     *out_writes_fp = true; *out_is_fp_op = true; return;

@@ -88,9 +88,10 @@ static bool la64_write_efi_boot_page(aerovm_machine_t *machine, uint64_t efi_pag
     /* 0x580: efi_rt_properties_table_t { version=1, length=8, runtime_services_supported=0 } */
     wr32(page + 0x580, 0x00080001U);
     wr32(page + 0x584, 0x00000000U);
-    /* 0x600: linux_efi_memmap header + primary Low RAM + non-RO High RAM aux regions */
+    /* 0x600: linux_efi_memmap header + primary Low RAM + Split High RAM (0x90000000+) + aux RAM */
     (void)high_ram_end;
     uint64_t ram_base = aerovm_ram_base(machine);
+    uint64_t ram_size = aerovm_ram_size(machine);
     uint64_t ram_pages = (efi_page_pa > ram_base) ? ((efi_page_pa - ram_base) >> 12) : 0ULL;
     wr32(page + 0x628 + 0x00, 7U);          /* EFI_CONVENTIONAL_MEMORY (Low RAM < 256 MiB) */
     wr64(page + 0x628 + 0x08, ram_base);    /* phys_addr */
@@ -98,6 +99,19 @@ static bool la64_write_efi_boot_page(aerovm_machine_t *machine, uint64_t efi_pag
     wr64(page + 0x628 + 0x18, ram_pages);   /* num_pages */
     wr64(page + 0x628 + 0x20, 0x8ULL);      /* EFI_MEMORY_WB */
     uint64_t ndesc = 1ULL;
+    if (ram_base < 0x10000000ULL && ram_size > (0x10000000ULL - ram_base)) {
+        uint64_t low_sz = 0x10000000ULL - ram_base;
+        uint64_t high_sz = (ram_size - low_sz) & ~0xFFFULL;
+        if (high_sz >= 4096ULL) {
+            size_t doff = 0x628U + (size_t)ndesc * 40U;
+            wr32(page + doff + 0x00, 7U);             /* EFI_CONVENTIONAL_MEMORY (High RAM >= 0x90000000) */
+            wr64(page + doff + 0x08, 0x90000000ULL);  /* phys_addr */
+            wr64(page + doff + 0x10, 0ULL);           /* virt_addr */
+            wr64(page + doff + 0x18, high_sz >> 12);  /* num_pages */
+            wr64(page + doff + 0x20, 0x8ULL);         /* EFI_MEMORY_WB */
+            ndesc++;
+        }
+    }
     size_t n_aux = aerovm_machine_memory_region_count(machine);
     for (size_t ai = 0U; ai < n_aux && ndesc < 8ULL; ++ai) {
         uint64_t ab = 0ULL, asz = 0ULL;
@@ -170,10 +184,18 @@ static bool aerovm_boot_linux_image_inner(aerovm_machine_t *machine, uint32_t ha
                 target &= 0x0000FFFFFFFFFFFFULL;
                 if (target < ram_base && target + ram_base + memsz <= ram_end) target += ram_base;
             }
-            if (target < ram_base || target > ram_end || memsz > ram_end - target) return false;
+            bool in_split_hi = (detected_la64 && ram_base < 0x10000000ULL &&
+                                ram_size > (0x10000000ULL - ram_base) &&
+                                target >= 0x90000000ULL &&
+                                memsz <= (ram_size - (0x10000000ULL - ram_base)) &&
+                                (target - 0x90000000ULL) <= (ram_size - (0x10000000ULL - ram_base) - memsz));
+            uint64_t low_lim = (detected_la64 && ram_base < 0x10000000ULL && ram_end > 0x10000000ULL)
+                                   ? 0x10000000ULL
+                                   : ram_end;
+            if (!in_split_hi && (target < ram_base || target > low_lim || memsz > low_lim - target)) return false;
             if (filesz > 0 && !aerovm_ram_write(machine, target, kernel + off, (size_t)filesz)) return false;
             if (memsz > filesz && !aerovm_ram_zero(machine, target + filesz, (size_t)(memsz - filesz))) return false;
-            if (target + memsz > kernel_end) kernel_end = target + memsz;
+            if (!in_split_hi && target + memsz > kernel_end) kernel_end = target + memsz;
             if ((paddr != 0 || detected_la64) && e_entry >= vaddr && memsz > 0 && e_entry - vaddr < memsz) {
                 entry_pc = target + (e_entry - vaddr);
             }

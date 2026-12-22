@@ -51,8 +51,46 @@ RV_INLINE int softmmu_bank_index(const aerovm_cpu_t *ctx) {
     return ((ctx->mstatus & RV_MSTATUS_SUM) != 0ULL) ? 2 : 1; /* S-mode Sv39 */
 }
 
+static inline bool softmmu_ensure_bank_allocated(rv64_softmmu_ctx_t *sc, int b) {
+    uint8_t bit = (uint8_t)(1U << (uint32_t)b);
+    if (RV_LIKELY((__atomic_load_n(&sc->bank_alloc_mask, __ATOMIC_ACQUIRE) & bit) != 0U)) {
+        return true;
+    }
+    rv64_softmmu_entry_t *nr = (rv64_softmmu_entry_t *)malloc(RV_SOFTMMU_SIZE * sizeof(rv64_softmmu_entry_t));
+    rv64_softmmu_entry_t *nw = (rv64_softmmu_entry_t *)malloc(RV_SOFTMMU_SIZE * sizeof(rv64_softmmu_entry_t));
+    uint64_t *nr_pa = (uint64_t *)calloc(RV_SOFTMMU_SIZE, sizeof(uint64_t));
+    uint64_t *nw_pa = (uint64_t *)calloc(RV_SOFTMMU_SIZE, sizeof(uint64_t));
+    if (RV_UNLIKELY(nr == NULL || nw == NULL || nr_pa == NULL || nw_pa == NULL)) {
+        free(nr);
+        free(nw);
+        free(nr_pa);
+        free(nw_pa);
+        return false;
+    }
+    for (uint32_t i = 0U; i < RV_SOFTMMU_SIZE; i++) {
+        nr[i].tag = RV_SOFTMMU_INVALID;
+        nr[i].addend = 0;
+        nw[i].tag = RV_SOFTMMU_INVALID;
+        nw[i].addend = 0;
+    }
+    sc->r[b] = nr;
+    sc->w[b] = nw;
+    sc->r_pa[b] = nr_pa;
+    sc->w_pa[b] = nw_pa;
+    sc->r_dirty[b] = 0ULL;
+    sc->w_dirty[b] = 0ULL;
+    sc->r_has_zero[b] = 0U;
+    __atomic_fetch_or(&sc->bank_alloc_mask, bit, __ATOMIC_RELEASE);
+    return true;
+}
+
 static void softmmu_flush_bank_r(aerovm_cpu_t *ctx, uint32_t c, int b) {
     rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
+    if ((__atomic_load_n(&sc->bank_alloc_mask, __ATOMIC_ACQUIRE) & (uint8_t)(1U << (uint32_t)b)) == 0U) {
+        sc->r_dirty[b] = 0ULL;
+        sc->r_has_zero[b] = 0U;
+        return;
+    }
     uint64_t mask = sc->r_dirty[b];
     if (mask == 0ULL) {
         sc->r_has_zero[b] = 0U;
@@ -73,6 +111,10 @@ static void softmmu_flush_bank_r(aerovm_cpu_t *ctx, uint32_t c, int b) {
 
 static void softmmu_flush_bank_w(aerovm_cpu_t *ctx, uint32_t c, int b) {
     rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
+    if ((__atomic_load_n(&sc->bank_alloc_mask, __ATOMIC_ACQUIRE) & (uint8_t)(1U << (uint32_t)b)) == 0U) {
+        sc->w_dirty[b] = 0ULL;
+        return;
+    }
     uint64_t mask = sc->w_dirty[b];
     if (mask == 0ULL) {
         return;
@@ -111,28 +153,24 @@ static bool softmmu_init(aerovm_cpu_t *ctx) {
     for (uint32_t c = 0U; c < RV_SOFTMMU_CONTEXTS; c++) {
         rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
         sc->valid = 0U;
+        sc->bank_alloc_mask = 0U;
         sc->satp = UINT64_MAX;
         sc->lru = 0ULL;
         softmmu_ctx_invalidate_meta(sc);
         for (uint32_t b = 0U; b < RV_SOFTMMU_BANKS; b++) {
-            sc->r[b] = (rv64_softmmu_entry_t *)malloc(RV_SOFTMMU_SIZE * sizeof(rv64_softmmu_entry_t));
-            sc->w[b] = (rv64_softmmu_entry_t *)malloc(RV_SOFTMMU_SIZE * sizeof(rv64_softmmu_entry_t));
-            sc->r_pa[b] = (uint64_t *)calloc(RV_SOFTMMU_SIZE, sizeof(uint64_t));
-            sc->w_pa[b] = (uint64_t *)calloc(RV_SOFTMMU_SIZE, sizeof(uint64_t));
-            if (sc->r[b] == NULL || sc->w[b] == NULL ||
-                sc->r_pa[b] == NULL || sc->w_pa[b] == NULL) {
-                return false;
-            }
-            for (uint32_t i = 0U; i < RV_SOFTMMU_SIZE; i++) {
-                sc->r[b][i].tag = RV_SOFTMMU_INVALID;
-                sc->r[b][i].addend = 0;
-                sc->w[b][i].tag = RV_SOFTMMU_INVALID;
-                sc->w[b][i].addend = 0;
-            }
+            sc->r[b] = k_softmmu_empty;
+            sc->w[b] = k_softmmu_empty;
+            sc->r_pa[b] = NULL;
+            sc->w_pa[b] = NULL;
             sc->r_dirty[b] = 0ULL;
             sc->w_dirty[b] = 0ULL;
             sc->r_has_zero[b] = 0U;
         }
+    }
+    /* Lazily materialize ONLY context 0 bank 1 (M-mode / Bare / PLV0 kernel) at boot;
+     * remaining 23 (context, bank) tables allocate on-demand, saving ~288 MiB on 64-hart SMP! */
+    if (!softmmu_ensure_bank_allocated(&ctx->softmmu_ctx[0], 1)) {
+        return false;
     }
     ctx->softmmu_ctx_cur = 0U;
     ctx->softmmu_ctx_lru = 0ULL;
@@ -149,16 +187,20 @@ static bool softmmu_init(aerovm_cpu_t *ctx) {
 static void softmmu_destroy(aerovm_cpu_t *ctx) {
     for (uint32_t c = 0U; c < RV_SOFTMMU_CONTEXTS; c++) {
         rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
+        uint8_t amask = sc->bank_alloc_mask;
         for (uint32_t b = 0U; b < RV_SOFTMMU_BANKS; b++) {
-            free(sc->r[b]);
-            free(sc->w[b]);
-            free(sc->r_pa[b]);
-            free(sc->w_pa[b]);
+            if ((amask & (1U << b)) != 0U) {
+                free(sc->r[b]);
+                free(sc->w[b]);
+                free(sc->r_pa[b]);
+                free(sc->w_pa[b]);
+            }
             sc->r[b] = NULL;
             sc->w[b] = NULL;
             sc->r_pa[b] = NULL;
             sc->w_pa[b] = NULL;
         }
+        sc->bank_alloc_mask = 0U;
         sc->valid = 0U;
     }
     ctx->softmmu_valid_mask = 0U;
@@ -273,6 +315,12 @@ void rv64_softmmu_sync_active(aerovm_cpu_t *ctx) {
 
     uint32_t c = softmmu_select_context(ctx, want_satp);
     rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
+    if (RV_UNLIKELY(!softmmu_ensure_bank_allocated(sc, b))) {
+        ctx->softmmu_r_active = (rv64_softmmu_entry_t *)ctx->softmmu_empty;
+        ctx->softmmu_w_active = (rv64_softmmu_entry_t *)ctx->softmmu_empty;
+        ctx->softmmu_w_fast = (rv64_softmmu_entry_t *)ctx->softmmu_empty;
+        return;
+    }
     if (RV_UNLIKELY(sc->bank_is_sv39[b] != is_sv39 ||
                     sc->bank_satp[b] != want_satp ||
                     sc->bank_mxr[b] != want_mxr)) {
@@ -382,7 +430,9 @@ bool rv64_tlb_flush_va_asid(aerovm_cpu_t *ctx, uint64_t va, uint64_t asid) {
         for (uint32_t c = 0U; c < RV_SOFTMMU_CONTEXTS; c++) {
             rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
             if (!sc->valid || !satp_asid_matches(sc->satp, asid)) continue;
+            uint8_t amask = __atomic_load_n(&sc->bank_alloc_mask, __ATOMIC_ACQUIRE);
             for (uint32_t b = 0U; b < RV_SOFTMMU_BANKS; b++) {
+                if ((amask & (1U << b)) == 0U) continue;
                 __atomic_store_n(&sc->r[b][idx].tag, RV_SOFTMMU_INVALID, __ATOMIC_RELEASE);
                 __atomic_store_n(&sc->w[b][idx].tag, RV_SOFTMMU_INVALID, __ATOMIC_RELEASE);
             }
@@ -430,7 +480,7 @@ void rv64_softmmu_mark_code_page(aerovm_cpu_t *ctx, uint32_t ram_page_4k) {
     if (vmask == 0U) {
         return;
     }
-    uint64_t target_pa_page = m->ram_base + ((uint64_t)ram_page_4k << 12);
+    uint64_t target_pa_page = ram_offset_to_gpa_m(m, (uint64_t)ram_page_4k << 12);
     if (packed != 0xFFFEFFFEU) {
         uint32_t s0 = packed & 0xFFFFU;
         uint32_t s1 = packed >> 16;
@@ -438,7 +488,9 @@ void rv64_softmmu_mark_code_page(aerovm_cpu_t *ctx, uint32_t ram_page_4k) {
             uint32_t c = (uint32_t)__builtin_ctz(vmask);
             vmask &= vmask - 1U;
             rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
+            uint8_t amask = __atomic_load_n(&sc->bank_alloc_mask, __ATOMIC_ACQUIRE);
             for (uint32_t b = 0U; b < RV_SOFTMMU_BANKS; b++) {
+                if ((amask & (1U << b)) == 0U) continue;
                 rv64_softmmu_entry_t *tbl = sc->w[b];
                 if (s0 < RV_SOFTMMU_SIZE) {
                     uint64_t cur_tag = __atomic_load_n(&tbl[s0].tag, __ATOMIC_ACQUIRE);
@@ -464,7 +516,9 @@ void rv64_softmmu_mark_code_page(aerovm_cpu_t *ctx, uint32_t ram_page_4k) {
         uint32_t c = (uint32_t)__builtin_ctz(vmask);
         vmask &= vmask - 1U;
         rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
+        uint8_t amask = __atomic_load_n(&sc->bank_alloc_mask, __ATOMIC_ACQUIRE);
         for (uint32_t b = 0U; b < RV_SOFTMMU_BANKS; b++) {
+            if ((amask & (1U << b)) == 0U) continue;
             uint64_t mask = __atomic_load_n(&sc->w_dirty[b], __ATOMIC_ACQUIRE);
             if (mask == 0ULL) {
                 continue;

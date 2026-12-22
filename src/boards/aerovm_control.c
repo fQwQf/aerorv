@@ -166,6 +166,9 @@ aerovm_control_t *aerovm_control_create(aerovm_machine_t *machine,
         }
         c->owns_plic = true;
     }
+    if (c->plic != NULL) {
+        aerovm_plic_bind_machine(c->plic, machine);
+    }
     c->internal_clint.mtime = 0ULL;
     c->internal_clint.mtimecmp = UINT64_MAX;
     c->internal_clint.stimecmp = UINT64_MAX;
@@ -978,6 +981,29 @@ static void *control_mt_hart_main(void *arg) {
                         cl_copy.stimecmp = res.stimecmp;
                         cl_copy.sbi_timer_armed = res.sbi_timer_armed;
                         lf_timer_valid = true;
+                    }
+                }
+                if ((rc == AEROVM_EXIT_MMIO_READ || rc == AEROVM_EXIT_MMIO_WRITE) && !hit_lf_max) {
+                    uint64_t lf_val = 0ULL;
+                    if (aerovm_machine_mmio_try_lockfree(
+                            m, rc == AEROVM_EXIT_MMIO_READ,
+                            res.mmio_phys_addr, res.mmio_width, res.mmio_write_val, &lf_val)) {
+                        bool lf_plic_chg = control_sync_plic_mips(c);
+                        if ((lf_plic_chg || rc == AEROVM_EXIT_MMIO_WRITE) &&
+                            __atomic_load_n(&sh->sleeping_mask, __ATOMIC_SEQ_CST) != 0ULL) {
+                            pthread_mutex_lock(&c->mu);
+                            control_mt_wake_waiting_locked(c, sh);
+                            pthread_mutex_unlock(&c->mu);
+                        }
+                        if (!aerovm_complete_mmio(m, hart, lf_val, false, 0ULL, 0ULL)) {
+                            int64_t tot_m = __atomic_add_fetch(&sh->atomic_total_steps, 1, __ATOMIC_RELAXED);
+                            if (c->max_steps < INT64_MAX && tot_m >= c->max_steps) {
+                                rc = AEROVM_EXIT_BUDGET;
+                                hit_lf_max = true;
+                                break;
+                            }
+                            continue;
+                        }
                     }
                 }
                 if (rc != AEROVM_EXIT_BUDGET || hit_lf_max) break;

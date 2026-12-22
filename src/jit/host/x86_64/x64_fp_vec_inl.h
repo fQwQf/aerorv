@@ -1447,9 +1447,11 @@ static inline void x64_emit_op_fp_fma(jit_ctx_t *jc_ptr, const jit_insn_t *in,
                         int64_t (*p_fc)(aerovm_cpu_t *, uint64_t) = aerovm_la64_jit_helper_fp_conv;
                         memcpy(&fn_fc, &p_fc, sizeof(fn_fc));
                         jit_emit_call_c_helper(jc_ptr, fn_fc);
-                        if (sub == 7U) {
+                        if (sub == 7U || sub == 9U || sub == 11U) {
                             int xd = jit_get_fpr_xmm_write(jc_ptr, rd);
                             if (xd >= 0) emit_movq_xmm_m64(b, xd, X64_RBX, rv_freg_off(rd));
+                        } else if (jc_ptr->fpr_to_slot[rd] >= 0) {
+                            emit_movq_xmm_m64(b, k_fpr_slot_xmms[jc_ptr->fpr_to_slot[rd]], X64_RBX, rv_freg_off(rd));
                         }
                         jit_note_fp_write(jc_ptr);
                         break;

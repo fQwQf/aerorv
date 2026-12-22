@@ -20,6 +20,7 @@ uint8_t aerovm_la64_get_fcc(const aerovm_machine_t *machine, uint32_t hart);
 void aerovm_la64_set_fcc(aerovm_machine_t *machine, uint32_t hart, uint8_t fcc_mask);
 uint32_t aerovm_la64_get_fcsr0(const aerovm_machine_t *machine, uint32_t hart);
 void aerovm_la64_set_fcsr0(aerovm_machine_t *machine, uint32_t hart, uint32_t fcsr0);
+void aerovm_la64_extioi_set_irq(aerovm_machine_t *machine, uint32_t irq, bool high);
 void aerovm_destroy(aerovm_machine_t *machine);
 #define AEROVM_MAX_HARTS 64U
 uint32_t aerovm_num_harts(const aerovm_machine_t *machine);

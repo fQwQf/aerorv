@@ -259,24 +259,29 @@ uint8_t *aerovm_fdt_build_for_machine(const aerovm_machine_t *machine,
     }
     w_end_node(&w);
 
-    snprintf(node, sizeof(node), "memory@%llx", (unsigned long long)c->ram_base);
-    w_begin_node(&w, node);
-    w_prop_string(&w, "device_type", "memory");
     if (la64_low_ram && (c->ram_base + c->ram_size) > 0x10000000ULL) {
         uint64_t low_sz = 0x10000000ULL - c->ram_base;
-        uint64_t end_pa = c->ram_base + c->ram_size;
-        if (end_pa > 0x20000000ULL) {
-            uint64_t mem_reg4[4] = { c->ram_base, low_sz, 0x20000000ULL, end_pa - 0x20000000ULL };
-            w_prop_u64_arr(&w, "reg", mem_reg4, 4U);
-        } else {
-            uint64_t mem_reg2[2] = { c->ram_base, low_sz };
-            w_prop_u64_arr(&w, "reg", mem_reg2, 2U);
-        }
+        uint64_t high_sz = c->ram_size - low_sz;
+        snprintf(node, sizeof(node), "memory@%llx", (unsigned long long)c->ram_base);
+        w_begin_node(&w, node);
+        w_prop_string(&w, "device_type", "memory");
+        uint64_t low_reg[2] = { c->ram_base, low_sz };
+        w_prop_u64_arr(&w, "reg", low_reg, 2U);
+        w_end_node(&w);
+
+        w_begin_node(&w, "memory@90000000");
+        w_prop_string(&w, "device_type", "memory");
+        uint64_t high_reg[2] = { 0x90000000ULL, high_sz };
+        w_prop_u64_arr(&w, "reg", high_reg, 2U);
+        w_end_node(&w);
     } else {
+        snprintf(node, sizeof(node), "memory@%llx", (unsigned long long)c->ram_base);
+        w_begin_node(&w, node);
+        w_prop_string(&w, "device_type", "memory");
         uint64_t mem_reg[2] = { c->ram_base, c->ram_size };
         w_prop_u64_arr(&w, "reg", mem_reg, 2U);
+        w_end_node(&w);
     }
-    w_end_node(&w);
 
     if (emit_pflash) {
         w_begin_node(&w, "flash@20000000");

@@ -387,7 +387,8 @@ typedef struct rv64_softmmu_ctx {
     uint8_t bank_is_sv39[RV_SOFTMMU_BANKS];
     uint8_t r_has_zero[RV_SOFTMMU_BANKS];
     uint8_t valid;
-    uint8_t _pad[3];
+    uint8_t bank_alloc_mask;
+    uint8_t _pad[2];
     uint64_t satp;
     uint64_t lru;
 } rv64_softmmu_ctx_t;
@@ -476,7 +477,7 @@ typedef struct aerovm_vm_core {
 
     /* Shared per-4KiB physical RAM page 64-hart SMC & LR/LL reservation counters */
     uint64_t *smc_code_page_4k;
-    uint16_t *smp_res_page_4k;
+    uint64_t *smp_res_page_4k;
     uint32_t *smp_w_slot_4k;
     uint32_t  smc_code_page_4k_len;
     uint32_t  config_lock;
@@ -548,7 +549,24 @@ typedef struct aerovm_vm_core {
     uint8_t  _sbi_id_pad[7];
     uint32_t arch;
     uint8_t  qsbr_reclaimed;
-    uint8_t  _arch_pad[3];
+    uint8_t  la64_split_ram;
+    uint8_t  _arch_pad[2];
+
+    /* Machine-wide LoongArch64 256-source EXTIOI + EXTIOI_VIRT (64-core routing) */
+    uint32_t extioi_lock;
+    uint32_t extioi_virt_features;
+    uint32_t extioi_virt_config;
+    uint32_t _extioi_pad;
+    uint32_t extioi_nodetype[8];
+    uint32_t extioi_ipmap[2];
+    uint32_t extioi_en[8];
+    uint32_t extioi_bounce[8];
+    uint32_t extioi_isr[8];
+    uint32_t extioi_irq_levels[8];
+    uint32_t extioi_coreisr[RV_MAX_HARTS][8];
+    uint8_t  extioi_coremap[256];
+    uint8_t  extioi_sw_coremap[256];
+    uint8_t  extioi_sw_ipmap[8];
 } aerovm_vm_core_t;
 
 #define RV_FAST_UART_RING_SIZE 131072U
@@ -833,6 +851,85 @@ void aerovm_sbi_service_local_internal(aerovm_machine_t *machine, uint32_t hart,
                                         uint64_t eid, uint64_t fid,
                                         int64_t *out_err, uint64_t *out_val);
 void aerovm_sbi_count_slowpath_internal(aerovm_machine_t *machine, uint32_t hart);
+
+#ifndef RV_LIKELY
+#if defined(__GNUC__) || defined(__clang__)
+#define RV_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define RV_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define RV_LIKELY(x)   (x)
+#define RV_UNLIKELY(x) (x)
+#endif
+#endif
+#ifndef AEROVM_LA64_LOW_RAM_LIMIT
+#define AEROVM_LA64_LOW_RAM_LIMIT 0x10000000ULL
+#endif
+#ifndef AEROVM_LA64_HIGH_RAM_BASE
+#define AEROVM_LA64_HIGH_RAM_BASE 0x90000000ULL
+#endif
+
+static inline void ram_refresh_split_layout_m(aerovm_vm_core_t *m) {
+    if (m == NULL) return;
+    m->la64_split_ram = (m->arch == (uint32_t)AEROVM_ARCH_LOONGARCH64 &&
+                         m->ram_base < AEROVM_LA64_LOW_RAM_LIMIT &&
+                         m->ram_size > (AEROVM_LA64_LOW_RAM_LIMIT - m->ram_base))
+                            ? 1U
+                            : 0U;
+}
+
+static inline bool ram_gpa_to_offset_m(const aerovm_vm_core_t *m, uint64_t phys_addr,
+                                       uint64_t width, uint64_t *out_offset) {
+    if (RV_UNLIKELY(m == NULL || m->ram_size == 0ULL || width > m->ram_size)) {
+        return false;
+    }
+    if (RV_LIKELY(m->la64_split_ram == 0U)) {
+        uint64_t offset = phys_addr - m->ram_base;
+        if (offset <= m->ram_size - width) {
+            if (out_offset != NULL) *out_offset = offset;
+            return true;
+        }
+        return false;
+    }
+    uint64_t low_sz = AEROVM_LA64_LOW_RAM_LIMIT - m->ram_base;
+    if (phys_addr >= m->ram_base && phys_addr < AEROVM_LA64_LOW_RAM_LIMIT) {
+        uint64_t off = phys_addr - m->ram_base;
+        if (width <= low_sz && off <= low_sz - width) {
+            if (out_offset != NULL) *out_offset = off;
+            return true;
+        }
+        return false;
+    }
+    if (phys_addr >= AEROVM_LA64_HIGH_RAM_BASE) {
+        uint64_t high_sz = m->ram_size - low_sz;
+        uint64_t high_off = phys_addr - AEROVM_LA64_HIGH_RAM_BASE;
+        if (width <= high_sz && high_off <= high_sz - width) {
+            if (out_offset != NULL) *out_offset = low_sz + high_off;
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline uint64_t ram_offset_to_gpa_m(const aerovm_vm_core_t *m, uint64_t ram_off) {
+    if (RV_LIKELY(m->la64_split_ram == 0U)) {
+        return m->ram_base + ram_off;
+    }
+    uint64_t low_sz = AEROVM_LA64_LOW_RAM_LIMIT - m->ram_base;
+    if (ram_off < low_sz) {
+        return m->ram_base + ram_off;
+    }
+    return AEROVM_LA64_HIGH_RAM_BASE + (ram_off - low_sz);
+}
+
+static inline uint64_t ram_gpa_offset_fast_m(const aerovm_vm_core_t *m, uint64_t phys_addr) {
+    if (RV_LIKELY(m->la64_split_ram == 0U)) {
+        return phys_addr - m->ram_base;
+    }
+    if (phys_addr < AEROVM_LA64_LOW_RAM_LIMIT) {
+        return phys_addr - m->ram_base;
+    }
+    return (AEROVM_LA64_LOW_RAM_LIMIT - m->ram_base) + (phys_addr - AEROVM_LA64_HIGH_RAM_BASE);
+}
 
 #ifdef __cplusplus
 }

@@ -164,7 +164,9 @@ void rv64_softmmu_invalidate_vram_w(aerovm_cpu_t *ctx) {
     for (uint32_t c = 0U; c < RV_SOFTMMU_CONTEXTS; c++) {
         rv64_softmmu_ctx_t *sc = &ctx->softmmu_ctx[c];
         if (!sc->valid) continue;
+        uint8_t amask = __atomic_load_n(&sc->bank_alloc_mask, __ATOMIC_ACQUIRE);
         for (uint32_t b = 0U; b < RV_SOFTMMU_BANKS; b++) {
+            if ((amask & (1U << b)) == 0U) continue;
             uint64_t mask = __atomic_load_n(&sc->w_dirty[b], __ATOMIC_ACQUIRE);
             if (mask == 0ULL) {
                 continue;
@@ -717,7 +719,7 @@ static void ram_clear_m(aerovm_vm_core_t *m) {
         memset(m->smc_code_page_4k, 0, (size_t)m->smc_code_page_4k_len * sizeof(uint64_t));
     }
     if (m->smp_res_page_4k != NULL && m->smc_code_page_4k_len > 0U) {
-        memset(m->smp_res_page_4k, 0, (size_t)m->smc_code_page_4k_len * sizeof(uint16_t));
+        memset(m->smp_res_page_4k, 0, (size_t)m->smc_code_page_4k_len * sizeof(uint64_t));
     }
     if (m->smp_w_slot_4k != NULL && m->smc_code_page_4k_len > 0U) {
         memset(m->smp_w_slot_4k, 0xFF, (size_t)m->smc_code_page_4k_len * sizeof(uint32_t));

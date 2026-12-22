@@ -2448,7 +2448,13 @@ static bool jit_resolve_fetch_page(aerovm_cpu_t *ctx, uint64_t va, uint32_t flag
         if (JIT_UNLIKELY(!rv64_mmu_translate_fetch_ex(ctx, va, &pa, &hp, out_trap_cause, out_trap_tval))) {
             return false;
         }
-        bool in_ram = (m->ram_size >= 2ULL) && ((pa - m->ram_base) <= m->ram_size - 2ULL);
+        uint64_t ram_off = 0ULL;
+        bool in_ram = (m->ram_size >= 2ULL) && (
+            (JIT_LIKELY(m->la64_split_ram == 0U))
+                ? ((pa - m->ram_base) <= m->ram_size - 2ULL && (ram_off = pa - m->ram_base, true))
+                : ((pa >= m->ram_base && pa <= 0x10000000ULL - 2ULL && (ram_off = pa - m->ram_base, true)) ||
+                   (pa >= 0x90000000ULL && (pa - 0x90000000ULL) <= (m->ram_size - (0x10000000ULL - m->ram_base)) - 2ULL &&
+                    (ram_off = (0x10000000ULL - m->ram_base) + (pa - 0x90000000ULL), true))));
         if (JIT_UNLIKELY(!in_ram)) {
             uint32_t pf_slot = 0U;
             uint32_t pf_p4k = 0U;
@@ -2472,7 +2478,7 @@ static bool jit_resolve_fetch_page(aerovm_cpu_t *ctx, uint64_t va, uint32_t flag
             *out_trap_tval = (ctx->arch == AEROVM_ARCH_LOONGARCH64) ? va : pa;
             return false;
         }
-        uint64_t ram_off = pa - m->ram_base;
+        /* ram_off resolved above */
         uint32_t p4k = (uint32_t)(ram_off >> 12);
         if (JIT_UNLIKELY(p4k >= ctx->jit->page_tb_head_len)) {
             *out_trap_cause = RV_CAUSE_INSN_ACCESS_FAULT;
@@ -2510,7 +2516,13 @@ static bool jit_resolve_fetch_page(aerovm_cpu_t *ctx, uint64_t va, uint32_t flag
     }
 
     uint64_t dpa = (ctx->arch == AEROVM_ARCH_LOONGARCH64) ? (va & LA64_PHYS_MASK) : va;
-    bool in_ram = (m->ram_size >= 2ULL) && ((dpa - m->ram_base) <= m->ram_size - 2ULL);
+    uint64_t ram_off = 0ULL;
+    bool in_ram = (m->ram_size >= 2ULL) && (
+        (JIT_LIKELY(m->la64_split_ram == 0U))
+            ? ((dpa - m->ram_base) <= m->ram_size - 2ULL && (ram_off = dpa - m->ram_base, true))
+            : ((dpa >= m->ram_base && dpa <= 0x10000000ULL - 2ULL && (ram_off = dpa - m->ram_base, true)) ||
+               (dpa >= 0x90000000ULL && (dpa - 0x90000000ULL) <= (m->ram_size - (0x10000000ULL - m->ram_base)) - 2ULL &&
+                (ram_off = (0x10000000ULL - m->ram_base) + (dpa - 0x90000000ULL), true))));
     if (JIT_UNLIKELY(!in_ram)) {
         uint32_t pf_slot = 0U;
         uint32_t pf_p4k = 0U;
@@ -2534,7 +2546,7 @@ static bool jit_resolve_fetch_page(aerovm_cpu_t *ctx, uint64_t va, uint32_t flag
         *out_trap_tval = va;
         return false;
     }
-    uint64_t ram_off = dpa - m->ram_base;
+    /* ram_off resolved above */
     uint32_t p4k = (uint32_t)(ram_off >> 12);
     if (JIT_UNLIKELY(p4k >= ctx->jit->page_tb_head_len)) {
         *out_trap_cause = RV_CAUSE_INSN_ACCESS_FAULT;

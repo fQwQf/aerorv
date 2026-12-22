@@ -833,8 +833,21 @@ static void jit_emit_atomic(jit_ctx_t *jc, uint32_t insn, uint8_t insn_len,
         /* Arrives with RAX = host_ptr, R8 = va, RCX = ((va >> 8) & 0xFFF0) */
         if (width == 4) {
             emit_movsxd_r64_m32(b, X64_RDX, X64_RAX, 0);
+            if (JIT_UNLIKELY((jc->tb_flags & TB_FLAG_LA64) != 0U && !jc->is_smp)) {
+                emit_mov_m8_imm8(b, X64_RBX, (int32_t)(offsetof(aerovm_cpu_t, la64) + offsetof(aerovm_la64_state_t, scq_valid)), 0U);
+            }
         } else {
             emit_mov_r64_m64(b, X64_RDX, X64_RAX, 0);
+            if (JIT_UNLIKELY((jc->tb_flags & TB_FLAG_LA64) != 0U && !jc->is_smp)) {
+                emit_mov_m64_r64(b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, lr_res_val), X64_RDX);
+                emit_mov_m8_imm8(b, X64_RBX, (int32_t)(offsetof(aerovm_cpu_t, la64) + offsetof(aerovm_la64_state_t, scq_valid)), 0U);
+                emit_test_r8_imm8(b, X64_R8, 8U);
+                uint32_t jnz_unaligned16 = emit_jcc_rel32_placeholder(b, X64_CC_NE);
+                emit_mov_r64_m64(b, X64_R14, X64_RAX, 8);
+                emit_mov_m64_r64(b, X64_RBX, (int32_t)(offsetof(aerovm_cpu_t, la64) + offsetof(aerovm_la64_state_t, scq_val_hi)), X64_R14);
+                emit_mov_m8_imm8(b, X64_RBX, (int32_t)(offsetof(aerovm_cpu_t, la64) + offsetof(aerovm_la64_state_t, scq_valid)), 1U);
+                if (JIT_LIKELY(!b->overflow)) patch_rel32(b->buf, jnz_unaligned16, b->pos);
+            }
         }
         emit_shift_r32_imm(b, SH_EXT_SHR, X64_RCX, 1U); /* idx * 8 */
         emit_mov_r64_m64(b, X64_RAX, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, softmmu_r_pa_active));
@@ -873,7 +886,10 @@ static void jit_emit_atomic(jit_ctx_t *jc, uint32_t insn, uint8_t insn_len,
         if (rd != 0U) {
             jit_store_gpr64(jc, rd, X64_RDX);
         }
-        emit_mov_r64_r64(b, X64_RAX, X64_R8);  /* arg1 = pa */
+        emit_mov_r64_r64(b, X64_RAX, X64_R8);  /* arg1 = pa (bit 0 = 1 if LA64 64-bit LL.D) */
+        if (JIT_UNLIKELY((jc->tb_flags & TB_FLAG_LA64) != 0U && width == 8)) {
+            emit_alu_r64_imm(b, ALU_EXT_OR, X64_RAX, 1);
+        }
         emit_mov_r64_r64(b, X64_RCX, X64_RDX); /* arg2 = val */
         uint64_t fn_arm = 0ULL;
         void (*p_arm)(aerovm_cpu_t *, uint64_t, uint64_t) = rv64_jit_helper_smp_lr_arm;

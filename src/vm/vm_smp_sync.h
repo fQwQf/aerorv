@@ -73,9 +73,17 @@ void rv64_smc_notify_write_page(aerovm_cpu_t *writer_ctx, aerovm_vm_core_t *m, u
     if (m == NULL || m->smc_code_page_4k == NULL || page_4k >= m->smc_code_page_4k_len) {
         return;
     }
+    if (__atomic_load_n(&m->smc_code_page_4k[page_4k], __ATOMIC_ACQUIRE) == 0ULL) {
+        return;
+    }
+    while (__atomic_exchange_n(&m->smc_notify_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {}
     uint64_t mask = __atomic_load_n(&m->smc_code_page_4k[page_4k], __ATOMIC_ACQUIRE);
     if (mask == 0ULL) {
+        __atomic_store_n(&m->smc_notify_lock, 0U, __ATOMIC_RELEASE);
         return;
+    }
+    if (m->smp_w_slot_4k != NULL) {
+        __atomic_store_n(&m->smp_w_slot_4k[page_4k], 0xFFFFFFFFFFFFFFFFULL, __ATOMIC_SEQ_CST);
     }
     if (writer_ctx != NULL) {
         uint64_t my_bit = 1ULL << writer_ctx->hart_id;
@@ -106,6 +114,7 @@ void rv64_smc_notify_write_page(aerovm_cpu_t *writer_ctx, aerovm_vm_core_t *m, u
             }
         }
     }
+    __atomic_store_n(&m->smc_notify_lock, 0U, __ATOMIC_RELEASE);
 }
 
 void rv64_smc_notify_code_page_cross_hart(aerovm_cpu_t *compiler_ctx, uint32_t page_4k) {

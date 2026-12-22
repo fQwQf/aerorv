@@ -98,6 +98,34 @@ static bool jit_builtin_match_byte_scan(void *cpu_ctx, const aerovm_jit_insn_t *
     return true;
 }
 
+static bool jit_builtin_match_unrolled_memcpy(void *cpu_ctx, const aerovm_jit_insn_t *insns,
+                                              uint32_t count, bool is_self_loop, uint32_t tb_flags,
+                                              uint64_t start_pc, void *user,
+                                              uint64_t *out_exit_pc, uint64_t *out_meta) {
+    (void)cpu_ctx; (void)tb_flags; (void)start_pc; (void)user;
+    jit_unrolled_memcpy_t um;
+    if (!jit_match_unrolled_memcpy_loop(insns, (unsigned)count, is_self_loop, &um)) {
+        return false;
+    }
+    *out_exit_pc = um.exit_pc;
+    *out_meta = jit_unrolled_memcpy_meta(&um);
+    return true;
+}
+
+static bool jit_builtin_match_prefix_cmp(void *cpu_ctx, const aerovm_jit_insn_t *insns,
+                                         uint32_t count, bool is_self_loop, uint32_t tb_flags,
+                                         uint64_t start_pc, void *user,
+                                         uint64_t *out_exit_pc, uint64_t *out_meta) {
+    (void)cpu_ctx; (void)tb_flags; (void)start_pc; (void)user;
+    jit_prefix_cmp_t pc;
+    if (!jit_match_prefix_cmp_loop(insns, (unsigned)count, is_self_loop, &pc)) {
+        return false;
+    }
+    *out_exit_pc = pc.exit_pc;
+    *out_meta = jit_prefix_cmp_meta(&pc, count);
+    return true;
+}
+
 static void jit_rebuild_active_idioms(void) {
     uint32_t n = 0U;
     /* External plugin idioms run before generic built-in idioms so specialized
@@ -111,7 +139,7 @@ static void jit_rebuild_active_idioms(void) {
         }
     }
     g_jit_active_idiom_count = n;
-    g_jit_idioms_default_fastpath = (!g_jit_custom_idiom_registered && g_jit_idiom_count == 5U && n == 5U);
+    g_jit_idioms_default_fastpath = (!g_jit_custom_idiom_registered && g_jit_idiom_count == 7U && n == 7U);
 }
 
 static uintptr_t jit_fn_to_addr_3(int64_t (*fn)(aerovm_cpu_t *, uint64_t, uint64_t)) {
@@ -130,6 +158,69 @@ static uintptr_t jit_idiom_exec_to_addr(aerovm_jit_idiom_exec_fn fn) {
     uintptr_t addr = 0U;
     memcpy(&addr, &fn, sizeof(addr));
     return addr;
+}
+
+/* Architecture-neutral inline trip-count / byte-span pre-guard shared by x86_64 & AArch64:
+ * Returns true if the host JIT prologue should emit an inline `(regs[end] - regs[start]) < min_span`
+ * fast-skip branch directly into the register-pinned inline JIT loop without spilling GPRs or calling C. */
+static inline bool jit_idiom_decode_preguard(const aerovm_jit_idiom_match_t *im,
+                                             uint8_t *out_end_reg,
+                                             uint8_t *out_start_reg,
+                                             uint32_t *out_min_span,
+                                             uint32_t *out_min_start) {
+    if (im == NULL) return false;
+    *out_min_start = 0U;
+    uint64_t m = im->meta;
+    if (im->fn_addr == jit_fn_to_addr_3(rv64_jit_mem_loop)) {
+        uint32_t kind = (uint32_t)((m >> 16) & 0xFFU);
+        if (kind == 6U || kind == 7U) {
+            *out_start_reg = (uint8_t)((m >> 32) & 31U);
+            *out_end_reg   = (uint8_t)((m >> 47) & 31U);
+            *out_min_span  = 64U;
+            return true;
+        }
+        if (kind == 4U || kind == 5U) {
+            *out_start_reg = (uint8_t)((m >> 32) & 31U);
+            *out_end_reg   = (uint8_t)((m >> 56) & 31U);
+            *out_min_span  = 24U;
+            return true;
+        }
+        if (kind >= 1U && kind <= 3U) {
+            *out_start_reg = 0U;
+            *out_end_reg   = (uint8_t)((m >> 56) & 31U);
+            *out_min_span  = 24U;
+            return true;
+        }
+        return false;
+    }
+    if (im->fn_addr == jit_fn_to_addr_3(rv64_jit_unrolled_memcpy_loop)) {
+        uint8_t src_r = (uint8_t)(m & 31U);
+        uint8_t dst_r = (uint8_t)((m >> 5) & 31U);
+        uint8_t cmp_d = (uint8_t)((m >> 40) & 1U);
+        *out_start_reg = cmp_d ? dst_r : src_r;
+        *out_end_reg   = (uint8_t)((m >> 10) & 31U);
+        *out_min_span  = 32U;
+        return true;
+    }
+    if (im->fn_addr == jit_fn_to_addr_3(rv64_jit_prefix_cmp_loop)) {
+        uint8_t form = (uint8_t)(m & 7U);
+        if (form == 2U) {
+            /* Bt4/Hc4 binary-tree probes always pass lim=273 even on 1-byte mismatches;
+             * only enter SIMD when extending an already-deep match (`len >= 16 && lim - len >= 32`). */
+            *out_start_reg = (uint8_t)((m >> 25) & 31U);
+            *out_end_reg   = (uint8_t)((m >> 30) & 31U);
+            *out_min_span  = 32U;
+            *out_min_start = 16U;
+            return true;
+        }
+        if (form == 3U) {
+            *out_start_reg = (uint8_t)((m >> 25) & 31U);
+            *out_end_reg   = (uint8_t)((m >> 30) & 31U);
+            *out_min_span  = 64U;
+            return true;
+        }
+    }
+    return false;
 }
 
 static void jit_insert_idiom_internal(const aerovm_jit_idiom_t *idiom, bool is_plugin) {
@@ -173,7 +264,7 @@ static inline void jit_ensure_builtin_idioms(void) {
     if (JIT_LIKELY(g_jit_idioms_initialized)) return;
     g_jit_idioms_initialized = true;
 
-    aerovm_jit_idiom_t builtins[5];
+    aerovm_jit_idiom_t builtins[7];
     memset(builtins, 0, sizeof(builtins));
 
     builtins[0].name          = "sha256-rounds";
@@ -221,7 +312,25 @@ static inline void jit_ensure_builtin_idioms(void) {
     builtins[4].match         = jit_builtin_match_byte_scan;
     builtins[4].raw_fn_addr   = jit_fn_to_addr_3(rv64_jit_byte_scan_loop);
 
-    for (size_t i = 0U; i < 5U; ++i) {
+    builtins[5].name          = "batch-unrolled-memcpy";
+    builtins[5].description   = "Shared 2x/4x/8x unrolled contiguous memcpy loop accelerator (musl & kernel)";
+    builtins[5].req_host_caps = 0ULL;
+    builtins[5].loop_only     = true;
+    builtins[5].forbid_smp    = false;
+    builtins[5].is_4arg_pc    = false;
+    builtins[5].match         = jit_builtin_match_unrolled_memcpy;
+    builtins[5].raw_fn_addr   = jit_fn_to_addr_3(rv64_jit_unrolled_memcpy_loop);
+
+    builtins[6].name          = "batch-prefix-cmp";
+    builtins[6].description   = "SIMD 16B/iter dual-pointer & bounded indexed byte prefix-match accelerator";
+    builtins[6].req_host_caps = 0ULL;
+    builtins[6].loop_only     = true;
+    builtins[6].forbid_smp    = false;
+    builtins[6].is_4arg_pc    = false;
+    builtins[6].match         = jit_builtin_match_prefix_cmp;
+    builtins[6].raw_fn_addr   = jit_fn_to_addr_3(rv64_jit_prefix_cmp_loop);
+
+    for (size_t i = 0U; i < 7U; ++i) {
         jit_insert_idiom_internal(&builtins[i], false);
     }
     jit_rebuild_active_idioms();
@@ -312,6 +421,28 @@ static inline bool jit_match_registered_idiom(void *cpu_ctx,
                 out_match->fn_addr    = g_jit_idiom_slots[4].desc.raw_fn_addr;
                 out_match->exit_pc    = sl.exit_pc;
                 out_match->meta       = jit_scan_loop_meta(&sl, (unsigned)count);
+                out_match->is_4arg_pc = false;
+            }
+            return true;
+        }
+        jit_unrolled_memcpy_t um;
+        if (jit_match_unrolled_memcpy_loop(insns, (unsigned)count, true, &um)) {
+            g_jit_idiom_slots[5].matches++;
+            if (out_match != NULL) {
+                out_match->fn_addr    = g_jit_idiom_slots[5].desc.raw_fn_addr;
+                out_match->exit_pc    = um.exit_pc;
+                out_match->meta       = jit_unrolled_memcpy_meta(&um);
+                out_match->is_4arg_pc = false;
+            }
+            return true;
+        }
+        jit_prefix_cmp_t pc;
+        if (jit_match_prefix_cmp_loop(insns, (unsigned)count, true, &pc)) {
+            g_jit_idiom_slots[6].matches++;
+            if (out_match != NULL) {
+                out_match->fn_addr    = g_jit_idiom_slots[6].desc.raw_fn_addr;
+                out_match->exit_pc    = pc.exit_pc;
+                out_match->meta       = jit_prefix_cmp_meta(&pc, count);
                 out_match->is_4arg_pc = false;
             }
             return true;

@@ -35,7 +35,11 @@ extern "C" {
 #endif
 
 /* Executable code buffer sizes (lazy demand-paged on Linux & Windows; 0 extra RAM when secondary hart unused) */
+#if RV_JIT_A64
+#define RV_JIT_CODE_CAP           (128U * 1024U * 1024U)
+#else
 #define RV_JIT_CODE_CAP           (256U * 1024U * 1024U)
+#endif
 #define RV_JIT_SECONDARY_CODE_CAP (128U * 1024U * 1024U)
 #if RV_JIT_A64
 /* Allow 255 instructions, including worst-case atomic/vector slow exits. */

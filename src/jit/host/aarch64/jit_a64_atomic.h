@@ -57,6 +57,20 @@ static void atomic_mem(a64_t *b, const jit_insn_t *in, unsigned i) {
         rr(b, size | 0x08dffc00, 8, 0); /* ldar */
         st(b, 6, CPU_OFF(res_addr));
         st(b, 8, CPU_OFF(lr_res_val));
+        if ((b->flags & TB_FLAG_LA64) != 0U) {
+            addi(b, 5, CTX, (int64_t)(offsetof(aerovm_cpu_t, la64) + offsetof(aerovm_la64_state_t, scq_valid)));
+            memop(b, false, ZR, 5, 0, 0);
+            if (wide) {
+                imm(b, 4, 8);
+                rrr(b, 0xea000000u, ZR, 6, 4); /* tst x6, x4 (pa & 8) */
+                uint32_t unaligned16 = label(b, NE);
+                memop(b, true, 4, 0, 8, 3);    /* ldr x4, [x0, #8] */
+                st(b, 4, (unsigned)(offsetof(aerovm_cpu_t, la64) + offsetof(aerovm_la64_state_t, scq_val_hi)));
+                imm(b, 3, 1);
+                memop(b, false, 3, 5, 0, 0);
+                bind(b, unaligned16);
+            }
+        }
         imm(b, 3, 1);
         memop(b, false, 3, CTX, CPU_OFF(res_valid), 2);
         ld(b, 4, CPU_OFF(softmmu_empty));

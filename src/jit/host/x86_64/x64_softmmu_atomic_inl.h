@@ -586,7 +586,7 @@ static void jit_emit_load(jit_ctx_t *jc, uint32_t insn, uint8_t insn_len,
 static bool jit_emit_load_burst(jit_ctx_t *jc, const jit_insn_t *insns, uint16_t i,
                                 const jit_load_burst_t *bl) {
     if (jc->mprv_active || jc->num_burst_stubs >= X64_MAX_BURST_STUBS ||
-        (!jc->is_self_loop && bl->len < 3U)) {
+        (!jc->is_self_loop && bl->len < 3U && bl->span > 64U)) {
         return false;
     }
     jit_buf_t *b = &jc->b;
@@ -600,6 +600,7 @@ static bool jit_emit_load_burst(jit_ctx_t *jc, const jit_insn_t *insns, uint16_t
     x64_burst_stub_t *bs = &jc->burst_stubs[jc->num_burst_stubs++];
     bs->head_idx = i;
     bs->len = bl->len;
+    bs->is_store = false;
     bs->fp_dirty_so_far = jc->fp_dirty_so_far;
     bs->fp_flags_so_far = jc->fp_flags_so_far;
     memcpy(bs->slot_loaded, jc->slot_loaded, sizeof(bs->slot_loaded));
@@ -634,7 +635,7 @@ static bool jit_emit_load_burst(jit_ctx_t *jc, const jit_insn_t *insns, uint16_t
     for (uint8_t m = 0U; m < bl->len; m++) {
         const jit_insn_t *ld = &insns[i + m];
         if (ld->rd == 0U) continue;
-        int32_t rel = jit_imm_i(ld->insn) - (int32_t)bl->min_off;
+        int32_t rel = jit_ld_imm_in(ld) - (int32_t)bl->min_off;
         uint32_t f3 = ld->f3;
         int width = (f3 == 0U || f3 == 4U) ? 1 :
                     (f3 == 1U || f3 == 5U) ? 2 :
@@ -657,6 +658,136 @@ static bool jit_emit_load_burst(jit_ctx_t *jc, const jit_insn_t *insns, uint16_t
         if (hr < 0) {
             emit_mov_m64_r64(b, X64_RBX, rv_reg_off(ld->rd), X64_RCX);
         }
+    }
+    bs->done_off = b->pos;
+    return true;
+}
+
+static inline bool x64_store_is_zero(const jit_ctx_t *jc, const jit_insn_t *st) {
+    return st->rs2 == 0U ||
+           (jc->const_kind[st->rs2] == CONST_ABS && jc->const_val[st->rs2] == 0ULL);
+}
+
+/* Emit coalesced same-base multi-store burst against pinned `X64_R14` (`softmmu_w_fast`),
+ * merging contiguous zero-stores into 128-bit SSE2 `pxor + movdqu` (16B) and `movq $0` (8B)! */
+static bool jit_emit_store_burst(jit_ctx_t *jc, const jit_insn_t *insns, uint16_t i,
+                                 const jit_load_burst_t *bl) {
+    if (jc->mprv_active || jc->num_burst_stubs >= X64_MAX_BURST_STUBS ||
+        (!jc->is_self_loop && bl->len < 3U && bl->span > 64U)) {
+        return false;
+    }
+    jit_buf_t *b = &jc->b;
+    jit_flush_const_pending(jc);
+    jit_inval_zf(jc);
+    if (jc->gpr_to_slot[bl->base] >= 0) {
+        (void)jit_get_gpr_hreg_read(jc, bl->base);
+    }
+
+    x64_burst_stub_t *bs = &jc->burst_stubs[jc->num_burst_stubs++];
+    bs->head_idx = i;
+    bs->len = bl->len;
+    bs->is_store = true;
+    bs->fp_dirty_so_far = jc->fp_dirty_so_far;
+    bs->fp_flags_so_far = jc->fp_flags_so_far;
+    memcpy(bs->slot_loaded, jc->slot_loaded, sizeof(bs->slot_loaded));
+    memcpy(bs->slot_dirty, jc->slot_dirty, sizeof(bs->slot_dirty));
+    bs->const_pending_mask = jc->const_pending_mask;
+    memcpy(bs->const_kind, jc->const_kind, sizeof(bs->const_kind));
+    memcpy(bs->const_val, jc->const_val, sizeof(bs->const_val));
+
+    jit_emit_va_compute(jc, bl->base, (int32_t)bl->min_off);
+    emit_mov_r64_r64(b, X64_RCX, X64_RAX);
+    emit_shift_r64_imm(b, SH_EXT_SHR, X64_RCX, 8U);
+    emit_alu_r32_imm(b, ALU_EXT_AND, X64_RCX, 0xFFF0);
+    if (bl->span > 1U) {
+        emit_lea_disp(b, X64_RDX, X64_RAX, (int32_t)bl->span - 1);
+    } else {
+        emit_mov_r64_r64(b, X64_RDX, X64_RAX);
+    }
+    emit_alu_r64_imm(b, ALU_EXT_AND, X64_RDX, -4096);
+    emit_alu_r64_sib(b, 0x3BU, X64_RDX, X64_R14, X64_RCX, 0, 0);
+    bs->miss_patch_off = emit_jcc_rel32_placeholder(b, X64_CC_NE);
+    emit_alu_r64_sib(b, 0x03U, X64_RAX, X64_R14, X64_RCX, 0, 8);
+
+    bool xmm0_zero = false;
+    uint8_t m = 0U;
+    while (m < bl->len) {
+        const jit_insn_t *st = &insns[i + m];
+        int32_t rel = jit_st_imm_in(st) - (int32_t)bl->min_off;
+        uint32_t f3 = st->f3;
+        int width = 1 << f3;
+
+        /* 128-bit SSE2 zero-store merge: 2x adjacent 64-bit zero stores -> `movdqu [rax+rel], xmm0` */
+        if (f3 == 3U && x64_store_is_zero(jc, st) && (uint8_t)(m + 1U) < bl->len) {
+            const jit_insn_t *st1 = &insns[i + m + 1U];
+            int32_t rel1 = jit_st_imm_in(st1) - (int32_t)bl->min_off;
+            if (st1->f3 == 3U && x64_store_is_zero(jc, st1) &&
+                (rel1 == rel + 8 || rel1 == rel - 8)) {
+                if (!xmm0_zero) {
+                    emit_sse2_p_rr(b, 0xEFU, 0, 0); /* pxor xmm0, xmm0 */
+                    xmm0_zero = true;
+                }
+                emit_movdqu_m128_xmm(b, X64_RAX, (rel1 < rel) ? rel1 : rel, 0);
+                m = (uint8_t)(m + 2U);
+                continue;
+            }
+        }
+        /* 128-bit / 64-bit zero-store merge for adjacent 32-bit zero stores */
+        if (f3 == 2U && x64_store_is_zero(jc, st)) {
+            if ((uint8_t)(m + 3U) < bl->len) {
+                const jit_insn_t *s1 = &insns[i + m + 1U];
+                const jit_insn_t *s2 = &insns[i + m + 2U];
+                const jit_insn_t *s3 = &insns[i + m + 3U];
+                int32_t r1 = jit_st_imm_in(s1) - (int32_t)bl->min_off;
+                int32_t r2 = jit_st_imm_in(s2) - (int32_t)bl->min_off;
+                int32_t r3 = jit_st_imm_in(s3) - (int32_t)bl->min_off;
+                if (s1->f3 == 2U && s2->f3 == 2U && s3->f3 == 2U &&
+                    x64_store_is_zero(jc, s1) && x64_store_is_zero(jc, s2) && x64_store_is_zero(jc, s3) &&
+                    ((r1 == rel + 4 && r2 == rel + 8 && r3 == rel + 12) ||
+                     (r1 == rel - 4 && r2 == rel - 8 && r3 == rel - 12))) {
+                    if (!xmm0_zero) {
+                        emit_sse2_p_rr(b, 0xEFU, 0, 0);
+                        xmm0_zero = true;
+                    }
+                    emit_movdqu_m128_xmm(b, X64_RAX, (r3 < rel) ? r3 : rel, 0);
+                    m = (uint8_t)(m + 4U);
+                    continue;
+                }
+            }
+            if ((uint8_t)(m + 1U) < bl->len) {
+                const jit_insn_t *s1 = &insns[i + m + 1U];
+                int32_t r1 = jit_st_imm_in(s1) - (int32_t)bl->min_off;
+                if (s1->f3 == 2U && x64_store_is_zero(jc, s1) &&
+                    (r1 == rel + 4 || r1 == rel - 4)) {
+                    emit_mov_m64_imm32(b, X64_RAX, (r1 < rel) ? r1 : rel, 0);
+                    m = (uint8_t)(m + 2U);
+                    continue;
+                }
+            }
+        }
+
+        if (x64_store_is_zero(jc, st)) {
+            if (width == 8)      emit_mov_m64_imm32(b, X64_RAX, rel, 0);
+            else if (width == 4) emit_mov_m32_imm32(b, X64_RAX, rel, 0U);
+            else if (width == 1) emit_mov_m8_imm8(b, X64_RAX, rel, 0U);
+            else {
+                emit_xor_r32_r32(b, X64_RCX, X64_RCX);
+                emit_mov_m16_r16(b, X64_RAX, rel, X64_RCX);
+            }
+            m++;
+            continue;
+        }
+        int hr2 = (st->rs2 != 0U && jc->const_kind[st->rs2] == CONST_NONE)
+            ? jit_get_gpr_hreg_read(jc, st->rs2) : -1;
+        int val_reg = (hr2 >= 0) ? hr2 : X64_RCX;
+        if (hr2 < 0) {
+            jit_load_gpr64(jc, X64_RCX, st->rs2);
+        }
+        if (width == 1)      emit_mov_m8_r8(b, X64_RAX, rel, val_reg);
+        else if (width == 2) emit_mov_m16_r16(b, X64_RAX, rel, val_reg);
+        else if (width == 4) emit_mov_m32_r32(b, X64_RAX, rel, val_reg);
+        else                 emit_mov_m64_r64(b, X64_RAX, rel, val_reg);
+        m++;
     }
     bs->done_off = b->pos;
     return true;

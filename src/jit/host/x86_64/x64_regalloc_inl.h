@@ -66,7 +66,7 @@ typedef struct {
 #define X64_MAX_LOAD_CACHE_SLOTS 6
 #define X64_MAX_LOAD_CACHE_JOBS  24
 #define X64_MAX_MID_BR_STUBS     32
-#define X64_MAX_BURST_STUBS      24
+#define X64_MAX_BURST_STUBS      48
 #define X64_CACHE_STACK_BASE     16 /* [rsp + 16 + 16*s] = tag, [rsp + 24 + 16*s] = addend */
 
 typedef struct {
@@ -93,6 +93,7 @@ typedef struct {
     uint32_t done_off;
     uint16_t head_idx;
     uint8_t  len;
+    bool     is_store;
     bool     fp_dirty_so_far;
     bool     fp_flags_so_far;
     bool     slot_loaded[JIT_NUM_GPR_SLOTS];

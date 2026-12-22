@@ -728,6 +728,7 @@ static uint8_t *aerovm_la64_softmmu_fill_w(aerovm_cpu_t *ctx, uint64_t va, uint6
     intptr_t addend = (intptr_t)((uintptr_t)hp - (uintptr_t)va_page);
     __atomic_store_n(&sc->w_pa[bank][idx], pa_page, __ATOMIC_SEQ_CST);
     sc->w[bank][idx].addend = addend;
+    __atomic_fetch_or(&sc->w_pa_chunk[bank][RV_PA_CHUNK_HASH(pa_page)], 1ULL << (idx >> 6), __ATOMIC_SEQ_CST);
     __atomic_store_n(&sc->w_dirty[bank], sc->w_dirty[bank] | (1ULL << (idx >> 6)), __ATOMIC_SEQ_CST);
     __atomic_store_n(&sc->w[bank][idx].tag, va_page, __ATOMIC_SEQ_CST);
     if (m->num_harts > 1U && page4k < m->smc_code_page_4k_len) {
@@ -779,6 +780,7 @@ static uint8_t *aerovm_la64_softmmu_fill_w(aerovm_cpu_t *ctx, uint64_t va, uint6
                                              __atomic_load_n(&smc[pa4k], __ATOMIC_ACQUIRE) != 0ULL);
                                 sc->w_pa[bank][idx_i] = ps;
                                 sc->w[bank][idx_i].addend = code ? 0 : addend;
+                                if (!code) sc->w_pa_chunk[bank][RV_PA_CHUNK_HASH(ps)] |= (1ULL << (idx_i >> 6));
                                 __atomic_store_n(&sc->w[bank][idx_i].tag,
                                                  code ? (vs | RV_SOFTMMU_SLOW_BIT) : vs, __ATOMIC_RELEASE);
                                 dirty |= 1ULL << (idx_i >> 6);
@@ -800,6 +802,7 @@ static uint8_t *aerovm_la64_softmmu_fill_w(aerovm_cpu_t *ctx, uint64_t va, uint6
                                 __atomic_store_n(&sc->w_pa[bank][idx_i], ps, __ATOMIC_SEQ_CST);
                                 sc->w[bank][idx_i].addend = slow_i ? 0 : addend;
                                 dirty |= 1ULL << (idx_i >> 6);
+                                if (!slow_i) __atomic_fetch_or(&sc->w_pa_chunk[bank][RV_PA_CHUNK_HASH(ps)], 1ULL << (idx_i >> 6), __ATOMIC_SEQ_CST);
                                 __atomic_store_n(&sc->w_dirty[bank], dirty, __ATOMIC_SEQ_CST);
                                 __atomic_store_n(&sc->w[bank][idx_i].tag,
                                                  slow_i ? (vs | RV_SOFTMMU_SLOW_BIT) : vs, __ATOMIC_SEQ_CST);

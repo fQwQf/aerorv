@@ -3,6 +3,10 @@
 #include <stddef.h>
 typedef long ssize_t;
 typedef long long off_t;
+#ifndef _SC_NPROCESSORS_ONLN
+#define _SC_NPROCESSORS_ONLN 58
+#endif
+long sysconf(int);
 int close(int);
 int unlink(const char *);
 long long read(int, void *, size_t);

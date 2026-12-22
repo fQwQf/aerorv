@@ -891,12 +891,12 @@ static aerovm_vm_core_t *create_machine(uint64_t ramBase, uint64_t ramSize, uint
     m->smc_code_page_4k_len = smc_page_count_for_size(ramSize);
     m->smc_code_page_4k = (uint64_t *)calloc(m->smc_code_page_4k_len, sizeof(uint64_t));
     m->smp_res_page_4k  = (uint64_t *)calloc(m->smc_code_page_4k_len, sizeof(uint64_t));
-    m->smp_w_slot_4k    = (uint32_t *)malloc((size_t)m->smc_code_page_4k_len * sizeof(uint32_t));
+    m->smp_w_slot_4k    = (uint64_t *)malloc((size_t)m->smc_code_page_4k_len * sizeof(uint64_t));
     if (m->smc_code_page_4k == NULL || m->smp_res_page_4k == NULL || m->smp_w_slot_4k == NULL) {
         destroy_machine(m);
         return NULL;
     }
-    memset(m->smp_w_slot_4k, 0xFF, (size_t)m->smc_code_page_4k_len * sizeof(uint32_t));
+    memset(m->smp_w_slot_4k, 0xFF, (size_t)m->smc_code_page_4k_len * sizeof(uint64_t));
     for (uint32_t h = 0U; h < numHarts; h++) {
         m->clint_mtimecmp[h] = UINT64_MAX;
         m->clint_stimecmp[h] = UINT64_MAX;

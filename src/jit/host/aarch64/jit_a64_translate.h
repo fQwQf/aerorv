@@ -516,6 +516,128 @@ static int translate_mem(a64_t *b, const jit_insn_t *in, unsigned i, bool store,
 }
 #include "jit_a64_vector.h"
 
+/* Coalesced same-base multi-load / multi-store SoftMMU burst emitter for AArch64:
+ * 1 SoftMMU range check for `[base + min_off .. base + min_off + span - 1]`, followed
+ * by 128-bit/64-bit `LDP` / `LDPSW` / `STP` / `STP xzr,xzr` pairs from `x6 = host_min`! */
+static bool a64_emit_mem_burst(a64_t *b, const jit_insn_t *insns, unsigned i,
+                               const jit_load_burst_t *bl, bool is_store, bool is_loop) {
+    if (b->burst_n >= A64_MAX_BURST_JOBS ||
+        (!is_loop && bl->len < 3U && bl->span > 64U)) {
+        return false;
+    }
+    uint32_t pre_dirty = b->dirty;
+    int base = read_gpr(b, bl->base, 1);
+    if (bl->min_off == 0) mov(b, 1, base);
+    else                  addi(b, 1, base, (int64_t)bl->min_off);
+    if (bl->span == 1U) {
+        rr(b, 0x9274cc00u, 2, 1);
+    } else {
+        addi(b, 2, 1, (int64_t)bl->span - 1);
+        rr(b, 0x9274cc00u, 2, 2);
+    }
+    rr(b, 0xd34c5c00u, 4, 1);
+    ld(b, 3, is_store ? CPU_OFF(softmmu_w_fast) : CPU_OFF(softmmu_r_active));
+    rrr(b, 0x8b001000u, 3, 3, 4);
+    if (!b->jit->is_smp) {
+        word(b, 0xa9400065u); /* ldp x5, x0, [x3] */
+        cmp(b, 5, 2);
+    } else {
+        ld_tag(b, 5, 3);
+        cmp(b, 5, 2);
+    }
+    uint32_t miss_br = b->pos;
+    word(b, 0x54000001u); /* b.ne cold burst fallback */
+    if (b->jit->is_smp) {
+        memop(b, true, 0, 3, 8, 3);
+    }
+    rrr(b, 0x8b000000u, 6, 1, 0); /* x6 = host_min = va_min + addend */
+
+    uint8_t m = 0U;
+    while (m < bl->len) {
+        const jit_insn_t *mi = &insns[i + m];
+        if (is_store) {
+            int32_t rel = jit_st_imm_in(mi) - (int32_t)bl->min_off;
+            unsigned sz = mi->f3 & 3U;
+            int32_t w = 1 << sz;
+            /* Pair adjacent 64b or 32b stores into 128-bit/64-bit `STP` (including `STP xzr,xzr`!) */
+            if ((sz == 3U || sz == 2U) && (rel & (w - 1)) == 0 && (uint8_t)(m + 1U) < bl->len) {
+                const jit_insn_t *nx = &insns[i + m + 1U];
+                int32_t rel1 = jit_st_imm_in(nx) - (int32_t)bl->min_off;
+                int32_t lo_rel = (rel1 < rel) ? rel1 : rel;
+                int32_t max_stp = (sz == 3U) ? 504 : 252;
+                if ((nx->f3 & 3U) == sz && (rel1 == rel + w || rel1 == rel - w) &&
+                    lo_rel >= 0 && lo_rel <= max_stp) {
+                    const jit_insn_t *lo_in = (rel1 < rel) ? nx : mi;
+                    const jit_insn_t *hi_in = (rel1 < rel) ? mi : nx;
+                    int r_lo = read_gpr(b, lo_in->rs2, 1);
+                    int r_hi = read_gpr(b, hi_in->rs2, 2);
+                    uint32_t imm7 = (uint32_t)(lo_rel >> sz) & 0x7Fu;
+                    uint32_t opc = (sz == 3U) ? 0xa9000000u : 0x29000000u;
+                    word(b, opc | (imm7 << 15) | ((uint32_t)r_hi << 10) | (6u << 5) | (uint32_t)r_lo);
+                    m = (uint8_t)(m + 2U);
+                    continue;
+                }
+            }
+            int v = read_gpr(b, mi->rs2, 2);
+            if ((rel & (w - 1)) == 0) {
+                word(b, 0x39000000u | (sz << 30) | (((uint32_t)rel >> sz) << 10) | (6u << 5) | (uint32_t)v);
+            } else {
+                addi(b, 4, 6, rel);
+                word(b, 0x39000000u | (sz << 30) | (4u << 5) | (uint32_t)v);
+            }
+            m++;
+        } else {
+            if (mi->rd == 0U) { m++; continue; }
+            int32_t rel = jit_ld_imm_in(mi) - (int32_t)bl->min_off;
+            unsigned sz = mi->f3 & 3U;
+            int32_t w = 1 << sz;
+            /* Pair adjacent 64b (`LDP Xt`), 32b unsigned (`LDP Wt`), or 32b signed (`LDPSW Xt`) loads! */
+            if ((mi->f3 == 3U || mi->f3 == 6U || mi->f3 == 2U) &&
+                (rel & (w - 1)) == 0 && (uint8_t)(m + 1U) < bl->len) {
+                const jit_insn_t *nx = &insns[i + m + 1U];
+                int32_t rel1 = jit_ld_imm_in(nx) - (int32_t)bl->min_off;
+                int32_t lo_rel = (rel1 < rel) ? rel1 : rel;
+                int32_t max_ldp = (sz == 3U) ? 504 : 252;
+                if (nx->rd != 0U && nx->rd != mi->rd && nx->f3 == mi->f3 &&
+                    (rel1 == rel + w || rel1 == rel - w) &&
+                    lo_rel >= 0 && lo_rel <= max_ldp) {
+                    const jit_insn_t *lo_in = (rel1 < rel) ? nx : mi;
+                    const jit_insn_t *hi_in = (rel1 < rel) ? mi : nx;
+                    int d_lo = b->slot[lo_in->rd] ? (int)b->slot[lo_in->rd] : 1;
+                    int d_hi = b->slot[hi_in->rd] ? (int)b->slot[hi_in->rd] : 2;
+                    uint32_t imm7 = (uint32_t)(lo_rel >> sz) & 0x7Fu;
+                    uint32_t opc = (mi->f3 == 3U) ? 0xa9400000u :
+                                   (mi->f3 == 6U) ? 0x29400000u : 0x69400000u;
+                    word(b, opc | (imm7 << 15) | ((uint32_t)d_hi << 10) | (6u << 5) | (uint32_t)d_lo);
+                    write_gpr(b, lo_in->rd, d_lo);
+                    write_gpr(b, hi_in->rd, d_hi);
+                    m = (uint8_t)(m + 2U);
+                    continue;
+                }
+            }
+            int d = b->slot[mi->rd] ? (int)b->slot[mi->rd] : 1;
+            uint32_t base_op = (mi->f3 < 3U) ? 0x39800000u : 0x39400000u;
+            if ((rel & (w - 1)) == 0) {
+                word(b, base_op | (sz << 30) | (((uint32_t)rel >> sz) << 10) | (6u << 5) | (uint32_t)d);
+            } else {
+                addi(b, 4, 6, rel);
+                word(b, base_op | (sz << 30) | (4u << 5) | (uint32_t)d);
+            }
+            write_gpr(b, mi->rd, d);
+            m++;
+        }
+    }
+
+    a64_burst_job_t *bj = &b->burst_jobs[b->burst_n++];
+    bj->miss_br = miss_br;
+    bj->done_off = b->pos;
+    bj->pre_dirty = pre_dirty;
+    bj->head_idx = (uint16_t)i;
+    bj->len = bl->len;
+    bj->is_store = is_store ? 1U : 0U;
+    return true;
+}
+
 static void memory(a64_t *b, const jit_insn_t *in, unsigned i, int cache_slot) {
     bool store = (in->opcode & 32) != 0;
     bool fp = (in->opcode & 4) != 0;
@@ -656,6 +778,8 @@ static inline jit_target_caps_t a64_target_caps(void) {
                     AEROVM_JIT_CAP_BITFIELD_EXT |
                     AEROVM_JIT_CAP_WIDTH_EXT |
                     AEROVM_JIT_CAP_INT_MADD |
+                    AEROVM_JIT_CAP_LOAD_BURST |
+                    AEROVM_JIT_CAP_STORE_BURST |
                     AEROVM_JIT_CAP_ALU_IMM32;
     caps.ext_zero_mask = ~1ULL; /* UBFX supports widths 1..63 */
     caps.ext_sign_mask = ~1ULL; /* SBFX supports widths 1..63 */
@@ -665,6 +789,28 @@ static inline jit_target_caps_t a64_target_caps(void) {
 }
 
 static void a64_emit_loop_idiom_accel(a64_t *b, const aerovm_jit_idiom_match_t *im) {
+    uint8_t pg_end = 0U, pg_start = 0U;
+    uint32_t pg_min = 0U, pg_min_start = 0U;
+    uint32_t short_br = 0U, min_start_br = 0U;
+    bool has_pg = jit_idiom_decode_preguard(im, &pg_end, &pg_start, &pg_min, &pg_min_start);
+    if (has_pg) {
+        if (pg_min_start > 0U) {
+            int rs0 = read_gpr(b, pg_start, 4);
+            imm(b, 5, pg_min_start);
+            cmp(b, rs0, 5);
+            min_start_br = label(b, LO);
+        }
+        int re = read_gpr(b, pg_end, 4);
+        if (pg_start == 0U) {
+            mov(b, 4, re);
+        } else {
+            int rs = read_gpr(b, pg_start, 5);
+            rrr(b, 0xcb000000u, 4, re, rs); /* sub x4, end, start */
+        }
+        imm(b, 5, pg_min);
+        cmp(b, 4, 5);
+        short_br = label(b, LO); /* unsigned < pg_min -> stay in pinned inline loop! */
+    }
     if (!b->jit->is_smp) {
         memop(b, true, 4, CTX, CPU_OFF(async_exit_flags), 2);
     } else {
@@ -692,6 +838,10 @@ static void a64_emit_loop_idiom_accel(a64_t *b, const aerovm_jit_idiom_match_t *
         if (b->slot[g]) ld(b, b->slot[g], rv_reg_off((unsigned)g));
     }
     bind(b, skip_br);
+    if (has_pg) {
+        bind(b, short_br);
+        if (pg_min_start > 0U) bind(b, min_start_br);
+    }
 }
 
 static void a64_emit_nonloop_idiom_accel(a64_t *b, const aerovm_jit_idiom_match_t *im) {
@@ -878,6 +1028,7 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
     b->s32_before = plan_ptr->has_s32 ? plan_ptr->s32_before : NULL;
     const uint8_t *omit_ext = plan_ptr->has_omit_ext ? plan_ptr->omit_ext : k_jit_zero_u8;
     const uint8_t *state_arr = plan_ptr->has_state ? plan_ptr->state : k_jit_zero_u8;
+    const jit_load_burst_t *burst_arr = plan_ptr->has_burst ? plan_ptr->burst : k_jit_zero_burst;
     uint8_t next_cache_slot = 0U;
     for (unsigned i = 0; i < count; ++i) {
         const jit_insn_t *in = &insns[i];
@@ -1285,6 +1436,16 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
                                                     (uintptr_t)rv64_jit_helper_ld_slow);
                 goto done;
             }
+            if ((in->opcode == 0x03U || in->opcode == 0x23U) &&
+                burst_arr[i].len >= 2U &&
+                a64_emit_mem_burst(b, insns, i, &burst_arr[i], in->opcode == 0x23U, loop)) {
+                i += (unsigned)(burst_arr[i].len - 1U);
+                if (i + 1U == count) {
+                    const jit_insn_t *last_b = &insns[i];
+                    direct(b, last_b->pc + last_b->len, count);
+                }
+                continue;
+            }
             int cache_slot = -1;
             if (in->opcode == 0x03U && next_cache_slot < b->cache_n) {
                 cache_slot = next_cache_slot++;
@@ -1314,6 +1475,19 @@ done:
         b->dirty = j->dirty;
         direct(b, j->target, (unsigned)j->idx + 1U);
         b->dirty = saved_dirty;
+    }
+    if (b->overflow) return 0;
+    for (uint16_t bji = 0; bji < b->burst_n; ++bji) {
+        a64_burst_job_t *bj = &b->burst_jobs[bji];
+        a64_patch_branch19(jit, bj->miss_br, b->pos);
+        uint32_t saved_dirty = b->dirty;
+        b->dirty = bj->pre_dirty;
+        for (uint8_t m = 0U; m < bj->len; ++m) {
+            unsigned idx = (unsigned)bj->head_idx + m;
+            memory(b, &insns[idx], idx, -1);
+        }
+        b->dirty = saved_dirty;
+        jump(b, bj->done_off);
     }
     if (b->overflow) return 0;
     for (uint16_t sj = 0; sj < b->slow_n; ++sj) {

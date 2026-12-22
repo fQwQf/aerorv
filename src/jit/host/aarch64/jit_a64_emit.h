@@ -57,6 +57,15 @@ typedef struct {
 #define A64_MAX_MEM_JOBS  256
 #define A64_MAX_BR_JOBS   256
 #define A64_MAX_CACHE_JOBS 4
+#define A64_MAX_BURST_JOBS 48
+typedef struct {
+    uint32_t miss_br;
+    uint32_t done_off;
+    uint32_t pre_dirty;
+    uint16_t head_idx;
+    uint8_t  len;
+    uint8_t  is_store;
+} a64_burst_job_t;
 typedef struct {
     uint32_t miss_branch_off;
     uint32_t resume_label;
@@ -103,6 +112,8 @@ typedef struct {
     uint16_t br_n;
     a64_cache_job_t cache_jobs[A64_MAX_CACHE_JOBS];
     uint16_t cache_job_n;
+    a64_burst_job_t burst_jobs[A64_MAX_BURST_JOBS];
+    uint16_t burst_n;
 } a64_t;
 
 static void word(a64_t *b, uint32_t w) {

@@ -21,6 +21,7 @@
 #include "pass_fuse_width_ext.h"
 #include "pass_fuse_int_madd.h"
 #include "pass_load_burst.h"
+#include "pass_store_burst.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -94,7 +95,7 @@ static void jit_rebuild_active_passes(void) {
         n++;
     }
     g_jit_active_pass_count = n;
-    g_jit_passes_default_fastpath = (!g_jit_custom_pass_registered && g_jit_pass_count == 9U && n == 9U);
+    g_jit_passes_default_fastpath = (!g_jit_custom_pass_registered && g_jit_pass_count == 10U && n == 10U);
 }
 
 static void jit_insert_pass_internal(const aerovm_jit_opt_pass_t *pass, bool copy_strings) {
@@ -215,6 +216,15 @@ static inline void jit_ensure_builtin_passes(void) {
             jit_pass_run_load_burst,
             NULL
         },
+        {
+            "coalesce-store-burst",
+            "Contiguous same-base integer store SoftMMU & SIMD zero-store coalescing",
+            310U,
+            AEROVM_JIT_TRAIT_MULTI_STORE | AEROVM_JIT_TRAIT_LEN_GE_2,
+            AEROVM_JIT_CAP_STORE_BURST,
+            jit_pass_run_store_burst,
+            NULL
+        },
     };
     g_jit_passes_initialized = true;
     for (size_t i = 0U; i < sizeof(k_builtins) / sizeof(k_builtins[0]); ++i) {
@@ -233,6 +243,7 @@ static inline uint64_t jit_scan_tb_traits_fallback(const jit_insn_t *insns,
     uint32_t clobber = 0U;
     uint32_t n_imm_shifts = 0U;
     uint32_t n_loads = 0U;
+    uint32_t n_stores = 0U;
     uint32_t n_alu_imm = 0U;
 
     if (is_self_loop) traits |= AEROVM_JIT_TRAIT_SELF_LOOP;
@@ -245,6 +256,8 @@ static inline uint64_t jit_scan_tb_traits_fallback(const jit_insn_t *insns,
         if (op == 0x03U) {
             n_loads++;
             if (in->rd != 0U) clobber |= (1U << in->rd);
+        } else if (op == 0x23U) {
+            n_stores++;
         } else if (op == 0x13U) {
             if (in->f3 == 1U || in->f3 == 5U) {
                 n_imm_shifts++;
@@ -277,6 +290,7 @@ static inline uint64_t jit_scan_tb_traits_fallback(const jit_insn_t *insns,
     if (n_imm_shifts >= 1U) traits |= AEROVM_JIT_TRAIT_IMM_SHIFT1;
     if (n_imm_shifts >= 2U) traits |= AEROVM_JIT_TRAIT_IMM_SHIFT2;
     if (n_loads >= 2U)      traits |= AEROVM_JIT_TRAIT_MULTI_LOAD;
+    if (n_stores >= 2U)     traits |= AEROVM_JIT_TRAIT_MULTI_STORE;
     if (n_alu_imm >= 2U)    traits |= AEROVM_JIT_TRAIT_ALU_IMM2;
     if (out_load_clobber_mask != NULL) *out_load_clobber_mask = clobber;
     return traits;
@@ -392,6 +406,13 @@ static inline void jit_run_opt_pipeline(const jit_insn_t *insns, uint32_t count,
             uint32_t h = jit_pass_run_load_burst(&ctx, NULL);
             g_jit_pass_slots[8].invocations++;
             g_jit_pass_slots[8].hits += (uint64_t)h;
+        }
+        if (((cap_mask & AEROVM_JIT_CAP_STORE_BURST) != 0ULL) &&
+            ((traits & (AEROVM_JIT_TRAIT_MULTI_STORE | AEROVM_JIT_TRAIT_LEN_GE_2)) ==
+             (AEROVM_JIT_TRAIT_MULTI_STORE | AEROVM_JIT_TRAIT_LEN_GE_2))) {
+            uint32_t h = jit_pass_run_store_burst(&ctx, NULL);
+            g_jit_pass_slots[9].invocations++;
+            g_jit_pass_slots[9].hits += (uint64_t)h;
         }
         return;
     }

@@ -170,6 +170,7 @@ static inline uint32_t rv64_super_2m_bloom_idx(uint64_t vpn) {
 /* QEMU-style SoftMMU geometry (3 banks: U-mode, S(SUM=0)/Bare, S(SUM=1)) */
 #define RV_SOFTMMU_BANKS    3U
 #define RV_SOFTMMU_CONTEXTS 8U
+#define RV_PA_CHUNK_HASH(pa) ((uint32_t)((((uint64_t)(pa) >> 12) ^ ((uint64_t)(pa) >> 18) ^ ((uint64_t)(pa) >> 24)) & 63ULL))
 #define RV_SOFTMMU_SIZE     4096U
 #define RV_SOFTMMU_MASK     (RV_SOFTMMU_SIZE - 1U)
 #define RV_SOFTMMU_SLOW_BIT 1ULL
@@ -380,6 +381,7 @@ typedef struct rv64_softmmu_ctx {
     rv64_softmmu_entry_t *w[RV_SOFTMMU_BANKS];
     uint64_t *r_pa[RV_SOFTMMU_BANKS];
     uint64_t *w_pa[RV_SOFTMMU_BANKS];
+    uint64_t *w_pa_chunk[RV_SOFTMMU_BANKS];
     uint64_t r_dirty[RV_SOFTMMU_BANKS];
     uint64_t w_dirty[RV_SOFTMMU_BANKS];
     uint64_t bank_satp[RV_SOFTMMU_BANKS];
@@ -478,8 +480,9 @@ typedef struct aerovm_vm_core {
     /* Shared per-4KiB physical RAM page 64-hart SMC & LR/LL reservation counters */
     uint64_t *smc_code_page_4k;
     uint64_t *smp_res_page_4k;
-    uint32_t *smp_w_slot_4k;
+    uint64_t *smp_w_slot_4k;
     uint32_t  smc_code_page_4k_len;
+    uint32_t  smc_notify_lock;
     uint32_t  config_lock;
     uint8_t   is_overcommit;
     uint8_t   _smp_cfg_pad[7];
@@ -715,7 +718,7 @@ typedef struct aerovm_cpu {
     uint32_t _softmmu_ctx_pad;
     uint64_t softmmu_ctx_lru;
     uint8_t softmmu_initialized;
-    uint8_t softmmu_valid_mask;
+    uint16_t softmmu_valid_mask;
     uint32_t fused_res_valid;
     uint64_t fused_res_addr;
     uint64_t fused_res_val;
@@ -835,6 +838,8 @@ int64_t rv64_jit_sha256_schedule(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb
 int64_t rv64_jit_sha256_loadswap(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb_count, uint64_t tb_pc);
 int64_t rv64_jit_mem_loop(aerovm_cpu_t *ctx, uint64_t budget, uint64_t meta);
 int64_t rv64_jit_byte_scan_loop(aerovm_cpu_t *ctx, uint64_t budget, uint64_t meta);
+int64_t rv64_jit_unrolled_memcpy_loop(aerovm_cpu_t *ctx, uint64_t budget, uint64_t meta);
+int64_t rv64_jit_prefix_cmp_loop(aerovm_cpu_t *ctx, uint64_t budget, uint64_t meta);
 const uint8_t *rv64_aux_mem_resolve_exec_page(aerovm_cpu_t *ctx, uint64_t pa_page_base, uint32_t *out_slot, uint32_t *out_page_4k);
 const uint8_t *rv64_ram_host_page_ro(const aerovm_cpu_t *ctx, uint64_t pa_page_base);
 int rv64_jit_step_guest_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t pc, uint8_t len);

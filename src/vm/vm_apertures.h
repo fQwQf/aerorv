@@ -722,7 +722,7 @@ static void ram_clear_m(aerovm_vm_core_t *m) {
         memset(m->smp_res_page_4k, 0, (size_t)m->smc_code_page_4k_len * sizeof(uint64_t));
     }
     if (m->smp_w_slot_4k != NULL && m->smc_code_page_4k_len > 0U) {
-        memset(m->smp_w_slot_4k, 0xFF, (size_t)m->smc_code_page_4k_len * sizeof(uint32_t));
+        memset(m->smp_w_slot_4k, 0xFF, (size_t)m->smc_code_page_4k_len * sizeof(uint64_t));
     }
     __atomic_store_n(&m->smp_res_active_count, 0U, __ATOMIC_RELEASE);
 }

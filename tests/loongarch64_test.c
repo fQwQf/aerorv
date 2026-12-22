@@ -2279,6 +2279,217 @@ static void test_la64_wave6_extioi_highram_v110(void) {
     printf("LA64_WAVE6_EXTIOI_HIGHRAM_V110_OK\n");
 }
 
+
+static void test_la64_alsl_w_const_alias_regression(void) {
+    const uint64_t base = 0x80000000ULL;
+    const uint64_t ram_sz = 4ULL * 1024ULL * 1024ULL;
+    aerovm_machine_t *mj = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, base, ram_sz, 1U);
+    aerovm_machine_t *mi = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, base, ram_sz, 1U);
+    ASSERT_TRUE(mj != NULL && mi != NULL);
+    aerovm_set_jit_enabled(mj, true);
+    aerovm_set_jit_enabled(mi, false);
+
+    const char *sym = "helper_fn";
+    ASSERT_TRUE(aerovm_ram_write(mj, base + 0x10000ULL, sym, strlen(sym) + 1U));
+    ASSERT_TRUE(aerovm_ram_write(mi, base + 0x10000ULL, sym, strlen(sym) + 1U));
+
+    uint32_t prog[128];
+    size_t n = 0U;
+    /* Enable FPU */
+    prog[n++] = LA_ORI(12, 0, 1);
+    prog[n++] = LA_CSRWR(12, 0x002U);
+
+    /* Exact GCC 14 libiberty htab_hash_string("helper_fn") ALSL.W CONST_ABS alias loop:
+     *   r = r * 67 + c - 113 via `alsl.w r12, r12, r12, 1` (r12=0 const on entry!) + `slli.w r14, r14, 6; add.w ...` */
+    n = emit_li64(prog, n, 5, base + 0x10000ULL);
+    prog[n++] = LA_LD_BU(13, 5, 0);
+    prog[n++] = LA_ORI(4, 0, 0);
+    prog[n++] = LA_BEQZ(13, 10);
+    size_t loop_pc = n;
+    prog[n++] = LA_OR(14, 4, 0);
+    prog[n++] = la_3r(0x0005U, 4, 4, 4);    /* alsl.w r4, r4, r4, 2 -> (r4 << 2) + r4? No: hi17=0x0004+sa2-1: 0x0004 is sa2=1 ((r<<1)+r = 3*r) */
+    prog[n - 1U] = la_3r(0x0008U, 4, 4, 4); /* alsl.w r4, r4, r4, 1 -> 3 * r4 (rd == rj == rk with known const 0 on iter 1!) */
+    prog[n++] = (0x0041U << 16) | (6U << 10) | (14U << 5) | 14U; /* slli.w? Wait: hi17=0x0081 is sll.w, slli.w is 0x00408000 | (ui5<<10) */
+    prog[n - 1U] = 0x00408000U | (6U << 10) | (14U << 5) | 14U;  /* slli.w r14, r14, 6 (64 * old_r4) */
+    prog[n++] = LA_ADD_W(4, 4, 14);         /* 67 * old_r4 */
+    prog[n++] = LA_ADD_W(4, 4, 13);         /* + c */
+    prog[n++] = LA_ADDI_W(4, 4, -113);      /* - 113 */
+    prog[n++] = LA_ADDI_D(5, 5, 1);
+    prog[n++] = LA_LD_BU(13, 5, 0);
+    { int32_t off = -(int32_t)(n - loop_pc); prog[n++] = LA_BNEZ(13, off); }
+
+    /* Also verify LA64 v1.10 Node.js V8 FP instructions: FRINT.D, FLOGB.D, FSCALEB.D, FTINTRM.L.D(QNaN) + MOVFCSR2GR */
+    n = emit_li64(prog, n, 18, 0x4029000000000000ULL); /* 12.5 */
+    prog[n++] = la_2r(0x0452AU, 18, 8);                /* movgr2fr.d f8, r18 */
+    prog[n++] = la_2r(0x04792U, 8, 9);                 /* frint.d f9, f8 -> 12.0 (RNE) */
+    prog[n++] = la_2r(0x0452EU, 9, 23);                /* movfr2gr.d r23, f9 */
+    prog[n++] = la_2r(0x0450AU, 9, 10);                /* flogb.d f10, f9 -> 3.0 */
+    prog[n++] = la_2r(0x0452EU, 10, 24);
+    prog[n++] = LA_ORI(18, 0, 5);
+    prog[n++] = la_2r(0x0452AU, 18, 11);
+    prog[n++] = la_3r(0x0222U, 11, 9, 12);             /* fscaleb.d f12, f9, f11 -> 12.0 * 32 = 384.0 */
+    prog[n++] = la_2r(0x0452EU, 12, 25);
+    n = emit_li64(prog, n, 18, 0x7FF8000000000000ULL); /* QNaN */
+    prog[n++] = la_2r(0x0452AU, 18, 13);
+    prog[n++] = la_2r(0x0468AU, 13, 14);               /* ftintrm.l.d f14, QNaN */
+    prog[n++] = la_2r(0x0452EU, 14, 26);
+    prog[n++] = la_2r(0x04532U, 2, 27);                /* movfcsr2gr r27, fcsr2 */
+    prog[n++] = LA_IDLE(0);
+
+    ASSERT_TRUE(aerovm_ram_write(mj, base, prog, n * 4U));
+    ASSERT_TRUE(aerovm_ram_write(mi, base, prog, n * 4U));
+    aerovm_reset(mj, 0U, base);
+    aerovm_reset(mi, 0U, base);
+
+    aerovm_slice_result_t srj, sri;
+    ASSERT_EQ64(aerovm_run_slice(mj, 0U, 10000, NULL, &srj), AEROVM_EXIT_WFI);
+    ASSERT_EQ64(aerovm_run_slice(mi, 0U, 10000, NULL, &sri), AEROVM_EXIT_WFI);
+
+    for (uint32_t r = 0U; r < 32U; ++r) {
+        ASSERT_EQ64(aerovm_get_reg(mj, 0U, r), aerovm_get_reg(mi, 0U, r));
+    }
+    uint32_t h_ref = 0U;
+    for (const unsigned char *p = (const unsigned char *)sym; *p != 0U; ++p) {
+        h_ref = h_ref * 67U + (uint32_t)(*p) - 113U;
+    }
+    ASSERT_EQ64(aerovm_get_reg(mj, 0U, 4U), (uint64_t)(int64_t)(int32_t)h_ref);
+
+    aerovm_destroy(mj);
+    aerovm_destroy(mi);
+    printf("LA64_ALSL_W_CONST_ALIAS_HTAB_HASH_REGRESSION_OK\n");
+}
+
+static void test_la64_simd_idioms_and_ldptr_stptr_bursts(void) {
+    const uint64_t base = 0x80000000ULL;
+    const uint64_t ram_sz = 4ULL * 1024ULL * 1024ULL;
+    const size_t k_region_sz = 0xA000U;
+    aerovm_machine_t *mj = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, base, ram_sz, 1U);
+    aerovm_machine_t *mi = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, base, ram_sz, 1U);
+    ASSERT_TRUE(mj != NULL && mi != NULL);
+    aerovm_set_jit_enabled(mj, true);
+    aerovm_set_jit_enabled(mi, false);
+
+    uint8_t *seed = (uint8_t *)malloc(k_region_sz);
+    uint8_t *got_j = (uint8_t *)malloc(k_region_sz);
+    uint8_t *got_i = (uint8_t *)malloc(k_region_sz);
+    ASSERT_TRUE(seed != NULL && got_j != NULL && got_i != NULL);
+    for (size_t k = 0U; k < k_region_sz; ++k) {
+        seed[k] = (uint8_t)((k * 53U + 7U) ^ (k >> 4));
+    }
+    for (size_t k = 0U; k < 64U; ++k) {
+        seed[0x2F80U + k] = (uint8_t)(0x5CU ^ (k * 13U));
+    }
+    for (size_t k = 0U; k < 340U; ++k) {
+        uint8_t v = (uint8_t)(0x21U + ((k * 29U) & 0x7FU));
+        seed[0x6F60U + k] = v;
+        seed[0x7F60U + k] = v;
+    }
+    seed[0x7F60U + 291U] ^= 0x33U;
+    ASSERT_TRUE(aerovm_ram_write(mj, base + 0x20000ULL, seed, k_region_sz));
+    ASSERT_TRUE(aerovm_ram_write(mi, base + 0x20000ULL, seed, k_region_sz));
+
+    uint32_t prog[256];
+    size_t n = 0U;
+
+    /* 1. Wide-offset LA64 STPTR.D / STPTR.W store-burst + 128b zero-store + LDPTR.D / LDPTR.W load-burst
+     *    at offset +4096..+4128 (inside 0x28000 + 4096 = 0x29000 < 0x2A000!) */
+    n = emit_li64(prog, n, 4, base + 0x28000ULL);
+    n = emit_li64(prog, n, 5, 0xCAFEBABE12345678ULL);
+    n = emit_li64(prog, n, 6, 0x87654321DEADBEAFULL);
+    prog[n++] = la_2ri14(0x27U, 4096 >> 2, 4, 0);
+    prog[n++] = la_2ri14(0x27U, 4104 >> 2, 4, 0);
+    prog[n++] = la_2ri14(0x27U, 4112 >> 2, 4, 5);
+    prog[n++] = la_2ri14(0x25U, 4120 >> 2, 4, 6);
+    prog[n++] = la_2ri14(0x25U, 4124 >> 2, 4, 5);
+    prog[n++] = la_2ri14(0x26U, 4096 >> 2, 4, 7);
+    prog[n++] = la_2ri14(0x26U, 4112 >> 2, 4, 8);
+    prog[n++] = la_2ri14(0x24U, 4120 >> 2, 4, 9);
+    prog[n++] = la_2ri14(0x24U, 4124 >> 2, 4, 10);
+
+    /* 2. Non-uniform 16-bit SIMD fill (`0x0400` x 512 halfwords across 0x80021000) */
+    n = emit_li64(prog, n, 11, 0x0400ULL);
+    n = emit_li64(prog, n, 12, base + 0x20F80ULL);
+    n = emit_li64(prog, n, 13, base + 0x20F80ULL + 1024ULL);
+    size_t l_fill = n;
+    prog[n++] = la_2ri12(0x0A5U, 0, 12, 11);
+    prog[n++] = LA_ADDI_D(12, 12, 2);
+    { int32_t off = -(int32_t)(n - l_fill); prog[n++] = LA_BNE(12, 13, off); }
+
+    /* 3. LA64 4-insn `ldx.bu + addi.d + st.b + bne` causal overlapping LZ77 delta copy (`dist=2` & `dist=19`) */
+    n = emit_li64(prog, n, 14, base + 0x22FB0ULL);
+    n = emit_li64(prog, n, 15, (uint64_t)(int64_t)-2);
+    n = emit_li64(prog, n, 16, base + 0x22FB0ULL + 260ULL);
+    size_t l_lz1 = n;
+    prog[n++] = la_3r(0x7040U, 15, 14, 17);
+    prog[n++] = LA_ADDI_D(14, 14, 1);
+    prog[n++] = LA_ST_B(17, 14, -1);
+    { int32_t off = -(int32_t)(n - l_lz1); prog[n++] = LA_BNE(14, 16, off); }
+
+    prog[n++] = LA_ADDI_D(15, 0, -19);
+    prog[n++] = LA_ADDI_D(16, 14, 240);
+    size_t l_lz2 = n;
+    prog[n++] = la_3r(0x7040U, 15, 14, 17);
+    prog[n++] = LA_ADDI_D(14, 14, 1);
+    prog[n++] = LA_ST_B(17, 14, -1);
+    { int32_t off = -(int32_t)(n - l_lz2); prog[n++] = LA_BNE(14, 16, off); }
+
+    /* 4. LA64 musl 4x32b unrolled memcpy (`count = 11`, 512 bytes across 0x80025000) */
+    n = emit_li64(prog, n, 18, base + 0x24F60ULL);
+    n = emit_li64(prog, n, 19, base + 0x25F60ULL);
+    n = emit_li64(prog, n, 20, base + 0x24F60ULL + 512ULL);
+    size_t l_umc = n;
+    prog[n++] = LA_LD_W(21, 18, 0);
+    prog[n++] = LA_LD_W(22, 18, 4);
+    prog[n++] = LA_LD_W(23, 18, 8);
+    prog[n++] = LA_LD_W(24, 18, 12);
+    prog[n++] = LA_ADDI_D(18, 18, 16);
+    prog[n++] = LA_ST_W(21, 19, 0);
+    prog[n++] = LA_ST_W(22, 19, 4);
+    prog[n++] = LA_ST_W(23, 19, 8);
+    prog[n++] = LA_ST_W(24, 19, 12);
+    prog[n++] = LA_ADDI_D(19, 19, 16);
+    { int32_t off = -(int32_t)(n - l_umc); prog[n++] = LA_BNE(18, 20, off); }
+
+    /* 5. LA64 Bt4 Form 2 bounded 32-bit zext indexed SIMD prefix scan (`count = 6`, deep match `len = 16`) */
+    n = emit_li64(prog, n, 25, 16ULL);
+    n = emit_li64(prog, n, 26, 330ULL);
+    n = emit_li64(prog, n, 29, base + 0x26F60ULL);
+    n = emit_li64(prog, n, 31, base + 0x27F60ULL);
+    size_t l_bt4 = n;
+    prog[n++] = LA_ADDI_W(25, 25, 1);
+    prog[n++] = la_2ri16(0x16U, 5, 25, 26);
+    prog[n++] = (0x003U << 22) | (31U << 16) | (25U << 5) | 27U;
+    prog[n++] = la_3r(0x7040U, 27, 29, 28);
+    prog[n++] = la_3r(0x7040U, 27, 31, 30);
+    { int32_t off = -(int32_t)(n - l_bt4); prog[n++] = la_2ri16(0x16U, off, 28, 30); }
+
+    prog[n++] = LA_IDLE(0);
+
+    ASSERT_TRUE(aerovm_ram_write(mj, base, prog, n * 4U));
+    ASSERT_TRUE(aerovm_ram_write(mi, base, prog, n * 4U));
+    aerovm_reset(mj, 0U, base);
+    aerovm_reset(mi, 0U, base);
+
+    aerovm_slice_result_t srj, sri;
+    ASSERT_EQ64(aerovm_run_slice(mj, 0U, 50000, NULL, &srj), AEROVM_EXIT_WFI);
+    ASSERT_EQ64(aerovm_run_slice(mi, 0U, 50000, NULL, &sri), AEROVM_EXIT_WFI);
+
+    for (uint32_t r = 0U; r < 32U; ++r) {
+        ASSERT_EQ64(aerovm_get_reg(mj, 0U, r), aerovm_get_reg(mi, 0U, r));
+    }
+    ASSERT_EQ64(aerovm_get_reg(mj, 0U, 25U), 291ULL);
+    ASSERT_TRUE(aerovm_ram_read(mj, base + 0x20000ULL, got_j, k_region_sz));
+    ASSERT_TRUE(aerovm_ram_read(mi, base + 0x20000ULL, got_i, k_region_sz));
+    ASSERT_TRUE(memcmp(got_j, got_i, k_region_sz) == 0);
+
+    free(seed);
+    free(got_j);
+    free(got_i);
+    aerovm_destroy(mj);
+    aerovm_destroy(mi);
+    printf("LA64_SIMD_IDIOMS_AND_LDPTR_STPTR_BURSTS_OK\n");
+}
+
 int main(int argc, char **argv) {
     const char *cli_bin = (argc > 1) ? argv[1] : NULL;
     test_la64_jit_differential_parity();
@@ -2290,6 +2501,8 @@ int main(int argc, char **argv) {
     test_la64_wave3_revh_mulh_prmd_cntc_huge_invtlb();
     test_la64_wave4_cpucfg_estat_syscall_ertn_movcf_ticlr();
     test_la64_wave6_extioi_highram_v110();
+    test_la64_alsl_w_const_alias_regression();
+    test_la64_simd_idioms_and_ldptr_stptr_bursts();
     printf("LOONGARCH64_FULL_SUITE_OK\n");
     return 0;
 }

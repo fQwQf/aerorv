@@ -246,7 +246,8 @@ typedef bool (*aerovm_machine_init_fn)(aerovm_machine_t *machine, aerovm_plic_t 
 #define AEROVM_JIT_TRAIT_SELF_LOOP  (1ULL << 8)
 #define AEROVM_JIT_TRAIT_LEN_GE_2   (1ULL << 9)
 #define AEROVM_JIT_TRAIT_LEN_GE_3   (1ULL << 10)
-#define AEROVM_JIT_TRAIT_CUSTOM_OP  (1ULL << 11)
+#define AEROVM_JIT_TRAIT_CUSTOM_OP   (1ULL << 11)
+#define AEROVM_JIT_TRAIT_MULTI_STORE (1ULL << 12)
 
 /* Target backend lowering capability bitmask (`caps->cap_mask` / `req_target_caps`) */
 #define AEROVM_JIT_CAP_ROR          (1ULL << 0)
@@ -257,6 +258,7 @@ typedef bool (*aerovm_machine_init_fn)(aerovm_machine_t *machine, aerovm_plic_t 
 #define AEROVM_JIT_CAP_INT_MADD     (1ULL << 5)
 #define AEROVM_JIT_CAP_LOAD_BURST   (1ULL << 6)
 #define AEROVM_JIT_CAP_ALU_IMM32    (1ULL << 7)
+#define AEROVM_JIT_CAP_STORE_BURST  (1ULL << 8)
 
 /* Host CPU hardware capability flags (`arena->host_caps` / `idiom->req_host_caps`) */
 #define AEROVM_HOST_CAP_BMI2        (1ULL << 0)

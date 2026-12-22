@@ -1405,41 +1405,8 @@ static inline void x64_emit_op_fp_fma(jit_ctx_t *jc_ptr, const jit_insn_t *in,
                             jit_note_fp_write(jc_ptr);
                             break;
                         }
-                        if (sub == 2U || sub == 3U) { /* FTINTRZ.W.D / FTINTRZ.L.D (inline SSE2 + overflow cold guard) */
-                            int x1 = jit_get_fpr_xmm_read(jc_ptr, rs1);
-                            if (x1 < 0) { emit_movq_xmm_m64(b, 0, X64_RBX, rv_freg_off(rs1)); x1 = 0; }
-                            uint32_t jcold;
-                            if (sub == 2U) {
-                                emit_cvtsd2si_r32(b, X64_RAX, x1, true);
-                                emit_alu_r32_imm(b, ALU_EXT_CMP, X64_RAX, (int32_t)0x80000000U);
-                                jcold = emit_jcc_rel32_placeholder(b, X64_CC_E);
-                                emit_mov_m64_r64(b, X64_RBX, rv_freg_off(rd), X64_RAX);
-                            } else {
-                                emit_cvtsd2si_r64(b, X64_RAX, x1, true);
-                                emit_mov_r64_imm64(b, X64_RCX, 0x8000000000000000ULL);
-                                emit_alu_r64_r64(b, 0x3BU, X64_RAX, X64_RCX);
-                                jcold = emit_jcc_rel32_placeholder(b, X64_CC_E);
-                                int xd = jit_get_fpr_xmm_write(jc_ptr, rd);
-                                if (xd >= 0) emit_movq_xmm_r64(b, xd, X64_RAX);
-                                else         emit_mov_m64_r64(b, X64_RBX, rv_freg_off(rd), X64_RAX);
-                            }
-                            uint32_t jdone = emit_jmp_rel32_placeholder(b);
-                            if (JIT_LIKELY(!b->overflow)) patch_rel32(b->buf, jcold, b->pos);
-                            uint8_t dirty_fpr = jit_current_dirty_fpr_mask(jc_ptr);
-                            if (dirty_fpr != 0U) jit_emit_flush_slots(jc_ptr, 0U, dirty_fpr);
-                            emit_mov_r32_imm32(b, X64_RAX, insn);
-                            uint64_t fn_fc = 0ULL;
-                            int64_t (*p_fc)(aerovm_cpu_t *, uint64_t) = aerovm_la64_jit_helper_fp_conv;
-                            memcpy(&fn_fc, &p_fc, sizeof(fn_fc));
-                            jit_emit_call_c_helper(jc_ptr, fn_fc);
-                            if (sub == 3U && jc_ptr->fpr_to_slot[rd] >= 0) {
-                                emit_movq_xmm_m64(b, k_fpr_slot_xmms[jc_ptr->fpr_to_slot[rd]], X64_RBX, rv_freg_off(rd));
-                            }
-                            if (JIT_LIKELY(!b->overflow)) patch_rel32(b->buf, jdone, b->pos);
-                            jit_note_fp_write(jc_ptr);
-                            break;
-                        }
-                        /* Sub-ops 4..7 (FFINT.S.* / FTINTRZ.*.S): inline helper without ending TB */
+                        /* Sub-ops 2..31 (FTINT{RM,RP,RZ,RNE,*} / FFINT.S.* / FRECIP* / FRSQRT* / FRINT* / FLOGB*):
+                         * non-TB-terminating inline C helper call preserving all pinned GPR slots and updating FCSR0! */
                         uint8_t dirty_fpr = jit_current_dirty_fpr_mask(jc_ptr);
                         if (dirty_fpr != 0U) jit_emit_flush_slots(jc_ptr, 0U, dirty_fpr);
                         emit_mov_r32_imm32(b, X64_RAX, insn);
@@ -1447,7 +1414,10 @@ static inline void x64_emit_op_fp_fma(jit_ctx_t *jc_ptr, const jit_insn_t *in,
                         int64_t (*p_fc)(aerovm_cpu_t *, uint64_t) = aerovm_la64_jit_helper_fp_conv;
                         memcpy(&fn_fc, &p_fc, sizeof(fn_fc));
                         jit_emit_call_c_helper(jc_ptr, fn_fc);
-                        if (sub == 7U || sub == 9U || sub == 11U) {
+                        bool is_d_dst = (sub == 3U || sub == 7U || sub == 9U || sub == 11U ||
+                                         sub == 29U || sub == 31U ||
+                                         (sub >= 12U && sub <= 27U && (((sub - 12U) & 2U) != 0U)));
+                        if (is_d_dst) {
                             int xd = jit_get_fpr_xmm_write(jc_ptr, rd);
                             if (xd >= 0) emit_movq_xmm_m64(b, xd, X64_RBX, rv_freg_off(rd));
                         } else if (jc_ptr->fpr_to_slot[rd] >= 0) {

@@ -433,13 +433,172 @@ static void test_external_jit_plugin(const char *plugin_so_path) {
     assert_regs_eq(ref, got, "restored-builtin-backend");
 }
 
+
+static void test_cross_isa_simd_and_burst_parity(void) {
+    /* Verify 10 built-in Pass-1.5 passes (including `coalesce-store-burst`)
+     * and 7 built-in batch idioms (including `batch-unrolled-memcpy` & `batch-prefix-cmp`). */
+    int idx_sb = find_pass_idx("coalesce-store-burst");
+    int idx_lb = find_pass_idx("coalesce-load-burst");
+    int idx_sa = find_pass_idx("fuse-scaled-addr");
+    int idx_mem = find_idiom_idx("batch-mem-loop");
+    int idx_umc = find_idiom_idx("batch-unrolled-memcpy");
+    int idx_pfc = find_idiom_idx("batch-prefix-cmp");
+    assert(idx_sb >= 0 && idx_lb >= 0 && idx_sa >= 0);
+    assert(idx_mem >= 0 && idx_umc >= 0 && idx_pfc >= 0);
+
+    uint64_t ref_regs[32], jit_regs[32];
+    const size_t k_region_sz = 0xA000U;
+    uint8_t *ref_buf = (uint8_t *)malloc(k_region_sz);
+    uint8_t *jit_buf = (uint8_t *)malloc(k_region_sz);
+    assert(ref_buf != NULL && jit_buf != NULL);
+
+    for (int use_jit = 0; use_jit <= 1; ++use_jit) {
+        if (use_jit) {
+            assert(aerovm_jit_opt_pass_set_enabled("all", true));
+            assert(aerovm_jit_idiom_set_enabled("all", true));
+            aerovm_jit_opt_pass_reset_stats();
+            aerovm_jit_idiom_reset_stats();
+        }
+        aerovm_machine_t *m = aerovm_create(TEST_RAM_BASE, TEST_RAM_SIZE, 1U);
+        assert(m != NULL);
+        aerovm_set_jit_enabled(m, use_jit != 0);
+
+        uint8_t *seed_page = (uint8_t *)malloc(k_region_sz);
+        assert(seed_page != NULL);
+        for (size_t i = 0U; i < k_region_sz; ++i) {
+            seed_page[i] = (uint8_t)((i * 73U + 19U) ^ (i >> 5));
+        }
+        for (size_t i = 0U; i < 64U; ++i) {
+            seed_page[0x2F80U + i] = (uint8_t)(0xA5U ^ (i * 11U));
+        }
+        for (size_t i = 0U; i < 312U; ++i) {
+            uint8_t v = (uint8_t)(0x31U + ((i * 17U) & 0x7FU));
+            seed_page[0x6F88U + i] = v;
+            seed_page[0x7F88U + i] = v;
+        }
+        seed_page[0x7F88U + 267U] ^= 0x5AU;
+        assert(aerovm_ram_write(m, TEST_RAM_BASE + 0x20000ULL, seed_page, k_region_sz));
+        free(seed_page);
+
+        uint32_t prog[256];
+        size_t p = 0U;
+
+        /* (A) Store-burst + 128b zero-store merge + multi-use in-place slli 32 / srli 32 (`Bt4` pattern) */
+        prog[p++] = enc_s(0,  0,  10, 3, 0x23U); /* sd x0, 0(x10) */
+        prog[p++] = enc_s(8,  0,  10, 3, 0x23U); /* sd x0, 8(x10) */
+        prog[p++] = enc_s(16, 0,  10, 3, 0x23U); /* sd x0, 16(x10) */
+        prog[p++] = enc_s(24, 0,  10, 3, 0x23U); /* sd x0, 24(x10) */
+        prog[p++] = enc_s(32, 12, 10, 3, 0x23U); /* sd x12, 32(x10) */
+        prog[p++] = enc_s(40, 12, 10, 2, 0x23U); /* sw x12, 40(x10) */
+        prog[p++] = enc_s(44, 13, 10, 2, 0x23U); /* sw x13, 44(x10) */
+        prog[p++] = enc_i(32, 13, 1, 17, 0x13U); /* slli x17, x13, 32 */
+        prog[p++] = enc_i(29, 17, 5, 17, 0x13U); /* srli x17, x17, 29 (k=3) */
+        prog[p++] = enc_r(0,  17, 10, 0, 18, 0x33U);
+        prog[p++] = enc_r(0,  11, 17, 0, 17, 0x33U);
+        prog[p++] = enc_i(0,  18, 3, 19, 0x03U);
+        prog[p++] = enc_s(0,  19, 17, 3, 0x23U);
+
+        /* (B) Non-uniform 16-bit SIMD fill (`0x0400` x 512 halfwords across 0x80021000) */
+        size_t l_fill = p;
+        prog[p++] = enc_s(0, 14, 15, 1, 0x23U);
+        prog[p++] = enc_i(2, 15, 0, 15, 0x13U);
+        { int32_t off = -(int32_t)((p - l_fill) * 4U); prog[p++] = enc_b(off, 16, 15, 1U); }
+
+        /* (C1) Causal overlapping LZ77 single-pointer delta copy (`dist = 7`, 300 bytes across 0x80023000) */
+        size_t l_lz1 = p;
+        prog[p++] = enc_r(0,  21, 20, 0, 23, 0x33U);
+        prog[p++] = enc_i(0,  23, 4, 24, 0x03U);
+        prog[p++] = enc_i(1,  20, 0, 20, 0x13U);
+        prog[p++] = enc_s(-1, 24, 20, 0, 0x23U);
+        { int32_t off = -(int32_t)((p - l_lz1) * 4U); prog[p++] = enc_b(off, 22, 20, 1U); }
+
+        /* (C2) Causal overlapping LZ77 delta copy (`dist = 23` >= 16 SIMD vector causal path, 220 bytes) */
+        prog[p++] = enc_i(-23, 0,  0, 21, 0x13U);
+        prog[p++] = enc_i(220, 20, 0, 22, 0x13U);
+        size_t l_lz2 = p;
+        prog[p++] = enc_r(0,  21, 20, 0, 23, 0x33U);
+        prog[p++] = enc_i(0,  23, 0, 24, 0x03U);
+        prog[p++] = enc_i(1,  20, 0, 20, 0x13U);
+        prog[p++] = enc_s(-1, 24, 20, 0, 0x23U);
+        { int32_t off = -(int32_t)((p - l_lz2) * 4U); prog[p++] = enc_b(off, 22, 20, 1U); }
+
+        /* (D) musl 4x32b unrolled memcpy (`count = 11`, 576 bytes = 36 iters across 4 KiB pages) */
+        size_t l_umc = p;
+        prog[p++] = enc_i(0,  25, 2, 5,  0x03U);
+        prog[p++] = enc_i(4,  25, 2, 6,  0x03U);
+        prog[p++] = enc_i(8,  25, 2, 7,  0x03U);
+        prog[p++] = enc_i(12, 25, 2, 28, 0x03U);
+        prog[p++] = enc_i(16, 25, 0, 25, 0x13U);
+        prog[p++] = enc_s(0,  5,  26, 2, 0x23U);
+        prog[p++] = enc_s(4,  6,  26, 2, 0x23U);
+        prog[p++] = enc_s(8,  7,  26, 2, 0x23U);
+        prog[p++] = enc_s(12, 28, 26, 2, 0x23U);
+        prog[p++] = enc_i(16, 26, 0, 26, 0x13U);
+        { int32_t off = -(int32_t)((p - l_umc) * 4U); prog[p++] = enc_b(off, 27, 25, 1U); }
+
+        /* (E) Dual-pointer byte-equality prefix scan (`batch-prefix-cmp` Form 1, 267 matching bytes + mismatch) */
+        size_t l_pfc = p;
+        prog[p++] = enc_i(0, 29, 4, 5,  0x03U);
+        prog[p++] = enc_i(0, 30, 4, 6,  0x03U);
+        prog[p++] = enc_i(1, 29, 0, 29, 0x13U);
+        prog[p++] = enc_i(1, 30, 0, 30, 0x13U);
+        { int32_t off = -(int32_t)((p - l_pfc) * 4U); prog[p++] = enc_b(off, 6, 5, 0U); }
+
+        prog[p++] = 0x00000073U; /* ecall */
+
+        aerovm_reset(m, 0U, TEST_RAM_BASE);
+        write_prog(m, TEST_RAM_BASE, prog, p);
+        aerovm_set_reg(m, 0U, 10U, TEST_RAM_BASE + 0x28000ULL);
+        aerovm_set_reg(m, 0U, 11U, TEST_RAM_BASE + 0x28100ULL);
+        aerovm_set_reg(m, 0U, 12U, 0xFEDCBA9876543210ULL);
+        aerovm_set_reg(m, 0U, 13U, 0xFFFFFFFF00000005ULL);
+        aerovm_set_reg(m, 0U, 14U, 0x0400ULL);
+        aerovm_set_reg(m, 0U, 15U, TEST_RAM_BASE + 0x20F80ULL);
+        aerovm_set_reg(m, 0U, 16U, TEST_RAM_BASE + 0x20F80ULL + 1024ULL);
+        aerovm_set_reg(m, 0U, 20U, TEST_RAM_BASE + 0x22FB0ULL);
+        aerovm_set_reg(m, 0U, 21U, (uint64_t)(int64_t)-7);
+        aerovm_set_reg(m, 0U, 22U, TEST_RAM_BASE + 0x22FB0ULL + 300ULL);
+        aerovm_set_reg(m, 0U, 25U, TEST_RAM_BASE + 0x24F70ULL);
+        aerovm_set_reg(m, 0U, 26U, TEST_RAM_BASE + 0x25F70ULL);
+        aerovm_set_reg(m, 0U, 27U, TEST_RAM_BASE + 0x24F70ULL + 576ULL);
+        aerovm_set_reg(m, 0U, 29U, TEST_RAM_BASE + 0x26F88ULL);
+        aerovm_set_reg(m, 0U, 30U, TEST_RAM_BASE + 0x27F88ULL);
+
+        run_until_ecall(m, 64);
+
+        uint64_t *dst_regs = use_jit ? jit_regs : ref_regs;
+        for (uint32_t r = 0U; r < 32U; ++r) {
+            dst_regs[r] = aerovm_get_reg(m, 0U, r);
+        }
+        assert(aerovm_ram_read(m, TEST_RAM_BASE + 0x20000ULL,
+                               use_jit ? jit_buf : ref_buf, k_region_sz));
+        aerovm_destroy(m);
+    }
+
+    assert_regs_eq(ref_regs, jit_regs, "rv64-cross-isa-simd-burst-regs");
+    assert(memcmp(ref_buf, jit_buf, k_region_sz) == 0);
+
+    uint64_t inv = 0ULL, hits_sb = 0ULL, hits_sa = 0ULL;
+    aerovm_jit_opt_pass_stats((size_t)idx_sb, &inv, &hits_sb);
+    aerovm_jit_opt_pass_stats((size_t)idx_sa, &inv, &hits_sa);
+    assert(hits_sb >= 1ULL);
+    assert(hits_sa >= 2ULL);
+    assert(aerovm_jit_idiom_matches((size_t)idx_mem) >= 3ULL);
+    assert(aerovm_jit_idiom_matches((size_t)idx_umc) >= 1ULL);
+    assert(aerovm_jit_idiom_matches((size_t)idx_pfc) >= 1ULL);
+
+    free(ref_buf);
+    free(jit_buf);
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "Usage: %s <path-to-jit_ext_plugin.so>\n", argv[0]);
         return 2;
     }
     test_pass_subset_differential_parity();
+    test_cross_isa_simd_and_burst_parity();
     test_external_jit_plugin(argv[1]);
-    printf("PLUGGABLE_JIT_EXT_TEST_OK (9 built-in passes + external SOP pass + external loop idiom + external native JIT backend)\n");
+    printf("PLUGGABLE_JIT_EXT_TEST_OK (10 built-in passes + SIMD/burst idioms + external SOP pass + external loop idiom + external native JIT backend)\n");
     return 0;
 }

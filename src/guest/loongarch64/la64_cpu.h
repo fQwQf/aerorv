@@ -360,8 +360,11 @@ static void aerovm_la64_csr_write(aerovm_cpu_t *ctx, uint32_t csr, uint64_t val)
         case LA64_CSR_PRMD:      s->prmd = val & 0xFULL; break;
         case LA64_CSR_EUEN: {
             uint64_t next_eu = val & 0xFULL;
-            if (((s->euen ^ next_eu) & LA64_EUEN_FPE) != 0ULL) flush_mmu = true;
+            bool fpe_chg = (((s->euen ^ next_eu) & LA64_EUEN_FPE) != 0ULL);
             s->euen = next_eu;
+            if (fpe_chg) {
+                ctx->jit_flags_dirty = 1U;
+            }
             break;
         }
         case LA64_CSR_MISC:      s->misc = val; break;
@@ -827,6 +830,173 @@ static uint8_t la64_bitrev8(uint8_t x) {
     x = (uint8_t)(((x & 0xCCU) >> 2) | ((x & 0x33U) << 2));
     x = (uint8_t)(((x & 0xAAU) >> 1) | ((x & 0x55U) << 1));
     return x;
+}
+
+static inline double la64_trunc_f64(double x) {
+    uint64_t u = f64_to_bits(x);
+    int exp = (int)((u >> 52) & 0x7FFULL) - 1023;
+    if (exp >= 52) return x;
+    if (exp < 0)   return bits_to_f64(u & 0x8000000000000000ULL);
+    return bits_to_f64(u & ~((1ULL << (52 - exp)) - 1ULL));
+}
+
+/* Pure IEEE-754 rounding by LA64 FCSR0.RM encoding: 0=RNE, 1=RZ, 2=RP, 3=RM */
+static inline double la64_round_f64_rm(double x, uint32_t rm) {
+    uint64_t u = f64_to_bits(x);
+    if (((u >> 52) & 0x7FFULL) == 0x7FFULL) return x;
+    double t = la64_trunc_f64(x);
+    if (t == x) return x;
+    double r;
+    if (rm == 1U) {
+        r = t;
+    } else if (rm == 3U) {
+        r = (x < t) ? (t - 1.0) : t;
+    } else if (rm == 2U) {
+        r = (x > t) ? (t + 1.0) : t;
+    } else {
+        double d = (x >= 0.0) ? (x - t) : (t - x);
+        double step = (x >= 0.0) ? 1.0 : -1.0;
+        if (d > 0.5) {
+            r = t + step;
+        } else if (d < 0.5) {
+            r = t;
+        } else {
+            double h = t * 0.5;
+            r = (la64_trunc_f64(h) == h) ? t : (t + step);
+        }
+    }
+    if (r == 0.0 && (u >> 63) != 0ULL) {
+        return bits_to_f64(0x8000000000000000ULL);
+    }
+    return r;
+}
+
+static inline double la64_scalbn_f64(double x, int64_t n64) {
+    int n = (n64 > 0x1000LL) ? 0x1000 : ((n64 < -0x1000LL) ? -0x1000 : (int)n64);
+    while (n > 1023)  { x *= bits_to_f64(0x7FE0000000000000ULL); n -= 1023; }
+    while (n < -1022) { x *= bits_to_f64(0x0010000000000000ULL); n += 1022; }
+    return x * bits_to_f64((uint64_t)(n + 1023) << 52);
+}
+
+/* Update LA64 FCSR0 Cause[28:24] & Flags[20:16] (1=I, 2=U, 4=O, 8=Z, 16=V).
+ * Returns true iff an enabled FPE trap must be raised synchronously. */
+static inline bool la64_update_fcsr0_exc(aerovm_cpu_t *ctx, uint32_t exc) {
+    exc &= 0x1FU;
+    ctx->la64.fcsr0 = (ctx->la64.fcsr0 & ~(0x1FU << 24)) | (exc << 24);
+    if (exc == 0U) return false;
+    if ((ctx->la64.fcsr0 & 0x1FU & exc) != 0U) return true;
+    ctx->la64.fcsr0 |= (exc << 16);
+    return false;
+}
+
+static inline bool la64_ftint_exec(aerovm_cpu_t *ctx, double v, uint32_t rm,
+                                   bool is_64, uint64_t *out_bits) {
+    uint32_t exc = 0U;
+    if (__builtin_isnan(v)) {
+        *out_bits = 0ULL;
+        exc = 16U; /* FP_INVALID (LA64 v1.10 returns 0 on NaN!) */
+    } else {
+        double r = la64_round_f64_rm(v, rm);
+        if (!is_64) {
+            if (r >= 2147483648.0) {
+                *out_bits = (uint32_t)INT32_MAX;
+                exc = 16U;
+            } else if (r < -2147483648.0) {
+                *out_bits = (uint32_t)INT32_MIN;
+                exc = 16U;
+            } else {
+                *out_bits = (uint32_t)(int32_t)r;
+                if (r != v) exc = 1U; /* FP_INEXACT */
+            }
+        } else {
+            if (r >= 9223372036854775808.0) {
+                *out_bits = (uint64_t)INT64_MAX;
+                exc = 16U;
+            } else if (r < -9223372036854775808.0) {
+                *out_bits = (uint64_t)INT64_MIN;
+                exc = 16U;
+            } else {
+                *out_bits = (uint64_t)(int64_t)r;
+                if (r != v) exc = 1U; /* FP_INEXACT */
+            }
+        }
+    }
+    return la64_update_fcsr0_exc(ctx, exc);
+}
+
+static inline bool la64_frint_exec(aerovm_cpu_t *ctx, bool is_s, uint64_t in_bits, uint64_t *out_bits) {
+    uint32_t rm = (ctx->la64.fcsr0 >> 8) & 3U;
+    uint32_t exc = 0U;
+    if (is_s) {
+        uint32_t u = (uint32_t)in_bits;
+        float fv = bits_to_f32(u);
+        if (__builtin_isnan(fv)) {
+            if ((u & 0x00400000U) == 0U) exc = 16U;
+            *out_bits = RV_CANONICAL_NAN_F;
+        } else {
+            double r = la64_round_f64_rm((double)fv, rm);
+            if (r != (double)fv) exc = 1U;
+            *out_bits = (uint64_t)f32_to_bits((float)r);
+        }
+    } else {
+        double dv = bits_to_f64(in_bits);
+        if (__builtin_isnan(dv)) {
+            if ((in_bits & 0x0008000000000000ULL) == 0ULL) exc = 16U;
+            *out_bits = RV_CANONICAL_NAN_D;
+        } else {
+            double r = la64_round_f64_rm(dv, rm);
+            if (r != dv) exc = 1U;
+            *out_bits = f64_to_bits(r);
+        }
+    }
+    return la64_update_fcsr0_exc(ctx, exc);
+}
+
+static inline bool la64_flogb_exec(aerovm_cpu_t *ctx, bool is_s, uint64_t in_bits, uint64_t *out_bits) {
+    uint32_t exc = 0U;
+    if (is_s) {
+        uint32_t u = (uint32_t)in_bits;
+        uint32_t exp = (u >> 23) & 0xFFU;
+        uint32_t frac = u & 0x7FFFFFU;
+        if (exp == 0xFFU && frac != 0U) {
+            if ((u & 0x00400000U) == 0U) exc = 16U;
+            *out_bits = RV_CANONICAL_NAN_F;
+        } else if ((u & 0x7FFFFFFFU) == 0U) {
+            exc = 8U; /* FP_DIV0 */
+            *out_bits = 0xFF800000ULL;
+        } else if ((u >> 31) != 0U) {
+            exc = 16U; /* FP_INVALID for negative input */
+            *out_bits = RV_CANONICAL_NAN_F;
+        } else if (exp == 0xFFU) {
+            *out_bits = 0x7F800000ULL;
+        } else if (exp == 0U) {
+            int lz = __builtin_clz(frac) - 8;
+            *out_bits = (uint64_t)f32_to_bits((float)(-126 - lz));
+        } else {
+            *out_bits = (uint64_t)f32_to_bits((float)((int)exp - 127));
+        }
+    } else {
+        uint32_t exp = (uint32_t)((in_bits >> 52) & 0x7FFULL);
+        uint64_t frac = in_bits & 0x000FFFFFFFFFFFFFULL;
+        if (exp == 0x7FFU && frac != 0ULL) {
+            if ((in_bits & 0x0008000000000000ULL) == 0ULL) exc = 16U;
+            *out_bits = RV_CANONICAL_NAN_D;
+        } else if ((in_bits & 0x7FFFFFFFFFFFFFFFULL) == 0ULL) {
+            exc = 8U; /* FP_DIV0 */
+            *out_bits = 0xFFF0000000000000ULL;
+        } else if ((in_bits >> 63) != 0ULL) {
+            exc = 16U; /* FP_INVALID for negative input */
+            *out_bits = RV_CANONICAL_NAN_D;
+        } else if (exp == 0x7FFU) {
+            *out_bits = 0x7FF0000000000000ULL;
+        } else if (exp == 0U) {
+            int lz = __builtin_clzll(frac) - 11;
+            *out_bits = f64_to_bits((double)(-1022 - lz));
+        } else {
+            *out_bits = f64_to_bits((double)((int)exp - 1023));
+        }
+    }
+    return la64_update_fcsr0_exc(ctx, exc);
 }
 
 static uint32_t la64_fclass_f32(uint32_t bits) {
@@ -1779,6 +1949,7 @@ static int aerovm_la64_exec_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *io_
                         case 0x0215U: r = __builtin_isnan(a) ? b : (__builtin_isnan(b) ? a : (a < b ? a : b)); break;
                         case 0x0219U: r = (__builtin_fabsf(a) >= __builtin_fabsf(b)) ? a : b; break;
                         case 0x021DU: r = (__builtin_fabsf(a) <= __builtin_fabsf(b)) ? a : b; break;
+                        case 0x0221U: r = __builtin_isnan(a) ? bits_to_f32((uint32_t)RV_CANONICAL_NAN_F) : (float)la64_scalbn_f64((double)a, (int64_t)(int32_t)(uint32_t)ctx->fregs[rk]); break; /* FSCALEB.S */
                         case 0x0225U: ctx->fregs[rd] = ((uint32_t)ctx->fregs[rj] & 0x7FFFFFFFU) | ((uint32_t)ctx->fregs[rk] & 0x80000000U); return STEP_OK;
                         default: *trap_cause = LA64_EXCCODE_INE; *trap_tval = insn; return STEP_TRAP;
                     }
@@ -1796,6 +1967,7 @@ static int aerovm_la64_exec_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *io_
                         case 0x0216U: r = __builtin_isnan(a) ? b : (__builtin_isnan(b) ? a : (a < b ? a : b)); break;
                         case 0x021AU: r = (__builtin_fabs(a) >= __builtin_fabs(b)) ? a : b; break;
                         case 0x021EU: r = (__builtin_fabs(a) <= __builtin_fabs(b)) ? a : b; break;
+                        case 0x0222U: r = __builtin_isnan(a) ? bits_to_f64(RV_CANONICAL_NAN_D) : la64_scalbn_f64(a, (int64_t)ctx->fregs[rk]); break; /* FSCALEB.D */
                         case 0x0226U: ctx->fregs[rd] = (ctx->fregs[rj] & 0x7FFFFFFFFFFFFFFFULL) | (ctx->fregs[rk] & 0x8000000000000000ULL); return STEP_OK;
                         default: *trap_cause = LA64_EXCCODE_INE; *trap_tval = insn; return STEP_TRAP;
                     }
@@ -1885,36 +2057,41 @@ static int aerovm_la64_exec_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *io_
                 case 0x04746U: ctx->fregs[rd] = f32_to_bits((float)(int64_t)ctx->fregs[rj]); return STEP_OK;      /* FFINT.S.L */
                 case 0x04748U: ctx->fregs[rd] = f64_to_bits((double)(int32_t)ctx->fregs[rj]); return STEP_OK;     /* FFINT.D.W */
                 case 0x0474AU: ctx->fregs[rd] = f64_to_bits((double)(int64_t)ctx->fregs[rj]); return STEP_OK;     /* FFINT.D.L */
-                case 0x046A1U: case 0x046B1U: { /* FTINTRZ.W.S / FTINT.W.S */
-                    float fv = bits_to_f32((uint32_t)ctx->fregs[rj]);
-                    int32_t iv = __builtin_isnan(fv) ? INT32_MAX :
-                                 (fv >= 2147483648.0f) ? INT32_MAX :
-                                 (fv < -2147483648.0f) ? INT32_MIN : (int32_t)fv;
-                    ctx->fregs[rd] = (uint32_t)iv;
+                case 0x04509U: case 0x0450AU: { /* FLOGB.S / FLOGB.D */
+                    uint64_t out_b = 0ULL;
+                    if (la64_flogb_exec(ctx, op22 == 0x04509U, ctx->fregs[rj], &out_b)) {
+                        *trap_cause = LA64_EXCCODE_FPE; *trap_tval = insn; return STEP_TRAP;
+                    }
+                    ctx->fregs[rd] = out_b;
                     return STEP_OK;
                 }
-                case 0x046A2U: case 0x046B2U: { /* FTINTRZ.W.D / FTINT.W.D */
-                    double dv = bits_to_f64(ctx->fregs[rj]);
-                    int32_t iv = __builtin_isnan(dv) ? INT32_MAX :
-                                 (dv >= 2147483648.0) ? INT32_MAX :
-                                 (dv < -2147483648.0) ? INT32_MIN : (int32_t)dv;
-                    ctx->fregs[rd] = (uint32_t)iv;
+                case 0x04681U: case 0x04682U: case 0x04689U: case 0x0468AU: /* FTINTRM.{W,L}.{S,D} */
+                case 0x04691U: case 0x04692U: case 0x04699U: case 0x0469AU: /* FTINTRP.{W,L}.{S,D} */
+                case 0x046A1U: case 0x046A2U: case 0x046A9U: case 0x046AAU: /* FTINTRZ.{W,L}.{S,D} */
+                case 0x046B1U: case 0x046B2U: case 0x046B9U: case 0x046BAU: /* FTINTRNE.{W,L}.{S,D} */
+                case 0x046C1U: case 0x046C2U: case 0x046C9U: case 0x046CAU: { /* FTINT.{W,L}.{S,D} */
+                    uint32_t grp = (op22 >> 4) & 0xFU; /* 8=RM, 9=RP, A=RZ, B=RNE, C=FCSR0.RM */
+                    uint32_t rm = (grp == 0x8U) ? 3U :
+                                  (grp == 0x9U) ? 2U :
+                                  (grp == 0xAU) ? 1U :
+                                  (grp == 0xBU) ? 0U : ((ctx->la64.fcsr0 >> 8) & 3U);
+                    bool is_d_in  = ((op22 & 0x3U) == 2U);
+                    bool is_l_out = ((op22 & 0x8U) != 0U);
+                    double dv = is_d_in ? bits_to_f64(ctx->fregs[rj])
+                                        : (double)bits_to_f32((uint32_t)ctx->fregs[rj]);
+                    uint64_t out_b = 0ULL;
+                    if (la64_ftint_exec(ctx, dv, rm, is_l_out, &out_b)) {
+                        *trap_cause = LA64_EXCCODE_FPE; *trap_tval = insn; return STEP_TRAP;
+                    }
+                    ctx->fregs[rd] = out_b;
                     return STEP_OK;
                 }
-                case 0x046A9U: case 0x046B9U: { /* FTINTRZ.L.S / FTINT.L.S */
-                    float fv = bits_to_f32((uint32_t)ctx->fregs[rj]);
-                    int64_t lv = __builtin_isnan(fv) ? INT64_MAX :
-                                 (fv >= 9223372036854775808.0f) ? INT64_MAX :
-                                 (fv < -9223372036854775808.0f) ? INT64_MIN : (int64_t)fv;
-                    ctx->fregs[rd] = (uint64_t)lv;
-                    return STEP_OK;
-                }
-                case 0x046AAU: case 0x046BAU: { /* FTINTRZ.L.D / FTINT.L.D */
-                    double dv = bits_to_f64(ctx->fregs[rj]);
-                    int64_t lv = __builtin_isnan(dv) ? INT64_MAX :
-                                 (dv >= 9223372036854775808.0) ? INT64_MAX :
-                                 (dv < -9223372036854775808.0) ? INT64_MIN : (int64_t)dv;
-                    ctx->fregs[rd] = (uint64_t)lv;
+                case 0x04791U: case 0x04792U: { /* FRINT.S / FRINT.D */
+                    uint64_t out_b = 0ULL;
+                    if (la64_frint_exec(ctx, op22 == 0x04791U, ctx->fregs[rj], &out_b)) {
+                        *trap_cause = LA64_EXCCODE_FPE; *trap_tval = insn; return STEP_TRAP;
+                    }
+                    ctx->fregs[rd] = out_b;
                     return STEP_OK;
                 }
                 default: break;
@@ -2176,43 +2353,16 @@ int64_t aerovm_la64_jit_helper_fp_conv(aerovm_cpu_t *ctx, uint64_t insn64) {
     uint32_t rd   = (insn >> 7) & 0x1FU;
     uint32_t rj   = (insn >> 15) & 0x1FU;
     uint32_t sub  = (insn >> 27) & 0x1FU;
+    uint64_t out_b = 0ULL;
     switch (sub) {
         case 0U: ctx->fregs[rd] = f64_to_bits((double)(int32_t)ctx->fregs[rj]); break; /* FFINT.D.W */
         case 1U: ctx->fregs[rd] = f64_to_bits((double)(int64_t)ctx->fregs[rj]); break; /* FFINT.D.L */
-        case 2U: { /* FTINTRZ.W.D */
-            double dv = bits_to_f64(ctx->fregs[rj]);
-            int32_t iv = __builtin_isnan(dv) ? INT32_MAX :
-                         (dv >= 2147483648.0) ? INT32_MAX :
-                         (dv < -2147483648.0) ? INT32_MIN : (int32_t)dv;
-            ctx->fregs[rd] = (uint32_t)iv;
-            break;
-        }
-        case 3U: { /* FTINTRZ.L.D */
-            double dv = bits_to_f64(ctx->fregs[rj]);
-            int64_t lv = __builtin_isnan(dv) ? INT64_MAX :
-                         (dv >= 9223372036854775808.0) ? INT64_MAX :
-                         (dv < -9223372036854775808.0) ? INT64_MIN : (int64_t)dv;
-            ctx->fregs[rd] = (uint64_t)lv;
-            break;
-        }
+        case 2U: (void)la64_ftint_exec(ctx, bits_to_f64(ctx->fregs[rj]), 1U, false, &out_b); ctx->fregs[rd] = out_b; break; /* FTINTRZ.W.D */
+        case 3U: (void)la64_ftint_exec(ctx, bits_to_f64(ctx->fregs[rj]), 1U, true,  &out_b); ctx->fregs[rd] = out_b; break; /* FTINTRZ.L.D */
         case 4U: ctx->fregs[rd] = (uint64_t)f32_to_bits((float)(int32_t)ctx->fregs[rj]); break; /* FFINT.S.W */
         case 5U: ctx->fregs[rd] = (uint64_t)f32_to_bits((float)(int64_t)ctx->fregs[rj]); break; /* FFINT.S.L */
-        case 6U: { /* FTINTRZ.W.S */
-            float fv = bits_to_f32((uint32_t)ctx->fregs[rj]);
-            int32_t iv = __builtin_isnan(fv) ? INT32_MAX :
-                         (fv >= 2147483648.0f) ? INT32_MAX :
-                         (fv < -2147483648.0f) ? INT32_MIN : (int32_t)fv;
-            ctx->fregs[rd] = (uint32_t)iv;
-            break;
-        }
-        case 7U: { /* FTINTRZ.L.S */
-            float fv = bits_to_f32((uint32_t)ctx->fregs[rj]);
-            int64_t lv = __builtin_isnan(fv) ? INT64_MAX :
-                         (fv >= 9223372036854775808.0f) ? INT64_MAX :
-                         (fv < -9223372036854775808.0f) ? INT64_MIN : (int64_t)fv;
-            ctx->fregs[rd] = (uint64_t)lv;
-            break;
-        }
+        case 6U: (void)la64_ftint_exec(ctx, (double)bits_to_f32((uint32_t)ctx->fregs[rj]), 1U, false, &out_b); ctx->fregs[rd] = out_b; break; /* FTINTRZ.W.S */
+        case 7U: (void)la64_ftint_exec(ctx, (double)bits_to_f32((uint32_t)ctx->fregs[rj]), 1U, true,  &out_b); ctx->fregs[rd] = out_b; break; /* FTINTRZ.L.S */
         case 8U: /* FRECIP.S / FRECIPE.S */
             ctx->fregs[rd] = (uint64_t)f32_to_bits(1.0f / bits_to_f32((uint32_t)ctx->fregs[rj]));
             break;
@@ -2229,6 +2379,28 @@ int64_t aerovm_la64_jit_helper_fp_conv(aerovm_cpu_t *ctx, uint64_t insn64) {
             ctx->fregs[rd] = (a < 0.0) ? RV_CANONICAL_NAN_D : f64_to_bits(1.0 / __builtin_sqrt(a));
             break;
         }
+        case 12U: case 13U: case 14U: case 15U: /* FTINTRM.{W.S, W.D, L.S, L.D} */
+        case 16U: case 17U: case 18U: case 19U: /* FTINTRP.{W.S, W.D, L.S, L.D} */
+        case 20U: case 21U: case 22U: case 23U: /* FTINTRNE.{W.S, W.D, L.S, L.D} */
+        case 24U: case 25U: case 26U: case 27U: { /* FTINT.{W.S, W.D, L.S, L.D} */
+            uint32_t k = sub - 12U;
+            uint32_t grp = k >> 2; /* 0=RM, 1=RP, 2=RNE, 3=FCSR0.RM */
+            uint32_t rm = (grp == 0U) ? 3U : (grp == 1U) ? 2U : (grp == 2U) ? 0U : ((ctx->la64.fcsr0 >> 8) & 3U);
+            bool is_d_in  = ((k & 1U) != 0U);
+            bool is_l_out = ((k & 2U) != 0U);
+            double dv = is_d_in ? bits_to_f64(ctx->fregs[rj]) : (double)bits_to_f32((uint32_t)ctx->fregs[rj]);
+            (void)la64_ftint_exec(ctx, dv, rm, is_l_out, &out_b);
+            ctx->fregs[rd] = out_b;
+            break;
+        }
+        case 28U: case 29U: /* FRINT.S / FRINT.D */
+            (void)la64_frint_exec(ctx, sub == 28U, ctx->fregs[rj], &out_b);
+            ctx->fregs[rd] = out_b;
+            break;
+        case 30U: case 31U: /* FLOGB.S / FLOGB.D */
+            (void)la64_flogb_exec(ctx, sub == 30U, ctx->fregs[rj], &out_b);
+            ctx->fregs[rd] = out_b;
+            break;
         default: break;
     }
     return 0;

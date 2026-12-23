@@ -980,7 +980,7 @@ static void test_la64_cli_and_gdb(const char *cli_bin) {
         ASSERT_TRUE(fp != NULL);
         char out[256];
         memset(out, 0, sizeof(out));
-        (void)fread(out, 1, sizeof(out) - 1U, fp);
+        { size_t nr = fread(out, 1, sizeof(out) - 1U, fp); out[nr] = '\0'; }
         int rc = pclose(fp);
         unlink(elf_path);
         ASSERT_TRUE(rc == 0);

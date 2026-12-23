@@ -15,18 +15,18 @@ INCDIR ?= $(PREFIX)/include
 
 INC_DIRS := -Iinclude -Isrc -Isrc/host -Isrc/vm -Isrc/guest/riscv64 -Isrc/guest/loongarch64 \
 	-Isrc/sbi -Isrc/bus -Isrc/boards \
-	-Isrc/devices/virtio -Isrc/devices/pci -Isrc/devices/soc -Isrc/devices/ipc -Isrc/backends
+	-Isrc/devices/virtio -Isrc/devices/pci -Isrc/devices/soc -Isrc/devices/ipc -Isrc/backends -Icli
 
 SBI_SRC := src/sbi/aerovm_sbi.c
 BUS_SRC := src/bus/aerovm_platform.c src/bus/aerovm_plic.c src/bus/aerovm_pci.c
 BOARDS_SRC := src/boards/aerovm_fdt.c src/boards/aerovm_boot.c src/boards/aerovm_uefi.c \
-	src/boards/aerovm_control.c src/boards/aerovm_snapshot_devices.c src/boards/aerovm_board.c \
+	src/boards/aerovm_control.c src/boards/aerovm_control_mt.c src/boards/aerovm_control_st.c src/boards/aerovm_snapshot_devices.c src/boards/aerovm_board.c \
 	src/boards/aerovm_ext_loader.c src/boards/aerovm_gdb.c
 VIRTIO_SRC := src/devices/virtio/aerovm_virtio_block.c src/devices/virtio/aerovm_virtio_console.c \
 	src/devices/virtio/aerovm_virtio_net.c src/devices/virtio/aerovm_virtio_input.c \
 	src/devices/virtio/aerovm_virtio_gpu.c src/devices/virtio/aerovm_virtio_sound.c \
 	src/devices/virtio/aerovm_virtio_scsi.c src/devices/virtio/aerovm_multiport.c \
-	src/devices/virtio/aerovm_virtio_fs.c
+	src/devices/virtio/aerovm_virtio_fs.c src/devices/virtio/aerovm_virtio_9p.c
 PCI_DEV_SRC := src/devices/pci/aerovm_pci_devices.c src/devices/pci/aerovm_xhci.c \
 	src/devices/pci/aerovm_usb.c src/devices/pci/aerovm_hda.c src/devices/pci/aerovm_ac97.c
 SOC_DEV_SRC := src/devices/soc/aerovm_uart.c src/devices/soc/aerovm_basic_dev.c \
@@ -37,7 +37,7 @@ BACKEND_SRC := src/backends/aerovm_disk_images.c src/backends/aerovm_storage_ext
 	src/backends/aerovm_iso_backend.c src/backends/aerovm_optical_archive.c \
 	src/backends/aerovm_gpt.c src/backends/aerovm_zlib.c src/backends/aerovm_net_stack.c \
 	src/backends/aerovm_net_posix.c src/backends/aerovm_audio_channel.c \
-	src/backends/aerovm_display_host.c
+	src/backends/aerovm_vnc_server.c src/backends/aerovm_sdl_frontend.c
 MEDIA_SRC := src/backends/aerovm_h264.c src/backends/aerovm_opus.c
 
 PLATFORM_SRC := $(SBI_SRC) $(BUS_SRC) $(BOARDS_SRC) $(VIRTIO_SRC) $(PCI_DEV_SRC) $(SOC_DEV_SRC) $(IPC_DEV_SRC) $(BACKEND_SRC)
@@ -46,12 +46,15 @@ SRC := src/aerovm_core.c src/aerovm_jit.c $(PLATFORM_SRC) $(MEDIA_SRC)
 PUBLIC_SUB_HDR := $(wildcard include/aerovm/*.h)
 CORE_MOD_HDR := $(wildcard src/host/*.h src/vm/*.h src/guest/*/*.h)
 JIT_MOD_HDR := $(wildcard src/jit/*.h src/jit/passes/*.h src/jit/batch/*.h src/jit/host/*/*.h src/guest/*/*.h)
-SUBSYS_HDR := $(wildcard src/sbi/*.h src/bus/*.h src/boards/*.h src/devices/*/*.h src/backends/*.h)
+SUBSYS_HDR := $(wildcard src/sbi/*.h src/bus/*.h src/boards/*.h src/devices/*/*.h src/backends/*.h src/backends/*/*.h)
+CLI_SRC := cli/aerovm-cli.c cli/cli_args.c cli/cli_loader.c cli/cli_console.c
+CLI_HDR := cli/cli_internal.h
 HDR := src/aerovm_core.h src/aerovm_jit.h include/aerovm.h include/aerovm_plugin.h $(PUBLIC_SUB_HDR) $(CORE_MOD_HDR) $(JIT_MOD_HDR) $(SUBSYS_HDR)
 
 CC_LINUX      ?= gcc
 AR            ?= ar
-CFLAGS_COMMON := -O3 -fomit-frame-pointer -fno-math-errno -std=c11 -Wall -Wextra $(INC_DIRS)
+EXTRA_CFLAGS  ?=
+CFLAGS_COMMON := -O3 -fomit-frame-pointer -fno-math-errno -std=c11 -Wall -Wextra $(INC_DIRS) $(EXTRA_CFLAGS)
 
 HOST_ARCH := $(shell uname -m)
 HOST_OS   := $(shell uname -s 2>/dev/null || echo Linux)
@@ -66,7 +69,7 @@ AEROVM_LIB := $(CORE_DIR)/libaerovm.a
 AEROVM_SO  := $(CORE_DIR)/libaerovm.so
 AEROVM_BIN := $(CORE_DIR)/aerovm
 
-CORE_CFLAGS := -O3 -fomit-frame-pointer -fno-math-errno -std=c11 -Wall -Wextra -pthread -fPIC $(INC_DIRS)
+CORE_CFLAGS := -O3 -fomit-frame-pointer -fno-math-errno -std=c11 -Wall -Wextra -pthread -fPIC $(INC_DIRS) $(EXTRA_CFLAGS)
 
 .PHONY: all standalone core cli full-size minimal minimal-size test test-core test-minimal test-jit check-headers check-macos-hal install clean
 
@@ -105,9 +108,9 @@ $(AEROVM_LIB): $(CORE_OBJS)
 $(AEROVM_SO): $(CORE_OBJS)
 	$(CC_LINUX) -shared -pthread -o $@ $^ -lm $(LIB_DL)
 
-$(AEROVM_BIN): cli/aerovm-cli.c $(AEROVM_LIB) include/aerovm.h
+$(AEROVM_BIN): $(CLI_SRC) $(CLI_HDR) $(AEROVM_LIB) include/aerovm.h
 	@mkdir -p $(CORE_DIR)
-	$(CC_LINUX) $(CORE_CFLAGS) $< $(AEROVM_LIB) -pthread -lm $(LIB_DL) -o $@
+	$(CC_LINUX) $(CORE_CFLAGS) $(CLI_SRC) $(AEROVM_LIB) -pthread -lm $(LIB_DL) -o $@
 
 # Size-optimized Full QEMU-Parity profile (-Os --gc-sections)
 FULL_OS_DIR := $(CORE_DIR)/full_os
@@ -115,7 +118,7 @@ FULL_OS_LIB := $(CORE_DIR)/libaerovm-full-os.a
 FULL_OS_BIN := $(CORE_DIR)/aerovm-full-os
 FULL_OS_CFLAGS := -Os -fomit-frame-pointer -fno-math-errno -ffunction-sections -fdata-sections \
 	-fno-unwind-tables -fno-asynchronous-unwind-tables \
-	-std=c11 -Wall -Wextra -pthread -fPIC $(INC_DIRS)
+	-std=c11 -Wall -Wextra -pthread -fPIC $(INC_DIRS) $(EXTRA_CFLAGS)
 FULL_OS_LDFLAGS := -Wl,--gc-sections
 FULL_OS_OBJS := $(FULL_OS_DIR)/aerovm_core.o $(FULL_OS_DIR)/aerovm_jit.o \
 	$(patsubst src/%.c,$(FULL_OS_DIR)/%.o,$(PLATFORM_SRC) $(MEDIA_SRC))
@@ -137,13 +140,13 @@ $(FULL_OS_DIR)/%.o: src/%.c include/aerovm.h $(SUBSYS_HDR)
 $(FULL_OS_LIB): $(FULL_OS_OBJS)
 	$(AR) rcs $@ $^
 
-$(FULL_OS_BIN): cli/aerovm-cli.c $(FULL_OS_LIB) include/aerovm.h
+$(FULL_OS_BIN): $(CLI_SRC) $(CLI_HDR) $(FULL_OS_LIB) include/aerovm.h
 	@mkdir -p $(CORE_DIR)
-	$(CC_LINUX) $(FULL_OS_CFLAGS) $< $(FULL_OS_LIB) -pthread $(FULL_OS_LDFLAGS) -lm $(LIB_DL) -o $@
+	$(CC_LINUX) $(FULL_OS_CFLAGS) $(CLI_SRC) $(FULL_OS_LIB) -pthread $(FULL_OS_LDFLAGS) -lm $(LIB_DL) -o $@
 
 check-headers:
 	@set -e; for h in include/aerovm.h include/aerovm_plugin.h include/aerovm/*.h src/host/host_platform.h src/aerovm_core.h src/aerovm_jit.h; do \
-		$(CC_LINUX) -fsyntax-only -std=c11 -Wall -Wextra $(INC_DIRS) "$$h"; \
+		$(CC_LINUX) -fsyntax-only -std=c11 -Wall -Wextra $(INC_DIRS) $(EXTRA_CFLAGS) "$$h"; \
 	done; echo "STANDALONE_HEADERS_OK"
 
 test: check-headers test-core test-minimal test-jit check-macos-hal
@@ -180,7 +183,7 @@ test-jit:
 MINIMAL_BUS_SRC := src/bus/aerovm_platform.c src/bus/aerovm_plic.c
 MINIMAL_VIRTIO_SRC := src/devices/virtio/aerovm_virtio_block.c src/devices/virtio/aerovm_virtio_console.c \
 	src/devices/virtio/aerovm_virtio_net.c src/devices/virtio/aerovm_multiport.c \
-	src/devices/virtio/aerovm_virtio_fs.c
+	src/devices/virtio/aerovm_virtio_fs.c src/devices/virtio/aerovm_virtio_9p.c
 MINIMAL_SOC_DEV_SRC := src/devices/soc/aerovm_uart.c src/devices/soc/aerovm_basic_dev.c \
 	src/devices/soc/aerovm_pflash.c src/devices/soc/aerovm_soc_dma.c
 MINIMAL_BACKEND_SRC := src/backends/aerovm_disk_images.c src/backends/aerovm_storage_extra.c \
@@ -194,7 +197,7 @@ MIN_LIB        := $(CORE_DIR)/libaerovm-minimal.a
 MIN_SO         := $(CORE_DIR)/libaerovm-minimal.so
 MIN_AEROVM_BIN := $(CORE_DIR)/aerovm-minimal
 MIN_CORE_CFLAGS := -O3 -fomit-frame-pointer -fno-math-errno \
-	-std=c11 -Wall -Wextra -pthread -DAEROVM_MINIMAL -fPIC $(INC_DIRS)
+	-std=c11 -Wall -Wextra -pthread -DAEROVM_MINIMAL -fPIC $(INC_DIRS) $(EXTRA_CFLAGS)
 MIN_CFLAGS := $(MIN_CORE_CFLAGS) -ffunction-sections -fdata-sections
 MIN_LDFLAGS := -Wl,--gc-sections
 
@@ -204,7 +207,7 @@ TINY_SO         := $(CORE_DIR)/libaerovm-tiny.so
 TINY_AEROVM_BIN := $(CORE_DIR)/aerovm-tiny
 TINY_CFLAGS := -Os -fomit-frame-pointer -fno-math-errno -ffunction-sections -fdata-sections \
 	-fno-unwind-tables -fno-asynchronous-unwind-tables \
-	-std=c11 -Wall -Wextra -pthread -DAEROVM_MINIMAL -fPIC $(INC_DIRS)
+	-std=c11 -Wall -Wextra -pthread -DAEROVM_MINIMAL -fPIC $(INC_DIRS) $(EXTRA_CFLAGS)
 TINY_LDFLAGS := -Wl,--gc-sections
 
 MIN_OBJS := $(MIN_DIR)/aerovm_core.o $(MIN_DIR)/aerovm_jit.o \
@@ -233,9 +236,9 @@ $(MIN_LIB): $(MIN_OBJS)
 $(MIN_SO): $(MIN_OBJS)
 	$(CC_LINUX) -shared -pthread $(MIN_LDFLAGS) -o $@ $^ -lm $(LIB_DL)
 
-$(MIN_AEROVM_BIN): cli/aerovm-cli.c $(MIN_LIB) include/aerovm.h
+$(MIN_AEROVM_BIN): $(CLI_SRC) $(CLI_HDR) $(MIN_LIB) include/aerovm.h
 	@mkdir -p $(CORE_DIR)
-	$(CC_LINUX) $(MIN_CFLAGS) $< $(MIN_LIB) -pthread $(MIN_LDFLAGS) -lm $(LIB_DL) -o $@
+	$(CC_LINUX) $(MIN_CFLAGS) $(CLI_SRC) $(MIN_LIB) -pthread $(MIN_LDFLAGS) -lm $(LIB_DL) -o $@
 
 $(TINY_DIR)/aerovm_core.o: src/aerovm_core.c src/aerovm_core.h src/aerovm_jit.h include/aerovm.h $(CORE_MOD_HDR) $(JIT_MOD_HDR) $(SUBSYS_HDR)
 	@mkdir -p $(dir $@)
@@ -255,9 +258,9 @@ $(TINY_LIB): $(TINY_OBJS)
 $(TINY_SO): $(TINY_OBJS)
 	$(CC_LINUX) -shared -pthread $(TINY_LDFLAGS) -o $@ $^ -lm $(LIB_DL)
 
-$(TINY_AEROVM_BIN): cli/aerovm-cli.c $(TINY_LIB) include/aerovm.h
+$(TINY_AEROVM_BIN): $(CLI_SRC) $(CLI_HDR) $(TINY_LIB) include/aerovm.h
 	@mkdir -p $(CORE_DIR)
-	$(CC_LINUX) $(TINY_CFLAGS) $< $(TINY_LIB) -pthread $(TINY_LDFLAGS) -lm $(LIB_DL) -o $@
+	$(CC_LINUX) $(TINY_CFLAGS) $(CLI_SRC) $(TINY_LIB) -pthread $(TINY_LDFLAGS) -lm $(LIB_DL) -o $@
 
 test-minimal: minimal minimal-size
 	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \

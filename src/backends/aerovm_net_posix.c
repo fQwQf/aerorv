@@ -39,6 +39,8 @@ size_t aerovm_net_stack_free_frames(const aerovm_net_stack_t *s);
 #define PN_MAX_TCP     64
 #define PN_MAX_FWD     32
 #define PN_TCP_OUT_CAP 65536
+#define PN_TCP_RX_CAP  65536U /* power-of-2 host->guest sliding retransmit ring */
+#define PN_TCP_RX_MASK (PN_TCP_RX_CAP - 1U)
 #define PN_MAGIC       0x504E4358U /* "PNCX" */
 
 typedef struct pn_udp {
@@ -51,14 +53,15 @@ typedef struct pn_udp {
 } pn_udp_t;
 
 typedef struct pn_tcp {
-    bool used, inbound, syn_sent, connecting, established, fin_sent, fin_rcvd;
-    uint32_t guest_ip, remote_ip, guest_iss, guest_next, host_iss, host_seq;
+    bool used, inbound, syn_sent, connecting, established, eof_pending, fin_sent, fin_rcvd;
+    uint32_t guest_ip, remote_ip, guest_iss, guest_next, host_iss, host_seq, host_acked;
     uint16_t guest_port, remote_port, guest_window;
-    uint8_t syn_retries;
+    uint8_t syn_retries, dup_acks;
     int fd;
     uint8_t out[PN_TCP_OUT_CAP];
+    uint8_t *rx_ring;
     size_t out_len, out_off;
-    uint64_t stamp, syn_stamp;
+    uint64_t stamp, syn_stamp, last_tx_ns;
 } pn_tcp_t;
 
 typedef struct pn_fwd {
@@ -92,12 +95,17 @@ static uint16_t pn_alloc_synth_port(pn_ctx_t *c) {
     if (c->next_synth_port < 40000U || c->next_synth_port > 64000U) c->next_synth_port = 40000U;
     return c->next_synth_port++;
 }
-static int pn_connect_addr(uint32_t ip, uint16_t port, int type, int *out_fd) {
+static uint32_t pn_map_dest_ip(const pn_ctx_t *c, uint32_t ip) {
+    uint32_t gw_ip = (c != NULL && c->stack != NULL)
+        ? aerovm_net_stack_get_gateway_ip(c->stack) : 0x0A000202U;
+    return (ip == gw_ip) ? 0x7F000001U : ip;
+}
+static int pn_connect_addr(const pn_ctx_t *c, uint32_t ip, uint16_t port, int type, int *out_fd) {
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
     sa.sin_port = htons(port);
-    sa.sin_addr.s_addr = htonl(ip);
+    sa.sin_addr.s_addr = htonl(pn_map_dest_ip(c, ip));
     int fd = socket(AF_INET, type, 0);
     if (fd < 0) return -1;
     pn_nonblock(fd);
@@ -176,15 +184,52 @@ static bool pn_udp_send(void *user, uint32_t sip, uint16_t sport, uint32_t dip, 
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
     sa.sin_port = htons(dport);
-    sa.sin_addr.s_addr = htonl(dip);
+    sa.sin_addr.s_addr = htonl(pn_map_dest_ip(c, dip));
     ssize_t n = sendto(slot->fd, data, len, 0, (struct sockaddr *)&sa, sizeof(sa));
     slot->stamp = now;
     return n >= 0;
 }
 static void pn_close_tcp(pn_tcp_t *t) {
     if (t->fd >= 0) { close(t->fd); t->fd = -1; }
+    free(t->rx_ring);
     memset(t, 0, sizeof(*t));
     t->fd = -1;
+}
+
+static bool pn_ensure_rx_ring(pn_tcp_t *t) {
+    if (t->rx_ring != NULL) return true;
+    t->rx_ring = (uint8_t *)malloc(PN_TCP_RX_CAP);
+    return t->rx_ring != NULL;
+}
+
+static void pn_retransmit_from_acked(pn_ctx_t *c, pn_tcp_t *t, uint32_t max_segs, uint64_t now) {
+    uint32_t payload_end = t->fin_sent ? (t->host_seq - 1U) : t->host_seq;
+    uint32_t cur = t->host_acked;
+    if (t->rx_ring != NULL && (int32_t)(payload_end - cur) > 0) {
+        uint8_t seg[1400];
+        for (uint32_t s = 0U; s < max_segs && (int32_t)(payload_end - cur) > 0; ++s) {
+            if (aerovm_net_stack_free_frames(c->stack) <= 2U) break;
+            uint32_t rem = payload_end - cur;
+            uint32_t step = rem > 1400U ? 1400U : rem;
+            for (uint32_t k = 0U; k < step; ++k) {
+                seg[k] = t->rx_ring[(cur + k) & PN_TCP_RX_MASK];
+            }
+            if (!aerovm_net_stack_send_tcp(c->stack, t->remote_ip, t->remote_port,
+                                           t->guest_ip, t->guest_port, 0x18U,
+                                           cur, t->guest_next, 65535U, seg, step)) {
+                break;
+            }
+            cur += step;
+            t->last_tx_ns = now;
+        }
+    } else if (t->fin_sent && t->host_acked == t->host_seq - 1U) {
+        if (aerovm_net_stack_free_frames(c->stack) > 2U) {
+            (void)aerovm_net_stack_send_tcp(c->stack, t->remote_ip, t->remote_port,
+                                            t->guest_ip, t->guest_port, 0x11U,
+                                            t->host_seq - 1U, t->guest_next, 65535U, NULL, 0U);
+            t->last_tx_ns = now;
+        }
+    }
 }
 static pn_tcp_t *pn_find_tcp(pn_ctx_t *c, uint32_t gip, uint16_t gport, uint32_t rip, uint16_t rport) {
     if (!c->tcp) return NULL;
@@ -236,7 +281,7 @@ static bool pn_tcp_send(void *user, uint32_t gip, uint16_t gport, uint32_t rip, 
                         uint8_t flags, uint32_t seq, uint32_t ack, uint16_t win, const uint8_t *data, size_t len) {
     pn_ctx_t *c = (pn_ctx_t *)user;
     bool syn = (flags & 0x02) != 0, ackf = (flags & 0x10) != 0, fin = (flags & 0x01) != 0, rst = (flags & 0x04) != 0;
-    (void)ack;
+    uint64_t now = pn_now();
     pn_tcp_t *t = pn_find_tcp(c, gip, gport, rip, rport);
     if (!t) {
         if (syn && !ackf && !rst) {
@@ -246,13 +291,16 @@ static bool pn_tcp_send(void *user, uint32_t gip, uint16_t gport, uint32_t rip, 
             t->fd = -1;
             t->used = true;
             t->guest_ip = gip; t->guest_port = gport; t->remote_ip = rip; t->remote_port = rport;
-            t->guest_iss = seq; t->guest_next = seq + 1; t->guest_window = win; t->stamp = pn_now();
+            t->guest_iss = seq; t->guest_next = seq + 1U;
+            t->guest_window = win > 0U ? win : 14600U;
+            t->stamp = now;
             t->host_iss = 0x70000000U + (uint32_t)(c->ticks * 7919U + (uint16_t)gport);
             t->host_seq = t->host_iss;
+            t->host_acked = t->host_iss;
             int fd = -1;
-            int rc = pn_connect_addr(rip, rport, SOCK_STREAM, &fd);
+            int rc = pn_connect_addr(c, rip, rport, SOCK_STREAM, &fd);
             if (fd < 0) {
-                aerovm_net_stack_send_tcp(c->stack, rip, rport, gip, gport, 0x14, t->host_iss, seq + 1, 0, NULL, 0);
+                aerovm_net_stack_send_tcp(c->stack, rip, rport, gip, gport, 0x14, t->host_iss, seq + 1U, 0, NULL, 0);
                 pn_close_tcp(t);
                 return true;
             }
@@ -261,16 +309,19 @@ static bool pn_tcp_send(void *user, uint32_t gip, uint16_t gport, uint32_t rip, 
             t->established = (rc == 0);
             if (t->established) {
                 aerovm_net_stack_send_tcp(c->stack, rip, rport, gip, gport, 0x12, t->host_iss, t->guest_next, 65535, NULL, 0);
-                t->host_seq = t->host_iss + 1;
+                t->host_seq = t->host_iss + 1U;
+                t->host_acked = t->host_iss + 1U;
+                t->last_tx_ns = now;
             }
             return true;
         }
         if (!rst) {
-            aerovm_net_stack_send_tcp(c->stack, rip, rport, gip, gport, 0x14, ack, seq + (uint32_t)len + (syn ? 1U : 0U) + (fin ? 1U : 0U), 0, NULL, 0);
+            aerovm_net_stack_send_tcp(c->stack, rip, rport, gip, gport, 0x14, ack,
+                                      seq + (uint32_t)len + (syn ? 1U : 0U) + (fin ? 1U : 0U), 0, NULL, 0);
         }
         return true;
     }
-    t->stamp = pn_now();
+    t->stamp = now;
     t->guest_window = win;
     if (rst) { pn_close_tcp(t); return true; }
 
@@ -281,6 +332,8 @@ static bool pn_tcp_send(void *user, uint32_t gip, uint16_t gport, uint32_t rip, 
             t->guest_next = seq + 1U;
             t->syn_sent = false;
             t->established = true;
+            t->host_acked = t->host_seq;
+            t->last_tx_ns = now;
             aerovm_net_stack_send_tcp(c->stack, rip, rport, gip, gport, 0x10, t->host_seq, t->guest_next, 65535, NULL, 0);
         }
         return true;
@@ -291,16 +344,29 @@ static bool pn_tcp_send(void *user, uint32_t gip, uint16_t gport, uint32_t rip, 
             aerovm_net_stack_send_tcp(c->stack, rip, rport, gip, gport, 0x12, t->host_iss, t->guest_next, 65535, NULL, 0);
         return true;
     }
-    if (ackf && !fin && len == 0) return true;
-    if (len > 0) {
+
+    if (ackf && t->established) {
+        if ((int32_t)(ack - t->host_acked) > 0 && (int32_t)(ack - t->host_seq) <= 0) {
+            t->host_acked = ack;
+            t->dup_acks = 0U;
+            t->last_tx_ns = now;
+        } else if (len == 0U && !fin && ack == t->host_acked && (int32_t)(t->host_seq - t->host_acked) > 0) {
+            if (++t->dup_acks >= 3U) {
+                t->dup_acks = 0U;
+                pn_retransmit_from_acked(c, t, 2U, now);
+            }
+        }
+    }
+
+    if (len > 0U) {
         uint32_t expect = t->guest_next;
         if (seq == expect) {
-            t->guest_next += (uint32_t)len;
-            pn_tcp_queue(t, data, len);
-        } else if ((int32_t)(seq - expect) < 0 && seq + len > expect) {
-            size_t skip = expect - seq;
-            if (skip < len) {
-                pn_tcp_queue(t, data + skip, len - skip);
+            if (pn_tcp_queue(t, data, len)) {
+                t->guest_next += (uint32_t)len;
+            }
+        } else if ((int32_t)(seq - expect) < 0 && (int32_t)(seq + (uint32_t)len - expect) > 0) {
+            size_t skip = (size_t)(expect - seq);
+            if (skip < len && pn_tcp_queue(t, data + skip, len - skip)) {
                 t->guest_next += (uint32_t)(len - skip);
             }
         }
@@ -310,11 +376,16 @@ static bool pn_tcp_send(void *user, uint32_t gip, uint16_t gport, uint32_t rip, 
         }
     }
     if (fin) {
-        t->guest_next++;
-        t->fin_rcvd = true;
-        if (t->established && t->fd >= 0) { pn_tcp_flush(t); shutdown(t->fd, SHUT_WR); }
+        if (seq == t->guest_next || !t->fin_rcvd) {
+            t->guest_next++;
+            t->fin_rcvd = true;
+        }
+        if (t->fd >= 0) { pn_tcp_flush(t); shutdown(t->fd, SHUT_WR); }
         aerovm_net_stack_send_tcp(c->stack, rip, rport, gip, gport, 0x10, t->host_seq, t->guest_next, 65535, NULL, 0);
-        if (t->fin_sent) pn_close_tcp(t);
+    }
+    if (t->fin_sent && t->fin_rcvd && t->host_acked == t->host_seq) {
+        pn_close_tcp(t);
+        return true;
     }
     return true;
 }
@@ -349,8 +420,10 @@ static void pn_poll_hostfwd(pn_ctx_t *c, uint64_t now, uint8_t *buf, size_t buf_
                 t->guest_window = 65535U;
                 t->host_iss = 0x50000000U + (uint32_t)(c->ticks * 6151U + t->remote_port);
                 t->host_seq = t->host_iss + 1U;
+                t->host_acked = t->host_iss;
                 t->stamp = now;
                 t->syn_stamp = now;
+                t->last_tx_ns = now;
                 aerovm_net_stack_send_tcp(c->stack, t->remote_ip, t->remote_port,
                                            t->guest_ip, t->guest_port, 0x02, t->host_iss, 0U, 65535U, NULL, 0U);
             }
@@ -412,14 +485,17 @@ static void pn_poll(void *user) {
             memset(u, 0, sizeof(*u));
             continue;
         }
-        if (u->inbound) continue; /* inbound UDP shares listener fd polled in pn_poll_hostfwd */
+        if (u->inbound) continue;
         for (;;) {
             struct sockaddr_in from;
             socklen_t fl = sizeof(from);
             ssize_t n = recvfrom(u->fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &fl);
             if (n <= 0) break;
             if (fl >= sizeof(struct sockaddr_in)) {
-                u->remote_ip = ntohl(from.sin_addr.s_addr);
+                uint32_t gw_ip = (c->stack != NULL) ? aerovm_net_stack_get_gateway_ip(c->stack) : 0x0A000202U;
+                uint32_t from_ip = ntohl(from.sin_addr.s_addr);
+                if (from_ip == 0x7F000001U && u->remote_ip == gw_ip) from_ip = gw_ip;
+                u->remote_ip = from_ip;
                 u->remote_port = ntohs(from.sin_port);
                 aerovm_net_stack_send_udp(c->stack, u->remote_ip, u->remote_port, u->guest_ip, u->guest_port, buf, (size_t)n);
                 u->stamp = now;
@@ -430,9 +506,10 @@ static void pn_poll(void *user) {
     for (int i = 0; i < PN_MAX_TCP; ++i) {
         pn_tcp_t *t = &c->tcp[i];
         if (!t->used) continue;
-        if (now - t->stamp > 120000000000ULL) { pn_close_tcp(t); continue; }
+        uint64_t idle_limit = (t->fin_sent && t->host_acked == t->host_seq) ? 15000000000ULL : 120000000000ULL;
+        if (now - t->stamp > idle_limit) { pn_close_tcp(t); continue; }
         if (t->inbound && t->syn_sent && !t->established) {
-            if (now - t->syn_stamp >= 200000000ULL) { /* 200 ms SYN retry */
+            if (now - t->syn_stamp >= 200000000ULL) {
                 if (t->syn_retries >= 10U) { pn_close_tcp(t); continue; }
                 t->syn_retries++;
                 t->syn_stamp = now;
@@ -443,6 +520,11 @@ static void pn_poll(void *user) {
             continue;
         }
         if (t->connecting) {
+            if (t->fd < 0 || t->fd >= FD_SETSIZE) {
+                aerovm_net_stack_send_tcp(c->stack, t->remote_ip, t->remote_port, t->guest_ip, t->guest_port, 0x14, t->host_iss, t->guest_next, 0, NULL, 0);
+                pn_close_tcp(t);
+                continue;
+            }
             fd_set wfds, efds;
             FD_ZERO(&wfds); FD_ZERO(&efds); FD_SET(t->fd, &wfds); FD_SET(t->fd, &efds);
             struct timeval tv = {0, 0};
@@ -456,43 +538,90 @@ static void pn_poll(void *user) {
             t->connecting = false;
             t->established = true;
             aerovm_net_stack_send_tcp(c->stack, t->remote_ip, t->remote_port, t->guest_ip, t->guest_port, 0x12, t->host_iss, t->guest_next, 65535, NULL, 0);
-            t->host_seq = t->host_iss + 1;
+            t->host_seq = t->host_iss + 1U;
+            t->host_acked = t->host_iss + 1U;
+            t->last_tx_ns = now;
         }
-        if (!t->established || t->fd < 0) continue;
-        pn_tcp_flush(t);
-        for (;;) {
-            size_t free_fr = aerovm_net_stack_free_frames(c->stack);
-            if (free_fr <= 4U) break;
-            size_t max_bytes = (free_fr - 4U) * 1400U;
-            if (max_bytes > 22400U) max_bytes = 22400U;
-            ssize_t n = recv(t->fd, buf, max_bytes, 0);
-            if (n > 0) {
-                size_t off = 0;
-                while (off < (size_t)n) {
-                    size_t step = (size_t)n - off;
-                    if (step > 1400U) step = 1400U;
-                    if (!aerovm_net_stack_send_tcp(c->stack, t->remote_ip, t->remote_port, t->guest_ip, t->guest_port,
-                                                    0x18, t->host_seq, t->guest_next, 65535, buf + off, step))
-                        break;
-                    t->host_seq += (uint32_t)step;
-                    off += step;
+        if (!t->established) continue;
+        if (t->fd >= 0) pn_tcp_flush(t);
+
+        /* RTO retransmit if guest dropped an in-flight segment or FIN */
+        if ((int32_t)(t->host_seq - t->host_acked) > 0 &&
+            t->last_tx_ns != 0ULL && (now - t->last_tx_ns >= 250000000ULL)) {
+            pn_retransmit_from_acked(c, t, 4U, now);
+        }
+
+        if (t->fd >= 0 && !t->eof_pending && pn_ensure_rx_ring(t)) {
+            for (;;) {
+                size_t free_fr = aerovm_net_stack_free_frames(c->stack);
+                if (free_fr <= 4U) break;
+                uint32_t in_flight = t->host_seq - t->host_acked;
+                uint32_t ring_room = (PN_TCP_RX_CAP - 2048U > in_flight) ? ((PN_TCP_RX_CAP - 2048U) - in_flight) : 0U;
+                uint32_t win_room = ((uint32_t)t->guest_window > in_flight) ? ((uint32_t)t->guest_window - in_flight) : 0U;
+                /* RFC zero-window probe: send 1 byte after 250 ms if guest advertised window 0 */
+                if (win_room == 0U && t->guest_window == 0U && in_flight == 0U &&
+                    (now - t->last_tx_ns >= 250000000ULL) && ring_room > 0U) {
+                    win_room = 1U;
                 }
-                t->stamp = now;
-                continue;
+                if (win_room == 0U || ring_room == 0U) break;
+                size_t max_bytes = (free_fr - 4U) * 1400U;
+                if (max_bytes > 22400U) max_bytes = 22400U;
+                if (max_bytes > (size_t)win_room) max_bytes = (size_t)win_room;
+                if (max_bytes > (size_t)ring_room) max_bytes = (size_t)ring_room;
+                ssize_t n = recv(t->fd, buf, max_bytes, MSG_PEEK);
+                if (n > 0) {
+                    size_t off = 0U;
+                    while (off < (size_t)n) {
+                        size_t step = (size_t)n - off;
+                        if (step > 1400U) step = 1400U;
+                        if (!aerovm_net_stack_send_tcp(c->stack, t->remote_ip, t->remote_port,
+                                                       t->guest_ip, t->guest_port, 0x18U,
+                                                       t->host_seq, t->guest_next, 65535U,
+                                                       buf + off, step)) {
+                            break;
+                        }
+                        for (size_t k = 0U; k < step; ++k) {
+                            t->rx_ring[(t->host_seq + (uint32_t)k) & PN_TCP_RX_MASK] = buf[off + k];
+                        }
+                        t->host_seq += (uint32_t)step;
+                        off += step;
+                    }
+                    if (off > 0U) {
+                        ssize_t consumed = recv(t->fd, buf, off, 0);
+                        (void)consumed;
+                        t->stamp = now;
+                        t->last_tx_ns = now;
+                        if (off == (size_t)n) continue;
+                    }
+                    break;
+                }
+                if (n == 0) {
+                    t->eof_pending = true;
+                    close(t->fd);
+                    t->fd = -1;
+                } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    aerovm_net_stack_send_tcp(c->stack, t->remote_ip, t->remote_port,
+                                               t->guest_ip, t->guest_port, 0x14U,
+                                               t->host_seq, t->guest_next, 0U, NULL, 0U);
+                    pn_close_tcp(t);
+                }
+                break;
             }
-            if (n == 0) {
-                aerovm_net_stack_send_tcp(c->stack, t->remote_ip, t->remote_port, t->guest_ip, t->guest_port,
-                                           0x11, t->host_seq, t->guest_next, 65535, NULL, 0);
-                t->host_seq++;
-                t->fin_sent = true;
-                if (t->fin_rcvd) pn_close_tcp(t);
-                else { close(t->fd); t->fd = -1; t->established = false; }
-            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-                aerovm_net_stack_send_tcp(c->stack, t->remote_ip, t->remote_port, t->guest_ip, t->guest_port,
-                                           0x14, t->host_seq, t->guest_next, 0, NULL, 0);
-                pn_close_tcp(t);
+        }
+
+        if (t != NULL && t->used && t->eof_pending && !t->fin_sent) {
+            if (aerovm_net_stack_free_frames(c->stack) > 2U) {
+                if (aerovm_net_stack_send_tcp(c->stack, t->remote_ip, t->remote_port,
+                                              t->guest_ip, t->guest_port, 0x11U,
+                                              t->host_seq, t->guest_next, 65535U, NULL, 0U)) {
+                    t->host_seq++;
+                    t->fin_sent = true;
+                    t->last_tx_ns = now;
+                    if (t->fin_rcvd && t->host_acked == t->host_seq) {
+                        pn_close_tcp(t);
+                    }
+                }
             }
-            break;
         }
     }
 }

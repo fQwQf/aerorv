@@ -22,3 +22,6 @@ Thumbs.db
 .vscode/
 .idea/
 compile_commands.json
+
+__pycache__/
+*.py[cod]

@@ -98,12 +98,14 @@ static void vnet_flush_rx(aerovm_virtio_net_t *n) {
     for (uint32_t it = 0; it < maxit; ++it) {
         if (!n->backend->has_rx(n->backend->user)) break;
         if (rx->last_avail_idx == ovq_rd16(n->machine, rx->avail_addr + 2ULL)) break;
-        uint8_t frame[65536];
-        size_t flen = n->backend->poll_rx ? n->backend->poll_rx(n->backend->user, frame, sizeof(frame)) : 0U;
-        if (flen == 0U) break;
         uint32_t head = 0;
         if (!ovq_next_avail(n->machine, rx, &head)) {
-            /* no guest buffer: backend should requeue or drop; drop for simple interface */
+            break;
+        }
+        uint8_t frame[65536];
+        size_t flen = n->backend->poll_rx ? n->backend->poll_rx(n->backend->user, frame, sizeof(frame)) : 0U;
+        if (flen == 0U) {
+            rx->last_avail_idx--;
             break;
         }
         aerovm_vdesc_t descs[256];

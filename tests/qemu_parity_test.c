@@ -730,9 +730,248 @@ static void test_vnc_and_sdl2_frontends(void) {
 }
 #endif /* !AEROVM_MINIMAL */
 
+
+/* ============================================================================
+ * 5. Wave-10 Regression Suite:
+ *    - VirtIO-FS & VirtIO-9P `.` relative root + FORTIFY_SOURCE=3 realpath safety
+ *    - Outbound User-Mode NAT 512 KiB TCP sliding-window download under tight RCV.WND
+ *    - 4-Hart SMP Main-Thread `host_poll` affinity + clean stop wakeup from unbounded WFI
+ * ========================================================================== */
+static void test_virtio_fs_dot_and_fortify(void) {
+    aerovm_machine_t *m = aerovm_create(0x80000000ULL, 16ULL * 1024ULL * 1024ULL, 1U);
+    assert(m != NULL);
+    aerovm_plic_t *plic = aerovm_plic_create(1U);
+    aerovm_virtio_fs_t *vfs_dot = aerovm_virtio_fs_create(m, plic, 14, AEROVM_VIRTIO_FS_BASE_ADDR, ".", "host", false);
+    aerovm_virtio_9p_t *p9_dot  = aerovm_virtio_9p_create(m, plic, 15, AEROVM_VIRTIO_9P_BASE_ADDR, "./", "host9p", false);
+    assert(vfs_dot != NULL && p9_dot != NULL);
+    aerovm_virtio_9p_destroy(p9_dot);
+    aerovm_virtio_fs_destroy(vfs_dot);
+    aerovm_plic_destroy(plic);
+    aerovm_destroy(m);
+}
+
+typedef struct {
+    int listen_fd;
+    const uint8_t *payload;
+    size_t len;
+} nat_srv_ctx_t;
+
+static void *nat_srv_worker(void *arg) {
+    nat_srv_ctx_t *ctx = (nat_srv_ctx_t *)arg;
+    struct sockaddr_in ca;
+    socklen_t cl = sizeof(ca);
+    int cfd = accept(ctx->listen_fd, (struct sockaddr *)&ca, &cl);
+    if (cfd < 0) return NULL;
+    size_t off = 0U;
+    while (off < ctx->len) {
+        ssize_t n = send(cfd, ctx->payload + off, ctx->len - off, 0);
+        if (n > 0) {
+            off += (size_t)n;
+        } else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct timespec ts = {0, 1000000L};
+            nanosleep(&ts, NULL);
+        } else {
+            break;
+        }
+    }
+    shutdown(cfd, SHUT_WR);
+    close(cfd);
+    return NULL;
+}
+
+static void send_guest_tcp_pkt(aerovm_net_stack_t *ns, uint16_t sport, uint16_t dport,
+                               uint32_t seq, uint32_t ack, uint8_t flags, uint16_t win) {
+    uint8_t tcp[20];
+    memset(tcp, 0, sizeof(tcp));
+    wr16_be(tcp + 0, sport);
+    wr16_be(tcp + 2, dport);
+    wr32_be(tcp + 4, seq);
+    wr32_be(tcp + 8, ack);
+    tcp[12] = 0x50U;
+    tcp[13] = flags;
+    wr16_be(tcp + 14, win);
+    uint8_t ph[12];
+    wr32_be(ph + 0, 0x0A00020FU);
+    wr32_be(ph + 4, 0x0A000202U);
+    ph[8] = 0; ph[9] = 6; wr16_be(ph + 10, 20U);
+    uint32_t psum = (uint32_t)(~ip_csum(ph, 12, 0) & 0xFFFFU);
+    wr16_be(tcp + 16, ip_csum(tcp, 20, psum));
+    uint8_t gframe[128];
+    size_t gflen = build_guest_l4_frame(gframe, 6U, 0x0A00020FU, 0x0A000202U, tcp, 20U);
+    assert(aerovm_net_stack_handle_frame(ns, gframe, gflen) == gflen);
+}
+
+static void test_outbound_nat_sliding_window_download(void) {
+    const size_t total_len = 512U * 1024U; /* 512 KiB = 8x full 64 KiB unscaled TCP window */
+    uint8_t *src_buf = (uint8_t *)malloc(total_len);
+    uint8_t *dst_buf = (uint8_t *)calloc(1U, total_len);
+    assert(src_buf != NULL && dst_buf != NULL);
+    uint32_t prng = 0xA2005EEDU;
+    for (size_t i = 0; i < total_len; ++i) {
+        prng = prng * 1664525U + 1013904223U;
+        src_buf[i] = (uint8_t)(prng >> 16);
+    }
+
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(lfd >= 0);
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = 0;
+    assert(bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+    assert(listen(lfd, 1) == 0);
+    socklen_t sl = sizeof(sa);
+    assert(getsockname(lfd, (struct sockaddr *)&sa, &sl) == 0);
+    uint16_t srv_port = ntohs(sa.sin_port);
+
+    nat_srv_ctx_t sctx = { .listen_fd = lfd, .payload = src_buf, .len = total_len };
+    pthread_t sth;
+    assert(pthread_create(&sth, NULL, nat_srv_worker, &sctx) == 0);
+
+    static const uint8_t g_mac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
+    aerovm_net_stack_t *ns = aerovm_net_stack_create(NULL, NULL);
+    assert(ns != NULL);
+    aerovm_net_stack_set_macs(ns, g_mac, NULL);
+    assert(aerovm_net_stack_attach_host_network(ns));
+    aerovm_net_backend_t *be = aerovm_net_stack_backend(ns);
+
+    /* Guest connects 10.0.2.15:49152 -> 10.0.2.2:srv_port with tight 8,192-byte window */
+    const uint16_t gport = 49152U;
+    uint32_t g_seq = 50000U;
+    send_guest_tcp_pkt(ns, gport, srv_port, g_seq, 0U, 0x02U /* SYN */, 8192U);
+
+    uint8_t frame[1600];
+    uint32_t h_next = 0U;
+    bool synack_ok = false;
+    for (int iter = 0; iter < 500 && !synack_ok; ++iter) {
+        be->poll(be->user);
+        while (aerovm_net_stack_has_frame(ns)) {
+            size_t flen = aerovm_net_stack_pop_frame(ns, frame, sizeof(frame));
+            if (flen >= 54U && frame[23] == 6U && (frame[34 + 13] & 0x12U) == 0x12U) {
+                h_next = rd32_be(frame + 38) + 1U;
+                g_seq += 1U;
+                send_guest_tcp_pkt(ns, gport, srv_port, g_seq, h_next, 0x10U /* ACK */, 8192U);
+                synack_ok = true;
+                break;
+            }
+        }
+        if (!synack_ok) { struct timespec ts = {0, 1000000L}; nanosleep(&ts, NULL); }
+    }
+    assert(synack_ok);
+
+    size_t rcvd = 0U;
+    bool fin_ok = false;
+    for (int iter = 0; iter < 20000 && !fin_ok; ++iter) {
+        be->poll(be->user);
+        bool ack_needed = false;
+        while (aerovm_net_stack_has_frame(ns)) {
+            size_t flen = aerovm_net_stack_pop_frame(ns, frame, sizeof(frame));
+            if (flen < 54U || frame[23] != 6U) continue;
+            uint16_t ip_tot = rd16_be(frame + 16);
+            uint8_t ihl = (uint8_t)((frame[14] & 0x0FU) * 4U);
+            uint8_t doff = (uint8_t)((frame[14 + ihl + 12] >> 4) * 4U);
+            uint8_t tflags = frame[14 + ihl + 13];
+            uint32_t seq = rd32_be(frame + 14 + ihl + 4);
+            size_t plen = (size_t)ip_tot - ihl - doff;
+            const uint8_t *pdata = frame + 14 + ihl + doff;
+            if (seq == h_next && plen > 0U) {
+                assert(rcvd + plen <= total_len);
+                memcpy(dst_buf + rcvd, pdata, plen);
+                rcvd += plen;
+                h_next += (uint32_t)plen;
+                ack_needed = true;
+            }
+            if ((tflags & 0x01U) != 0U && seq + (uint32_t)plen == h_next) {
+                h_next += 1U;
+                fin_ok = true;
+                ack_needed = true;
+            }
+        }
+        if (ack_needed) {
+            /* Periodically advertise a 0 window once mid-stream to verify zero-window probe too! */
+            uint16_t adv_win = (rcvd >= 65536U && rcvd < 66936U && (iter & 3) == 0) ? 0U : 8192U;
+            send_guest_tcp_pkt(ns, gport, srv_port, g_seq, h_next,
+                               fin_ok ? 0x11U /* FIN+ACK */ : 0x10U /* ACK */, adv_win);
+        } else {
+            struct timespec ts = {0, 500000L};
+            nanosleep(&ts, NULL);
+        }
+    }
+    assert(fin_ok && rcvd == total_len);
+    assert(memcmp(src_buf, dst_buf, total_len) == 0);
+
+    pthread_join(sth, NULL);
+    close(lfd);
+    aerovm_net_stack_destroy(ns);
+    free(dst_buf);
+    free(src_buf);
+}
+
+typedef struct {
+    pthread_t main_thread;
+    aerovm_control_t *ctl;
+    int poll_calls;
+    int wrong_thread_calls;
+} smp_poll_check_t;
+
+static void smp_host_poll_cb(void *user) {
+    smp_poll_check_t *chk = (smp_poll_check_t *)user;
+    if (!pthread_equal(pthread_self(), chk->main_thread)) {
+        __atomic_fetch_add(&chk->wrong_thread_calls, 1, __ATOMIC_RELAXED);
+    }
+    int n = __atomic_add_fetch(&chk->poll_calls, 1, __ATOMIC_RELAXED);
+    if (n >= 6) {
+        aerovm_control_request_stop(chk->ctl);
+    }
+}
+
+static void test_smp_main_thread_host_poll_and_wfi_stop(void) {
+    /* 4-hart SMP machine where all 4 harts execute unbounded WFI loop (`wfi; j -4`) */
+    aerovm_machine_t *m = aerovm_create(0x80000000ULL, 16ULL * 1024ULL * 1024ULL, 4U);
+    assert(m != NULL);
+    const uint32_t wfi_loop[2] = { 0x10500073U /* wfi */, 0xFFDFF06FU /* jal x0, -4 */ };
+    assert(aerovm_ram_write(m, 0x80000000ULL, wfi_loop, sizeof(wfi_loop)));
+    for (uint32_t h = 0U; h < 4U; ++h) {
+        aerovm_reset(m, h, 0x80000000ULL);
+        aerovm_set_hart_state(m, h, 2 /* STARTED */);
+    }
+
+    aerovm_control_options_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.max_steps = INT64_MAX;
+    cfg.wfi_wait = true;
+    cfg.live_wallclock = true;
+    cfg.interactive_wait = true;
+    aerovm_control_t *ctl = aerovm_control_create(m, &cfg);
+    assert(ctl != NULL);
+
+    smp_poll_check_t chk = {
+        .main_thread = pthread_self(),
+        .ctl = ctl,
+        .poll_calls = 0,
+        .wrong_thread_calls = 0,
+    };
+    aerovm_control_set_host_poll(ctl, smp_host_poll_cb, &chk);
+
+    aerovm_control_result_t res;
+    int rc = aerovm_control_run(ctl, &res);
+    assert(rc == 0);
+    assert(chk.poll_calls >= 6);
+    assert(chk.wrong_thread_calls == 0);
+
+    aerovm_control_destroy(ctl);
+    aerovm_destroy(m);
+}
+
 int main(void) {
     test_virtio_fs_and_9p();
+    test_virtio_fs_dot_and_fortify();
     test_inbound_hostfwd();
+    test_outbound_nat_sliding_window_download();
+    test_smp_main_thread_host_poll_and_wfi_stop();
     test_gdb_rsp_stub();
 #if !defined(AEROVM_MINIMAL)
     test_vnc_and_sdl2_frontends();

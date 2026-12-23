@@ -38,6 +38,9 @@ make test
 | **RV64 Linux + SSH 转发 + 内置 VNC** | `./build/aerovm --kernel Image --drive rootfs.ext4 --virtio-net --hostfwd tcp::2222-:22 --fb 1024x768 --vnc :0` | 宿主机 `ssh -p 2222 root@127.0.0.1` 或 VNC 连接 `:5900` |
 | **多架构 GDB 远程单步调试** | `./build/aerovm --kernel vmlinux -s -S` | 自动匹配 `riscv64-*-gdb` 或 `loongarch64-*-gdb` 目标寄存器 XML |
 | **加载外部 `.dtb` 与 `.so` SoC 插件** | `./build/aerovm --plugin ./my_soc.so --board-dtb ./my_board.dtb --kernel Image` | 主程序零重编译；脚手架见 `examples/soc_plugin_template/` |
+| **一键构建并启动 XFCE4 桌面系统** | `python3 tools/build_desktop_vm.py && ./build/aerovm --harts 4 --ram 0x80000000 --rtc --virtio-net --virtio-fs .:host --kernel gui_vm/Image --initrd gui_vm/initramfs.cpio --drive gui_vm/desktop.ext4 --bootargs "console=tty0 console=ttyS0,115200 rdinit=/init" --fb 1280x800 --display sdl` | 自动构建 Alpine XFCE4 桌面镜像并挂载当前目录到 `/mnt/host` |
+
+> **交互退出快捷键**：在客户机内执行 `poweroff`；或在 SDL2 桌面窗口点击右上角关闭按钮 `[X]` / 按 **`Ctrl+Alt+Q`**；或在终端按 **`Ctrl-A x`**（QEMU 风格，`Ctrl-A h` 查看帮助）、**`Ctrl-]`** 或 **1 秒内连按 3 次 `Ctrl-C`** 即可安全退出。
 
 ## 单二进制双架构体积实测（对比 QEMU）
 

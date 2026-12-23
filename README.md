@@ -82,3 +82,8 @@ aerovm/
 **AeroVM** originated from the pure-C11 native execution engine initially developed inside [**`opencomputers-riscv`**](https://github.com/Lone-Air/opencomputers-riscv), created by [**Lone-Air**](https://github.com/Lone-Air), and evolved into a standalone, zero-dependency multi-architecture (`RISC-V` & `LoongArch64`) JIT VMM preserving the full dual-author Git commit lineage.
 
 Released under the [MIT License](LICENSE) (`Copyright (c) 2026 Lone-Air and AeroVM contributors`).
+
+### Graphical Desktop Quickstart & Clean Exit Shortcuts
+
+- **One-click XFCE4 Desktop Image**: Run `python3 tools/build_desktop_vm.py` to build an Alpine Linux 3.21 XFCE4 graphical image under `gui_vm/`, then launch with `--fb 1280x800 --display sdl` (or `--vnc :0`).
+- **Clean Exit Paths**: Run `poweroff` inside the guest; click the SDL2 window close button `[X]` or press **`Ctrl+Alt+Q`**; or press **`Ctrl-A x`** (`Ctrl-A h` for help), **`Ctrl-]`**, or **`3x Ctrl-C`** (within 1s) in the terminal.

@@ -215,4 +215,86 @@ sout=$("$cli" --sbi-impl-id=12 --plugin "$tmp/cli_jit_ext.so" --jit-stats --supe
 grep -q "tier1_zero_exit=2 tier2_platform=3" "$tmp/sbi_stats.txt" || { echo "CLI SBI fastpath stat mismatch" >&2; cat "$tmp/sbi_stats.txt" >&2; exit 1; }
 echo "CLI_SBI_V3_CONFORMANCE_OK"
 make -s -C examples/soc_plugin_template test clean AEROVM_CLI="$(cd "$(dirname "$cli")" && pwd)/$(basename "$cli")"
+
+# Wave-10 CLI regression checks:
+# 1) `--virtio-fs .:host` + `--9p .:host9p` single-char path parsing & FORTIFY_SOURCE=3 realpath
+# 2) `--kernel` transparent gzip decompression (.bin.gz)
+# 3) 4-hart SMP interactive PTY `Ctrl-A x` clean exit from unbounded WFI
+python3 - "$cli" "$tmp" << 'PYW10'
+import gzip, os, pty, select, struct, subprocess, sys, time
+
+cli, tmp = sys.argv[1], sys.argv[2]
+
+# A. Gzipped RISC-V Linux Image header (`RSC\x05`) + `.:host` + `--9p .:host9p`
+prog = [
+    0x100002b7, # lui  x5, 0x10000 (UART 0x10000000)
+    0x04700313, # addi x6, x0, 71 ('G')
+    0x00628023, # sb   x6, 0(x5)
+    0x535258b7, # lui  a7, 0x53525 (0x53525000)
+    0x35488893, # addi a7, a7, 0x354 (SRST 0x53525354)
+    0x00000813, # addi a6, x0, 0
+    0x00000513, # addi a0, x0, 0 (shutdown)
+    0x00000593, # addi a1, x0, 0
+    0x00000073, # ecall
+]
+hdr = bytearray(64)
+struct.pack_into("<I", hdr, 0x00, 0x0400006F)      # jal x0, +64
+struct.pack_into("<Q", hdr, 0x08, 0x200000)        # text_offset = 2 MiB
+struct.pack_into("<Q", hdr, 0x10, 4096)            # image_size
+hdr[0x38:0x3C] = b"RSC\x05"                       # RISC-V Linux Image magic
+gz_kern = os.path.join(tmp, "vmlinuz_mini.gz")
+with gzip.open(gz_kern, "wb") as f:
+    f.write(bytes(hdr) + b"".join(struct.pack("<I", w) for w in prog))
+
+res = subprocess.run(
+    [cli, "--no-interactive", "--harts", "2", "--supervisor",
+     "--virtio-fs", ".:host", "--9p", ".:host9p", "--kernel", gz_kern],
+    capture_output=True, text=True, timeout=10
+)
+assert res.returncode == 0 and res.stdout == "G", f"gzip kernel / .:host failed: rc={res.returncode} out={res.stdout!r} err={res.stderr!r}"
+
+# B. 4-hart SMP unbounded WFI exited via PTY `Ctrl-A x` (`\x01x`)
+wfi_prog = [
+    0x100002b7, # lui  x5, 0x10000
+    0x05700313, # addi x6, x0, 87 ('W')
+    0x00628023, # sb   x6, 0(x5)
+    0x10500073, # wfi
+    0xffdff06f, # jal  x0, -4
+]
+wfi_bin = os.path.join(tmp, "wfi4.bin")
+with open(wfi_bin, "wb") as f:
+    f.write(bytes(hdr) + b"".join(struct.pack("<I", w) for w in wfi_prog))
+
+mfd, sfd = pty.openpty()
+proc = subprocess.Popen(
+    [cli, "--harts", "4", "--max-steps", "0x7fffffffffffffff", "--supervisor", "--kernel", wfi_bin],
+    stdin=sfd, stdout=sfd, stderr=sfd, close_fds=True
+)
+os.close(sfd)
+buf = bytearray()
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    r, _, _ = select.select([mfd], [], [], 0.05)
+    if r:
+        chunk = os.read(mfd, 1024)
+        if chunk:
+            buf.extend(chunk)
+            if b"W" in buf:
+                break
+assert b"W" in buf, f"Did not see 'W' from 4-hart WFI guest: {buf!r}"
+time.sleep(0.05)
+os.write(mfd, b"\x01x")
+end = time.monotonic() + 3.0
+while proc.poll() is None and time.monotonic() < end:
+    r, _, _ = select.select([mfd], [], [], 0.05)
+    if r:
+        try:
+            os.read(mfd, 1024)
+        except OSError:
+            break
+os.close(mfd)
+rc = proc.wait(timeout=2.0)
+assert rc == 0, f"4-hart PTY Ctrl-A x expected rc=0, got {rc}"
+PYW10
+echo "CLI_WAVE10_DOT_FS_GZIP_SMP_EXIT_OK"
 echo "CLI_SMOKE_TEST_OK"

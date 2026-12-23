@@ -146,6 +146,7 @@ aerovm_sdl_frontend_t *aerovm_sdl_frontend_create(aerovm_control_t *control,
 void aerovm_sdl_frontend_destroy(aerovm_sdl_frontend_t *ui);
 void aerovm_sdl_frontend_poll(aerovm_sdl_frontend_t *ui);
 bool aerovm_sdl_frontend_write_audio(aerovm_sdl_frontend_t *ui, const void *pcm_s16le, size_t bytes);
+void aerovm_sdl_frontend_set_audio_active(aerovm_sdl_frontend_t *ui, bool active);
 
 
 #ifdef __cplusplus

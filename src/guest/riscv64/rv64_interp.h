@@ -211,7 +211,7 @@ mmio_handoff:
         aerovm_vm_core_t *fam = ctx->machine;
         uint64_t fbase = (fam != NULL) ? __atomic_load_n(&fam->fast_uart_base, __ATOMIC_ACQUIRE) : 0ULL;
         if (RV_UNLIKELY(fbase != 0ULL) &&
-            pa == fbase + 5ULL && width <= 4 && !is_fp &&
+            pa == fbase + 5ULL && width == 1 && !is_fp &&
             __atomic_load_n(&fam->fast_uart_rx_pending, __ATOMIC_ACQUIRE) == 0U) {
             *out_val = 0x60ULL; /* LSR_THRE | LSR_TEMT */
             return STEP_OK;
@@ -355,7 +355,7 @@ mmio_handoff:
         aerovm_vm_core_t *fam = ctx->machine;
         uint64_t fbase = (fam != NULL) ? __atomic_load_n(&fam->fast_uart_base, __ATOMIC_ACQUIRE) : 0ULL;
         if (RV_UNLIKELY(fbase != 0ULL) &&
-            pa == fbase &&
+            pa == fbase && width <= 4 &&
             __atomic_load_n(&fam->fast_uart_tx_enabled, __ATOMIC_ACQUIRE) != 0U) {
             invalidate_reservation(ctx, pa, (uint64_t)width);
             if (RV_LIKELY(fast_uart_tx_append(fam, (uint8_t)val))) {

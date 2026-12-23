@@ -198,7 +198,11 @@ bool aerovm_pci_bus_attach(aerovm_pci_bus_t *bus, int slot, aerovm_pci_device_t 
 aerovm_pci_device_t *aerovm_pci_bus_detach(aerovm_pci_bus_t *bus, int slot) {
     if (!bus || slot <= 0 || slot >= AEROVM_PCI_MAX_SLOTS) return NULL;
     aerovm_pci_device_t *d = bus->slots[slot];
-    if (d) { d->bus = NULL; d->slot = -1; bus->slots[slot] = NULL; aerovm_pci_bus_update_intx(bus); }
+    if (d) {
+        pci_wr16(d->config + PCI_COMMAND_REG, 0);
+        if (d->ops && d->ops->config_changed) d->ops->config_changed(d->ctx, PCI_COMMAND_REG, 2U);
+        d->bus = NULL; d->slot = -1; bus->slots[slot] = NULL; aerovm_pci_bus_update_intx(bus);
+    }
     return d;
 }
 aerovm_pci_device_t *aerovm_pci_bus_get_device(aerovm_pci_bus_t *bus, int slot) {
@@ -333,6 +337,7 @@ static void pci_ecam_dev_reset(void *base) {
         }
         d->intx_asserted = false;
         if (d->ops && d->ops->reset) d->ops->reset(d->ctx);
+        if (d->ops && d->ops->config_changed) d->ops->config_changed(d->ctx, 0, 64U);
     }
     aerovm_pci_bus_update_intx(bus);
 }
@@ -366,6 +371,7 @@ void aerovm_pci_bus_destroy(aerovm_pci_bus_t *bus) {
     free(host);
     free(bus);
 }
+aerovm_machine_t *aerovm_pci_bus_machine(const aerovm_pci_bus_t *bus) { return bus ? bus->machine : NULL; }
 aerovm_device_t *aerovm_pci_bus_ecam_device(aerovm_pci_bus_t *bus) { return bus ? &bus->ecam_dev : NULL; }
 aerovm_device_t *aerovm_pci_bus_mmio_device(aerovm_pci_bus_t *bus) { return bus ? &bus->mmio_dev : NULL; }
 aerovm_device_t *aerovm_pci_bus_io_device(aerovm_pci_bus_t *bus) { return bus ? &bus->io_dev : NULL; }

@@ -30,6 +30,7 @@
 
 struct aerovm_uart {
     aerovm_device_t dev;
+    aerovm_machine_t *machine;
     aerovm_plic_t *plic;
     int irq;
     uint8_t *rx_buf;
@@ -57,7 +58,21 @@ static inline void uart_unlock(aerovm_uart_t *u) {
     __atomic_store_n(&u->lock, 0, __ATOMIC_RELEASE);
 }
 
+static inline bool uart_fast_tx_safe_locked(const aerovm_uart_t *u) {
+    return (u->lcr & UART_LCR_DLAB) == 0 && (u->mcr & UART_MCR_LOOP) == 0 &&
+           (u->ier & UART_IER_THR_EMPTY) == 0;
+}
+
+static inline void uart_sync_fast_state_locked(aerovm_uart_t *u) {
+    if (u->machine != NULL) {
+        aerovm_machine_set_fast_uart_state(u->machine, u,
+                                           uart_fast_tx_safe_locked(u),
+                                           u->rx_count > 0U);
+    }
+}
+
 static void uart_update_irq_locked(aerovm_uart_t *u) {
+    uart_sync_fast_state_locked(u);
     if (u->plic == NULL) return;
     bool rx_pending = ((u->ier & UART_IER_RX_AVAILABLE) != 0) && u->rx_count > 0U;
     bool tx_pending = ((u->ier & UART_IER_THR_EMPTY) != 0) && u->tx_irq_pending;
@@ -150,6 +165,31 @@ static bool uart_enqueue_tx_locked(aerovm_uart_t *u, int b) {
            u->tx_count >= UART_TX_BUFFER_SIZE - 1024U;
 }
 
+void aerovm_uart_flush_fast_tx(aerovm_uart_t *u) {
+    if (u == NULL || u->machine == NULL) return;
+    uint8_t chunk[512];
+    for (;;) {
+        size_t n = aerovm_machine_drain_fast_uart_tx(u->machine, chunk, sizeof(chunk));
+        if (n == 0U) break;
+        bool query_triggered = false;
+        uart_lock(u);
+        for (size_t i = 0U; i < n; ++i) {
+            if (uart_enqueue_tx_locked(u, (int)chunk[i])) query_triggered = true;
+        }
+        if (query_triggered) u->query_event = true;
+        u->state_version++;
+        aerovm_uart_tx_fn tx_fn = u->tx_fn;
+        void *tx_user = u->tx_user;
+        aerovm_uart_query_fn query_fn = u->query_fn;
+        void *query_user = u->query_user;
+        uart_unlock(u);
+        if (tx_fn != NULL) {
+            for (size_t i = 0U; i < n; ++i) tx_fn(tx_user, chunk[i]);
+        }
+        if (query_triggered && query_fn != NULL) query_fn(query_user);
+    }
+}
+
 static uint64_t uart_read_op(void *ctx, uint64_t offset, uint32_t width) {
     (void)width;
     aerovm_uart_t *u = (aerovm_uart_t *)ctx;
@@ -210,6 +250,7 @@ static uint64_t uart_read_op(void *ctx, uint64_t offset, uint32_t width) {
 static void uart_write_op(void *ctx, uint64_t offset, uint32_t width, uint64_t value) {
     (void)width;
     aerovm_uart_t *u = (aerovm_uart_t *)ctx;
+    aerovm_uart_flush_fast_tx(u);
     uint8_t tx_ch = 0;
     bool have_tx = false;
     bool query_triggered = false;
@@ -258,8 +299,8 @@ static void uart_write_op(void *ctx, uint64_t offset, uint32_t width, uint64_t v
             }
             uart_update_irq_locked(u);
             break;
-        case UART_REG_LCR: u->lcr = v; break;
-        case UART_REG_MCR: u->mcr = v & 0x1F; break;
+        case UART_REG_LCR: u->lcr = v; uart_sync_fast_state_locked(u); break;
+        case UART_REG_MCR: u->mcr = v & 0x1F; uart_sync_fast_state_locked(u); break;
         case UART_REG_SCR: u->scr = v; break;
         default: break;
         }
@@ -277,6 +318,10 @@ static void uart_write_op(void *ctx, uint64_t offset, uint32_t width, uint64_t v
 
 static void uart_reset_op(void *ctx) {
     aerovm_uart_t *u = (aerovm_uart_t *)ctx;
+    if (u->machine != NULL) {
+        uint8_t discard[256];
+        while (aerovm_machine_drain_fast_uart_tx(u->machine, discard, sizeof(discard)) > 0U) {}
+    }
     uart_lock(u);
     u->rx_head = u->rx_tail = u->rx_count = 0;
     u->tx_head = u->tx_tail = u->tx_count = 0;
@@ -295,11 +340,16 @@ static void uart_reset_op(void *ctx) {
     uart_unlock(u);
 }
 
+static void uart_tick_op(void *ctx, uint64_t now_ns) {
+    (void)now_ns;
+    aerovm_uart_flush_fast_tx((aerovm_uart_t *)ctx);
+}
+
 static const aerovm_device_ops_t k_uart_ops = {
     .read = uart_read_op,
     .write = uart_write_op,
     .reset = uart_reset_op,
-    .tick = NULL,
+    .tick = uart_tick_op,
 };
 
 aerovm_uart_t *aerovm_uart_create(aerovm_plic_t *plic, int irq, uint64_t base_addr) {
@@ -325,8 +375,48 @@ aerovm_uart_t *aerovm_uart_create(aerovm_plic_t *plic, int irq, uint64_t base_ad
     return u;
 }
 
+static void uart_fast_flush_cb(void *ctx) {
+    aerovm_uart_flush_fast_tx((aerovm_uart_t *)ctx);
+}
+
+static void uart_fast_unbind_cb(void *ctx) {
+    aerovm_uart_t *u = (aerovm_uart_t *)ctx;
+    if (u == NULL) return;
+    uart_lock(u);
+    u->machine = NULL;
+    uart_unlock(u);
+}
+
+void aerovm_uart_bind_machine(aerovm_uart_t *uart, aerovm_machine_t *machine) {
+    if (uart == NULL || machine == NULL) return;
+    uart_lock(uart);
+    bool tx_safe = uart_fast_tx_safe_locked(uart);
+    bool rx_pend = uart->rx_count > 0U;
+    uint64_t base = uart->dev.base;
+    if (aerovm_machine_bind_fast_uart(machine, base, tx_safe, rx_pend,
+                                      uart_fast_flush_cb, uart_fast_unbind_cb, uart)) {
+        uart->machine = machine;
+    }
+    uart_unlock(uart);
+}
+
+void aerovm_uart_unbind_machine(aerovm_uart_t *uart, aerovm_machine_t *machine) {
+    if (uart == NULL) return;
+    aerovm_uart_flush_fast_tx(uart);
+    uart_lock(uart);
+    if (uart->machine == machine && machine != NULL) {
+        aerovm_machine_unbind_fast_uart(machine, uart);
+        uart->machine = NULL;
+    }
+    uart_unlock(uart);
+}
+
 void aerovm_uart_destroy(aerovm_uart_t *uart) {
     if (uart == NULL) return;
+    if (uart->machine != NULL) {
+        aerovm_machine_unbind_fast_uart(uart->machine, uart);
+        uart->machine = NULL;
+    }
     free(uart->rx_buf);
     free(uart->tx_buf);
     free(uart);
@@ -410,6 +500,7 @@ size_t aerovm_uart_rx_count(const aerovm_uart_t *uart) {
 size_t aerovm_uart_tx_count(const aerovm_uart_t *uart) {
     if (uart == NULL) return 0U;
     aerovm_uart_t *u = (aerovm_uart_t *)uart;
+    aerovm_uart_flush_fast_tx(u);
     uart_lock(u);
     size_t n = u->tx_count;
     uart_unlock(u);
@@ -427,6 +518,7 @@ size_t aerovm_uart_available_rx_space(const aerovm_uart_t *uart) {
 
 size_t aerovm_uart_drain_tx(aerovm_uart_t *uart, void *dst, size_t cap) {
     if (uart == NULL) return 0U;
+    aerovm_uart_flush_fast_tx(uart);
     uart_lock(uart);
     size_t n = uart->tx_count;
     if (n > cap) n = cap;
@@ -473,6 +565,7 @@ uint64_t aerovm_uart_state_version(const aerovm_uart_t *uart) {
 
 void aerovm_uart_sbi_putchar(aerovm_uart_t *uart, uint8_t ch) {
     if (uart == NULL) return;
+    aerovm_uart_flush_fast_tx(uart);
     bool query_triggered = false;
     uart_lock(uart);
     query_triggered = uart_enqueue_tx_locked(uart, (int)ch);
@@ -491,6 +584,7 @@ int aerovm_uart_sbi_getchar(aerovm_uart_t *uart) {
 bool aerovm_uart_is_rx_irq_enabled(const aerovm_uart_t *uart) { return uart && (uart->ier & UART_IER_RX_AVAILABLE) != 0; }
 bool aerovm_uart_host_write(aerovm_uart_t *u, const void *data, size_t len) {
     if (!u || (!data && len)) return false;
+    aerovm_uart_flush_fast_tx(u);
     const uint8_t *p = (const uint8_t *)data; bool query = false;
     uart_lock(u);
     for (size_t i = 0; i < len; ++i) if (uart_enqueue_tx_locked(u, p[i])) query = true;
@@ -509,6 +603,7 @@ bool aerovm_uart_take_query_event(aerovm_uart_t *u) {
 bool aerovm_uart_export_state(const aerovm_uart_t *cu, aerovm_uart_state_t *out) {
     if (!cu || !out) return false;
     aerovm_uart_t *u = (aerovm_uart_t *)cu;
+    aerovm_uart_flush_fast_tx(u);
     memset(out, 0, sizeof(*out));
     uart_lock(u);
     out->ier = u->ier; out->lcr = u->lcr; out->mcr = u->mcr; out->scr = u->scr; out->dll = u->dll; out->dlm = u->dlm;
@@ -524,6 +619,10 @@ bool aerovm_uart_export_state(const aerovm_uart_t *cu, aerovm_uart_state_t *out)
 void aerovm_uart_state_free(aerovm_uart_state_t *state) { if (!state) return; free(state->rx_data); free(state->tx_data); memset(state, 0, sizeof(*state)); }
 bool aerovm_uart_import_state(aerovm_uart_t *u, const aerovm_uart_state_t *state) {
     if (!u || !state) return false;
+    if (u->machine != NULL) {
+        uint8_t discard[256];
+        while (aerovm_machine_drain_fast_uart_tx(u->machine, discard, sizeof(discard)) > 0U) {}
+    }
     uart_lock(u);
     u->rx_head = u->rx_tail = u->rx_count = 0;
     u->tx_head = u->tx_tail = u->tx_count = 0;

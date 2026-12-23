@@ -11,6 +11,8 @@ struct aerovm_audio_channel {
     ac_ring_t pb, cap;
     bool pb_active, cap_active, closed;
     uint32_t capacity_frames;
+    bool has_bound_host;
+    aerovm_audio_host_t bound_host;
 };
 static void ac_ring_reset(ac_ring_t *r) { r->head = r->count = 0; r->phase = 0.0; r->phase_valid = false; }
 static void ac_ring_free(ac_ring_t *r) { free(r->data); r->data = NULL; }
@@ -42,13 +44,57 @@ void aerovm_audio_channel_destroy(aerovm_audio_channel_t *ch) {
     if (!ch) return;
     ac_ring_free(&ch->pb); ac_ring_free(&ch->cap); free(ch);
 }
+static void ac_flush_bound_playback(aerovm_audio_channel_t *ch) {
+    if (!ch || !ch->has_bound_host || !ch->bound_host.write_playback_le) return;
+    uint8_t le_buf[256U * 4U];
+    while (ch->pb.count > 0U) {
+        size_t batch = ch->pb.count < 256U ? ch->pb.count : 256U;
+        for (size_t i = 0U; i < batch; ++i) {
+            int16_t l = 0, r = 0;
+            (void)ac_ring_pop(&ch->pb, &l, &r);
+            uint16_t ul = (uint16_t)l, ur = (uint16_t)r;
+            le_buf[i * 4U + 0U] = (uint8_t)ul;
+            le_buf[i * 4U + 1U] = (uint8_t)(ul >> 8);
+            le_buf[i * 4U + 2U] = (uint8_t)ur;
+            le_buf[i * 4U + 3U] = (uint8_t)(ur >> 8);
+        }
+        if (!ch->bound_host.write_playback_le(ch->bound_host.user, le_buf,
+                                              batch * 4U, AC_RATE, AC_CHANNELS)) {
+            break;
+        }
+    }
+}
+
+static void ac_pull_bound_capture(aerovm_audio_channel_t *ch, size_t need_canon) {
+    if (!ch || !ch->has_bound_host || !ch->bound_host.read_capture_le) return;
+    if (ch->cap.count >= need_canon || ch->cap.cap == 0U) return;
+    size_t free_cap = ch->cap.cap - ch->cap.count;
+    size_t missing = need_canon - ch->cap.count;
+    if (missing > free_cap) missing = free_cap;
+    if (missing == 0U) return;
+    uint8_t *raw = (uint8_t *)malloc(missing * 4U);
+    if (!raw) return;
+    size_t got_bytes = ch->bound_host.read_capture_le(ch->bound_host.user, raw,
+                                                      missing * 4U, AC_RATE, AC_CHANNELS);
+    size_t got_frames = got_bytes / 4U;
+    if (got_frames > missing) got_frames = missing;
+    for (size_t i = 0U; i < got_frames; ++i) {
+        int16_t l = (int16_t)((uint16_t)raw[i * 4U + 0U] | ((uint16_t)raw[i * 4U + 1U] << 8));
+        int16_t r = (int16_t)((uint16_t)raw[i * 4U + 2U] | ((uint16_t)raw[i * 4U + 3U] << 8));
+        ac_ring_push(&ch->cap, l, r);
+    }
+    free(raw);
+}
+
 void aerovm_audio_channel_set_stream_active(aerovm_audio_channel_t *ch, bool playback, bool capture) {
     if (!ch) return;
     if (!playback) { ch->pb_active = false; ac_ring_reset(&ch->pb); }
     else ch->pb_active = true;
     if (!capture) { ch->cap_active = false; ac_ring_reset(&ch->cap); }
     else ch->cap_active = true;
-    (void)playback; (void)capture;
+    if (ch->has_bound_host && ch->bound_host.set_stream_active) {
+        ch->bound_host.set_stream_active(ch->bound_host.user, playback, capture);
+    }
 }
 bool aerovm_audio_channel_is_playback_active(const aerovm_audio_channel_t *ch) { return ch && ch->pb_active; }
 bool aerovm_audio_channel_is_capture_active(const aerovm_audio_channel_t *ch) { return ch && ch->cap_active; }
@@ -56,31 +102,49 @@ void aerovm_audio_channel_close(aerovm_audio_channel_t *ch) {
     if (!ch) return;
     ch->closed = true; ch->pb_active = false; ch->cap_active = false;
     ac_ring_reset(&ch->pb); ac_ring_reset(&ch->cap);
+    if (ch->has_bound_host && ch->bound_host.set_stream_active) {
+        ch->bound_host.set_stream_active(ch->bound_host.user, false, false);
+    }
 }
-bool aerovm_audio_channel_is_closed(const aerovm_audio_channel_t *ch) { return !ch || ch->closed; }
+bool aerovm_audio_channel_is_closed(const aerovm_audio_channel_t *ch) {
+    if (!ch || ch->closed) return true;
+    if (ch->has_bound_host && ch->bound_host.is_closed) {
+        return ch->bound_host.is_closed(ch->bound_host.user);
+    }
+    return false;
+}
 void aerovm_audio_channel_reset(aerovm_audio_channel_t *ch) {
     if (!ch) return;
     ac_ring_reset(&ch->pb); ac_ring_reset(&ch->cap);
 }
 int aerovm_audio_channel_write_playback_frames(aerovm_audio_channel_t *ch, const int16_t *pcm, size_t frames,
                                                  uint32_t sample_rate, uint32_t channels) {
-    if (!ch || ch->closed || !pcm || frames == 0 || (channels != 1 && channels != 2) || sample_rate == 0) return 0;
-    ch->pb_active = true;
+    if (!ch || aerovm_audio_channel_is_closed(ch) || !pcm || frames == 0 ||
+        (channels != 1 && channels != 2) || sample_rate == 0) return 0;
+    if (!ch->pb_active) {
+        ch->pb_active = true;
+        if (ch->has_bound_host && ch->bound_host.set_stream_active) {
+            ch->bound_host.set_stream_active(ch->bound_host.user, true, ch->cap_active);
+        }
+    }
     if (sample_rate == AC_RATE) {
         for (size_t i = 0; i < frames; ++i) {
             int16_t l = pcm[i * channels];
             int16_t r = channels == 2 ? pcm[i * channels + 1] : l;
             ac_ring_push(&ch->pb, l, r);
         }
+        ac_flush_bound_playback(ch);
         return (int)frames;
     }
-    double ratio = (double)AC_RATE / (double)sample_rate;
+    /* Note: for resampled streams, advance pos across all `frames` (end = frames - 1 on single chunk,
+     * preserving fractional phase seamlessly across consecutive DMA period callbacks!). */
+    double step = (double)sample_rate / (double)AC_RATE;
     double pos = ch->pb.phase_valid ? ch->pb.phase : 0.0;
     if (!ch->pb.phase_valid) { ch->pb.phase_valid = true; pos = 0.0; }
-    double end = (double)(frames - 1);
-    while (pos <= end) {
+    double limit = (double)frames;
+    while (pos < limit) {
         size_t i0 = (size_t)floor(pos);
-        size_t i1 = i0 + 1 < frames ? i0 + 1 : i0;
+        size_t i1 = i0 + 1U < frames ? i0 + 1U : i0;
         double frac = pos - (double)i0;
         int16_t l0 = pcm[i0 * channels], l1 = pcm[i1 * channels];
         int16_t r0 = channels == 2 ? pcm[i0 * channels + 1] : l0;
@@ -88,9 +152,10 @@ int aerovm_audio_channel_write_playback_frames(aerovm_audio_channel_t *ch, const
         int16_t l = (int16_t)lround((double)l0 + ((double)l1 - (double)l0) * frac);
         int16_t r = (int16_t)lround((double)r0 + ((double)r1 - (double)r0) * frac);
         ac_ring_push(&ch->pb, l, r);
-        pos += ratio;
+        pos += step;
     }
-    ch->pb.phase = pos - end;
+    ch->pb.phase = pos - limit;
+    ac_flush_bound_playback(ch);
     return (int)frames;
 }
 int aerovm_audio_channel_write_playback_le(aerovm_audio_channel_t *ch, const void *pcm, size_t bytes,
@@ -131,7 +196,9 @@ size_t aerovm_audio_channel_read_capture_frames(aerovm_audio_channel_t *ch, int1
                                                  uint32_t sample_rate, uint32_t channels) {
     if (!ch || !dst || frames == 0 || (channels != 1 && channels != 2) || sample_rate == 0) return 0;
     memset(dst, 0, frames * channels * sizeof(int16_t));
+    if (aerovm_audio_channel_is_closed(ch)) return 0;
     if (sample_rate == AC_RATE) {
+        ac_pull_bound_capture(ch, frames);
         size_t n = 0;
         for (; n < frames; ++n) {
             int16_t l, r;
@@ -142,6 +209,7 @@ size_t aerovm_audio_channel_read_capture_frames(aerovm_audio_channel_t *ch, int1
         return n;
     }
     size_t need_canon = (size_t)ceil((double)frames * (double)AC_RATE / (double)sample_rate) + 1U;
+    ac_pull_bound_capture(ch, need_canon);
     int16_t *tmp = (int16_t *)malloc(need_canon * 2U * sizeof(int16_t));
     if (!tmp) return 0;
     size_t got = 0;
@@ -176,9 +244,9 @@ size_t aerovm_audio_channel_read_capture_bytes_le(aerovm_audio_channel_t *ch, vo
     free(tmp); return got * 2U * channels;
 }
 size_t aerovm_audio_channel_available_capture_frames(const aerovm_audio_channel_t *ch) { return ch ? ch->cap.count : 0U; }
-static bool ach_is_closed(void *u) { return ((aerovm_audio_channel_t *)u)->closed; }
+static bool ach_is_closed(void *u) { return aerovm_audio_channel_is_closed((const aerovm_audio_channel_t *)u); }
 static bool ach_write(void *u, const void *pcm, size_t bytes, uint32_t rate, uint32_t ch) {
-    return aerovm_audio_channel_write_playback_le((aerovm_audio_channel_t *)u, pcm, bytes, rate, ch) >= 0;
+    return aerovm_audio_channel_write_playback_le((aerovm_audio_channel_t *)u, pcm, bytes, rate, ch) > 0;
 }
 static size_t ach_read(void *u, void *pcm, size_t bytes, uint32_t rate, uint32_t ch) {
     return aerovm_audio_channel_read_capture_bytes_le((aerovm_audio_channel_t *)u, pcm, bytes, rate, ch);
@@ -192,7 +260,20 @@ bool aerovm_audio_channel_make_host(aerovm_audio_channel_t *ch, aerovm_audio_hos
     return true;
 }
 void aerovm_audio_channel_host_bind(aerovm_audio_channel_t *ch, aerovm_audio_host_t *host) {
-    (void)ch; (void)host;
+    if (!ch) return;
+    if (!host || host->user == ch) {
+        ch->has_bound_host = false;
+        memset(&ch->bound_host, 0, sizeof(ch->bound_host));
+        return;
+    }
+    ch->bound_host = *host;
+    ch->has_bound_host = true;
+    if ((ch->pb_active || ch->cap_active) && ch->bound_host.set_stream_active) {
+        ch->bound_host.set_stream_active(ch->bound_host.user, ch->pb_active, ch->cap_active);
+    }
+    if (ch->pb.count > 0U) {
+        ac_flush_bound_playback(ch);
+    }
 }
 
 /* ---------------- IMA-ADPCM ---------------- */

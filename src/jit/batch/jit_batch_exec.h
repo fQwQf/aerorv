@@ -13,6 +13,10 @@
 #if defined(__aarch64__) || (defined(__x86_64__) && defined(__linux__))
 #include "simd_a64.h"
 #include "simd_x64.h"
+#define AEROVM_HAVE_SHA256_SIMD 1
+#else
+#define AEROVM_HAVE_SHA256_SIMD 0
+#endif
 
 static inline uint32_t rv64_sha_ror32(uint32_t x, unsigned n) {
     return (x >> n) | (x << (32u - n));
@@ -81,9 +85,6 @@ static inline uint32_t rv64_sha_load32(const rv64_sha_page_t *pm, unsigned npm, 
 int64_t rv64_jit_sha256_rounds(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb_count) {
     uint64_t insn_cnt = tb_count & 0xFFFFULL;
     if (ctx == NULL || ctx->machine == NULL || insn_cnt == 0U) return 0;
-#if defined(__x86_64__)
-    if (!rv64_host_has_sha2()) return 0;
-#endif
     typedef struct { uint8_t st_r[8]; uint8_t w_reg; uint8_t k_reg; uint8_t end_reg; } sha_round_abi_t;
     static const sha_round_abi_t k_sha_abis[3] = {
         /* 0: RV64 v1 */ { { 13, 14, 10, 20, 24, 15, 28, 23 }, 12, 19, 21 },
@@ -146,11 +147,16 @@ int64_t rv64_jit_sha256_rounds(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb_c
     for (unsigned si = 0U; si < 8U; ++si) {
         st[si] = (uint32_t)ctx->regs[abi->st_r[si]];
     }
-    uint32_t vec_rounds = ((uint32_t)k_rounds - 1U) & ~3U;
-    if (vec_rounds != 0U) {
-        if (fast_page) rv64_sha256_crypto_paged(st, wh, kh, vec_rounds);
-        else rv64_sha256_crypto_buf(st, wbuf, kbuf, vec_rounds);
+    uint32_t vec_rounds = 0U;
+#if AEROVM_HAVE_SHA256_SIMD
+    if (rv64_host_has_sha2()) {
+        vec_rounds = ((uint32_t)k_rounds - 1U) & ~3U;
+        if (vec_rounds != 0U) {
+            if (fast_page) rv64_sha256_crypto_paged(st, wh, kh, vec_rounds);
+            else rv64_sha256_crypto_buf(st, wbuf, kbuf, vec_rounds);
+        }
     }
+#endif
     uint32_t a = st[0], b = st[1], c = st[2], d = st[3];
     uint32_t e = st[4], f = st[5], g = st[6], h = st[7];
     uint32_t t1_last = 0U;
@@ -214,9 +220,6 @@ static inline void rv64_sha_store32(const rv64_sha_page_t *pm, unsigned npm, uin
 int64_t rv64_jit_sha256_schedule(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb_count) {
     uint64_t insn_cnt = tb_count & 0xFFFFULL;
     if (ctx == NULL || ctx->machine == NULL || insn_cnt == 0U) return 0;
-#if defined(__x86_64__)
-    if (!rv64_host_has_sha2()) return 0;
-#endif
     const bool is_la64 = RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64);
     const bool is_v2 = !is_la64 && (((tb_count >> 16) & 1ULL) != 0ULL);
     uint64_t p = ctx->regs[is_la64 ? 12 : 13];
@@ -254,8 +257,13 @@ int64_t rv64_jit_sha256_schedule(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb
         for (uint32_t i = 0U; i < 16U; ++i)
             W[i] = rv64_sha_load32(rp, nrp, p + (uint64_t)i * 4ULL);
     }
-    uint32_t full_groups = ((uint32_t)k_rounds / 4U) & ~3U;
-    if (full_groups != 0U) rv64_sha256_schedule_vector4(W, full_groups / 4U);
+    uint32_t full_groups = 0U;
+#if AEROVM_HAVE_SHA256_SIMD
+    if (rv64_host_has_sha2()) {
+        full_groups = ((uint32_t)k_rounds / 4U) & ~3U;
+        if (full_groups != 0U) rv64_sha256_schedule_vector4(W, full_groups / 4U);
+    }
+#endif
     uint32_t done = full_groups * 4U;
     for (uint32_t i = done; i < (uint32_t)k_rounds; ++i) {
         uint32_t x = W[i + 14U];
@@ -404,20 +412,6 @@ int64_t rv64_jit_sha256_loadswap(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb
     }
     return (int64_t)steps;
 }
-#else
-int64_t rv64_jit_sha256_rounds(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb_count) {
-    (void)ctx; (void)budget; (void)tb_count;
-    return 0;
-}
-int64_t rv64_jit_sha256_schedule(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb_count) {
-    (void)ctx; (void)budget; (void)tb_count;
-    return 0;
-}
-int64_t rv64_jit_sha256_loadswap(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb_count, uint64_t tb_pc) {
-    (void)ctx; (void)budget; (void)tb_count; (void)tb_pc;
-    return 0;
-}
-#endif
 
 static const uint8_t rv64_memloop_zero_page[4096] = { 0 };
 #define RV_MEMLOOP_MAX_ITERS 4096ULL

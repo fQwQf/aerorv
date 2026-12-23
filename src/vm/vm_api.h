@@ -284,6 +284,16 @@ void aerovm_destroy(aerovm_machine_t *machine) {
     }
     machine->snap_codecs = NULL;
     aerovm_platform_machine_cleanup(machine);
+    if (machine->m != NULL && machine->m->fast_uart_unbind_fn != NULL) {
+        void (*ufn)(void *) = machine->m->fast_uart_unbind_fn;
+        void *uctx = machine->m->fast_uart_ctx;
+        __atomic_store_n(&machine->m->fast_uart_base, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&machine->m->fast_uart_tx_enabled, 0U, __ATOMIC_RELEASE);
+        machine->m->fast_uart_flush_fn = NULL;
+        machine->m->fast_uart_unbind_fn = NULL;
+        machine->m->fast_uart_ctx = NULL;
+        ufn(uctx);
+    }
     destroy_machine(machine->m);
     machine->m = NULL;
     free(machine);
@@ -610,6 +620,8 @@ uint64_t aerovm_jit_exec_steps(const aerovm_machine_t *machine, uint32_t hart) {
     return (ctx != NULL) ? ctx->jit_exec_steps : 0ULL;
 }
 
+void aerovm_machine_flush_fast_uart(aerovm_machine_t *machine);
+
 int aerovm_run_slice(aerovm_machine_t *machine, uint32_t hart, int32_t max_steps,
                       const aerovm_clint_t *clint, aerovm_slice_result_t *out) {
     if (out != NULL) {
@@ -632,6 +644,9 @@ int aerovm_run_slice(aerovm_machine_t *machine, uint32_t hart, int32_t max_steps
     }
     int64_t raw[14];
     int32_t rc = run_hart_slice_core_raw(ctx, max_steps, cp, raw);
+    if (RV_UNLIKELY(raw[12] != 0)) {
+        aerovm_machine_flush_fast_uart(machine);
+    }
     if (out != NULL) {
         out->exit_code = (int)rc;
         out->steps_executed = (int64_t)raw[1];
@@ -953,7 +968,6 @@ uint32_t aerovm_machine_configure_vram(aerovm_machine_t *machine, uint64_t base_
 
     m->vram_pixels = px;
     m->vram_base = base_addr;
-    m->vram_alias_base = 0ULL;
     m->vram_w = width;
     m->vram_h = height;
     m->vram_scanout_pixels = width * height;
@@ -989,6 +1003,138 @@ uint32_t *aerovm_machine_vram_pixels(aerovm_machine_t *machine, uint32_t *out_wi
 bool aerovm_machine_vram_has_writes(const aerovm_machine_t *machine) {
     if (machine == NULL || machine->m == NULL) return false;
     return __atomic_load_n(&machine->m->vram_has_writes, __ATOMIC_ACQUIRE) != 0U;
+}
+
+bool aerovm_machine_set_vram_alias(aerovm_machine_t *machine, uint64_t alias_base) {
+    if (machine == NULL || machine->m == NULL) return false;
+    if ((alias_base & 0xFFFULL) != 0ULL ||
+        (alias_base != 0ULL && alias_base > UINT64_MAX - RV_VRAM_MAX_BYTES)) {
+        return false;
+    }
+    aerovm_vm_core_t *m = machine->m;
+    if (m->vram_alias_base == alias_base) return true;
+    uint64_t cur_size = __atomic_load_n(&m->vram_size, __ATOMIC_ACQUIRE);
+    if (cur_size != 0ULL) {
+        __atomic_store_n(&m->vram_size, 0ULL, __ATOMIC_SEQ_CST);
+        machine_flush_softmmu_all_harts(m);
+        m->vram_alias_base = alias_base;
+        __atomic_store_n(&m->vram_softmmu_mapped_w, 0U, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&m->vram_w_flush_gen, 1U, __ATOMIC_RELEASE);
+        __atomic_store_n(&m->vram_size, cur_size, __ATOMIC_RELEASE);
+    } else {
+        m->vram_alias_base = alias_base;
+    }
+    return true;
+}
+
+void aerovm_set_io_time_hold(aerovm_machine_t *machine, bool hold) {
+    if (machine == NULL || machine->m == NULL) return;
+    __atomic_store_n(&machine->m->io_time_hold, hold ? 1U : 0U, __ATOMIC_RELEASE);
+}
+
+bool aerovm_get_io_time_hold(const aerovm_machine_t *machine) {
+    if (machine == NULL || machine->m == NULL) return false;
+    return __atomic_load_n(&machine->m->io_time_hold, __ATOMIC_ACQUIRE) != 0U;
+}
+
+bool aerovm_machine_bind_fast_uart(aerovm_machine_t *machine, uint64_t base_addr,
+                                   bool tx_enabled, bool rx_pending,
+                                   void (*flush_fn)(void *ctx),
+                                   void (*unbind_fn)(void *ctx),
+                                   void *ctx) {
+    if (machine == NULL || machine->m == NULL || base_addr == 0ULL) return false;
+    aerovm_vm_core_t *m = machine->m;
+    while (__atomic_exchange_n(&m->fast_uart_tx_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {}
+    if (m->fast_uart_ctx != NULL && m->fast_uart_ctx != ctx) {
+        __atomic_store_n(&m->fast_uart_tx_lock, 0U, __ATOMIC_RELEASE);
+        return false;
+    }
+    if (m->fast_uart_tx_ring == NULL) {
+        m->fast_uart_tx_ring = (uint8_t *)malloc(RV_FAST_UART_RING_SIZE);
+        if (m->fast_uart_tx_ring == NULL) {
+            __atomic_store_n(&m->fast_uart_tx_lock, 0U, __ATOMIC_RELEASE);
+            return false;
+        }
+        m->fast_uart_tx_cap = RV_FAST_UART_RING_SIZE;
+        m->fast_uart_tx_head = 0U;
+        m->fast_uart_tx_tail = 0U;
+        __atomic_store_n(&m->fast_uart_tx_count, 0U, __ATOMIC_RELAXED);
+    }
+    m->fast_uart_flush_fn = flush_fn;
+    m->fast_uart_unbind_fn = unbind_fn;
+    m->fast_uart_ctx = ctx;
+    __atomic_store_n(&m->fast_uart_rx_pending, rx_pending ? 1U : 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->fast_uart_tx_enabled, tx_enabled ? 1U : 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->fast_uart_base, base_addr, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->fast_uart_tx_lock, 0U, __ATOMIC_RELEASE);
+    return true;
+}
+
+void aerovm_machine_unbind_fast_uart(aerovm_machine_t *machine, void *ctx) {
+    if (machine == NULL || machine->m == NULL) return;
+    aerovm_vm_core_t *m = machine->m;
+    while (__atomic_exchange_n(&m->fast_uart_tx_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {}
+    if (m->fast_uart_ctx == ctx) {
+        __atomic_store_n(&m->fast_uart_base, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&m->fast_uart_tx_enabled, 0U, __ATOMIC_RELEASE);
+        __atomic_store_n(&m->fast_uart_rx_pending, 0U, __ATOMIC_RELEASE);
+        m->fast_uart_tx_head = 0U;
+        m->fast_uart_tx_tail = 0U;
+        __atomic_store_n(&m->fast_uart_tx_count, 0U, __ATOMIC_RELEASE);
+        m->fast_uart_flush_fn = NULL;
+        m->fast_uart_unbind_fn = NULL;
+        m->fast_uart_ctx = NULL;
+    }
+    __atomic_store_n(&m->fast_uart_tx_lock, 0U, __ATOMIC_RELEASE);
+}
+
+void aerovm_machine_set_fast_uart_state(aerovm_machine_t *machine, void *ctx,
+                                        bool tx_enabled, bool rx_pending) {
+    if (machine == NULL || machine->m == NULL) return;
+    aerovm_vm_core_t *m = machine->m;
+    if (m->fast_uart_ctx != ctx) return;
+    __atomic_store_n(&m->fast_uart_rx_pending, rx_pending ? 1U : 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->fast_uart_tx_enabled, tx_enabled ? 1U : 0U, __ATOMIC_RELEASE);
+}
+
+size_t aerovm_machine_drain_fast_uart_tx(aerovm_machine_t *machine, uint8_t *dst, size_t cap) {
+    if (machine == NULL || machine->m == NULL || dst == NULL || cap == 0U) return 0U;
+    aerovm_vm_core_t *m = machine->m;
+    if (__atomic_load_n(&m->fast_uart_tx_count, __ATOMIC_ACQUIRE) == 0U) return 0U;
+    while (__atomic_exchange_n(&m->fast_uart_tx_lock, 1U, __ATOMIC_ACQUIRE) != 0U) {}
+    uint32_t count = __atomic_load_n(&m->fast_uart_tx_count, __ATOMIC_RELAXED);
+    size_t take = (size_t)count < cap ? (size_t)count : cap;
+    uint32_t rcap = m->fast_uart_tx_cap;
+    uint32_t head = m->fast_uart_tx_head;
+    if (m->fast_uart_tx_ring != NULL && rcap > 0U) {
+        for (size_t i = 0U; i < take; ++i) {
+            dst[i] = m->fast_uart_tx_ring[head];
+            head++;
+            if (head >= rcap) head = 0U;
+        }
+        m->fast_uart_tx_head = head;
+        __atomic_store_n(&m->fast_uart_tx_count, count - (uint32_t)take, __ATOMIC_RELEASE);
+    } else {
+        take = 0U;
+    }
+    __atomic_store_n(&m->fast_uart_tx_lock, 0U, __ATOMIC_RELEASE);
+    return take;
+}
+
+uint64_t aerovm_machine_fast_uart_base(const aerovm_machine_t *machine) {
+    if (machine == NULL || machine->m == NULL) return 0ULL;
+    return __atomic_load_n(&machine->m->fast_uart_base, __ATOMIC_ACQUIRE);
+}
+
+void aerovm_machine_flush_fast_uart(aerovm_machine_t *machine) {
+    if (machine == NULL || machine->m == NULL) return;
+    aerovm_vm_core_t *m = machine->m;
+    if (__atomic_load_n(&m->fast_uart_tx_count, __ATOMIC_ACQUIRE) == 0U) return;
+    void (*fn)(void *) = m->fast_uart_flush_fn;
+    void *ctx = m->fast_uart_ctx;
+    if (fn != NULL && ctx != NULL) {
+        fn(ctx);
+    }
 }
 
 bool aerovm_machine_vram_consume_dirty(aerovm_machine_t *machine,

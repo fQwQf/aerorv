@@ -3536,6 +3536,367 @@ static int test_wave11_vram_softmmu_and_smp_sstc_wfi(void) {
     return 0;
 }
 
+
+typedef struct w12_audio_mock {
+    uint8_t pb_buf[8192];
+    size_t pb_len;
+    uint32_t last_pb_rate;
+    uint32_t last_pb_ch;
+    uint8_t cap_src[4096];
+    size_t cap_pos;
+    size_t cap_len;
+    bool active_pb;
+    bool active_cap;
+    int active_calls;
+    bool closed;
+} w12_audio_mock_t;
+
+static bool w12_mock_closed(void *u) {
+    return ((w12_audio_mock_t *)u)->closed;
+}
+static bool w12_mock_write(void *u, const void *pcm, size_t bytes, uint32_t rate, uint32_t ch) {
+    w12_audio_mock_t *m = (w12_audio_mock_t *)u;
+    m->last_pb_rate = rate;
+    m->last_pb_ch = ch;
+    if (m->pb_len + bytes <= sizeof(m->pb_buf)) {
+        memcpy(m->pb_buf + m->pb_len, pcm, bytes);
+        m->pb_len += bytes;
+    }
+    return true;
+}
+static size_t w12_mock_read(void *u, void *pcm, size_t bytes, uint32_t rate, uint32_t ch) {
+    w12_audio_mock_t *m = (w12_audio_mock_t *)u;
+    if (rate != 48000U || ch != 2U) return 0U;
+    size_t avail = (m->cap_pos < m->cap_len) ? (m->cap_len - m->cap_pos) : 0U;
+    size_t take = avail < bytes ? avail : bytes;
+    if (take > 0U) {
+        memcpy(pcm, m->cap_src + m->cap_pos, take);
+        m->cap_pos += take;
+    }
+    return take;
+}
+static void w12_mock_active(void *u, bool pb, bool cap) {
+    w12_audio_mock_t *m = (w12_audio_mock_t *)u;
+    m->active_pb = pb;
+    m->active_cap = cap;
+    m->active_calls++;
+}
+
+typedef struct w12_uart_log {
+    char buf[256];
+    size_t len;
+} w12_uart_log_t;
+
+static void w12_uart_tx_cb(void *u, uint8_t ch) {
+    w12_uart_log_t *l = (w12_uart_log_t *)u;
+    if (l->len + 1U < sizeof(l->buf)) {
+        l->buf[l->len++] = (char)ch;
+        l->buf[l->len] = '\0';
+    }
+}
+
+static int test_wave12_eliminated_stubs_and_fastpaths(void) {
+    const uint64_t base = 0x80000000ULL;
+
+    /* 1. aerovm_audio_channel_host_bind: 24 kHz mono -> 48 kHz stereo upsampling, capture pull, stream state */
+    {
+        w12_audio_mock_t mock;
+        memset(&mock, 0, sizeof(mock));
+        for (size_t i = 0; i < 480U; ++i) {
+            int16_t s = (int16_t)(1000 + (int)i * 10);
+            uint16_t us = (uint16_t)s;
+            mock.cap_src[i * 4U + 0U] = (uint8_t)us;
+            mock.cap_src[i * 4U + 1U] = (uint8_t)(us >> 8);
+            mock.cap_src[i * 4U + 2U] = (uint8_t)us;
+            mock.cap_src[i * 4U + 3U] = (uint8_t)(us >> 8);
+        }
+        mock.cap_len = 480U * 4U;
+
+        aerovm_audio_host_t sink;
+        memset(&sink, 0, sizeof(sink));
+        sink.user = &mock;
+        sink.is_closed = w12_mock_closed;
+        sink.write_playback_le = w12_mock_write;
+        sink.read_capture_le = w12_mock_read;
+        sink.set_stream_active = w12_mock_active;
+
+        aerovm_audio_channel_t *ch = aerovm_audio_channel_create(2048U);
+        if (!ch) return 1;
+        aerovm_audio_channel_host_bind(ch, &sink);
+        aerovm_audio_host_t guest_host;
+        if (!aerovm_audio_channel_make_host(ch, &guest_host)) {
+            aerovm_audio_channel_destroy(ch);
+            return 1;
+        }
+
+        uint8_t mono24k[240U * 2U];
+        for (size_t i = 0; i < 240U; ++i) {
+            int16_t v = (int16_t)((int)i * 100);
+            uint16_t uv = (uint16_t)v;
+            mono24k[i * 2U + 0U] = (uint8_t)uv;
+            mono24k[i * 2U + 1U] = (uint8_t)(uv >> 8);
+        }
+        if (!guest_host.write_playback_le(guest_host.user, mono24k, sizeof(mono24k), 24000U, 1U)) {
+            fprintf(stderr, "w12-audio: write_playback_le failed\n");
+            aerovm_audio_channel_destroy(ch);
+            return 1;
+        }
+        if (mock.last_pb_rate != 48000U || mock.last_pb_ch != 2U || mock.pb_len != 480U * 4U || !mock.active_pb) {
+            fprintf(stderr, "w12-audio: unexpected pb rate=%u ch=%u len=%zu active=%d\n",
+                    mock.last_pb_rate, mock.last_pb_ch, mock.pb_len, (int)mock.active_pb);
+            aerovm_audio_channel_destroy(ch);
+            return 1;
+        }
+        /* Check linear interpolation: frame 0 -> 0, frame 1 (pos 0.5) -> 50, frame 2 (pos 1.0) -> 100, L == R */
+        int16_t f0_l = (int16_t)((uint16_t)mock.pb_buf[0] | ((uint16_t)mock.pb_buf[1] << 8));
+        int16_t f1_l = (int16_t)((uint16_t)mock.pb_buf[4] | ((uint16_t)mock.pb_buf[5] << 8));
+        int16_t f1_r = (int16_t)((uint16_t)mock.pb_buf[6] | ((uint16_t)mock.pb_buf[7] << 8));
+        int16_t f2_l = (int16_t)((uint16_t)mock.pb_buf[8] | ((uint16_t)mock.pb_buf[9] << 8));
+        if (f0_l != 0 || f1_l != 50 || f1_r != 50 || f2_l != 100) {
+            fprintf(stderr, "w12-audio: interp mismatch f0=%d f1=(%d,%d) f2=%d\n", f0_l, f1_l, f1_r, f2_l);
+            aerovm_audio_channel_destroy(ch);
+            return 1;
+        }
+
+        /* Pull capture at 24 kHz mono directly from bound host */
+        uint8_t cap24k[120U * 2U];
+        memset(cap24k, 0, sizeof(cap24k));
+        size_t got_cap = guest_host.read_capture_le(guest_host.user, cap24k, sizeof(cap24k), 24000U, 1U);
+        int16_t c0 = (int16_t)((uint16_t)cap24k[0] | ((uint16_t)cap24k[1] << 8));
+        int16_t c1 = (int16_t)((uint16_t)cap24k[2] | ((uint16_t)cap24k[3] << 8));
+        if (got_cap != sizeof(cap24k) || c0 != 1000 || c1 != 1020) {
+            fprintf(stderr, "w12-audio: capture pull mismatch got=%zu c0=%d c1=%d\n", got_cap, c0, c1);
+            aerovm_audio_channel_destroy(ch);
+            return 1;
+        }
+
+        guest_host.set_stream_active(guest_host.user, false, false);
+        if (mock.active_pb || mock.active_cap) {
+            fprintf(stderr, "w12-audio: stream active deactivate not propagated\n");
+            aerovm_audio_channel_destroy(ch);
+            return 1;
+        }
+        mock.closed = true;
+        if (!guest_host.is_closed(guest_host.user)) {
+            fprintf(stderr, "w12-audio: bound closed state not propagated\n");
+            aerovm_audio_channel_destroy(ch);
+            return 1;
+        }
+        aerovm_audio_channel_destroy(ch);
+    }
+
+    /* 2. PCI Bochs BAR0 Dual-Aperture Zero-VM-Exit SoftMMU VRAM (vram_alias_base) + Remap & Disable */
+    {
+        aerovm_machine_t *m = aerovm_create(base, 2ULL << 20, 1U);
+        aerovm_plic_t *plic = aerovm_plic_create(1);
+        if (!m || !plic) return 1;
+        aerovm_pci_bus_t *pci = aerovm_pci_bus_create(m, plic);
+        aerovm_framebuffer_t *fb = aerovm_framebuffer_create(m, AEROVM_FB_BASE_ADDR, 640, 480, 0);
+        aerovm_bochs_display_t *bochs = aerovm_bochs_display_create(pci, 2, fb, 640, 480);
+        if (!pci || !fb || !bochs) return 1;
+        aerovm_machine_add_device(m, aerovm_pci_bus_ecam_device(pci));
+        aerovm_machine_add_device(m, aerovm_pci_bus_mmio_device(pci));
+        aerovm_machine_add_device(m, aerovm_framebuffer_device(fb));
+
+        /* Map Slot 2 Bochs BAR0 -> 0x41000000, BAR2 -> 0x42000000, enable PCI_CMD_MEM_SPACE */
+        const uint64_t slot2_ecam = AEROVM_PCI_ECAM_BASE_ADDR + (2ULL << 15);
+        aerovm_machine_mmio_write(m, slot2_ecam + 0x10ULL, 4U, 0x41000000ULL);
+        aerovm_machine_mmio_write(m, slot2_ecam + 0x18ULL, 4U, 0x42000000ULL);
+        aerovm_machine_mmio_write(m, slot2_ecam + 0x04ULL, 2U, AEROVM_PCI_CMD_MEM_SPACE);
+        /* VBE mode-set 640x480x32 via BAR2 DISPI MMIO (verifying mode-set preserves vram_alias_base!) */
+        aerovm_machine_mmio_write(m, 0x42000502ULL, 2U, 640ULL);
+        aerovm_machine_mmio_write(m, 0x42000504ULL, 2U, 480ULL);
+        aerovm_machine_mmio_write(m, 0x42000506ULL, 2U, 32ULL);
+        aerovm_machine_mmio_write(m, 0x42000508ULL, 2U, 0x0041ULL);
+        aerovm_framebuffer_clear_writes(fb);
+
+        /* Guest loop writing 4096 pixels (16 KiB = 4 pages) to PCI BAR0 0x41000000 and reading back */
+        uint32_t bar0_prog[] = {
+            smp_u(5, 0x41000U, 0x37),              /* x5 = 0x41000000 (PCI BAR0) */
+            smp_u(6, 0x41004U, 0x37),              /* x6 = 0x41004000 (+16 KiB) */
+            smp_u(7, 0x00CAFE00U >> 12, 0x37),
+            smp_i(7, 7, 0x67, 0, 0x13),            /* x7 = 0x00CAFE67 */
+            w11_s(7, 5, 0, 2U),                    /* sw x7, 0(x5) */
+            smp_i(5, 5, 4, 0, 0x13),
+            smp_bne(5, 6, -8),
+            /* Verify read via primary 0x50000000 AND alias 0x41000000 */
+            smp_u(8, 0x41002U, 0x37),
+            smp_i(10, 8, 0, 2U, 0x03),             /* lw a0, 0(0x41002000) */
+            0x00000073U                            /* ecall */
+        };
+        if (!aerovm_ram_write(m, base, bar0_prog, sizeof(bar0_prog))) return 1;
+        aerovm_set_jit_enabled(m, true);
+        aerovm_reset(m, 0U, base);
+        aerovm_slice_result_t sres;
+        int rc = aerovm_run_slice(m, 0U, 100000, NULL, &sres);
+        const uint32_t *px = aerovm_framebuffer_pixels(fb);
+        if (rc != AEROVM_EXIT_ECALL || (uint32_t)aerovm_get_reg(m, 0U, 10U) != 0x00CAF067U ||
+            !px || px[0] != 0x00CAF067U || px[4095] != 0x00CAF067U || !aerovm_framebuffer_has_writes(fb)) {
+            fprintf(stderr, "w12-bochs-bar0: zero-exit SoftMMU alias failed rc=%d a0=%#llx px0=%#x dirty=%d\n",
+                    rc, (unsigned long long)aerovm_get_reg(m, 0U, 10U), px ? px[0] : 0U,
+                    (int)aerovm_framebuffer_has_writes(fb));
+            return 1;
+        }
+
+        /* Disable PCI_CMD_MEM_SPACE -> SoftMMU alias must immediately flush and cause MMIO exit */
+        aerovm_machine_mmio_write(m, slot2_ecam + 0x04ULL, 2U, 0ULL);
+        uint32_t probe_unmapped[] = {
+            smp_u(5, 0x41000U, 0x37),
+            smp_i(10, 5, 0, 2U, 0x03),             /* lw a0, 0(0x41000000) -> must MMIO_READ exit! */
+            0x00000073U
+        };
+        if (!aerovm_ram_write(m, base + 0x200ULL, probe_unmapped, sizeof(probe_unmapped))) return 1;
+        aerovm_flush_jit(m, 0U);
+        aerovm_reset(m, 0U, base + 0x200ULL);
+        rc = aerovm_run_slice(m, 0U, 64, NULL, &sres);
+        if (rc != AEROVM_EXIT_MMIO_READ || sres.mmio_phys_addr != 0x41000000ULL) {
+            fprintf(stderr, "w12-bochs-bar0: disabling PCI MEM_SPACE did not unmap SoftMMU alias (rc=%d pa=%#llx)\n",
+                    rc, (unsigned long long)sres.mmio_phys_addr);
+            return 1;
+        }
+
+        aerovm_bochs_display_destroy(bochs);
+        aerovm_framebuffer_destroy(fb);
+        aerovm_pci_bus_destroy(pci);
+        aerovm_plic_destroy(plic);
+        aerovm_destroy(m);
+    }
+
+    /* 3. Polled 16550 fast_uart Zero-VM-Exit LSR/THR Ring + RX Pending & DLAB Gating */
+    {
+        aerovm_machine_t *m = aerovm_create(base, 1ULL << 20, 1U);
+        aerovm_plic_t *plic = aerovm_plic_create(1);
+        aerovm_uart_t *uart = aerovm_uart_create(plic, AEROVM_UART_IRQ, AEROVM_UART_BASE_ADDR);
+        if (!m || !plic || !uart) return 1;
+        aerovm_machine_add_device(m, aerovm_uart_device(uart));
+        w12_uart_log_t ulog;
+        memset(&ulog, 0, sizeof(ulog));
+        aerovm_uart_set_tx_callback(uart, w12_uart_tx_cb, &ulog);
+
+        const char *msg = "AeroVM-Wave12-ZeroExit-FastUART-16550-FIFO-OK!\n";
+        size_t mlen = strlen(msg);
+        if (!aerovm_ram_write(m, base + 0x1000ULL, msg, mlen + 1U)) return 1;
+
+        uint32_t uart_prog[] = {
+            smp_u(10, 0x10000U, 0x37),             /* a0 = 0x10000000 (UART16550) */
+            smp_u(11, 1U, 0x17),                   /* auipc a1, 1 (PC=0x80000004 -> 0x80001004) */
+            smp_i(11, 11, -4, 0, 0x13),            /* addi a1, a1, -4 -> 0x80001000 (msg) */
+            /* loop (PC + 12): */
+            smp_i(12, 11, 0, 4U, 0x03),            /* lbu a2, 0(a1) */
+            smp_bne(12, 0, 8),                     /* bnez a2, poll_lsr */
+            0x00000073U,                           /* ecall (done!) */
+            /* poll_lsr (PC + 24): */
+            smp_i(13, 10, 5, 4U, 0x03),            /* lbu a3, 5(a0) [LSR] */
+            smp_i(13, 13, 0x20, 7U, 0x13),         /* andi a3, a3, 0x20 */
+            smp_bne(13, 0, 8),                     /* bnez a3, emit_ch */
+            smp_jal(0, -12),                       /* j poll_lsr */
+            /* emit_ch (PC + 40): */
+            w11_s(12, 10, 0, 0U),                  /* sb a2, 0(a0) [THR] */
+            smp_i(11, 11, 1, 0, 0x13),             /* addi a1, a1, 1 */
+            smp_jal(0, -36)                        /* j loop (PC+48 - 36 = PC+12) */
+        };
+        if (!aerovm_ram_write(m, base, uart_prog, sizeof(uart_prog))) return 1;
+        aerovm_set_jit_enabled(m, true);
+        aerovm_reset(m, 0U, base);
+        aerovm_slice_result_t sres;
+        int rc = aerovm_run_slice(m, 0U, 50000, NULL, &sres);
+        char drained[128];
+        memset(drained, 0, sizeof(drained));
+        size_t dn = aerovm_uart_drain_tx(uart, drained, sizeof(drained) - 1U);
+        if (rc != AEROVM_EXIT_ECALL || !sres.fast_uart_tx ||
+            strcmp(ulog.buf, msg) != 0 || dn != mlen || strcmp(drained, msg) != 0) {
+            fprintf(stderr, "w12-fast-uart: zero-exit burst failed rc=%d fast=%d cb='%s' drain='%s'\n",
+                    rc, sres.fast_uart_tx, ulog.buf, drained);
+            return 1;
+        }
+
+        /* Push RX byte -> fast LSR must yield to MMIO so guest sees LSR_DR (0x61)! */
+        if (!aerovm_uart_push_rx(uart, 'K')) return 1;
+        uint32_t rx_lsr_prog[] = {
+            smp_u(10, 0x10000U, 0x37),
+            smp_i(11, 10, 5, 4U, 0x03),            /* lbu a1, 5(a0) -> must exit MMIO_READ because RX pending! */
+            0x00000073U
+        };
+        if (!aerovm_ram_write(m, base + 0x400ULL, rx_lsr_prog, sizeof(rx_lsr_prog))) return 1;
+        aerovm_flush_jit(m, 0U);
+        aerovm_reset(m, 0U, base + 0x400ULL);
+        rc = aerovm_run_slice(m, 0U, 64, NULL, &sres);
+        uint64_t lsr_val = 0ULL;
+        if (rc != AEROVM_EXIT_MMIO_READ || sres.mmio_phys_addr != AEROVM_UART_BASE_ADDR + 5ULL ||
+            !aerovm_machine_mmio_read(m, sres.mmio_phys_addr, sres.mmio_width, &lsr_val) ||
+            (lsr_val & 0x01ULL) == 0ULL) {
+            fprintf(stderr, "w12-fast-uart: RX pending did not bypass fast LSR (rc=%d lsr=%#llx)\n",
+                    rc, (unsigned long long)lsr_val);
+            return 1;
+        }
+
+        /* Enable DLAB (LCR = 0x83) -> writing offset 0 updates DLL, NOT fast_uart TX! */
+        size_t prev_len = ulog.len;
+        aerovm_machine_mmio_write(m, AEROVM_UART_BASE_ADDR + 3ULL, 1U, 0x83ULL);
+        uint32_t dlab_prog[] = {
+            smp_u(10, 0x10000U, 0x37),
+            smp_i(11, 0, 'X', 0, 0x13),
+            w11_s(11, 10, 0, 0U),                  /* sb 'X', 0(a0) -> must MMIO_WRITE to DLL, not fast TX! */
+            0x00000073U
+        };
+        if (!aerovm_ram_write(m, base + 0x500ULL, dlab_prog, sizeof(dlab_prog))) return 1;
+        aerovm_flush_jit(m, 0U);
+        aerovm_reset(m, 0U, base + 0x500ULL);
+        rc = aerovm_run_slice(m, 0U, 64, NULL, &sres);
+        if (rc != AEROVM_EXIT_MMIO_WRITE || ulog.len != prev_len) {
+            fprintf(stderr, "w12-fast-uart: DLAB write leaked into fast TX (rc=%d len=%zu->%zu)\n",
+                    rc, prev_len, ulog.len);
+            return 1;
+        }
+
+        aerovm_uart_destroy(uart);
+        aerovm_plic_destroy(plic);
+        aerovm_destroy(m);
+    }
+
+    /* 4. aerovm_set_io_time_hold / aerovm_get_io_time_hold CLINT instruction-clock freeze */
+    {
+        aerovm_machine_t *m = aerovm_create(base, 1ULL << 20, 1U);
+        if (!m) return 1;
+        uint32_t spin_prog[] = {
+            smp_i(5, 5, 1, 0, 0x13),
+            smp_jal(0, -4)
+        };
+        if (!aerovm_ram_write(m, base, spin_prog, sizeof(spin_prog))) return 1;
+        aerovm_reset(m, 0U, base);
+        aerovm_clint_t cl;
+        memset(&cl, 0, sizeof(cl));
+        cl.mtime = 1000ULL;
+        cl.mtimecmp = UINT64_MAX;
+        cl.stimecmp = UINT64_MAX;
+        cl.ticks_per_256_insns = 256;
+
+        if (aerovm_get_io_time_hold(m)) return 1;
+        aerovm_set_io_time_hold(m, true);
+        if (!aerovm_get_io_time_hold(m)) return 1;
+
+        aerovm_slice_result_t sres;
+        (void)aerovm_run_slice(m, 0U, 2048, &cl, &sres);
+        if (sres.new_mtime != 1000ULL) {
+            fprintf(stderr, "w12-io-hold: mtime advanced while held (%llu)\n",
+                    (unsigned long long)sres.new_mtime);
+            aerovm_destroy(m);
+            return 1;
+        }
+        aerovm_set_io_time_hold(m, false);
+        (void)aerovm_run_slice(m, 0U, 2048, &cl, &sres);
+        if (sres.new_mtime <= 1000ULL) {
+            fprintf(stderr, "w12-io-hold: mtime failed to advance after release (%llu)\n",
+                    (unsigned long long)sres.new_mtime);
+            aerovm_destroy(m);
+            return 1;
+        }
+        aerovm_destroy(m);
+    }
+
+    return 0;
+}
+
 int main(void) {
     if (test_basic_devices() != 0 || test_virtio_block() != 0 ||
         test_virtio_console() != 0 || test_virtio_net() != 0 ||
@@ -3544,7 +3905,7 @@ int main(void) {
         test_net_stack_host_network() != 0 ||
 #endif
          test_uefi_helpers() != 0 || test_terminal() != 0 || test_zlib_and_nvram() != 0 || test_optical_archive() != 0 || test_screen_stream_codec() != 0 || test_gpt_repair() != 0 || test_control_smp() != 0 || test_control_mt_atomic() != 0 || test_control_mt_wfi_ipi() != 0 || test_control_mt_wfi_wallclock() != 0 || test_sbi_hsm_start() != 0 ||
-        test_linux_boot() != 0 || test_codecs() != 0 || test_wave11_vram_softmmu_and_smp_sstc_wfi() != 0) return 1;
+        test_linux_boot() != 0 || test_codecs() != 0 || test_wave11_vram_softmmu_and_smp_sstc_wfi() != 0 || test_wave12_eliminated_stubs_and_fastpaths() != 0) return 1;
     printf("PLATFORM_TEST_OK\n");
     return 0;
 }

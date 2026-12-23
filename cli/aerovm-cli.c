@@ -315,13 +315,21 @@ int main(int argc, char **argv) {
         astate.in_buf = cli_read_file(opts.audio_in_path, &astate.in_len);
         if (astate.in_buf == NULL) return 2;
     }
+    aerovm_audio_host_t raw_ahost;
+    memset(&raw_ahost, 0, sizeof(raw_ahost));
+    raw_ahost.user = &astate;
+    raw_ahost.is_closed = cli_audio_closed;
+    raw_ahost.write_playback_le = cli_audio_write;
+    raw_ahost.read_capture_le = cli_audio_read;
+    raw_ahost.set_stream_active = cli_audio_active;
+    aerovm_audio_channel_t *audio_ch = aerovm_audio_channel_create(48000U);
     aerovm_audio_host_t ahost;
-    memset(&ahost, 0, sizeof(ahost));
-    ahost.user = &astate;
-    ahost.is_closed = cli_audio_closed;
-    ahost.write_playback_le = cli_audio_write;
-    ahost.read_capture_le = cli_audio_read;
-    ahost.set_stream_active = cli_audio_active;
+    if (audio_ch != NULL) {
+        aerovm_audio_channel_host_bind(audio_ch, &raw_ahost);
+        (void)aerovm_audio_channel_make_host(audio_ch, &ahost);
+    } else {
+        ahost = raw_ahost;
+    }
 #endif
 
     if (opts.pflash_path != NULL) {
@@ -827,6 +835,7 @@ int main(int argc, char **argv) {
     if (pflash1) aerovm_pflash_destroy(pflash1);
     if (pflash0) aerovm_pflash_destroy(pflash0);
 #if !defined(AEROVM_MINIMAL)
+    if (audio_ch) aerovm_audio_channel_destroy(audio_ch);
     if (astate.out) fclose(astate.out);
     free(astate.in_buf);
     if (fb) aerovm_framebuffer_destroy(fb);

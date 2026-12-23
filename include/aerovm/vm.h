@@ -76,6 +76,9 @@ bool aerovm_poll_hart_async(aerovm_machine_t *machine, uint32_t hart);
 /* Shared 10 MHz wall-clock mtimer anchor (for MTTCG / interactive real-time time). */
 void aerovm_set_live_wallclock(aerovm_machine_t *machine, uint64_t anchor_mtime, bool enabled);
 bool aerovm_get_live_mtime(const aerovm_machine_t *machine, uint64_t *out_mtime);
+/* Freeze instruction-ticked CLINT time advancement while asynchronous host I/O is pending. */
+void aerovm_set_io_time_hold(aerovm_machine_t *machine, bool hold);
+bool aerovm_get_io_time_hold(const aerovm_machine_t *machine);
 void aerovm_set_hart_state(aerovm_machine_t *machine, uint32_t hart, int state);
 int aerovm_get_hart_state(const aerovm_machine_t *machine, uint32_t hart);
 typedef void (*aerovm_hart_wake_fn)(void *user, uint32_t target_hart);

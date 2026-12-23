@@ -36,7 +36,13 @@ size_t cli_audio_read(void *u, void *pcm, size_t bytes, uint32_t rate, uint32_t 
     a->in_pos += n;
     return bytes;
 }
-void cli_audio_active(void *u, bool pb, bool cap) { (void)u; (void)pb; (void)cap; }
+void cli_audio_active(void *u, bool pb, bool cap) {
+    cli_audio_state_t *a = (cli_audio_state_t *)u;
+    (void)cap;
+    if (!a) return;
+    if (!pb && a->out) fflush(a->out);
+    if (a->sdl) aerovm_sdl_frontend_set_audio_active(a->sdl, pb);
+}
 #endif
 
 #if !defined(_WIN32)

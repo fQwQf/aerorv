@@ -235,6 +235,9 @@ bool aerovm_machine_add_device(aerovm_machine_t *machine, aerovm_device_t *devic
     bus_rebuild_mmio_map_locked(b);
     bus_unlock(b);
 
+    if (device->name != NULL && strcmp(device->name, "uart16550") == 0 && device->ctx != NULL) {
+        aerovm_uart_bind_machine((aerovm_uart_t *)device->ctx, machine);
+    }
     if (device->ops->save_state != NULL && device->ops->load_state != NULL) {
         char key[128];
         format_dev_snap_key(device, key, sizeof(key));
@@ -297,6 +300,9 @@ bool aerovm_machine_remove_device(aerovm_machine_t *machine, const aerovm_device
         }
     }
     bus_unlock(b);
+    if (removed && device->name != NULL && strcmp(device->name, "uart16550") == 0 && device->ctx != NULL) {
+        aerovm_uart_unbind_machine((aerovm_uart_t *)device->ctx, machine);
+    }
     if (removed && device->ops != NULL &&
         device->ops->save_state != NULL && device->ops->load_state != NULL) {
         char key[128];

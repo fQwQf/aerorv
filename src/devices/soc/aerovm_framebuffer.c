@@ -400,3 +400,7 @@ int aerovm_framebuffer_drain_tiles(aerovm_framebuffer_t *fb, uint64_t *out_bits,
     fb->direct_publish_dirty = false;
     return count;
 }
+
+aerovm_machine_t *aerovm_framebuffer_machine(const aerovm_framebuffer_t *fb) {
+    return fb != NULL ? fb->machine : NULL;
+}

@@ -826,6 +826,7 @@ typedef struct aerovm_legacy_io_ops {
 } aerovm_legacy_io_ops_t;
 aerovm_pci_bus_t *aerovm_pci_bus_create(aerovm_machine_t *machine, aerovm_plic_t *plic);
 void aerovm_pci_bus_destroy(aerovm_pci_bus_t *bus);
+aerovm_machine_t *aerovm_pci_bus_machine(const aerovm_pci_bus_t *bus);
 aerovm_device_t *aerovm_pci_bus_ecam_device(aerovm_pci_bus_t *bus);
 aerovm_device_t *aerovm_pci_bus_mmio_device(aerovm_pci_bus_t *bus);
 aerovm_device_t *aerovm_pci_bus_io_device(aerovm_pci_bus_t *bus);

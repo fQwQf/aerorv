@@ -189,12 +189,26 @@ bool aerovm_sdl_frontend_write_audio(aerovm_sdl_frontend_t *ui, const void *pcm_
     if (!ui || bytes == 0U) return false;
 #if !defined(_WIN32)
     if (ui->audio_dev != 0U && ui->p_GetQueuedAudioSize(ui->audio_dev) < 48000U * 4U) {
+        ui->p_PauseAudioDevice(ui->audio_dev, 0);
         return ui->p_QueueAudio(ui->audio_dev, pcm_s16le, (uint32_t)bytes) == 0;
     }
 #else
     (void)pcm_s16le;
 #endif
     return false;
+}
+
+void aerovm_sdl_frontend_set_audio_active(aerovm_sdl_frontend_t *ui, bool active) {
+    if (!ui) return;
+#if !defined(_WIN32)
+    if (ui->audio_dev != 0U && ui->p_PauseAudioDevice != NULL) {
+        if (active || ui->p_GetQueuedAudioSize(ui->audio_dev) == 0U) {
+            ui->p_PauseAudioDevice(ui->audio_dev, active ? 0 : 1);
+        }
+    }
+#else
+    (void)active;
+#endif
 }
 
 void aerovm_sdl_frontend_poll(aerovm_sdl_frontend_t *ui) {

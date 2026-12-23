@@ -512,6 +512,9 @@ typedef struct aerovm_vm_core {
     uint32_t fast_uart_tx_lock;
     uint32_t fast_uart_tx_enabled;
     uint32_t fast_uart_rx_pending;
+    void (*fast_uart_flush_fn)(void *ctx);
+    void (*fast_uart_unbind_fn)(void *ctx);
+    void *fast_uart_ctx;
 
     /* Cross-hart split LR/LL reservation active counter & MTTCG wake hooks (64B cacheline-isolated). */
     AEROVM_CACHELINE_ALIGNED uint32_t smp_res_active_count;

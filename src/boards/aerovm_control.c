@@ -100,6 +100,9 @@ aerovm_control_t *aerovm_control_create(aerovm_machine_t *machine,
         c->internal_harts[h].msip = 0;
         c->internal_harts[h].ticks_per_256_insns = 256;
     }
+    if (c->uart != NULL) {
+        aerovm_uart_bind_machine(c->uart, machine);
+    }
     return c;
 }
 

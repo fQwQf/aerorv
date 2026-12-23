@@ -301,6 +301,8 @@ static void *control_mt_hart_main(void *arg) {
                     if (aerovm_get_live_mtime(m, &live_mt) && live_mt > cl_copy.mtime) {
                         cl_copy.mtime = live_mt;
                     }
+                    cl_copy.msip = __atomic_load_n(&hc->msip, __ATOMIC_ACQUIRE);
+                    cl_copy.mtimecmp = __atomic_load_n(&hc->mtimecmp, __ATOMIC_ACQUIRE);
                 }
                 memset(&res, 0, sizeof(res));
                 rc = aerovm_run_slice(m, hart, step_budget, has_hc ? &cl_copy : NULL, &res);

@@ -1,5 +1,5 @@
 /* Pure-C modern VirtIO-PCI block and Bochs VBE/VGA PCI display devices. */
-#include "aerovm.h"
+#include "aerovm_platform_internal.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -399,6 +399,7 @@ static uint64_t bochs_read_bar(void *ctx, int bar, uint64_t off, uint32_t width)
     }
     return 0;
 }
+static void bochs_sync_vram_alias(aerovm_bochs_display_t *b);
 static void bochs_write_bar(void *ctx, int bar, uint64_t off, uint32_t width, uint64_t value) {
     aerovm_bochs_display_t *b = (aerovm_bochs_display_t *)ctx;
     if (bar == BOCHS_BAR_VRAM) { if (b->fb) aerovm_framebuffer_mmio_write(b->fb, off, width, value); return; }
@@ -413,19 +414,58 @@ static void bochs_write_bar(void *ctx, int bar, uint64_t off, uint32_t width, ui
             int val16 = (int)((value >> (i * 16)) & 0xFFFFU);
             if (bochs_write_dispi(b, idx, val16)) notify = true;
         }
+        if (notify) bochs_sync_vram_alias(b);
         if (notify && b->mode_fn) b->mode_fn(b->mode_user, b->vbe_xres, b->vbe_yres, b->vbe_bpp);
         return;
     }
     if (off == 0x604U && width == 4U) b->qext_endian = (uint32_t)value;
 }
+static aerovm_machine_t *bochs_resolve_machine(const aerovm_bochs_display_t *b) {
+    if (!b) return NULL;
+    if (b->fb) {
+        aerovm_machine_t *fm = aerovm_framebuffer_machine(b->fb);
+        if (fm) return fm;
+    }
+    return b->bus ? aerovm_pci_bus_machine(b->bus) : NULL;
+}
+
+static void bochs_sync_vram_alias(aerovm_bochs_display_t *b) {
+    aerovm_machine_t *m = bochs_resolve_machine(b);
+    if (!m) return;
+    uint64_t alias = 0ULL;
+    if (b->fb != NULL && b->pci != NULL &&
+        (aerovm_pci_device_command(b->pci) & AEROVM_PCI_CMD_MEM_SPACE) != 0U) {
+        uint64_t bar0 = aerovm_pci_device_bar_address(b->pci, BOCHS_BAR_VRAM);
+        if (bar0 != 0ULL && bar0 != UINT64_MAX && (bar0 & 0xFFFULL) == 0ULL) {
+            bool in_window = (b->bus == NULL) ||
+                             (bar0 >= AEROVM_PCI_MMIO_BASE_ADDR &&
+                              bar0 + BOCHS_VRAM_SIZE <= AEROVM_PCI_MMIO_BASE_ADDR + AEROVM_PCI_MMIO_SIZE);
+            if (in_window) alias = bar0;
+        }
+    }
+    (void)aerovm_machine_set_vram_alias(m, alias);
+}
+
+static void bochs_config_changed(void *ctx, int offset, uint32_t width) {
+    (void)offset;
+    (void)width;
+    bochs_sync_vram_alias((aerovm_bochs_display_t *)ctx);
+}
+
 static void bochs_reset(void *ctx) {
     aerovm_bochs_display_t *b = (aerovm_bochs_display_t *)ctx;
     b->vbe_id = BOCHS_VBE_ID5; b->vbe_xres = b->preferred_w; b->vbe_yres = b->preferred_h; b->vbe_bpp = 32;
     b->vbe_enable = 0; b->vbe_bank = 0; b->virt_w = b->preferred_w; b->virt_h = b->preferred_h;
     b->x_off = b->y_off = 0; b->unblanked = true; b->qext_endian = BOCHS_QEXT_ENDIAN_LITTLE;
     b->mode_set_count = 0; b->os_mode_set = false;
+    bochs_sync_vram_alias(b);
 }
-static const aerovm_pci_device_ops_t k_bochs_ops = { .read_bar = bochs_read_bar, .write_bar = bochs_write_bar, .reset = bochs_reset };
+static const aerovm_pci_device_ops_t k_bochs_ops = {
+    .read_bar = bochs_read_bar,
+    .write_bar = bochs_write_bar,
+    .config_changed = bochs_config_changed,
+    .reset = bochs_reset
+};
 aerovm_bochs_display_t *aerovm_bochs_display_create(aerovm_pci_bus_t *bus, int slot,
                                                        aerovm_framebuffer_t *framebuffer,
                                                        int preferred_width, int preferred_height) {
@@ -449,6 +489,8 @@ aerovm_bochs_display_t *aerovm_bochs_display_create_standalone(int preferred_wid
 }
 void aerovm_bochs_display_destroy(aerovm_bochs_display_t *b) {
     if (!b) return;
+    aerovm_machine_t *m = bochs_resolve_machine(b);
+    if (m) (void)aerovm_machine_set_vram_alias(m, 0ULL);
     if (b->bus) aerovm_pci_bus_detach(b->bus, b->slot);
     aerovm_pci_device_destroy(b->pci);
     free(b);
@@ -515,4 +557,5 @@ void aerovm_bochs_display_set_state(aerovm_bochs_display_t *b, const aerovm_boch
     b->qext_endian = state->qext_endian;
     b->mode_set_count = state->mode_set_count < 0 ? 0 : state->mode_set_count;
     b->os_mode_set = state->os_mode_set;
+    bochs_sync_vram_alias(b);
 }

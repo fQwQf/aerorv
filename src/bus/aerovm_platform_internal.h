@@ -19,6 +19,10 @@ uint32_t aerovm_machine_configure_vram(aerovm_machine_t *machine, uint64_t base_
 uint32_t *aerovm_machine_vram_pixels(aerovm_machine_t *machine, uint32_t *out_width,
                                       uint32_t *out_height, uint64_t *out_aperture_bytes);
 void aerovm_machine_vram_mark_written(aerovm_machine_t *machine, bool has_writes);
+bool aerovm_machine_vram_has_writes(const aerovm_machine_t *machine);
+bool aerovm_machine_vram_consume_dirty(aerovm_machine_t *machine,
+                                        uint64_t *out_dirty_tiles,
+                                        size_t max_tile_words);
 
 bool aerovm_machine_pflash_configure(aerovm_machine_t *machine, int slot, uint64_t base,
                                       uint64_t size, const uint8_t *fill_per_64k);

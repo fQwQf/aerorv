@@ -619,23 +619,39 @@ static bool csr_write(aerovm_cpu_t *ctx, int csr, uint64_t value, int priv,
         case RV_CSR_MINSTRET:
             ctx->minstret = value;
             return true;
-        case RV_CSR_STIMECMP:
+        case RV_CSR_STIMECMP: {
             if ((ctx->isa.ext_mask & AEROVM_EXT_SSTC) == 0ULL) {
                 *trap_cause = RV_CAUSE_ILLEGAL_INSN;
                 *trap_tval = (uint64_t)(uint32_t)csr;
                 return false;
             }
             if (ctx->machine != NULL) {
-                ctx->machine->clint_stimecmp[ctx->hart_id] = value;
-                ctx->machine->clint_sbi_timer_armed[ctx->hart_id] = 1U;
+                __atomic_store_n(&ctx->machine->clint_stimecmp[ctx->hart_id], value, __ATOMIC_RELEASE);
+                __atomic_store_n(&ctx->machine->clint_sbi_timer_armed[ctx->hart_id], 1U, __ATOMIC_RELEASE);
+            }
+            uint64_t now_time = ctx->time_value;
+            if (ctx->mtime_live_wallclock != 0U) {
+                uint64_t live = 0ULL;
+                if (rv_read_machine_live_mtime(ctx->machine, &live)) {
+                    if (live > now_time) now_time = live;
+                } else {
+                    uint64_t now_ns = rv_host_monotonic_ns();
+                    uint64_t delta_ns = (now_ns >= ctx->mtime_anchor_ns) ? (now_ns - ctx->mtime_anchor_ns) : 0ULL;
+                    live = ctx->mtime_anchor_val + (delta_ns / 100ULL);
+                    if (live > now_time) now_time = live;
+                }
+                ctx->time_value = now_time;
             }
             if (ctx->jit_clint_live != NULL) {
+                if (now_time > ctx->jit_clint_live->mtime) ctx->jit_clint_live->mtime = now_time;
+                else now_time = ctx->jit_clint_live->mtime;
                 ctx->jit_clint_live->stimecmp = value;
                 ctx->jit_clint_live->sbi_timer_armed = true;
             }
-            if (ctx->time_value >= value) rv64_mip_update_atomic(ctx, RV_MIP_STIP, 0ULL);
+            if (now_time >= value) rv64_mip_update_atomic(ctx, RV_MIP_STIP, 0ULL);
             else rv64_mip_update_atomic(ctx, 0ULL, RV_MIP_STIP);
             return true;
+        }
         default:
             if ((ctx->isa.ext_mask & AEROVM_EXT_XTHEAD) != 0ULL) {
                 switch (csr) {

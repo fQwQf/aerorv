@@ -741,6 +741,13 @@ bool aerovm_hart_has_wake_event(aerovm_machine_t *machine, uint32_t hart, uint64
         la64_sync_ext_irq_from_mip(ctx);
         return la64_pending_irqs(ctx) != 0ULL;
     }
+    if (machine->m != NULL && hart < RV_MAX_HARTS &&
+        __atomic_load_n(&machine->m->clint_sbi_timer_armed[hart], __ATOMIC_ACQUIRE) != 0U) {
+        uint64_t stc = __atomic_load_n(&machine->m->clint_stimecmp[hart], __ATOMIC_ACQUIRE);
+        if (stc != UINT64_MAX && now_ticks >= stc) {
+            rv64_mip_update_atomic(ctx, RV_MIP_STIP, 0ULL);
+        }
+    }
     uint64_t mie = ctx->mie & RV_MIP_ALL_MASK;
     uint64_t eff_mie = (mie != 0ULL) ? mie : RV_MIP_ALL_MASK;
     return (rv64_mip_load_atomic(ctx) & eff_mie) != 0ULL;
@@ -751,6 +758,11 @@ uint64_t aerovm_hart_next_timer_deadline(const aerovm_machine_t *machine, uint32
     if (ctx == NULL) return UINT64_MAX;
     if (ctx->arch == AEROVM_ARCH_LOONGARCH64) {
         return ctx->la64.timer_active ? ctx->la64.timer_deadline : UINT64_MAX;
+    }
+    if (machine->m != NULL && hart < RV_MAX_HARTS &&
+        __atomic_load_n(&machine->m->clint_sbi_timer_armed[hart], __ATOMIC_ACQUIRE) != 0U &&
+        (aerovm_hart_wake_irq_mask(machine, hart) & RV_MIP_STIP) != 0ULL) {
+        return __atomic_load_n(&machine->m->clint_stimecmp[hart], __ATOMIC_ACQUIRE);
     }
     return UINT64_MAX;
 }
@@ -894,27 +906,138 @@ void aerovm_machine_pflash_patch(aerovm_machine_t *machine, int slot, uint64_t o
     if (allocated_new_chunk || need_jit) machine_sync_flush_all_harts(m, need_jit);
 }
 
-/* Platform VRAM hooks (the C framebuffer device currently owns its own linear buffer;
- * these hooks let future shared-VRAM integration drive the native JIT fast path). */
+/* Shared zero-VM-exit SoftMMU linear 32bpp VRAM hooks (32x32 dirty tiles + 4 KiB dirty pages). */
 uint32_t aerovm_machine_configure_vram(aerovm_machine_t *machine, uint64_t base_addr,
                                         uint32_t width, uint32_t height, uint32_t aperture_bytes,
                                         bool clear_memory) {
-    (void)machine; (void)base_addr; (void)width; (void)height;
-    (void)aperture_bytes; (void)clear_memory;
-    return 0U;
+    if (machine == NULL || machine->m == NULL) return 0U;
+    aerovm_vm_core_t *m = machine->m;
+    if (width == 0U || height == 0U || aperture_bytes == 0U) {
+        vram_destroy_m(m);
+        return 0U;
+    }
+    if ((base_addr & 0xFFFULL) != 0ULL) return 0U;
+    uint64_t scan_bytes = (uint64_t)width * (uint64_t)height * 4ULL;
+    uint64_t ap_bytes = (uint64_t)aperture_bytes < scan_bytes ? scan_bytes : (uint64_t)aperture_bytes;
+    /* Align to 4 KiB page boundary so every scanline maps cleanly into SoftMMU fastpath. */
+    ap_bytes = (ap_bytes + 4095ULL) & ~4095ULL;
+    if (ap_bytes == 0ULL || ap_bytes > RV_VRAM_MAX_BYTES || base_addr > UINT64_MAX - ap_bytes) {
+        return 0U;
+    }
+
+    uint64_t old_size = m->vram_size;
+    uint32_t *old_px = m->vram_pixels;
+    bool had_vram = (old_px != NULL || old_size != 0ULL);
+    __atomic_store_n(&m->vram_size, 0ULL, __ATOMIC_SEQ_CST);
+    if (had_vram) {
+        machine_flush_softmmu_all_harts(m);
+    }
+
+    uint32_t *px = old_px;
+    if (old_px == NULL || old_size != ap_bytes) {
+        px = (uint32_t *)calloc((size_t)(ap_bytes >> 2), sizeof(uint32_t));
+        if (px == NULL) {
+            if (old_px != NULL && old_size != 0ULL) {
+                __atomic_store_n(&m->vram_size, old_size, __ATOMIC_RELEASE);
+            }
+            return 0U;
+        }
+        if (!clear_memory && old_px != NULL && old_size > 0ULL) {
+            uint64_t copy_bytes = old_size < ap_bytes ? old_size : ap_bytes;
+            memcpy(px, old_px, (size_t)copy_bytes);
+        }
+        free(old_px);
+    } else if (clear_memory) {
+        memset(px, 0, (size_t)ap_bytes);
+    }
+
+    m->vram_pixels = px;
+    m->vram_base = base_addr;
+    m->vram_alias_base = 0ULL;
+    m->vram_w = width;
+    m->vram_h = height;
+    m->vram_scanout_pixels = width * height;
+    m->vram_tiles_x = (width + 31U) >> 5;
+    m->vram_tiles_y = (height + 31U) >> 5;
+    m->vram_w_recip_mul = vram_compute_recip(width);
+    memset(m->vram_dirty_tiles, 0, sizeof(m->vram_dirty_tiles));
+    memset(m->vram_dirty_pages, 0, sizeof(m->vram_dirty_pages));
+    __atomic_store_n(&m->vram_dirty_page_count, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->vram_has_writes, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->vram_softmmu_mapped_w, 0U, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&m->vram_w_flush_gen, 1U, __ATOMIC_RELEASE);
+    __atomic_store_n(&m->vram_size, ap_bytes, __ATOMIC_RELEASE);
+    return (uint32_t)ap_bytes;
 }
 
 uint32_t *aerovm_machine_vram_pixels(aerovm_machine_t *machine, uint32_t *out_width,
                                       uint32_t *out_height, uint64_t *out_aperture_bytes) {
-    (void)machine;
-    if (out_width) *out_width = 0;
-    if (out_height) *out_height = 0;
-    if (out_aperture_bytes) *out_aperture_bytes = 0;
-    return NULL;
+    if (machine == NULL || machine->m == NULL || machine->m->vram_pixels == NULL ||
+        __atomic_load_n(&machine->m->vram_size, __ATOMIC_ACQUIRE) == 0ULL) {
+        if (out_width) *out_width = 0U;
+        if (out_height) *out_height = 0U;
+        if (out_aperture_bytes) *out_aperture_bytes = 0ULL;
+        return NULL;
+    }
+    aerovm_vm_core_t *m = machine->m;
+    if (out_width) *out_width = m->vram_w;
+    if (out_height) *out_height = m->vram_h;
+    if (out_aperture_bytes) *out_aperture_bytes = __atomic_load_n(&m->vram_size, __ATOMIC_ACQUIRE);
+    return m->vram_pixels;
+}
+
+bool aerovm_machine_vram_has_writes(const aerovm_machine_t *machine) {
+    if (machine == NULL || machine->m == NULL) return false;
+    return __atomic_load_n(&machine->m->vram_has_writes, __ATOMIC_ACQUIRE) != 0U;
+}
+
+bool aerovm_machine_vram_consume_dirty(aerovm_machine_t *machine,
+                                        uint64_t *out_dirty_tiles,
+                                        size_t max_tile_words) {
+    size_t cap = max_tile_words < 64U ? max_tile_words : 64U;
+    if (machine == NULL || machine->m == NULL) {
+        if (out_dirty_tiles != NULL && cap > 0U) memset(out_dirty_tiles, 0, cap * sizeof(uint64_t));
+        return false;
+    }
+    aerovm_vm_core_t *m = machine->m;
+    if (__atomic_load_n(&m->vram_has_writes, __ATOMIC_ACQUIRE) == 0U) {
+        if (out_dirty_tiles != NULL && cap > 0U) memset(out_dirty_tiles, 0, cap * sizeof(uint64_t));
+        return false;
+    }
+    __atomic_store_n(&m->vram_has_writes, 0U, __ATOMIC_RELEASE);
+    for (uint32_t i = 0U; i < 64U; ++i) {
+        (void)__atomic_exchange_n(&m->vram_dirty_pages[i], 0ULL, __ATOMIC_ACQ_REL);
+    }
+    __atomic_store_n(&m->vram_dirty_page_count, 0U, __ATOMIC_RELEASE);
+    for (size_t i = 0U; i < 64U; ++i) {
+        uint64_t w = __atomic_exchange_n(&m->vram_dirty_tiles[i], 0ULL, __ATOMIC_ACQ_REL);
+        if (out_dirty_tiles != NULL && i < cap) out_dirty_tiles[i] = w;
+    }
+    if (__atomic_exchange_n(&m->vram_softmmu_mapped_w, 0U, __ATOMIC_ACQ_REL) != 0U) {
+        uint32_t gen = __atomic_add_fetch(&m->vram_w_flush_gen, 1U, __ATOMIC_RELEASE);
+        if (m->num_harts == 1U && m->harts[0] != NULL &&
+            __atomic_load_n(&m->harts[0]->in_slice, __ATOMIC_SEQ_CST) == 0U) {
+            rv64_softmmu_invalidate_vram_w(m->harts[0]);
+            m->harts[0]->vram_w_seen_gen = gen;
+        } else {
+            for (uint32_t h = 0U; h < m->num_harts; ++h) {
+                if (m->harts[h] != NULL) {
+                    __atomic_fetch_or(&m->harts[h]->async_exit_flags,
+                                      RV_EXIT_FLAG_VRAM_FLUSH, __ATOMIC_SEQ_CST);
+                }
+            }
+        }
+    }
+    return true;
 }
 
 void aerovm_machine_vram_mark_written(aerovm_machine_t *machine, bool has_writes) {
-    (void)machine; (void)has_writes;
+    if (machine == NULL || machine->m == NULL) return;
+    if (has_writes) {
+        __atomic_store_n(&machine->m->vram_has_writes, 1U, __ATOMIC_RELEASE);
+    } else {
+        (void)aerovm_machine_vram_consume_dirty(machine, NULL, 0U);
+    }
 }
 
 void aerovm_flush_tlb(aerovm_machine_t *machine, uint32_t hart) {

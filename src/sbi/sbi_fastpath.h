@@ -845,6 +845,10 @@ static inline bool rv64_sbi_try_fast_ecall(aerovm_cpu_t *ctx, uint64_t insn_len,
             (void)rv64_clint_live_refresh_time(ctx, clint);
             clint->stimecmp = target;
             clint->sbi_timer_armed = true;
+            if (ctx->machine != NULL) {
+                __atomic_store_n(&ctx->machine->clint_stimecmp[ctx->hart_id], target, __ATOMIC_RELEASE);
+                __atomic_store_n(&ctx->machine->clint_sbi_timer_armed[ctx->hart_id], 1U, __ATOMIC_RELEASE);
+            }
             clint_sync_to_cpu(ctx, clint->mtime, clint->mtimecmp,
                               clint->stimecmp, clint->sbi_timer_armed, clint->msip);
             if ((rv64_mip_load_atomic(ctx) & ctx->mie) != 0ULL) {

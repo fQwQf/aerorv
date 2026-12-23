@@ -21,6 +21,7 @@ struct aerovm_framebuffer {
     int aperture_bytes;
     uint32_t *pixels;
     size_t word_capacity;
+    bool owns_pixels;
     uint64_t dirty_tiles[64];
     bool pixel_written;
     bool direct_publish_dirty;
@@ -90,16 +91,39 @@ int aerovm_framebuffer_configure(aerovm_framebuffer_t *fb, int width, int height
     int total_words = fb_aperture_words(fb);
     int scan_words = w * h;
     if (total_words < scan_words) total_words = scan_words;
-    uint32_t *pixels = (uint32_t *)calloc((size_t)total_words, sizeof(uint32_t));
-    if (pixels == NULL) return -1;
-    if (!clear && fb->pixels != NULL) {
-        int old_words = fb_aperture_words(fb);
-        int copy = old_words < total_words ? old_words : total_words;
-        memcpy(pixels, fb->pixels, (size_t)copy * sizeof(uint32_t));
+    uint32_t *shared_px = NULL;
+    uint64_t shared_ap = 0ULL;
+    if (fb->machine != NULL) {
+        uint32_t cfg_bytes = aerovm_machine_configure_vram(
+            fb->machine, fb->base_addr, (uint32_t)w, (uint32_t)h,
+            (uint32_t)(total_words * 4), clear);
+        if (cfg_bytes > 0U) {
+            shared_px = aerovm_machine_vram_pixels(fb->machine, NULL, NULL, &shared_ap);
+        }
     }
-    free(fb->pixels);
-    fb->pixels = pixels;
-    fb->word_capacity = (size_t)total_words;
+    if (shared_px != NULL && shared_ap >= (uint64_t)total_words * 4ULL) {
+        if (!clear && fb->owns_pixels && fb->pixels != NULL) {
+            int old_words = fb_aperture_words(fb);
+            int copy = old_words < total_words ? old_words : total_words;
+            memcpy(shared_px, fb->pixels, (size_t)copy * sizeof(uint32_t));
+        }
+        if (fb->owns_pixels) free(fb->pixels);
+        fb->pixels = shared_px;
+        fb->owns_pixels = false;
+        fb->word_capacity = (size_t)(shared_ap / 4ULL);
+    } else {
+        uint32_t *pixels = (uint32_t *)calloc((size_t)total_words, sizeof(uint32_t));
+        if (pixels == NULL) return -1;
+        if (!clear && fb->pixels != NULL) {
+            int old_words = fb_aperture_words(fb);
+            int copy = old_words < total_words ? old_words : total_words;
+            memcpy(pixels, fb->pixels, (size_t)copy * sizeof(uint32_t));
+        }
+        if (fb->owns_pixels) free(fb->pixels);
+        fb->pixels = pixels;
+        fb->owns_pixels = true;
+        fb->word_capacity = (size_t)total_words;
+    }
     fb->width = w;
     fb->height = h;
     fb->tiles_x = tx;
@@ -108,10 +132,6 @@ int aerovm_framebuffer_configure(aerovm_framebuffer_t *fb, int width, int height
     memset(fb->dirty_tiles, 0, sizeof(fb->dirty_tiles));
     fb->pixel_written = false;
     fb->direct_publish_dirty = false;
-    if (fb->machine != NULL) {
-        (void)aerovm_machine_configure_vram(fb->machine, fb->base_addr, (uint32_t)w, (uint32_t)h,
-                                              (uint32_t)(total_words * 4), clear);
-    }
     return 0;
 }
 
@@ -222,10 +242,31 @@ uint64_t aerovm_framebuffer_mmio_read(aerovm_framebuffer_t *fb, uint64_t offset,
 void aerovm_framebuffer_mmio_write(aerovm_framebuffer_t *fb, uint64_t offset, uint32_t width, uint64_t value) {
     if (fb) fb_write_op(fb, offset, width, value);
 }
+static void fb_sync_machine_dirty(aerovm_framebuffer_t *fb) {
+    if (fb == NULL || fb->machine == NULL || fb->owns_pixels) return;
+    uint64_t vtiles[64];
+    if (!aerovm_machine_vram_consume_dirty(fb->machine, vtiles, 64U)) return;
+    bool any = false;
+    for (int i = 0; i < 64; ++i) {
+        if (vtiles[i] != 0ULL) {
+            fb->dirty_tiles[i] |= vtiles[i];
+            any = true;
+        }
+    }
+    if (!any && fb->total_tiles > 0) {
+        fb->dirty_tiles[0] |= 1ULL;
+    }
+    fb->pixel_written = true;
+    fb->direct_publish_dirty = true;
+}
+
 static void fb_reset_op(void *ctx) {
     aerovm_framebuffer_t *fb = (aerovm_framebuffer_t *)ctx;
     int words = fb_aperture_words(fb);
     if (fb->pixels != NULL && words > 0) memset(fb->pixels, 0, (size_t)words * sizeof(uint32_t));
+    if (fb->machine != NULL && !fb->owns_pixels) {
+        (void)aerovm_machine_vram_consume_dirty(fb->machine, NULL, 0U);
+    }
     memset(fb->dirty_tiles, 0, sizeof(fb->dirty_tiles));
     fb->pixel_written = false;
     fb->direct_publish_dirty = false;
@@ -237,7 +278,7 @@ static const aerovm_device_ops_t k_fb_ops = {
 
 void aerovm_framebuffer_destroy(aerovm_framebuffer_t *fb) {
     if (fb == NULL) return;
-    free(fb->pixels);
+    if (fb->owns_pixels) free(fb->pixels);
     free(fb);
 }
 
@@ -292,16 +333,25 @@ void aerovm_framebuffer_mark_all_dirty(aerovm_framebuffer_t *fb) {
     fb->direct_publish_dirty = true;
 }
 bool aerovm_framebuffer_has_writes(const aerovm_framebuffer_t *fb) {
-    return fb != NULL && fb->pixel_written;
+    if (fb == NULL) return false;
+    if (fb->pixel_written) return true;
+    return (!fb->owns_pixels && fb->machine != NULL) && aerovm_machine_vram_has_writes(fb->machine);
 }
 void aerovm_framebuffer_clear_writes(aerovm_framebuffer_t *fb) {
-    if (fb) { fb->pixel_written = false; fb->direct_publish_dirty = false; }
+    if (fb) {
+        if (fb->machine != NULL && !fb->owns_pixels) {
+            (void)aerovm_machine_vram_consume_dirty(fb->machine, NULL, 0U);
+        }
+        fb->pixel_written = false;
+        fb->direct_publish_dirty = false;
+    }
 }
 void aerovm_framebuffer_set_present_callback(aerovm_framebuffer_t *fb, aerovm_fb_present_fn fn, void *user) {
     if (fb) { fb->present_fn = fn; fb->present_user = user; }
 }
 int aerovm_framebuffer_present_if_dirty(aerovm_framebuffer_t *fb, bool force_full) {
     if (fb == NULL || fb->present_fn == NULL) return 0;
+    fb_sync_machine_dirty(fb);
     if (!force_full && !fb->direct_publish_dirty) return 0;
     int min_ty = 0, max_ty = fb->tiles_y - 1;
     if (!force_full) {
@@ -336,6 +386,7 @@ int aerovm_framebuffer_present_if_dirty(aerovm_framebuffer_t *fb, bool force_ful
 }
 int aerovm_framebuffer_drain_tiles(aerovm_framebuffer_t *fb, uint64_t *out_bits, size_t max_bits) {
     if (fb == NULL) return 0;
+    fb_sync_machine_dirty(fb);
     int words = (fb->total_tiles + 63) >> 6;
     if (words > 64) words = 64;
     size_t n = (size_t)words < max_bits ? (size_t)words : max_bits;

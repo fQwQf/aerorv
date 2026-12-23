@@ -195,7 +195,9 @@ int64_t rv64_jit_run(aerovm_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint
             } else {
                 has_irq = (irq_mode >= 3U) ||
                           (rv64_mip_load_atomic(ctx) & ctx->mie) != 0ULL ||
-                          (irq_mode >= 2U && ctx->jit_clint_ticking != 0U);
+                          (irq_mode >= 2U && (ctx->jit_clint_ticking != 0U ||
+                                             (ctx->mtime_live_wallclock != 0U && clint_live != NULL &&
+                                              clint_live->has_clint && clint_live->sbi_timer_armed)));
             }
             if (has_irq) {
                 ctx->jit_need_interp = 0U;

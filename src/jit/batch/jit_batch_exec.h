@@ -423,6 +423,21 @@ static const uint8_t rv64_memloop_zero_page[4096] = { 0 };
 #define RV_MEMLOOP_MAX_ITERS 4096ULL
 #define RV_MEMLOOP_MAX_PAGES 16U
 
+static inline void jit_batch_mark_vram_write_page_m(aerovm_vm_core_t *m, uint64_t vram_off) {
+    uint32_t vpage = (uint32_t)(vram_off >> 12);
+    if (RV_LIKELY(vpage < RV_VRAM_MAX_PAGES)) {
+        uint32_t pw = vpage >> 6;
+        uint64_t pbit = 1ULL << (vpage & 63U);
+        if ((__atomic_load_n(&m->vram_dirty_pages[pw], __ATOMIC_RELAXED) & pbit) == 0ULL) {
+            uint64_t prev = __atomic_fetch_or(&m->vram_dirty_pages[pw], pbit, __ATOMIC_SEQ_CST);
+            if ((prev & pbit) == 0ULL) {
+                __atomic_fetch_add(&m->vram_dirty_page_count, 1U, __ATOMIC_RELAXED);
+            }
+        }
+        vram_mark_page_dirty_tiles_m(m, vpage);
+    }
+}
+
 /* O(1) SoftMMU active-table fast read-page probe (zero page-table walk on TLB hit;
  * warms SoftMMU on first page `allow_fill == true` so repeated hot loops hit in ~3 ns). */
 static inline bool jit_batch_resolve_read_page(aerovm_cpu_t *ctx, aerovm_vm_core_t *m,
@@ -431,10 +446,12 @@ static inline bool jit_batch_resolve_read_page(aerovm_cpu_t *ctx, aerovm_vm_core
     const rv64_softmmu_entry_t *r_tlb = ctx->softmmu_r_active;
     const uint64_t *r_pa_tbl = ctx->softmmu_r_pa_active;
     uint32_t sidx = (uint32_t)((page_va >> 12) & RV_SOFTMMU_MASK);
+    uint64_t vram_off = 0ULL;
     if (RV_LIKELY(r_tlb != NULL && r_pa_tbl != NULL &&
                   __atomic_load_n(&r_tlb[sidx].tag, __ATOMIC_ACQUIRE) == page_va)) {
         uint64_t pa = r_pa_tbl[sidx] & ~0xFFFULL;
-        if (RV_LIKELY(ram_in_bounds_m(m, pa, 4096ULL))) {
+        if (RV_LIKELY(ram_in_bounds_m(m, pa, 4096ULL)) ||
+            vram_resolve_offset_m(m, pa, 4096ULL, &vram_off)) {
             *out_pa_page = pa;
             *out_host = (const uint8_t *)((uintptr_t)page_va + r_tlb[sidx].addend);
             return true;
@@ -451,7 +468,8 @@ static inline bool jit_batch_resolve_read_page(aerovm_cpu_t *ctx, aerovm_vm_core
         if (r_tlb != NULL && r_pa_tbl != NULL &&
             __atomic_load_n(&r_tlb[sidx].tag, __ATOMIC_ACQUIRE) == page_va) {
             uint64_t pa = r_pa_tbl[sidx] & ~0xFFFULL;
-            if (ram_in_bounds_m(m, pa, 4096ULL)) {
+            if (ram_in_bounds_m(m, pa, 4096ULL) ||
+                vram_resolve_offset_m(m, pa, 4096ULL, &vram_off)) {
                 *out_pa_page = pa;
                 *out_host = (const uint8_t *)((uintptr_t)page_va + r_tlb[sidx].addend);
                 return true;
@@ -464,28 +482,36 @@ static inline bool jit_batch_resolve_read_page(aerovm_cpu_t *ctx, aerovm_vm_core
     if (xlate && !mmu_translate(ctx, page_va, RV_ACC_LOAD, &pa, &hp, &tc, &tv)) {
         return false;
     }
+    uint64_t pa_page = pa & ~0xFFFULL;
     uint64_t off = 0ULL;
-    if (!ram_gpa_to_offset_m(m, pa & ~0xFFFULL, 4096ULL, &off)) {
-        return false;
+    if (ram_gpa_to_offset_m(m, pa_page, 4096ULL, &off)) {
+        *out_pa_page = pa_page;
+        const uint8_t *page64 = __atomic_load_n(&m->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)], __ATOMIC_ACQUIRE);
+        *out_host = (page64 != NULL) ? (page64 + (off & RV_RAM_PAGE_MASK)) : rv64_memloop_zero_page;
+        return true;
     }
-    *out_pa_page = pa & ~0xFFFULL;
-    const uint8_t *page64 = __atomic_load_n(&m->pages[(uint32_t)(off >> RV_RAM_PAGE_SHIFT)], __ATOMIC_ACQUIRE);
-    *out_host = (page64 != NULL) ? (page64 + (off & RV_RAM_PAGE_MASK)) : rv64_memloop_zero_page;
-    return true;
+    if (vram_resolve_offset_m(m, pa_page, 4096ULL, &vram_off) && (vram_off & 0xFFFULL) == 0ULL) {
+        *out_pa_page = pa_page;
+        *out_host = ((const uint8_t *)m->vram_pixels) + vram_off;
+        return true;
+    }
+    return false;
 }
 
-/* O(1) SoftMMU `softmmu_w_fast` write-page probe (`tag == page_va` already proves writable RAM,
- * Dirty bit set, backing 64 KiB chunk allocated, non-SMC code page, and non-reservation page!). */
+/* O(1) SoftMMU `softmmu_w_fast` write-page probe (`tag == page_va` already proves writable RAM
+ * or SoftMMU-mapped linear VRAM with dirty-tile tracking armed!). */
 static inline bool jit_batch_resolve_write_page(aerovm_cpu_t *ctx, aerovm_vm_core_t *m,
                                                 uint64_t page_va, bool xlate, bool allow_fill,
                                                 uint64_t *out_pa_page, uint8_t **out_host) {
     const rv64_softmmu_entry_t *w_tlb = ctx->softmmu_w_fast;
     const uint64_t *w_pa_tbl = ctx->softmmu_w_pa_active;
     uint32_t sidx = (uint32_t)((page_va >> 12) & RV_SOFTMMU_MASK);
+    uint64_t vram_off = 0ULL;
     if (RV_LIKELY(w_tlb != NULL && w_pa_tbl != NULL &&
                   __atomic_load_n(&w_tlb[sidx].tag, __ATOMIC_ACQUIRE) == page_va)) {
         uint64_t pa = w_pa_tbl[sidx] & ~0xFFFULL;
-        if (RV_LIKELY(ram_in_bounds_m(m, pa, 4096ULL))) {
+        if (RV_LIKELY(ram_in_bounds_m(m, pa, 4096ULL)) ||
+            vram_resolve_offset_m(m, pa, 4096ULL, &vram_off)) {
             *out_pa_page = pa;
             *out_host = (uint8_t *)((uintptr_t)page_va + w_tlb[sidx].addend);
             return true;
@@ -502,7 +528,8 @@ static inline bool jit_batch_resolve_write_page(aerovm_cpu_t *ctx, aerovm_vm_cor
         if (w_tlb != NULL && w_pa_tbl != NULL &&
             __atomic_load_n(&w_tlb[sidx].tag, __ATOMIC_ACQUIRE) == page_va) {
             uint64_t pa = w_pa_tbl[sidx] & ~0xFFFULL;
-            if (ram_in_bounds_m(m, pa, 4096ULL)) {
+            if (ram_in_bounds_m(m, pa, 4096ULL) ||
+                vram_resolve_offset_m(m, pa, 4096ULL, &vram_off)) {
                 *out_pa_page = pa;
                 *out_host = (uint8_t *)((uintptr_t)page_va + w_tlb[sidx].addend);
                 return true;
@@ -513,8 +540,17 @@ static inline bool jit_batch_resolve_write_page(aerovm_cpu_t *ctx, aerovm_vm_cor
     uint8_t *hp = NULL;
     uint64_t tc = 0ULL, tv = 0ULL;
     if (xlate && !mmu_translate(ctx, page_va, RV_ACC_STORE, &pa, &hp, &tc, &tv)) return false;
+    uint64_t pa_page = pa & ~0xFFFULL;
     uint64_t off = 0ULL;
-    if (!ram_gpa_to_offset_m(m, pa & ~0xFFFULL, 4096ULL, &off)) return false;
+    if (!ram_gpa_to_offset_m(m, pa_page, 4096ULL, &off)) {
+        if (vram_resolve_offset_m(m, pa_page, 4096ULL, &vram_off) && (vram_off & 0xFFFULL) == 0ULL) {
+            jit_batch_mark_vram_write_page_m(m, vram_off);
+            *out_pa_page = pa_page;
+            *out_host = ((uint8_t *)m->vram_pixels) + vram_off;
+            return true;
+        }
+        return false;
+    }
     uint32_t p4k = (uint32_t)(off >> 12);
     if (p4k < m->smc_code_page_4k_len &&
         ((m->smc_code_page_4k != NULL && __atomic_load_n(&m->smc_code_page_4k[p4k], __ATOMIC_ACQUIRE) != 0ULL) ||
@@ -522,13 +558,13 @@ static inline bool jit_batch_resolve_write_page(aerovm_cpu_t *ctx, aerovm_vm_cor
           __atomic_load_n(&m->smp_res_page_4k[p4k], __ATOMIC_ACQUIRE) != 0ULL))) {
         return false;
     }
-    if (RV_UNLIKELY(ctx->res_valid != 0 && (pa & ~0xFFFULL) == (ctx->res_addr & ~0xFFFULL))) {
+    if (RV_UNLIKELY(ctx->res_valid != 0 && pa_page == (ctx->res_addr & ~0xFFFULL))) {
         return false;
     }
     uint8_t *page64 = ram_get_or_alloc_page_m(m, ctx, (uint32_t)(off >> RV_RAM_PAGE_SHIFT));
     if (page64 == NULL) return false;
     softmmu_on_zero_page_alloc(ctx);
-    *out_pa_page = pa & ~0xFFFULL;
+    *out_pa_page = pa_page;
     *out_host = page64 + (off & RV_RAM_PAGE_MASK);
     return true;
 }
@@ -537,6 +573,7 @@ static inline void jit_batch_notify_smp_writes(aerovm_cpu_t *ctx, aerovm_vm_core
                                                const uint64_t *dst_pa_page, uint32_t dst_pages) {
     if (RV_UNLIKELY(m->num_harts > 1U)) {
         for (uint32_t i = 0U; i < dst_pages; ++i) {
+            if (RV_UNLIKELY(!ram_in_bounds_m(m, dst_pa_page[i], 4096ULL))) continue;
             uint32_t p4k = (uint32_t)(ram_gpa_offset_fast_m(m, dst_pa_page[i]) >> 12);
             if (p4k < m->smc_code_page_4k_len) {
                 if (m->smc_code_page_4k != NULL &&

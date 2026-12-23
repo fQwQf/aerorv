@@ -3329,6 +3329,213 @@ static int test_linux_boot(void) {
     return 0;
 }
 
+
+static uint32_t w11_s(int rs2, int rs1, int32_t imm, uint32_t f3) {
+    uint32_t u = (uint32_t)imm;
+    return (((u >> 5) & 0x7FU) << 25) | ((uint32_t)rs2 << 20) | ((uint32_t)rs1 << 15) |
+           (f3 << 12) | ((u & 0x1FU) << 7) | 0x23U;
+}
+
+static int test_wave11_vram_softmmu_and_smp_sstc_wfi(void) {
+    const uint64_t base = 0x80000000ULL;
+    /* Part 1: Sv39 zero-VM-exit SoftMMU + batch-memset + batch-memcpy + cbo.zero on 1280x800 VRAM */
+    {
+        aerovm_machine_t *m = aerovm_create(base, 4ULL << 20, 2U);
+        if (!m) return 1;
+        aerovm_framebuffer_t *fb = aerovm_framebuffer_create(m, AEROVM_FB_BASE_ADDR, 1280, 800, 0);
+        if (!fb || !aerovm_machine_add_device(m, aerovm_framebuffer_device(fb))) {
+            aerovm_framebuffer_destroy(fb); aerovm_destroy(m); return 1;
+        }
+
+        /* Root Sv39 page table @ 0x80010000 mapping 1 GiB leaf gigapages:
+         * VPN[2]=1 -> 0x40000000..0x7FFFFFFF (covers VRAM @ 0x50000000),
+         * VPN[2]=2 -> 0x80000000..0xBFFFFFFF (covers RAM @ 0x80000000). */
+        const uint64_t pt_pa = base + 0x10000ULL;
+        const uint64_t pte_rwx_ad = 0xCFULL; /* V|R|W|X|A|D */
+        uint64_t pte1 = ((0x40000000ULL >> 12) << 10) | pte_rwx_ad;
+        uint64_t pte2 = ((0x80000000ULL >> 12) << 10) | pte_rwx_ad;
+        if (!aerovm_ram_write(m, pt_pa + 1ULL * 8ULL, &pte1, 8) ||
+            !aerovm_ram_write(m, pt_pa + 2ULL * 8ULL, &pte2, 8)) {
+            aerovm_framebuffer_destroy(fb); aerovm_destroy(m); return 1;
+        }
+
+        /* Seed 2 pages (8 KiB) of source pixels in RAM @ 0x80020000 */
+        uint32_t src_px[2048];
+        for (uint32_t i = 0; i < 2048U; ++i) src_px[i] = 0x00204060U + i;
+        if (!aerovm_ram_write(m, base + 0x20000ULL, src_px, sizeof(src_px))) {
+            aerovm_framebuffer_destroy(fb); aerovm_destroy(m); return 1;
+        }
+
+        uint32_t prog[64];
+        int n = 0;
+        /* x5 = 0x50000000 (VRAM dst), x6 = 0x50003000 (3 pages = 12 KiB end), x7 = 0x00112233 */
+        prog[n++] = smp_u(5, 0x50000U, 0x37);
+        prog[n++] = smp_u(6, 0x50003U, 0x37);
+        prog[n++] = smp_u(7, 0x00112U, 0x37);
+        prog[n++] = smp_i(7, 7, 0x233, 0, 0x13);
+        /* Multi-page memset loop: sw x7, 0(x5); addi x5, x5, 4; bne x5, x6, -8 */
+        prog[n++] = w11_s(7, 5, 0, 2U);
+        prog[n++] = smp_i(5, 5, 4, 0, 0x13);
+        prog[n++] = smp_bne(5, 6, -8);
+
+        /* Multi-page memcpy loop: copy 8 KiB from RAM 0x80020000 -> VRAM 0x50010000 */
+        prog[n++] = smp_u(8, 0x50010U, 0x37);           /* x8 = dst 0x50010000 */
+        prog[n++] = smp_u(9, 0x50012U, 0x37);           /* x9 = dst_end 0x50012000 */
+        prog[n++] = (0U << 12) | (11U << 7) | 0x17U;    /* auipc x11, 0 (-> base + 36) */
+        prog[n++] = smp_u(12, 0x20U, 0x37);             /* x12 = 0x20000 */
+        prog[n++] = smp_i(11, 11, -36, 0, 0x13);        /* x11 = base */
+        prog[n++] = (12U << 20) | (11U << 15) | (11U << 7) | 0x33U; /* add x11, x11, x12 */
+        prog[n++] = smp_i(13, 11, 0, 3U, 0x03);         /* ld x13, 0(x11) */
+        prog[n++] = w11_s(13, 8, 0, 3U);                /* sd x13, 0(x8) */
+        prog[n++] = smp_i(11, 11, 8, 0, 0x13);
+        prog[n++] = smp_i(8, 8, 8, 0, 0x13);
+        prog[n++] = smp_bne(8, 9, -16);
+
+        /* Zicboz cbo.zero on 0x50000040 (clears pixels 16..31) */
+        prog[n++] = smp_u(14, 0x50000U, 0x37);
+        prog[n++] = smp_i(14, 14, 0x40, 0, 0x13);
+        prog[n++] = (0x004U << 20) | (14U << 15) | (2U << 12) | 0x0FU; /* cbo.zero 0(x14) */
+
+        /* Exit via S-mode ecall (legacy shutdown EID=8); second ecall after re-arm store */
+        prog[n++] = smp_i(17, 0, 8, 0, 0x13);
+        prog[n++] = 0x00000073U;
+        prog[n++] = smp_u(5, 0x50000U, 0x37);
+        prog[n++] = smp_u(7, 0x00778U, 0x37);
+        prog[n++] = w11_s(7, 5, 0, 2U);                 /* frame 2 store after drain re-arm */
+        prog[n++] = 0x00000073U;
+
+        if (!aerovm_ram_write(m, base, prog, (size_t)n * 4U)) {
+            aerovm_framebuffer_destroy(fb); aerovm_destroy(m); return 1;
+        }
+        aerovm_boot_supervisor(m, 0U, base, 0ULL);
+        (void)aerovm_write_csr_debug(m, 0U, 0x180U, (8ULL << 60) | (pt_pa >> 12)); /* satp = Sv39 */
+        aerovm_flush_tlb(m, 0U);
+
+        aerovm_slice_result_t sres;
+        memset(&sres, 0, sizeof(sres));
+        int rc = aerovm_run_slice(m, 0U, 50000, NULL, &sres);
+        const uint32_t *px = aerovm_framebuffer_pixels(fb);
+        if (rc != AEROVM_EXIT_SBI_ECALL || px == NULL) {
+            fprintf(stderr, "w11-vram: expected ZERO MMIO exits -> SBI_ECALL, got rc=%d mmio=%#llx\n",
+                    rc, (unsigned long long)sres.mmio_phys_addr);
+            aerovm_framebuffer_destroy(fb); aerovm_destroy(m); return 1;
+        }
+        if (px[0] != 0x00112233U || px[15] != 0x00112233U || px[16] != 0U || px[31] != 0U ||
+            px[32] != 0x00112233U || px[0x10000U / 4U] != 0x00204060U ||
+            px[0x10000U / 4U + 2047U] != 0x00204060U + 2047U) {
+            fprintf(stderr, "w11-vram: pixel mismatch p0=%#x p16=%#x p32=%#x pcopy=%#x\n",
+                    px[0], px[16], px[32], px[0x10000U / 4U]);
+            aerovm_framebuffer_destroy(fb); aerovm_destroy(m); return 1;
+        }
+        if (!aerovm_framebuffer_has_writes(fb)) {
+            fprintf(stderr, "w11-vram: has_writes false\n");
+            aerovm_framebuffer_destroy(fb); aerovm_destroy(m); return 1;
+        }
+        int dt1 = aerovm_framebuffer_drain_tiles(fb, NULL, 0U);
+        int dt_idle = aerovm_framebuffer_drain_tiles(fb, NULL, 0U);
+        if (dt1 <= 0 || dt_idle != 0) {
+            fprintf(stderr, "w11-vram: dirty tiles dt1=%d dt_idle=%d\n", dt1, dt_idle);
+            aerovm_framebuffer_destroy(fb); aerovm_destroy(m); return 1;
+        }
+
+        /* Advance past first ecall and execute frame-2 store to verify write-SoftMMU re-arm */
+        aerovm_advance_pc_after_ecall(m, 0U);
+        memset(&sres, 0, sizeof(sres));
+        rc = aerovm_run_slice(m, 0U, 5000, NULL, &sres);
+        int dt2 = aerovm_framebuffer_drain_tiles(fb, NULL, 0U);
+        if (rc != AEROVM_EXIT_SBI_ECALL || px[0] != 0x00778000U || dt2 <= 0) {
+            fprintf(stderr, "w11-vram: frame-2 re-arm failed rc=%d px0=%#x dt2=%d\n", rc, px[0], dt2);
+            aerovm_framebuffer_destroy(fb); aerovm_destroy(m); return 1;
+        }
+        aerovm_framebuffer_destroy(fb);
+        aerovm_destroy(m);
+    }
+
+    /* Part 2: 4-hart lockfree_wall Sstc (csrw stimecmp) + SIE=0 WFI wakeup under VRAM load */
+    {
+        aerovm_machine_t *m = aerovm_create(base, 2ULL << 20, 4U);
+        if (!m) return 1;
+        if (!aerovm_set_cpu_profile(m, "max")) {
+            aerovm_destroy(m); return 1;
+        }
+        aerovm_framebuffer_t *fb = aerovm_framebuffer_create(m, AEROVM_FB_BASE_ADDR, 640, 480, 0);
+        if (!fb || !aerovm_machine_add_device(m, aerovm_framebuffer_device(fb))) {
+            aerovm_framebuffer_destroy(fb); aerovm_destroy(m); return 1;
+        }
+
+        uint32_t worker_prog[] = {
+            smp_i(5, 0, 0x20, 0, 0x13),                         /* x5 = RV_MIP_STIP (1<<5) */
+            (0x104U << 20) | (5U << 15) | (2U << 12) | 0x73U,   /* csrs sie, x5 */
+            (0xC01U << 20) | (2U << 12) | (6U << 7) | 0x73U,    /* rdtime x6 */
+            smp_u(7, 5U, 0x37),                                 /* x7 = 20480 ticks (~2.05 ms) */
+            (7U << 20) | (6U << 15) | (6U << 7) | 0x33U,        /* add x6, x6, x7 */
+            (0x14DU << 20) | (6U << 15) | (1U << 12) | 0x73U,   /* csrw stimecmp, x6 */
+            0x10500073U,                                        /* wfi (with sstatus.SIE == 0!) */
+            (0x104U << 20) | (5U << 15) | (3U << 12) | 0x73U,   /* csrc sie, x5 */
+            (0U << 12) | (8U << 7) | 0x17U,                     /* auipc x8, 0 (-> base + 0x220) */
+            smp_i(8, 8, 0x4E0, 0, 0x13),                        /* x8 = base + 0x700 */
+            smp_i(9, 0, 1, 0, 0x13),
+            smp_amoadd_w(0, 9, 8),                              /* atomic counter++ */
+            0x10500073U,                                        /* wfi */
+            smp_jal(0, -4)
+        };
+
+        uint32_t h0_prog[] = {
+            (0U << 12) | (8U << 7) | 0x17U,                     /* auipc x8, 0 (-> base) */
+            smp_i(8, 8, 0x700, 0, 0x13),                        /* x8 = base + 0x700 */
+            smp_i(9, 0, 3, 0, 0x13),                            /* x9 = 3 */
+            smp_u(5, 0x50000U, 0x37),                           /* x5 = VRAM 0x50000000 */
+            smp_u(6, 0x50010U, 0x37),                           /* x6 = VRAM + 64 KiB */
+            w11_s(9, 5, 0, 2U),                                 /* sw x9, 0(x5) */
+            smp_i(5, 5, 4, 0, 0x13),
+            smp_bne(5, 6, -8),
+            smp_i(11, 8, 0, 2U, 0x03),                          /* lw x11, 0(x8) */
+            smp_bne(11, 9, -24),                                /* loop until all 3 harts woke! */
+            smp_i(17, 0, 8, 0, 0x13),                           /* SBI legacy shutdown */
+            smp_i(10, 0, 0, 0, 0x13),
+            0x00000073U,
+            smp_jal(0, 0)
+        };
+
+        uint32_t zero = 0U;
+        if (!aerovm_ram_write(m, base, h0_prog, sizeof(h0_prog)) ||
+            !aerovm_ram_write(m, base + 0x200ULL, worker_prog, sizeof(worker_prog)) ||
+            !aerovm_ram_write(m, base + 0x700ULL, &zero, 4)) {
+            aerovm_framebuffer_destroy(fb); aerovm_destroy(m); return 1;
+        }
+
+        aerovm_control_options_t opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.enable_uart = false;
+        opts.enable_plic = false;
+        opts.max_steps = INT64_MAX;
+        opts.chunk_steps = 65536;
+        opts.wfi_wait = true;
+        opts.live_wallclock = true;
+        aerovm_control_t *ctl = aerovm_control_create(m, &opts);
+        if (!ctl) { aerovm_framebuffer_destroy(fb); aerovm_destroy(m); return 1; }
+        aerovm_control_reset(ctl, base);
+        aerovm_boot_supervisor(m, 0U, base, 0ULL);
+        aerovm_set_hart_state(m, 0U, 2);
+        for (uint32_t h = 1U; h < 4U; ++h) {
+            aerovm_boot_supervisor(m, h, base + 0x200ULL, 0ULL);
+            aerovm_set_hart_state(m, h, 2);
+        }
+        aerovm_control_result_t cres;
+        int rc = aerovm_control_run(ctl, &cres);
+        uint32_t woke = 0U;
+        (void)aerovm_ram_read(m, base + 0x700ULL, &woke, 4);
+        aerovm_control_destroy(ctl);
+        aerovm_framebuffer_destroy(fb);
+        aerovm_destroy(m);
+        if (rc != 0 || cres.exit_code != 0 || woke != 3U) {
+            fprintf(stderr, "w11-sstc-wfi: rc=%d exit=%d woke=%u mmio=%d cause=%#llx tval=%#llx pc=%#llx\n", rc, cres.exit_code, woke, cres.unhandled_mmio, (unsigned long long)cres.trap_cause, (unsigned long long)cres.trap_tval, (unsigned long long)cres.trap_pc);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int main(void) {
     if (test_basic_devices() != 0 || test_virtio_block() != 0 ||
         test_virtio_console() != 0 || test_virtio_net() != 0 ||
@@ -3337,7 +3544,7 @@ int main(void) {
         test_net_stack_host_network() != 0 ||
 #endif
          test_uefi_helpers() != 0 || test_terminal() != 0 || test_zlib_and_nvram() != 0 || test_optical_archive() != 0 || test_screen_stream_codec() != 0 || test_gpt_repair() != 0 || test_control_smp() != 0 || test_control_mt_atomic() != 0 || test_control_mt_wfi_ipi() != 0 || test_control_mt_wfi_wallclock() != 0 || test_sbi_hsm_start() != 0 ||
-        test_linux_boot() != 0 || test_codecs() != 0) return 1;
+        test_linux_boot() != 0 || test_codecs() != 0 || test_wave11_vram_softmmu_and_smp_sstc_wfi() != 0) return 1;
     printf("PLATFORM_TEST_OK\n");
     return 0;
 }

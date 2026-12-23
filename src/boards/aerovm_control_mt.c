@@ -79,11 +79,14 @@ static void control_mt_cond_wait_ns(aerovm_control_t *c, control_mt_shared_t *sh
         return;
     }
     if (wait_ns > 3600ULL * 1000000000ULL) wait_ns = 3600ULL * 1000000000ULL;
-    pthread_cond_t *cv = (sh != NULL && hart < CONTROL_MAX_HARTS && sh->hart_cv_ready[hart])
-                             ? &sh->hart_cv[hart]
-                             : &c->cv;
+    bool use_hart_cv = (sh != NULL && hart < CONTROL_MAX_HARTS && sh->hart_cv_ready[hart]);
+    pthread_cond_t *cv = use_hart_cv ? &sh->hart_cv[hart] : &c->cv;
+    clockid_t clk = CLOCK_REALTIME;
+#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
+    if (use_hart_cv && sh->hart_cv_monotonic[hart]) clk = CLOCK_MONOTONIC;
+#endif
     struct timespec ts;
-    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+    if (clock_gettime(clk, &ts) != 0) {
         pthread_cond_wait(cv, &c->mu);
         return;
     }
@@ -690,7 +693,18 @@ int aerovm_ctl_run_mt(aerovm_control_t *control, aerovm_control_result_t *out) {
     aerovm_set_overcommit_hint(control->machine, nh > aerovm_host_online_cpus());
     sh.last_poll_ns = aerovm_host_monotonic_ns();
     for (uint32_t h = 0U; h < nh; ++h) {
-        if (pthread_cond_init(&sh.hart_cv[h], NULL) == 0) {
+#if defined(CLOCK_MONOTONIC) && !defined(__APPLE__)
+        pthread_condattr_t ca;
+        if (pthread_condattr_init(&ca) == 0) {
+            if (pthread_condattr_setclock(&ca, CLOCK_MONOTONIC) == 0 &&
+                pthread_cond_init(&sh.hart_cv[h], &ca) == 0) {
+                sh.hart_cv_ready[h] = true;
+                sh.hart_cv_monotonic[h] = true;
+            }
+            pthread_condattr_destroy(&ca);
+        }
+#endif
+        if (!sh.hart_cv_ready[h] && pthread_cond_init(&sh.hart_cv[h], NULL) == 0) {
             sh.hart_cv_ready[h] = true;
         }
     }
@@ -751,7 +765,8 @@ int aerovm_ctl_run_mt(aerovm_control_t *control, aerovm_control_result_t *out) {
                     break;
                 }
             }
-            if (aerovm_ctl_sync_plic_mips(control)) {
+            (void)aerovm_ctl_sync_plic_mips(control);
+            if (sh.wfi_mask != 0ULL) {
                 control_mt_wake_waiting_locked(control, &sh);
             }
             struct timespec ts;

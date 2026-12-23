@@ -51,6 +51,7 @@ typedef struct control_mt_shared {
 #if !defined(_WIN32)
     pthread_cond_t hart_cv[CONTROL_MAX_HARTS];
     bool hart_cv_ready[CONTROL_MAX_HARTS];
+    bool hart_cv_monotonic[CONTROL_MAX_HARTS];
 #endif
 } control_mt_shared_t;
 

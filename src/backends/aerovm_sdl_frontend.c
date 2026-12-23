@@ -41,6 +41,7 @@ struct aerovm_sdl_frontend {
     uint32_t audio_dev;
     uint8_t btn_mask;
     uint8_t mod_mask; /* bit0=LCtrl, bit1=RCtrl, bit2=LAlt, bit3=RAlt */
+    bool force_redraw;
     uint64_t last_poll_ns;
     aerovm_control_t *control;
     aerovm_framebuffer_t *fb;
@@ -166,6 +167,7 @@ aerovm_sdl_frontend_t *aerovm_sdl_frontend_create(aerovm_control_t *control,
     ui->tex = ui->p_CreateTexture(ui->ren, 0x16362004U, 1, (int)w, (int)h);
     ui->tex_w = w;
     ui->tex_h = h;
+    ui->force_redraw = true;
     return ui;
 #endif
 }
@@ -213,6 +215,9 @@ void aerovm_sdl_frontend_poll(aerovm_sdl_frontend_t *ui) {
         if (ev.type == 0x100U || (ev.type == 0x200U && ev.pad[12] == 14U)) {
             if (ui->control) aerovm_control_request_stop(ui->control);
             return;
+        }
+        if (ev.type == 0x200U) {
+            ui->force_redraw = true;
         }
         if (ev.type == 0x300U || ev.type == 0x301U) { /* SDL_KEYDOWN / SDL_KEYUP */
             bool pressed = (ev.type == 0x300U);
@@ -271,8 +276,13 @@ void aerovm_sdl_frontend_poll(aerovm_sdl_frontend_t *ui) {
         ui->tex = ui->p_CreateTexture(ui->ren, 0x16362004U, 1, (int)fw, (int)fh);
         ui->tex_w = fw;
         ui->tex_h = fh;
+        ui->force_redraw = true;
     }
-    if (ui->tex && px) {
+    bool vgpu_active = (ui->vgpu != NULL && aerovm_virtio_gpu_has_visible_scanout(ui->vgpu));
+    bool fb_dirty = (!vgpu_active && ui->fb != NULL &&
+                     aerovm_framebuffer_drain_tiles(ui->fb, NULL, 0U) > 0);
+    if (ui->tex && px && (ui->force_redraw || vgpu_active || fb_dirty)) {
+        ui->force_redraw = false;
         (void)ui->p_UpdateTexture(ui->tex, NULL, px, (int)(fw * 4U));
         (void)ui->p_RenderClear(ui->ren);
         (void)ui->p_RenderCopy(ui->ren, ui->tex, NULL, NULL);

@@ -91,6 +91,11 @@ static int execute_cbo_zero(aerovm_cpu_t *ctx, uint32_t rs1, uint64_t next_pc,
             }
         }
         if (m == NULL || !ram_in_bounds(ctx, pa, 8ULL) || (xlate && hp == NULL)) {
+            uint64_t vram_off = 0ULL;
+            if (m != NULL && vram_resolve_offset(ctx, pa, 8ULL, &vram_off)) {
+                vram_write(ctx, vram_off, 8, 0ULL);
+                continue;
+            }
             *trap_cause = RV_CAUSE_STORE_ACCESS_FAULT;
             *trap_tval = va;
             return STEP_TRAP;

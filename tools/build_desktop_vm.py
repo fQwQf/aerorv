@@ -262,7 +262,30 @@ exec busybox switch_root /newroot /sbin/aerovm_init
 
         print("[3/4] Configuring XFCE4 Desktop auto-installer & Xorg fbdev session...")
         (rootdir / "etc/hostname").write_text("aerovm-desktop\n")
+        (rootdir / "etc/hosts").write_text(
+            "127.0.0.1\tlocalhost aerovm-desktop\n"
+            "::1\t\tlocalhost aerovm-desktop\n"
+        )
         (rootdir / "etc/resolv.conf").write_text("nameserver 10.0.2.2\nnameserver 223.5.5.5\nnameserver 1.1.1.1\n")
+
+        # Mask xfce4-power-manager autostart (suppresses ConsoleKit/backlight noise in a VM)
+        autostart_dir = rootdir / "root/.config/autostart"
+        autostart_dir.mkdir(parents=True, exist_ok=True)
+        (autostart_dir / "xfce4-power-manager.desktop").write_text(
+            "[Desktop Entry]\nType=Application\nName=Power Manager\nHidden=true\n"
+        )
+
+        # Disable xfwm4 software drop-shadow compositing for instant tear-free window dragging on fbdev
+        xfwm4_dir = rootdir / "root/.config/xfce4/xfconf/xfce-perchannel-xml"
+        xfwm4_dir.mkdir(parents=True, exist_ok=True)
+        (xfwm4_dir / "xfwm4.xml").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<channel name="xfwm4" version="1.0">\n'
+            '  <property name="general" type="empty">\n'
+            '    <property name="use_compositing" type="bool" value="false"/>\n'
+            '  </property>\n'
+            '</channel>\n'
+        )
 
         mirror_list_sh = " ".join(f'"{m}"' for m in dict.fromkeys([active_mirror] + DEFAULT_MIRRORS))
 

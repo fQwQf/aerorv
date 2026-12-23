@@ -779,9 +779,42 @@ static void test_hsm_smp_and_susp(bool use_jit) {
     sbi_call(&h, EID_HSM, 3ULL, 0x1234ULL, resume_pa, 0ULL, 0, 0, 0, &err, &val);
     assert(err == SBI_ERR_INVALID_PARAM);
 
-    /* HSM FID 3: non-retentive suspend (0x80000000) -> jumps to resume_pa with a0=0, a1=0xABCD1234 */
+    /* HSM FID 3: non-retentive suspend (0x80000000 zero-extended AND RV64 LP64/LUI sign-extended 0xFFFFFFFF80000000) */
     sbi_call(&h, EID_HSM, 3ULL, 0x80000000ULL, resume_pa, 0xABCD1234ULL, 0, 0, 0, &err, &val);
     assert(err == 0LL && val == 0xABCD1234ULL);
+    sbi_call(&h, EID_HSM, 3ULL, 0xFFFFFFFF80000000ULL, resume_pa, 0xCAFE5678ULL, 0, 0, 0, &err, &val);
+    assert(err == 0LL && val == 0xCAFE5678ULL);
+
+    /* SRST (0x53525354, FID 0): error conformance + COLD_REBOOT (1) & WARM_REBOOT (2) + vendor reset_reason */
+    sbi_call(&h, EID_SRST, 1ULL /* bad FID */, 0ULL, 0ULL, 0, 0, 0, 0, &err, &val);
+    assert(err == SBI_ERR_NOT_SUPPORTED);
+    sbi_call(&h, EID_SRST, 0ULL, 3ULL /* reserved reset_type */, 0ULL, 0, 0, 0, 0, &err, &val);
+    assert(err == SBI_ERR_INVALID_PARAM);
+    sbi_call(&h, EID_SRST, 0ULL, 1ULL, 2ULL /* reserved reset_reason */, 0, 0, 0, 0, &err, &val);
+    assert(err == SBI_ERR_INVALID_PARAM);
+    sbi_call(&h, EID_SRST, 0ULL, (1ULL << 32) | 1ULL /* invalid upper 32b */, 0ULL, 0, 0, 0, 0, &err, &val);
+    assert(err == SBI_ERR_INVALID_PARAM);
+    {
+        /* Direct ECALL at RAM_BASE triggers COLD_REBOOT (exit_value=1, reboot=true) and WARM_REBOOT (exit_value=2) */
+        aerovm_control_result_t srst_res;
+        aerovm_set_hart_state(h.m, 0U, 2);
+        aerovm_set_pc(h.m, 0U, RAM_BASE);
+        aerovm_set_reg(h.m, 0U, 17U, EID_SRST);
+        aerovm_set_reg(h.m, 0U, 16U, 0ULL);
+        aerovm_set_reg(h.m, 0U, 10U, 1ULL /* COLD_REBOOT */);
+        aerovm_set_reg(h.m, 0U, 11U, 0xFFFFFFFFF0000001ULL /* LP64 sign-extended vendor reason */);
+        assert(aerovm_control_run(h.ctl, &srst_res) == 0);
+        assert(srst_res.reboot && srst_res.exit_value == 1ULL);
+
+        aerovm_set_hart_state(h.m, 0U, 2);
+        aerovm_set_pc(h.m, 0U, RAM_BASE);
+        aerovm_set_reg(h.m, 0U, 17U, EID_SRST);
+        aerovm_set_reg(h.m, 0U, 16U, 0ULL);
+        aerovm_set_reg(h.m, 0U, 10U, 2ULL /* WARM_REBOOT */);
+        aerovm_set_reg(h.m, 0U, 11U, 1ULL /* SYS_FAILURE */);
+        assert(aerovm_control_run(h.ctl, &srst_res) == 0);
+        assert(srst_res.reboot && srst_res.exit_value == 2ULL);
+    }
 
     /* Verify FWFT PTE_AD_HW_UPDATING == 1 AND its LOCK survived non-retentive suspend! */
     sbi_call(&h, EID_FWFT, 1ULL /* GET */, 4ULL, 0, 0, 0, 0, 0, &err, &val);

@@ -200,8 +200,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "aerovm: binary does not fit in guest RAM\n");
             load_ok = false;
         }
-        free(file);
-        if (!load_ok) { aerovm_destroy(m); return 2; }
+        if (!load_ok) { free(file); aerovm_destroy(m); return 2; }
     }
 
     /* Build pure-C platform devices. */
@@ -590,109 +589,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "aerovm: interactive console (Ctrl-A x or Ctrl-] to quit, Ctrl-A h for help)\r\n");
     }
 #endif
-    if (opts.snapshot_load_path != NULL) {
-        if (!aerovm_snapshot_load_file(m, opts.snapshot_load_path)) {
-            fprintf(stderr, "aerovm: failed to load snapshot %s\n", opts.snapshot_load_path);
-            return 2;
-        }
-    } else {
-        aerovm_control_reset(ctl, opts.entry);
-        if (opts.supervisor_mode && !opts.linux_mode && !opts.edk2_mode) {
-            aerovm_boot_supervisor(m, 0U, opts.entry, 0ULL);
-            aerovm_set_hart_state(m, 0U, 2);
-            for (uint32_t hh = 1U; hh < opts.num_harts; ++hh) {
-                aerovm_set_hart_state(m, hh, 1);
-            }
-        } else if (!opts.linux_mode && !opts.edk2_mode && opts.num_harts > 1U) {
-            for (uint32_t hh = 0; hh < opts.num_harts; ++hh) {
-                aerovm_set_reg(m, hh, 10U, (uint64_t)hh);
-                aerovm_set_pc(m, hh, opts.entry);
-                aerovm_set_hart_state(m, hh, 2);
-            }
-        }
-    }
     int32_t clint_ticks_val = opts.wallclock ? -1 : (int32_t)opts.clint_ticks;
-    if (clint_params != NULL) clint_params->ticks_per_256_insns = clint_ticks_val;
-    for (uint32_t hh = 0; hh < opts.num_harts; ++hh) {
-        aerovm_clint_t *cp = aerovm_clint_dev_hart_params(clint, hh);
-        if (cp != NULL) cp->ticks_per_256_insns = clint_ticks_val;
-    }
-
-    if (opts.linux_mode && opts.snapshot_load_path == NULL) {
-        aerovm_linux_boot_config_t bcfg;
-        memset(&bcfg, 0, sizeof(bcfg));
-        bcfg.kernel = kernel;
-        bcfg.kernel_len = kernel_len;
-        bcfg.initrd = initrd;
-        bcfg.initrd_len = initrd_len;
-        bcfg.bootargs = opts.bootargs != NULL ? opts.bootargs : "console=ttyS0,115200";
-        bcfg.virtio_blk_count = opts.virtio_blk_count >= 0 ? opts.virtio_blk_count : opts.drive_count;
-        bcfg.fdt_flags = cli_effective_fdt_flags(&opts);
-        bcfg.framebuffer_base = opts.fb_enabled ? opts.fb_base : 0ULL;
-        bcfg.framebuffer_width = opts.fb_enabled ? (uint32_t)opts.fb_width : 0U;
-        bcfg.framebuffer_height = opts.fb_enabled ? (uint32_t)opts.fb_height : 0U;
-        bcfg.num_harts = opts.num_harts;
-        bcfg.clear_ram = true;
-        aerovm_linux_boot_result_t bres;
-        if (!aerovm_boot_linux_image(m, 0U, &bcfg, &bres)) {
-            fprintf(stderr, "aerovm: failed to load kernel/initrd/FDT\n");
-            return 2;
-        }
-        if (clint_params != NULL) clint_params->ticks_per_256_insns = clint_ticks_val;
-        for (uint32_t hh = 0; hh < opts.num_harts; ++hh) {
-            aerovm_clint_t *cp = aerovm_clint_dev_hart_params(clint, hh);
-            if (cp != NULL) cp->ticks_per_256_insns = clint_ticks_val;
-        }
-        if (opts.trace) {
-            fprintf(stderr, "aerovm: linux entry=%016" PRIx64 " dtb=%016" PRIx64
-                    " initrd=[%016" PRIx64 ",%016" PRIx64 ") kernel_end=%016" PRIx64 "\n",
-                    bres.entry_pc, bres.dtb_addr, bres.initrd_start, bres.initrd_end, bres.kernel_end);
-        }
-    }
-    if (opts.edk2_mode && opts.snapshot_load_path == NULL) {
-        uint64_t dtb_addr = opts.base + opts.ram_size - 0x200000ULL;
-        if (opts.ram_size <= 0x200000ULL || dtb_addr < opts.base) {
-            fprintf(stderr, "aerovm: guest RAM too small for EDK II DTB placement\n");
-            return 2;
-        }
-        aerovm_fdt_config_t fcfg;
-        memset(&fcfg, 0, sizeof(fcfg));
-        fcfg.ram_base = opts.base;
-        fcfg.ram_size = opts.ram_size;
-        fcfg.virtio_blk_count = opts.virtio_blk_count >= 0 ? opts.virtio_blk_count : opts.drive_count;
-        fcfg.flags = cli_edk2_fdt_flags(&opts);
-        fcfg.framebuffer_base = opts.fb_enabled ? opts.fb_base : 0ULL;
-        fcfg.framebuffer_width = opts.fb_enabled ? (uint32_t)opts.fb_width : 0U;
-        fcfg.framebuffer_height = opts.fb_enabled ? (uint32_t)opts.fb_height : 0U;
-        fcfg.num_harts = opts.num_harts;
-        size_t dtb_len = 0U;
-        uint8_t *dtb = aerovm_fdt_build_for_machine(m, &fcfg, &dtb_len);
-        if (dtb == NULL || dtb_len == 0U || dtb_len > opts.ram_size - 0x200000ULL) {
-            free(dtb);
-            fprintf(stderr, "aerovm: failed to build EDK II FDT\n");
-            return 2;
-        }
-        aerovm_ram_clear(m);
-        if (!aerovm_ram_write(m, dtb_addr, dtb, dtb_len)) {
-            free(dtb);
-            fprintf(stderr, "aerovm: failed to write EDK II FDT at 0x%llx\n",
-                    (unsigned long long)dtb_addr);
-            return 2;
-        }
-        free(dtb);
-        uint64_t entry = opts.entry_explicit ? opts.entry : AEROVM_PFLASH0_BASE_ADDR;
-        aerovm_boot_supervisor(m, 0U, entry, dtb_addr);
-        if (clint_params != NULL) clint_params->ticks_per_256_insns = clint_ticks_val;
-        for (uint32_t hh = 0; hh < opts.num_harts; ++hh) {
-            aerovm_clint_t *cp = aerovm_clint_dev_hart_params(clint, hh);
-            if (cp != NULL) cp->ticks_per_256_insns = clint_ticks_val;
-        }
-        if (opts.trace) {
-            fprintf(stderr, "aerovm: edk2 entry=%016" PRIx64 " dtb=%016" PRIx64
-                    " flags=%08x\n", entry, dtb_addr, fcfg.flags);
-        }
-    }
-    free(kernel); free(initrd);
+    bool boot_from_snapshot = (opts.snapshot_load_path != NULL);
 
     cli_install_signal_handlers();
     cli_host_poll_ctx_t host_poll_ctx;
@@ -745,7 +643,203 @@ int main(int argc, char **argv) {
     }
 
     aerovm_control_result_t result;
-    int exit_status = aerovm_control_run(ctl, &result);
+    memset(&result, 0, sizeof(result));
+    int exit_status = 0;
+    uint32_t boot_cycle = 0U;
+
+    for (;; ++boot_cycle) {
+        aerovm_syscon_clear_action(syscon);
+        if (boot_cycle == 0U && boot_from_snapshot) {
+            if (!aerovm_snapshot_load_file(m, opts.snapshot_load_path)) {
+                fprintf(stderr, "aerovm: failed to load snapshot %s\n", opts.snapshot_load_path);
+                free(file); free(kernel); free(initrd);
+                return 2;
+            }
+        } else {
+            aerovm_control_reset(ctl, opts.entry);
+            if (boot_cycle > 0U && !opts.linux_mode && !opts.edk2_mode) {
+                aerovm_ram_clear(m);
+                bool load_ok = true;
+                if (use_elf) {
+                    for (uint32_t i = 0U; i < seg_count && load_ok; ++i) {
+                        uint64_t target = segs[i].paddr != 0ULL ? segs[i].paddr : segs[i].vaddr;
+                        if (segs[i].filesz > 0U &&
+                            !aerovm_ram_write(m, target, file + segs[i].offset, (size_t)segs[i].filesz)) {
+                            load_ok = false; break;
+                        }
+                        if (segs[i].memsz > segs[i].filesz) {
+                            uint64_t bss_addr = target + segs[i].filesz;
+                            uint64_t bss_len = segs[i].memsz - segs[i].filesz;
+                            if (bss_len > SIZE_MAX || !aerovm_ram_zero(m, bss_addr, (size_t)bss_len)) {
+                                load_ok = false; break;
+                            }
+                        }
+                    }
+                } else if (file != NULL && file_len > 0U) {
+                    uint64_t raw_target = (!opts.base_explicit && board_reset_vec != board_ram_base)
+                                              ? board_reset_vec
+                                              : opts.base;
+                    if (!aerovm_ram_write(m, raw_target, file, file_len)) load_ok = false;
+                }
+                if (!load_ok) {
+                    fprintf(stderr, "aerovm: failed to reload guest binary on reboot\n");
+                    exit_status = 2;
+                    break;
+                }
+            }
+            if (opts.supervisor_mode && !opts.linux_mode && !opts.edk2_mode) {
+                aerovm_boot_supervisor(m, 0U, opts.entry, 0ULL);
+                aerovm_set_hart_state(m, 0U, 2);
+                for (uint32_t hh = 1U; hh < opts.num_harts; ++hh) {
+                    aerovm_set_hart_state(m, hh, 1);
+                }
+            } else if (!opts.linux_mode && !opts.edk2_mode && opts.num_harts > 1U) {
+                for (uint32_t hh = 0; hh < opts.num_harts; ++hh) {
+                    aerovm_set_reg(m, hh, 10U, (uint64_t)hh);
+                    aerovm_set_pc(m, hh, opts.entry);
+                    aerovm_set_hart_state(m, hh, 2);
+                }
+            }
+        }
+        if (clint_params != NULL) clint_params->ticks_per_256_insns = clint_ticks_val;
+        for (uint32_t hh = 0; hh < opts.num_harts; ++hh) {
+            aerovm_clint_t *cp = aerovm_clint_dev_hart_params(clint, hh);
+            if (cp != NULL) cp->ticks_per_256_insns = clint_ticks_val;
+        }
+        if (opts.linux_mode && !(boot_cycle == 0U && boot_from_snapshot)) {
+            aerovm_linux_boot_config_t bcfg;
+            memset(&bcfg, 0, sizeof(bcfg));
+            bcfg.kernel = kernel;
+            bcfg.kernel_len = kernel_len;
+            bcfg.initrd = initrd;
+            bcfg.initrd_len = initrd_len;
+            bcfg.bootargs = opts.bootargs != NULL ? opts.bootargs : "console=ttyS0,115200";
+            bcfg.virtio_blk_count = opts.virtio_blk_count >= 0 ? opts.virtio_blk_count : opts.drive_count;
+            bcfg.fdt_flags = cli_effective_fdt_flags(&opts);
+            bcfg.framebuffer_base = opts.fb_enabled ? opts.fb_base : 0ULL;
+            bcfg.framebuffer_width = opts.fb_enabled ? (uint32_t)opts.fb_width : 0U;
+            bcfg.framebuffer_height = opts.fb_enabled ? (uint32_t)opts.fb_height : 0U;
+            bcfg.num_harts = opts.num_harts;
+            bcfg.clear_ram = true;
+            aerovm_linux_boot_result_t bres;
+            if (!aerovm_boot_linux_image(m, 0U, &bcfg, &bres)) {
+                fprintf(stderr, "aerovm: failed to load kernel/initrd/FDT\n");
+                exit_status = 2;
+                break;
+            }
+            if (clint_params != NULL) clint_params->ticks_per_256_insns = clint_ticks_val;
+            for (uint32_t hh = 0; hh < opts.num_harts; ++hh) {
+                aerovm_clint_t *cp = aerovm_clint_dev_hart_params(clint, hh);
+                if (cp != NULL) cp->ticks_per_256_insns = clint_ticks_val;
+            }
+            if (opts.trace) {
+                fprintf(stderr, "aerovm: linux entry=%016" PRIx64 " dtb=%016" PRIx64
+                        " initrd=[%016" PRIx64 ",%016" PRIx64 ") kernel_end=%016" PRIx64 "\n",
+                        bres.entry_pc, bres.dtb_addr, bres.initrd_start, bres.initrd_end, bres.kernel_end);
+            }
+        }
+        if (opts.edk2_mode && !(boot_cycle == 0U && boot_from_snapshot)) {
+            uint64_t dtb_addr = opts.base + opts.ram_size - 0x200000ULL;
+            if (opts.ram_size <= 0x200000ULL || dtb_addr < opts.base) {
+                fprintf(stderr, "aerovm: guest RAM too small for EDK II DTB placement\n");
+                exit_status = 2;
+                break;
+            }
+            aerovm_fdt_config_t fcfg;
+            memset(&fcfg, 0, sizeof(fcfg));
+            fcfg.ram_base = opts.base;
+            fcfg.ram_size = opts.ram_size;
+            fcfg.virtio_blk_count = opts.virtio_blk_count >= 0 ? opts.virtio_blk_count : opts.drive_count;
+            fcfg.flags = cli_edk2_fdt_flags(&opts);
+            fcfg.framebuffer_base = opts.fb_enabled ? opts.fb_base : 0ULL;
+            fcfg.framebuffer_width = opts.fb_enabled ? (uint32_t)opts.fb_width : 0U;
+            fcfg.framebuffer_height = opts.fb_enabled ? (uint32_t)opts.fb_height : 0U;
+            fcfg.num_harts = opts.num_harts;
+            size_t dtb_len = 0U;
+            uint8_t *dtb = aerovm_fdt_build_for_machine(m, &fcfg, &dtb_len);
+            if (dtb == NULL || dtb_len == 0U || dtb_len > opts.ram_size - 0x200000ULL) {
+                free(dtb);
+                fprintf(stderr, "aerovm: failed to build EDK II FDT\n");
+                exit_status = 2;
+                break;
+            }
+            aerovm_ram_clear(m);
+            if (!aerovm_ram_write(m, dtb_addr, dtb, dtb_len)) {
+                free(dtb);
+                fprintf(stderr, "aerovm: failed to write EDK II FDT at 0x%llx\n",
+                        (unsigned long long)dtb_addr);
+                exit_status = 2;
+                break;
+            }
+            free(dtb);
+            uint64_t entry = opts.entry_explicit ? opts.entry : AEROVM_PFLASH0_BASE_ADDR;
+            aerovm_boot_supervisor(m, 0U, entry, dtb_addr);
+            aerovm_set_hart_state(m, 0U, 2);
+            for (uint32_t hh = 1U; hh < opts.num_harts; ++hh) {
+                aerovm_set_hart_state(m, hh, 1);
+            }
+            if (clint_params != NULL) clint_params->ticks_per_256_insns = clint_ticks_val;
+            for (uint32_t hh = 0; hh < opts.num_harts; ++hh) {
+                aerovm_clint_t *cp = aerovm_clint_dev_hart_params(clint, hh);
+                if (cp != NULL) cp->ticks_per_256_insns = clint_ticks_val;
+            }
+            if (opts.trace) {
+                fprintf(stderr, "aerovm: edk2 entry=%016" PRIx64 " dtb=%016" PRIx64
+                        " flags=%08x\n", entry, dtb_addr, fcfg.flags);
+            }
+        }
+
+        memset(&result, 0, sizeof(result));
+        exit_status = aerovm_control_run(ctl, &result);
+        fflush(stdout);
+
+        bool do_reboot = result.reboot;
+#if !defined(_WIN32)
+        if (console_io_started &&
+            __atomic_exchange_n(&console_io.reboot_requested, 0, __ATOMIC_ACQ_REL) != 0) {
+            do_reboot = true;
+        }
+#endif
+        bool host_quit = cli_signal_stop_requested();
+#if !defined(_WIN32)
+        if (console_io_started && __atomic_load_n(&console_io.stop, __ATOMIC_ACQUIRE) != 0) {
+            host_quit = true;
+        }
+#endif
+        if (!do_reboot || host_quit) {
+            break;
+        }
+        if (boot_from_snapshot && !opts.linux_mode && !opts.edk2_mode && file == NULL) {
+            if (opts.trace || opts.interactive) {
+                fprintf(stderr, "\r\naerovm: snapshot-only boot has no kernel/image to reload on reboot; exiting\r\n");
+            }
+            break;
+        }
+        /* Flush writable storage backends & UEFI NVRAM across guest reboot */
+        for (int i = 0; i < opts.drive_count; ++i) {
+            if (backends[i] != NULL) (void)aerovm_block_backend_flush(backends[i]);
+        }
+#if !defined(AEROVM_MINIMAL)
+        for (int i = 0; i < opts.pci_blk_count; ++i) {
+            if (pci_backends[i] != NULL) (void)aerovm_block_backend_flush(pci_backends[i]);
+        }
+        for (int i = 0; i < opts.scsi_count; ++i) {
+            if (scsi_backends[i] != NULL) (void)aerovm_block_backend_flush(scsi_backends[i]);
+        }
+#endif
+        if (opts.edk2_mode && pflash1 != NULL && opts.pflash1_path != NULL &&
+            !cli_path_ends(opts.pflash1_path, ".gz") && aerovm_pflash_is_dirty(pflash1)) {
+            (void)cli_pflash_save_file(pflash1, opts.pflash1_path);
+        }
+        if (opts.interactive || opts.trace) {
+            fprintf(stderr, "\r\naerovm: guest requested system reboot; resetting VM (cycle #%u)...\r\n",
+                    boot_cycle + 1U);
+        }
+    }
+
+    free(file);
+    free(kernel);
+    free(initrd);
 #if !defined(_WIN32)
     if (console_io_started) {
         cli_console_io_stop(&console_io);

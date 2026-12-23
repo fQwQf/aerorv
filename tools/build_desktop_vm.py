@@ -153,9 +153,14 @@ def main() -> None:
     ap.add_argument("-o", "--out-dir", default="gui_vm", help="Output directory (default: gui_vm)")
     ap.add_argument("--size", default="4G", help="Ext4 root disk size passed to truncate (default: 4G)")
     ap.add_argument("--mirror", default=None, help="Preferred Alpine mirror URL (e.g. http://mirrors.tuna.tsinghua.edu.cn/alpine)")
+    ap.add_argument(
+        "--update-initrd",
+        action="store_true",
+        help="Only rebuild initramfs.cpio (preserves existing desktop.ext4 & installed XFCE4 packages and auto-upgrades PID 1 poweroff/reboot hooks on next boot)",
+    )
     args = ap.parse_args()
 
-    if shutil.which("mkfs.ext4") is None:
+    if not args.update_initrd and shutil.which("mkfs.ext4") is None:
         sys.exit("Error: `mkfs.ext4` (e2fsprogs) is required on the host to create desktop.ext4.")
 
     mirrors = ([args.mirror.rstrip("/")] if args.mirror else []) + DEFAULT_MIRRORS
@@ -229,9 +234,137 @@ def main() -> None:
                 with gzip.open(mod_map[mname], "rb") as fin, open(init_mods / ko_plain, "wb") as fout:
                     shutil.copyfileobj(fin, fout)
 
-        print("[2/4] Building initramfs.cpio...")
+        def install_lifecycle_hooks(base_dir: Path) -> None:
+            """Install BusyBox /sbin/init PID-1 inittab, clean shutdown/reboot scripts, and XFCE launchers."""
+            (base_dir / "etc").mkdir(parents=True, exist_ok=True)
+            (base_dir / "sbin").mkdir(parents=True, exist_ok=True)
+            (base_dir / "usr/local/sbin").mkdir(parents=True, exist_ok=True)
+            (base_dir / "usr/share/applications").mkdir(parents=True, exist_ok=True)
+            (base_dir / "root/Desktop").mkdir(parents=True, exist_ok=True)
+
+            (base_dir / "etc/inittab").write_text(
+                "::sysinit:/sbin/aerovm_boot\n"
+                "ttyS0::respawn:/bin/sh -l\n"
+                "::ctrlaltdel:/sbin/reboot\n"
+                "::shutdown:/sbin/aerovm_shutdown\n"
+            )
+
+            aerovm_boot = base_dir / "sbin/aerovm_boot"
+            aerovm_boot.write_text("""#!/bin/sh
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/root
+
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || mdev -s
+mkdir -p /dev/pts /dev/shm /run /tmp /var/log /mnt/host
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
+mount -t tmpfs tmpfs /run 2>/dev/null || true
+mount -t tmpfs tmpfs /tmp 2>/dev/null || true
+
+hostname -F /etc/hostname 2>/dev/null || true
+ip link set lo up 2>/dev/null || true
+if ip link show eth0 >/dev/null 2>&1; then
+    ip link set eth0 up
+    ip addr add 10.0.2.15/24 dev eth0 2>/dev/null || true
+    ip route add default via 10.0.2.2 dev eth0 2>/dev/null || true
+fi
+
+mount -t virtiofs host /mnt/host 2>/dev/null || true
+
+echo "=================================================================="
+echo " AeroVM Desktop Console Ready (Host folder -> /mnt/host)"
+echo " Power/Reboot: 'poweroff' / 'reboot' | CLI Ctrl-A r / Ctrl-A x"
+echo " GUI Exit: Desktop Power icons, SDL [X], or Ctrl+Alt+Q"
+echo "=================================================================="
+
+if [ -x /root/start_xfce.sh ]; then
+    /root/start_xfce.sh &
+fi
+""")
+            aerovm_boot.chmod(0o755)
+
+            aerovm_shutdown = base_dir / "sbin/aerovm_shutdown"
+            aerovm_shutdown.write_text("""#!/bin/sh
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+echo "[AeroVM] Syncing filesystems for clean system transition..." > /dev/console 2>/dev/null || true
+killall Xorg xfce4-session dbus-daemon udevd 2>/dev/null || true
+usleep 150000 2>/dev/null || true
+sync
+umount /mnt/host 2>/dev/null || true
+mount -o remount,ro / 2>/dev/null || true
+sync
+""")
+            aerovm_shutdown.chmod(0o755)
+
+            # Backward-compatible entrypoint in case an older cmdline/initramfs invokes /sbin/aerovm_init
+            aerovm_init = base_dir / "sbin/aerovm_init"
+            aerovm_init.write_text("""#!/bin/sh
+exec /sbin/init "$@"
+""")
+            aerovm_init.chmod(0o755)
+
+            # SysV / XFCE xfsm-shutdown-helper compatible `shutdown` command
+            shutdown_cmd = base_dir / "usr/local/sbin/shutdown"
+            shutdown_cmd.write_text("""#!/bin/sh
+ACTION="poweroff"
+for arg in "$@"; do
+    case "$arg" in
+        -r|--reboot) ACTION="reboot" ;;
+        -h|-P|-H|--halt|--poweroff) ACTION="poweroff" ;;
+    esac
+done
+if [ "$ACTION" = "reboot" ]; then
+    exec /sbin/reboot
+else
+    exec /sbin/poweroff
+fi
+""")
+            shutdown_cmd.chmod(0o755)
+
+            poff_desktop = (
+                "[Desktop Entry]\n"
+                "Version=1.0\n"
+                "Type=Application\n"
+                "Name=Power Off AeroVM\n"
+                "Name[zh_CN]=关闭虚拟机 (Power Off)\n"
+                "Comment=Cleanly sync filesystems and power off AeroVM\n"
+                "Exec=/sbin/poweroff\n"
+                "Icon=system-shutdown\n"
+                "Terminal=false\n"
+                "Categories=System;\n"
+            )
+            reb_desktop = (
+                "[Desktop Entry]\n"
+                "Version=1.0\n"
+                "Type=Application\n"
+                "Name=Reboot AeroVM\n"
+                "Name[zh_CN]=重启虚拟机 (Reboot)\n"
+                "Comment=Cleanly sync filesystems and reboot AeroVM\n"
+                "Exec=/sbin/reboot\n"
+                "Icon=system-reboot\n"
+                "Terminal=false\n"
+                "Categories=System;\n"
+            )
+            for dst in (
+                base_dir / "usr/share/applications/aerovm-poweroff.desktop",
+                base_dir / "root/Desktop/aerovm-poweroff.desktop",
+            ):
+                dst.write_text(poff_desktop)
+                dst.chmod(0o755)
+            for dst in (
+                base_dir / "usr/share/applications/aerovm-reboot.desktop",
+                base_dir / "root/Desktop/aerovm-reboot.desktop",
+            ):
+                dst.write_text(reb_desktop)
+                dst.chmod(0o755)
+            (base_dir / ".aerovm_lifecycle_v2").write_text("2\n")
+
+        print("[2/4] Building initramfs.cpio (with automatic PID-1 poweroff/reboot migration)...")
         for sub in ("proc", "sys", "dev", "newroot"):
             (initdir / sub).mkdir(exist_ok=True)
+        install_lifecycle_hooks(initdir / "aerovm_overlay")
 
         init_sh = """#!/bin/sh
 busybox mount -t proc proc /proc
@@ -252,13 +385,21 @@ done
 
 busybox mount -t ext4 -o rw,noatime /dev/vda /newroot
 busybox mkdir -p /newroot/dev /newroot/proc /newroot/sys /newroot/mnt/host
+if [ ! -f /newroot/.aerovm_lifecycle_v2 ] && [ -d /aerovm_overlay ]; then
+    busybox cp -af /aerovm_overlay/. /newroot/
+    busybox sync
+fi
 busybox mount --move /dev /newroot/dev 2>/dev/null || true
-exec busybox switch_root /newroot /sbin/aerovm_init
+exec busybox switch_root /newroot /sbin/init
 """
         init_path = initdir / "init"
         init_path.write_text(init_sh)
         init_path.chmod(0o755)
         pack_cpio_newc(initdir, out_dir / "initramfs.cpio")
+
+        if args.update_initrd:
+            print(f"[Done] Updated {out_dir / 'initramfs.cpio'} (existing desktop.ext4 preserved intact!).")
+            return
 
         print("[3/4] Configuring XFCE4 Desktop auto-installer & Xorg fbdev session...")
         (rootdir / "etc/hostname").write_text("aerovm-desktop\n")
@@ -325,7 +466,7 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export HOME=/root
 
 PKGS="xorg-server xf86-video-fbdev xf86-input-libinput xinit xsetroot \
-eudev dbus dbus-x11 xfce4 xfce4-terminal xfce4-taskmanager xfce4-screenshooter \
+eudev dbus dbus-x11 elogind polkit-elogind xfce4 xfce4-terminal xfce4-taskmanager xfce4-screenshooter \
 thunar mousepad ristretto adwaita-icon-theme adwaita-xfce-icon-theme \
 font-dejavu font-noto-cjk font-noto-emoji dillo bash curl git htop nano vim fastfetch"
 
@@ -350,7 +491,7 @@ EOF
         echo "=================================================================="
         echo "[AeroVM] ERROR: XFCE4 package download failed across all mirrors."
         echo "Check host internet connectivity, then re-run: /root/start_xfce.sh"
-        echo "Exit VM anytime: 'poweroff', SDL window [X] / Ctrl+Alt+Q, or CLI Ctrl-A x"
+        echo "Exit VM anytime: 'poweroff', 'reboot', SDL [X] / Ctrl+Alt+Q, or CLI Ctrl-A x"
         echo "=================================================================="
         exit 1
     fi
@@ -359,55 +500,22 @@ EOF
     echo "[AeroVM] XFCE4 installation complete! Launching graphical desktop ..."
 fi
 
-mkdir -p /run/dbus /run/udev
+mkdir -p /run/dbus /run/udev /run/systemd
 dbus-uuidgen --ensure=/etc/machine-id
 udevd --daemon 2>/dev/null || /sbin/udevd --daemon 2>/dev/null || true
 udevadm trigger --action=add 2>/dev/null || true
 udevadm settle --timeout=3 2>/dev/null || true
 dbus-daemon --system --fork 2>/dev/null || true
+if [ -x /usr/libexec/elogind/elogind ]; then
+    /usr/libexec/elogind/elogind --daemon 2>/dev/null || true
+elif [ -x /libexec/elogind/elogind ]; then
+    /libexec/elogind/elogind --daemon 2>/dev/null || true
+fi
 
 exec startx /root/.xinitrc -- :0 vt1 -nolisten tcp
 """)
         start_xfce.chmod(0o755)
-
-        aerovm_init = rootdir / "sbin/aerovm_init"
-        aerovm_init.write_text("""#!/bin/sh
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-export HOME=/root
-
-mount -t proc proc /proc 2>/dev/null || true
-mount -t sysfs sysfs /sys 2>/dev/null || true
-mount -t devtmpfs devtmpfs /dev 2>/dev/null || mdev -s
-mkdir -p /dev/pts /dev/shm /run /tmp /mnt/host
-mount -t devpts devpts /dev/pts 2>/dev/null || true
-mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
-mount -t tmpfs tmpfs /run 2>/dev/null || true
-mount -t tmpfs tmpfs /tmp 2>/dev/null || true
-
-hostname -F /etc/hostname 2>/dev/null || true
-ip link set lo up 2>/dev/null || true
-if ip link show eth0 >/dev/null 2>&1; then
-    ip link set eth0 up
-    ip addr add 10.0.2.15/24 dev eth0 2>/dev/null || true
-    ip route add default via 10.0.2.2 dev eth0 2>/dev/null || true
-fi
-
-mount -t virtiofs host /mnt/host 2>/dev/null || true
-
-echo "=================================================================="
-echo " AeroVM Desktop Console Ready (Host folder -> /mnt/host)"
-echo " Clean Exit: 'poweroff' | GUI [X] or Ctrl+Alt+Q | CLI Ctrl-A x / Ctrl-]"
-echo "=================================================================="
-
-# Launch XFCE4 installer / X11 desktop in background while keeping serial shell responsive!
-/root/start_xfce.sh &
-
-while true; do
-    setsid cttyhack /bin/sh -l 2>/dev/null || /bin/sh -l
-    sleep 1
-done
-""")
-        aerovm_init.chmod(0o755)
+        install_lifecycle_hooks(rootdir)
 
         print(f"[4/4] Formatting sparse ext4 root image ({args.size}) -> {out_dir / 'desktop.ext4'}...")
         ext4_path = out_dir / "desktop.ext4"

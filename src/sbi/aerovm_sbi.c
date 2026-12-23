@@ -392,7 +392,8 @@ static aerovm_sbi_outcome_t sbi_handle_hsm(aerovm_machine_t *machine, uint32_t h
     }
 
     if (fid == 3ULL) { /* sbi_hart_suspend(suspend_type, resume_addr, opaque) */
-        if ((a0 >> 32) != 0ULL) {
+        uint64_t hi = a0 >> 32;
+        if (hi != 0ULL && !(hi == 0xFFFFFFFFULL && (a0 & 0x80000000ULL) != 0ULL)) {
             *out_err = AEROVM_SBI_ERR_INVALID_PARAM;
             return AEROVM_SBI_OUTCOME_CONTINUE;
         }
@@ -502,7 +503,9 @@ static void sbi_handle_susp(aerovm_machine_t *machine, uint32_t hart, uint64_t f
     }
     /* ext-sys-suspend.adoc Table 1 & Table 3: only SUSPEND_TO_RAM (0) is supported;
      * reserved (0x1..0x7fffffff) or unimplemented platform sleep types return INVALID_PARAM. */
-    if ((a0 >> 32) != 0ULL || (uint32_t)a0 != (uint32_t)AEROVM_SBI_SUSP_SLEEP_TYPE_RAM) {
+    uint64_t sleep_hi = a0 >> 32;
+    if ((sleep_hi != 0ULL && !(sleep_hi == 0xFFFFFFFFULL && (a0 & 0x80000000ULL) != 0ULL)) ||
+        (uint32_t)a0 != (uint32_t)AEROVM_SBI_SUSP_SLEEP_TYPE_RAM) {
         *out_err = AEROVM_SBI_ERR_INVALID_PARAM;
         return;
     }
@@ -627,22 +630,35 @@ aerovm_sbi_outcome_t aerovm_sbi_dispatch(aerovm_machine_t *machine, uint32_t har
             if (outcome == AEROVM_SBI_OUTCOME_SHUTDOWN) return outcome;
             break;
 
-        case AEROVM_SBI_EID_SRST:
+        case AEROVM_SBI_EID_SRST: {
+            uint64_t rtype_hi = a0 >> 32;
+            uint64_t rreas_hi = a1 >> 32;
+            bool rtype_ok = (rtype_hi == 0ULL) || (rtype_hi == 0xFFFFFFFFULL && (a0 & 0x80000000ULL) != 0ULL);
+            bool rreas_ok = (rreas_hi == 0ULL) || (rreas_hi == 0xFFFFFFFFULL && (a1 & 0x80000000ULL) != 0ULL);
+            uint32_t rtype = (uint32_t)a0;
+            uint32_t rreas = (uint32_t)a1;
+            /* SBI v2.0/v3.0 Chapter 11 Table 26 & 27:
+             * Standard reset_reason values are NONE (0), SYS_FAILURE (1), and
+             * implementation/vendor-specific reasons (0xE0000000..0xFFFFFFFF). */
+            bool reason_valid = (rreas == (uint32_t)AEROVM_SBI_SRST_REASON_NONE ||
+                                 rreas == (uint32_t)AEROVM_SBI_SRST_REASON_SYS_FAILURE ||
+                                 rreas >= 0xE0000000U);
             if (fid != 0ULL) {
                 ret_err = AEROVM_SBI_ERR_NOT_SUPPORTED;
-            } else if ((a0 >> 32) != 0ULL || (a1 >> 32) != 0ULL ||
-                       (a1 != AEROVM_SBI_SRST_REASON_NONE && a1 != AEROVM_SBI_SRST_REASON_SYS_FAILURE)) {
+            } else if (!rtype_ok || !rreas_ok || !reason_valid) {
                 ret_err = AEROVM_SBI_ERR_INVALID_PARAM;
-            } else if (a0 == AEROVM_SBI_SRST_TYPE_SHUTDOWN) {
+            } else if (rtype == (uint32_t)AEROVM_SBI_SRST_TYPE_SHUTDOWN) {
                 if (out_exit_value) *out_exit_value = 0ULL;
                 return AEROVM_SBI_OUTCOME_SHUTDOWN;
-            } else if (a0 == AEROVM_SBI_SRST_TYPE_COLD_REBOOT || a0 == AEROVM_SBI_SRST_TYPE_WARM_REBOOT) {
-                if (out_exit_value) *out_exit_value = a0;
+            } else if (rtype == (uint32_t)AEROVM_SBI_SRST_TYPE_COLD_REBOOT ||
+                       rtype == (uint32_t)AEROVM_SBI_SRST_TYPE_WARM_REBOOT) {
+                if (out_exit_value) *out_exit_value = (uint64_t)rtype;
                 return AEROVM_SBI_OUTCOME_REBOOT;
             } else {
                 ret_err = AEROVM_SBI_ERR_INVALID_PARAM;
             }
             break;
+        }
 
         case AEROVM_SBI_EID_DBCN:
             sbi_handle_dbcn(machine, fid, a0, a1, a2, ops, &ret_err, &ret_val);

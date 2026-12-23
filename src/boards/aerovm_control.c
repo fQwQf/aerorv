@@ -567,6 +567,8 @@ bool aerovm_ctl_service_mmio_bus_or_fallback(aerovm_control_t *c, bool is_read,
             if (v == 0x5555U || v == 0x3333U) {
                 *out_read_val = (uint64_t)v;
                 *out_raw_syscon_exit = true;
+            } else if (v == 0x7777U) {
+                *out_syscon_act = AEROVM_SYSCON_ACTION_REBOOT;
             }
         }
         return true;

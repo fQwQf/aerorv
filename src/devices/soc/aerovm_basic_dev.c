@@ -179,13 +179,13 @@ static void clint_write_op(void *ctx, uint64_t off, uint32_t width, uint64_t val
 static void clint_reset_op(void *ctx) {
     aerovm_clint_dev_t *c = (aerovm_clint_dev_t *)ctx;
     for (uint32_t h = 0; h < c->num_harts; ++h) {
+        int32_t saved_ticks = c->params[h].ticks_per_256_insns;
         c->params[h].mtime = 0ULL;
         c->params[h].mtimecmp = UINT64_MAX;
         c->params[h].stimecmp = UINT64_MAX;
         c->params[h].sbi_timer_armed = 0;
         c->params[h].msip = 0;
-        c->params[h].ticks_per_256_insns = 256;
-        if (c->params[h].ticks_per_256_insns == 0) c->params[h].ticks_per_256_insns = 256;
+        c->params[h].ticks_per_256_insns = (saved_ticks != 0) ? saved_ticks : 256;
         c->sbi_ipi[h] = false;
     }
     c->state_version++;

@@ -318,10 +318,7 @@ static void uart_write_op(void *ctx, uint64_t offset, uint32_t width, uint64_t v
 
 static void uart_reset_op(void *ctx) {
     aerovm_uart_t *u = (aerovm_uart_t *)ctx;
-    if (u->machine != NULL) {
-        uint8_t discard[256];
-        while (aerovm_machine_drain_fast_uart_tx(u->machine, discard, sizeof(discard)) > 0U) {}
-    }
+    aerovm_uart_flush_fast_tx(u);
     uart_lock(u);
     u->rx_head = u->rx_tail = u->rx_count = 0;
     u->tx_head = u->tx_tail = u->tx_count = 0;
@@ -337,6 +334,7 @@ static void uart_reset_op(void *ctx) {
     u->tx_esc_state = 0;
     u->tx_osc_has_query = false;
     uart_update_irq_locked(u);
+    uart_sync_fast_state_locked(u);
     uart_unlock(u);
 }
 

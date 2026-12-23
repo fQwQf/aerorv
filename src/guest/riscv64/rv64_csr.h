@@ -96,6 +96,15 @@ static void cpu_reset(aerovm_cpu_t *ctx, uint64_t entry_pc) {
     ctx->rfence_req_seq = 0ULL;
     ctx->rfence_ack_seq = 0ULL;
     ctx->vram_w_seen_gen = 0U;
+    __atomic_store_n(&ctx->hart_state,
+                     (ctx->hart_id == 0U) ? RV_HART_STATE_STARTED : RV_HART_STATE_STOPPED,
+                     __ATOMIC_RELEASE);
+    if (ctx->machine != NULL && ctx->hart_id < RV_MAX_HARTS) {
+        __atomic_store_n(&ctx->machine->clint_mtimecmp[ctx->hart_id], UINT64_MAX, __ATOMIC_RELEASE);
+        __atomic_store_n(&ctx->machine->clint_stimecmp[ctx->hart_id], UINT64_MAX, __ATOMIC_RELEASE);
+        __atomic_store_n(&ctx->machine->clint_sbi_timer_armed[ctx->hart_id], 0U, __ATOMIC_RELEASE);
+        __atomic_store_n(&ctx->machine->clint_msip[ctx->hart_id], 0U, __ATOMIC_RELEASE);
+    }
     rv64_sbi_hart_reset(ctx, false);
     tlb_flush(ctx);
     rv64_jit_flush(ctx);

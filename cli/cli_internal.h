@@ -168,6 +168,7 @@ typedef struct cli_console_io {
     pthread_t thread;
     int wake_pipe[2];
     volatile int stop;
+    volatile int reboot_requested;
     bool started;
     bool termios_saved;
 } cli_console_io_t;

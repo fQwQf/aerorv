@@ -143,6 +143,11 @@ static void *cli_console_io_main(void *arg) {
                             quit = true;
                             quit_reason = "Ctrl-A x";
                             break;
+                        } else if (ch == 'r' || ch == 'R') {
+                            fprintf(stderr, "\r\n[aerovm: hard reset requested by Ctrl-A r]\r\n");
+                            __atomic_store_n(&io->reboot_requested, 1, __ATOMIC_RELEASE);
+                            aerovm_control_request_stop(io->ctl);
+                            continue;
                         } else if (ch == 0x01U || ch == 'a' || ch == 'A') {
                             if (out_len < sizeof(out)) out[out_len++] = 0x01U;
                             continue;
@@ -150,6 +155,7 @@ static void *cli_console_io_main(void *arg) {
                             fprintf(stderr,
                                     "\r\n[aerovm console help] "
                                     "Ctrl-A x / Ctrl-] : quit VM | "
+                                    "Ctrl-A r : reset/reboot VM | "
                                     "Ctrl-A a : send Ctrl-A | "
                                     "3x Ctrl-C (<1s) : force quit\r\n");
                             continue;

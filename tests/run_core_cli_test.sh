@@ -297,4 +297,84 @@ rc = proc.wait(timeout=2.0)
 assert rc == 0, f"4-hart PTY Ctrl-A x expected rc=0, got {rc}"
 PYW10
 echo "CLI_WAVE10_DOT_FS_GZIP_SMP_EXIT_OK"
+
+# Wave-13 CLI Regression: live in-process VM reboot loop (`SBI SRST COLD_REBOOT` -> Boot #2 -> `SBI SRST SHUTDOWN`)
+# Boot #1 inspects writable PFlash at 0x20000000 (initial 0xFF), writes '1' to UART, programs 0x42 via CFI word-program (0x40),
+# resets PFlash to read-array (0xFF), and invokes SBI SRST COLD_REBOOT (a0=1).
+# CLI resets RAM/CPUs/devices in-process while preserving PFlash; Boot #2 reads 0x42 at 0x20000000, writes '2' to UART,
+# and invokes SBI SRST SHUTDOWN (a0=0) -> stdout == "12", rc == 0!
+python3 - "$cli" "$tmp" << 'PYW13'
+import os, struct, subprocess, sys
+
+cli, tmp = sys.argv[1], sys.argv[2]
+pf_path = os.path.join(tmp, "reboot_state.pflash")
+with open(pf_path, "wb") as f:
+    f.write(b"\xff" * 4096)
+
+prog = [
+    0x100002b7, # 00: lui  t0, 0x10000      (UART 0x10000000)
+    0x20000337, # 04: lui  t1, 0x20000      (PFlash0 0x20000000)
+    0x00034383, # 08: lbu  t2, 0(t1)
+    0x04200e13, # 0c: addi t3, x0, 0x42
+    0x02ee0463, # 10: beq  t3, t2, +40 -> 0x38 (boot2_shutdown)
+    # Boot #1: emit '1', CFI program byte 0x42 at 0(t1), return to read-array, then SRST COLD_REBOOT!
+    0x03100393, # 14: addi t2, x0, 49 ('1')
+    0x00728023, # 18: sb   t2, 0(t0)
+    0x04000393, # 1c: addi t2, x0, 0x40     (CFI word/byte program cmd)
+    0x00730023, # 20: sb   t2, 0(t1)
+    0x01c30023, # 24: sb   t3, 0(t1)        (write 0x42)
+    0x0ff00393, # 28: addi t2, x0, 0xff     (CFI read-array cmd)
+    0x00730023, # 2c: sb   t2, 0(t1)
+    0x535258b7, # 30: lui  a7, 0x53525
+    0x35488893, # 34: addi a7, a7, 0x354    (SRST)  <-- wait: jump target below is 0x44!
+]
+# Let's compute exact branch offset cleanly:
+prog = [
+    0x100002b7, # 0x00: lui  t0, 0x10000 (UART)
+    0x20000337, # 0x04: lui  t1, 0x20000 (PFlash0)
+    0x00034383, # 0x08: lbu  t2, 0(t1)
+    0x04200e13, # 0x0c: addi t3, x0, 0x42
+    0x027e0c63, # 0x10: beq  t3(x28), t2(x7), +56 -> 0x48 (boot2)
+    0x03100393, # 0x14: addi t2, x0, 49 ('1')
+    0x00728023, # 0x18: sb   t2, 0(t0)
+    0x04000393, # 0x1c: addi t2, x0, 0x40 (CFI program)
+    0x00732023, # 0x20: sw   t2, 0(t1)
+    0x01c32023, # 0x24: sw   t3, 0(t1)    (program 0x42)
+    0x0ff00393, # 0x28: addi t2, x0, 0xff (CFI read-array)
+    0x00732023, # 0x2c: sw   t2, 0(t1)
+    0x535258b7, # 0x30: lui  a7, 0x53525
+    0x35488893, # 0x34: addi a7, a7, 0x354 (SRST)
+    0x00000813, # 0x38: addi a6, x0, 0
+    0x00100513, # 0x3c: addi a0, x0, 1 (COLD_REBOOT)
+    0x00000593, # 0x40: addi a1, x0, 0
+    0x00000073, # 0x44: ecall
+    # 0x48: boot2
+    0x03200393, # 0x48: addi t2, x0, 50 ('2')
+    0x00728023, # 0x4c: sb   t2, 0(t0)
+    0x535258b7, # 0x50: lui  a7, 0x53525
+    0x35488893, # 0x54: addi a7, a7, 0x354 (SRST)
+    0x00000813, # 0x58: addi a6, x0, 0
+    0x00000513, # 0x5c: addi a0, x0, 0 (SHUTDOWN)
+    0x00000593, # 0x60: addi a1, x0, 0
+    0x00000073, # 0x64: ecall
+]
+hdr = bytearray(64)
+struct.pack_into("<I", hdr, 0x00, 0x0400006F)
+struct.pack_into("<Q", hdr, 0x08, 0x200000)
+struct.pack_into("<Q", hdr, 0x10, 4096)
+hdr[0x38:0x3C] = b"RSC\x05"
+reb_kern = os.path.join(tmp, "reboot_cycle.Image")
+with open(reb_kern, "wb") as f:
+    f.write(bytes(hdr) + b"".join(struct.pack("<I", w) for w in prog))
+
+res = subprocess.run(
+    [cli, "--no-interactive", "--harts", "4", "--pflash", pf_path, "--kernel", reb_kern, "--trace"],
+    capture_output=True, text=True, timeout=10
+)
+assert res.returncode == 0 and res.stdout == "12", (
+    f"CLI live reboot failed: rc={res.returncode} stdout={res.stdout!r} stderr={res.stderr!r}"
+)
+assert "resetting VM (cycle #1)" in res.stderr, f"Missing reboot trace message: {res.stderr!r}"
+PYW13
+echo "CLI_WAVE13_LIVE_REBOOT_CYCLE_OK"
 echo "CLI_SMOKE_TEST_OK"

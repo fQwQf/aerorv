@@ -4,20 +4,13 @@
 #endif
 #include "aerovm_control_internal.h"
 
-int aerovm_control_run(aerovm_control_t *control, aerovm_control_result_t *out) {
-    if (out != NULL) memset(out, 0, sizeof(*out));
-    if (control == NULL || out == NULL) return -1;
+static int aerovm_ctl_run_st(aerovm_control_t *control, aerovm_control_result_t *out) {
     uint32_t nh = aerovm_num_harts(control->machine);
     if (nh > CONTROL_MAX_HARTS) nh = CONTROL_MAX_HARTS;
     bool hart_wfi[CONTROL_MAX_HARTS];
     memset(hart_wfi, 0, sizeof(hart_wfi));
     int64_t total = 0;
     uint32_t next_hart = 0;
-#if !defined(_WIN32)
-    if (nh > 1U && control->mt_sync_ready) {
-        return aerovm_ctl_run_mt(control, out);
-    }
-#endif
     bool wallclock = aerovm_ctl_wallclock_requested(control);
     __atomic_store_n(&control->stop_flag, 0, __ATOMIC_RELEASE);
     for (;;) {
@@ -345,4 +338,23 @@ int aerovm_control_run(aerovm_control_t *control, aerovm_control_result_t *out) 
         out->trap_pc = aerovm_get_pc(control->machine, hart);
         return 3;
     }
+}
+
+int aerovm_control_run(aerovm_control_t *control, aerovm_control_result_t *out) {
+    if (out != NULL) memset(out, 0, sizeof(*out));
+    if (control == NULL || out == NULL) return -1;
+    int rc;
+#if !defined(_WIN32)
+    uint32_t nh = aerovm_num_harts(control->machine);
+    if (nh > 1U && control->mt_sync_ready) {
+        rc = aerovm_ctl_run_mt(control, out);
+    } else
+#endif
+    {
+        rc = aerovm_ctl_run_st(control, out);
+    }
+    if (control->uart != NULL) {
+        aerovm_uart_flush_fast_tx(control->uart);
+    }
+    return rc;
 }

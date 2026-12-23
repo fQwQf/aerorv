@@ -3897,6 +3897,162 @@ static int test_wave12_eliminated_stubs_and_fastpaths(void) {
     return 0;
 }
 
+typedef struct {
+    char buf[128];
+    size_t len;
+} w13_uart_sink_t;
+
+static void w13_uart_tx_cb(void *user, uint8_t ch) {
+    w13_uart_sink_t *s = (w13_uart_sink_t *)user;
+    if (s != NULL && s->len + 1U < sizeof(s->buf)) {
+        s->buf[s->len++] = (char)ch;
+        s->buf[s->len] = '\0';
+    }
+}
+
+static int test_wave13_smp_srst_reboot_and_syscon_reset(void) {
+    const uint64_t base = 0x80000000ULL;
+    aerovm_machine_t *m = aerovm_create(base, 16ULL * 1024ULL * 1024ULL, 4U);
+    if (!m) return 1;
+    aerovm_plic_t *plic = aerovm_plic_create(4);
+    aerovm_uart_t *uart = aerovm_uart_create(plic, AEROVM_UART_IRQ, AEROVM_UART_BASE_ADDR);
+    aerovm_clint_dev_t *clint = aerovm_clint_dev_create(4U);
+    if (!plic || !uart || !clint) return 1;
+
+    w13_uart_sink_t sink;
+    memset(&sink, 0, sizeof(sink));
+    aerovm_uart_set_tx_callback(uart, w13_uart_tx_cb, &sink);
+    aerovm_machine_add_device(m, aerovm_uart_device(uart));
+    aerovm_machine_add_device(m, aerovm_clint_dev_device(clint));
+    for (uint32_t h = 0U; h < 4U; ++h) {
+        aerovm_clint_t *cp = aerovm_clint_dev_hart_params(clint, h);
+        if (cp) cp->ticks_per_256_insns = -1;
+    }
+
+    /* Notice: external_syscon intentionally NULL so built-in syscon fallback (0x7777 reboot) is tested too! */
+    aerovm_control_options_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.external_plic = plic;
+    copts.external_uart = uart;
+    copts.external_clint = aerovm_clint_dev_hart_params(clint, 0U);
+    copts.external_clint_dev = clint;
+    copts.enable_uart = false;
+    copts.enable_plic = true;
+    copts.max_steps = 5000000LL;
+    copts.wfi_wait = true;
+    copts.live_wallclock = true;
+    aerovm_control_t *ctl = aerovm_control_create(m, &copts);
+    if (!ctl) return 1;
+
+    /* Boot #1:
+     * Hart 0 starts Hart 2 via HSM.hart_start(2, base + 0x200, 0), then spins in WFI.
+     * Hart 2 writes 'R' via polled fast_uart (0x10000000), arms SBI TIME, and invokes SRST COLD_REBOOT (1)! */
+    const uint32_t h0_boot1[] = {
+        0x004858b7U, 0x34d88893U,             /* li a7, 0x48534D (HSM) */
+        0x00000813U,                          /* li a6, 0 (hart_start) */
+        0x00200513U,                          /* li a0, 2 (target hart 2) */
+        0x00100593U, 0x01f59593U, 0x20058593U, /* li a1, 0x0000000080000200 */
+        0x00000613U,                          /* li a2, 0 */
+        0x00000073U,                          /* ecall */
+        0x10500073U,                          /* wfi */
+        0xffdff06fU                           /* j -4 */
+    };
+    const uint32_t h2_boot1[] = {
+        0x100002b7U,                          /* lui t0, 0x10000 (UART) */
+        0x05200313U,                          /* li  t1, 'R' */
+        0x00628023U,                          /* sb  t1, 0(t0) -> fast_uart ring! */
+        0x544958b7U, 0xd4588893U,             /* li  a7, 0x54494D45 (TIME) */
+        0x00000813U,                          /* li  a6, 0 */
+        0x00100513U,                          /* li  a0, 1 (arm stimecmp=1) */
+        0x00000073U,                          /* ecall */
+        0x535258b7U, 0x35488893U,             /* li  a7, 0x53525354 (SRST) */
+        0x00000813U,                          /* li  a6, 0 */
+        0x00100513U,                          /* li  a0, 1 (COLD_REBOOT) */
+        0x00000593U,                          /* li  a1, 0 */
+        0x00000073U                           /* ecall */
+    };
+
+    aerovm_control_reset(ctl, base);
+    /* Verify clint_reset_op preserved ticks_per_256_insns == -1 */
+    if (aerovm_clint_dev_hart_params(clint, 0U)->ticks_per_256_insns != -1 ||
+        aerovm_clint_dev_hart_params(clint, 2U)->ticks_per_256_insns != -1) return 1;
+
+    (void)aerovm_ram_write(m, base, h0_boot1, sizeof(h0_boot1));
+    (void)aerovm_ram_write(m, base + 0x200ULL, h2_boot1, sizeof(h2_boot1));
+    aerovm_boot_supervisor(m, 0U, base, 0ULL);
+    aerovm_set_hart_state(m, 0U, 2);
+
+    aerovm_control_result_t res;
+    if (aerovm_control_run(ctl, &res) != 0 || !res.reboot || res.exit_value != 1ULL) {
+        fprintf(stderr, "w13: boot1 SRST reboot failed: reboot=%d val=%llu\n",
+                res.reboot ? 1 : 0, (unsigned long long)res.exit_value);
+        return 1;
+    }
+    /* Verify final fast_uart byte 'R' was flushed before aerovm_control_run returned */
+    if (strcmp(sink.buf, "R") != 0) {
+        fprintf(stderr, "w13: fast_uart flush on exit missed bytes: '%s'\n", sink.buf);
+        return 1;
+    }
+
+    /* Reset for Boot #2: verify secondary Hart 2 returns to STOPPED (1) with disarmed stimecmp! */
+    aerovm_control_reset(ctl, base);
+    if (aerovm_get_hart_state(m, 0U) != 2 || aerovm_get_hart_state(m, 2U) == 2) {
+        fprintf(stderr, "w13: post-reset hart_state mismatch h0=%d h2=%d\n",
+                aerovm_get_hart_state(m, 0U), aerovm_get_hart_state(m, 2U));
+        return 1;
+    }
+    if (aerovm_clint_dev_sbi_timer_armed(clint, 2U)) return 1;
+
+    /* Boot #2: Hart 0 starts Hart 2 AGAIN (proving HSM start works after reboot!),
+     * and Hart 2 triggers built-in syscon 0x7777 REBOOT, followed by Boot #3 SRST SHUTDOWN! */
+    const uint32_t h2_boot2_syscon_reboot[] = {
+        0x100002b7U,                          /* lui t0, 0x10000 (UART) */
+        0x03200313U,                          /* li  t1, '2' */
+        0x00628023U,                          /* sb  t1, 0(t0) */
+        0x001002b7U,                          /* lui t0, 0x100 (syscon 0x00100000) */
+        0x00007337U, 0x77730313U,             /* li  t1, 0x7777 */
+        0x0062a023U,                          /* sw  t1, 0(t0) */
+        0x10500073U                           /* wfi */
+    };
+    (void)aerovm_ram_write(m, base, h0_boot1, sizeof(h0_boot1));
+    (void)aerovm_ram_write(m, base + 0x200ULL, h2_boot2_syscon_reboot, sizeof(h2_boot2_syscon_reboot));
+    aerovm_boot_supervisor(m, 0U, base, 0ULL);
+    aerovm_set_hart_state(m, 0U, 2);
+
+    if (aerovm_control_run(ctl, &res) != 0 || !res.reboot) {
+        fprintf(stderr, "w13: boot2 built-in syscon 0x7777 reboot failed: reboot=%d\n", res.reboot ? 1 : 0);
+        return 1;
+    }
+
+    /* Boot #3: clean SRST SHUTDOWN */
+    const uint32_t h0_boot3_shutdown[] = {
+        0x100002b7U,                          /* lui t0, 0x10000 (UART) */
+        0x03300313U,                          /* li  t1, '3' */
+        0x00628023U,                          /* sb  t1, 0(t0) */
+        0x535258b7U, 0x35488893U,             /* li  a7, 0x53525354 (SRST) */
+        0x00000813U,                          /* li  a6, 0 */
+        0x00000513U,                          /* li  a0, 0 (SHUTDOWN) */
+        0x00000593U,                          /* li  a1, 0 */
+        0x00000073U                           /* ecall */
+    };
+    aerovm_control_reset(ctl, base);
+    (void)aerovm_ram_write(m, base, h0_boot3_shutdown, sizeof(h0_boot3_shutdown));
+    aerovm_boot_supervisor(m, 0U, base, 0ULL);
+    aerovm_set_hart_state(m, 0U, 2);
+    if (aerovm_control_run(ctl, &res) != 0 || res.reboot) return 1;
+    if (strcmp(sink.buf, "R23") != 0) {
+        fprintf(stderr, "w13: expected UART output 'R23', got '%s'\n", sink.buf);
+        return 1;
+    }
+
+    aerovm_control_destroy(ctl);
+    aerovm_clint_dev_destroy(clint);
+    aerovm_uart_destroy(uart);
+    aerovm_plic_destroy(plic);
+    aerovm_destroy(m);
+    return 0;
+}
+
 int main(void) {
     if (test_basic_devices() != 0 || test_virtio_block() != 0 ||
         test_virtio_console() != 0 || test_virtio_net() != 0 ||
@@ -3905,7 +4061,7 @@ int main(void) {
         test_net_stack_host_network() != 0 ||
 #endif
          test_uefi_helpers() != 0 || test_terminal() != 0 || test_zlib_and_nvram() != 0 || test_optical_archive() != 0 || test_screen_stream_codec() != 0 || test_gpt_repair() != 0 || test_control_smp() != 0 || test_control_mt_atomic() != 0 || test_control_mt_wfi_ipi() != 0 || test_control_mt_wfi_wallclock() != 0 || test_sbi_hsm_start() != 0 ||
-        test_linux_boot() != 0 || test_codecs() != 0 || test_wave11_vram_softmmu_and_smp_sstc_wfi() != 0 || test_wave12_eliminated_stubs_and_fastpaths() != 0) return 1;
+        test_linux_boot() != 0 || test_codecs() != 0 || test_wave11_vram_softmmu_and_smp_sstc_wfi() != 0 || test_wave12_eliminated_stubs_and_fastpaths() != 0 || test_wave13_smp_srst_reboot_and_syscon_reset() != 0) return 1;
     printf("PLATFORM_TEST_OK\n");
     return 0;
 }

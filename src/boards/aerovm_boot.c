@@ -312,7 +312,15 @@ static bool aerovm_boot_linux_image_inner(aerovm_machine_t *machine, uint32_t ha
     if (has_initrd && !aerovm_ram_write(machine, initrd_start, cfg->initrd, cfg->initrd_len)) { free(dtb); return false; }
     if (!aerovm_ram_write(machine, dtb_addr, dtb, dtb_len)) { free(dtb); return false; }
     free(dtb);
+    uint32_t total_harts = aerovm_num_harts(machine);
+    for (uint32_t h = 0U; h < total_harts; ++h) {
+        if (h != hart) {
+            aerovm_reset(machine, h, ram_base);
+            aerovm_set_hart_state(machine, h, 1); /* HSM STOPPED until guest OS starts it */
+        }
+    }
     aerovm_boot_supervisor(machine, hart, entry_pc, dtb_addr);
+    aerovm_set_hart_state(machine, hart, 2); /* HSM STARTED */
     if (detected_la64) {
         uint64_t cmdline_pa = 0ULL, systab_pa = 0ULL;
         if (!la64_write_efi_boot_page(machine, top_reserved, dtb_addr, initrd_start, initrd_end, ram_end, cfg->bootargs, &cmdline_pa, &systab_pa)) {

@@ -533,7 +533,7 @@ static void jit_emit_load_ex(jit_ctx_t *jc, uint32_t insn, uint8_t insn_len,
     if (is_fp) {
         if (width == 4) {
             emit_mov_r32_m32(b, X64_RAX, X64_RAX, 0);
-            if (JIT_LIKELY((jc->tb_flags & TB_FLAG_LA64) == 0U)) {
+            if (JIT_LIKELY(jit_tb_fp32_nan_boxed(jc->tb_flags))) {
                 emit_mov_r64_imm64(b, X64_RCX, RV_NAN_BOX_MASK);
                 emit_alu_r64_r64(b, 0x0BU, X64_RAX, X64_RCX);
             }
@@ -964,12 +964,12 @@ static void jit_emit_atomic(jit_ctx_t *jc, uint32_t insn, uint8_t insn_len,
         /* Arrives with RAX = host_ptr, R8 = va, RCX = ((va >> 8) & 0xFFF0) */
         if (width == 4) {
             emit_movsxd_r64_m32(b, X64_RDX, X64_RAX, 0);
-            if (JIT_UNLIKELY((jc->tb_flags & TB_FLAG_LA64) != 0U && !jc->is_smp)) {
+            if (JIT_UNLIKELY(jit_tb_has_scq_reservation(jc->tb_flags) && !jc->is_smp)) {
                 emit_mov_m8_imm8(b, X64_RBX, (int32_t)(offsetof(aerovm_cpu_t, la64) + offsetof(aerovm_la64_state_t, scq_valid)), 0U);
             }
         } else {
             emit_mov_r64_m64(b, X64_RDX, X64_RAX, 0);
-            if (JIT_UNLIKELY((jc->tb_flags & TB_FLAG_LA64) != 0U && !jc->is_smp)) {
+            if (JIT_UNLIKELY(jit_tb_has_scq_reservation(jc->tb_flags) && !jc->is_smp)) {
                 emit_mov_m64_r64(b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, lr_res_val), X64_RDX);
                 emit_mov_m8_imm8(b, X64_RBX, (int32_t)(offsetof(aerovm_cpu_t, la64) + offsetof(aerovm_la64_state_t, scq_valid)), 0U);
                 emit_test_r8_imm8(b, X64_R8, 8U);
@@ -1018,7 +1018,7 @@ static void jit_emit_atomic(jit_ctx_t *jc, uint32_t insn, uint8_t insn_len,
             jit_store_gpr64(jc, rd, X64_RDX);
         }
         emit_mov_r64_r64(b, X64_RAX, X64_R8);  /* arg1 = pa (bit 0 = 1 if LA64 64-bit LL.D) */
-        if (JIT_UNLIKELY((jc->tb_flags & TB_FLAG_LA64) != 0U && width == 8)) {
+        if (JIT_UNLIKELY(jit_tb_has_scq_reservation(jc->tb_flags) && width == 8)) {
             emit_alu_r64_imm(b, ALU_EXT_OR, X64_RAX, 1);
         }
         emit_mov_r64_r64(b, X64_RCX, X64_RDX); /* arg2 = val */
@@ -1054,7 +1054,7 @@ static void jit_emit_atomic(jit_ctx_t *jc, uint32_t insn, uint8_t insn_len,
             uint64_t (*p_sc)(aerovm_cpu_t *, uint64_t, uint64_t, uint64_t) = rv64_jit_helper_smp_sc_exec;
             memcpy(&fn_sc, &p_sc, sizeof(fn_sc));
             jit_emit_call_c_helper_auto(jc, fn_sc);
-            if (JIT_UNLIKELY((jc->tb_flags & TB_FLAG_LA64) != 0U)) {
+            if (JIT_UNLIKELY(jit_tb_sc_returns_one_on_ok(jc->tb_flags))) {
                 emit_alu_r32_imm(b, ALU_EXT_XOR, X64_RAX, 1);
             }
             jit_store_gpr64(jc, rd, X64_RAX);
@@ -1125,7 +1125,7 @@ static void jit_emit_atomic(jit_ctx_t *jc, uint32_t insn, uint8_t insn_len,
                 patch_rel32(b->buf, jmp_sc_done, b->pos);
             }
         }
-        if (JIT_UNLIKELY((jc->tb_flags & TB_FLAG_LA64) != 0U)) {
+        if (JIT_UNLIKELY(jit_tb_sc_returns_one_on_ok(jc->tb_flags))) {
             emit_alu_r32_imm(b, ALU_EXT_XOR, X64_RAX, 1);
         }
         jit_store_gpr64(jc, rd, X64_RAX);

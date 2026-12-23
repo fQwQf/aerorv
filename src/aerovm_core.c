@@ -68,6 +68,7 @@ static bool rv_read_machine_live_mtime(const aerovm_vm_core_t *m, uint64_t *out_
 #include "vm/vm_softmmu.h"
 #include "vm/vm_smp_sync.h"
 #include "vm/vm_apertures.h"
+#include "vm/vm_softmmu_fill.h"
 #include "guest/riscv64/rv64_csr.h"
 #include "guest/riscv64/rv64_mmu.h"
 #include "guest/riscv64/rv64_fp.h"

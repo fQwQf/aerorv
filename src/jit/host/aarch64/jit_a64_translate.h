@@ -367,12 +367,12 @@ static void system_exit(a64_t *b, const jit_insn_t *in, unsigned i) {
         else imm(b, 2, in->insn);
         imm(b, 3, i);
         exit_call(b, (uintptr_t)rv64_jit_helper_trap);
-    } else if (in->f3 == 0 && in->jal_link_off < 0x8001U && (in->insn == 0x73 || in->insn == 0x10500073)) {
+    } else if (in->f3 == 0 && in->jal_link_off < JIT_SYS_INLINE_SYSCALL && (in->insn == 0x73 || in->insn == 0x10500073)) {
         imm(b, 1, in->len);
         imm(b, 2, i);
         mov(b, 3, BUD);
         exit_call(b, in->insn == 0x73 ? (uintptr_t)rv64_jit_helper_ecall : (uintptr_t)rv64_jit_helper_wfi);
-    } else if (in->opcode == 0x73 && in->f3 == 0 && in->jal_link_off < 0x8001U) {
+    } else if (in->opcode == 0x73 && in->f3 == 0 && in->jal_link_off < JIT_SYS_INLINE_SYSCALL) {
         imm(b, 1, in->insn);
         imm(b, 2, in->len);
         imm(b, 3, i);
@@ -656,7 +656,7 @@ static void memory(a64_t *b, const jit_insn_t *in, unsigned i, int cache_slot) {
         if (!fp && in->f3 < 3) rrr(b, 0x38a06800u | (size << 30), d, 0, va);
         else rrr(b, 0x38606800u | (size << 30), d, 0, va);
         if (fp) {
-            if (size == 2 && (b->flags & TB_FLAG_LA64) == 0U) rr(b, 0xb2607c00, 1, 1);
+            if (size == 2 && jit_tb_fp32_nan_boxed(b->flags)) rr(b, 0xb2607c00, 1, 1);
             st(b, 1, rv_freg_off(in->rd));
             fp_dirty(b);
         } else write_gpr(b, in->rd, d);
@@ -907,24 +907,25 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
     bool has_atomic = false;
     for (unsigned i = 0; i < count; ++i)
         if (insns[i].opcode == 0x2f) { has_atomic = true; break; }
-    uint8_t sel_g[20], sel_r[20];
-    unsigned nsel = 0;
+    uint8_t avail_pins[20];
+    unsigned navail_pins = 0U;
     unsigned npins = sizeof(pinned_slots) / sizeof(pinned_slots[0]);
     if (tier0 && npins > 8U) npins = 8U; /* small cold window: light pin set */
-    unsigned min_score = loop ? (tier0 ? 2U : 1U) : 6U;
-    for (unsigned ps = 0; ps < npins; ++ps) {
+    for (unsigned ps = 0U; ps < npins; ++ps) {
         int reg = pinned_slots[ps];
         if (has_atomic && reg >= 7 && reg <= 9) continue;
-        unsigned best = 0;
-        for (unsigned g = 1; g < 32; ++g)
-            if (score[g] > best && score[g] >= min_score) best = g;
-        if (!best) break;
+        avail_pins[navail_pins++] = (uint8_t)reg;
+    }
+    uint8_t sel_g[20], sel_r[20];
+    uint32_t g_cand = jit->compile_gpr_mask ? jit->compile_gpr_mask : 0xFFFFFFFEU;
+    uint16_t min_score = (uint16_t)(loop ? (tier0 ? 2U : 1U) : 6U);
+    unsigned nsel = jit_select_top_k_regs(score, g_cand, min_score, navail_pins, true, sel_g);
+    for (unsigned k = 0U; k < nsel; ++k) {
+        uint8_t best = sel_g[k];
+        uint8_t reg  = avail_pins[k];
         b->slot[best] = reg;
-        score[best] = 0;
         if (loop) b->dirty |= 1u << best;
-        sel_g[nsel] = (uint8_t)best;
-        sel_r[nsel] = (uint8_t)reg;
-        ++nsel;
+        sel_r[k] = reg;
     }
     bool lazy_ok = !tier0 && loop &&
         !(((flags & TB_FLAG_MPRV) != 0U) && ((flags & 3U) == (uint32_t)RV_PRIV_M));
@@ -1029,6 +1030,8 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
     const uint8_t *omit_ext = plan_ptr->has_omit_ext ? plan_ptr->omit_ext : k_jit_zero_u8;
     const uint8_t *state_arr = plan_ptr->has_state ? plan_ptr->state : k_jit_zero_u8;
     const jit_load_burst_t *burst_arr = plan_ptr->has_burst ? plan_ptr->burst : k_jit_zero_burst;
+    jit_const_flow_t cf;
+    jit_cf_init(&cf);
     uint8_t next_cache_slot = 0U;
     for (unsigned i = 0; i < count; ++i) {
         const jit_insn_t *in = &insns[i];
@@ -1130,6 +1133,7 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
             default:
                 break;
             }
+            jit_cf_kill(&cf, s->dst);
             if (i + 1u == count) direct(b, next, count);
             continue;
         }
@@ -1192,6 +1196,7 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
         unsigned fused = (state_arr[i] == AEROVM_JIT_IR_NORMAL)
             ? a64_try_fuse_alu(b, insns, i, count, plan_ptr) : 0u;
         if (fused) {
+            for (unsigned fk = 0U; fk < fused; ++fk) jit_cf_kill(&cf, insns[i + fk].rd);
             i += fused - 1;
             if (i + 1 == count) {
                 const jit_insn_t *last = &insns[i];
@@ -1199,14 +1204,12 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
             }
             continue;
         }
-        /* Both instructions retire together. Single-step TBs contain only
-         * one instruction, so folding cannot obscure a budget exit. */
+        /* Fast adjacent LUI/AUIPC/PCALAU12I + JALR/ADDI/ADDIW fusion (elides dead intermediate write!). */
         const jit_insn_t *next_in = i+1 < count ? in+1 : NULL;
-        /* PC-relative AUIPC + JALR (PIE call/return idiom) -> direct chainable branch. */
-        if (next_in && in->opcode == 0x17 && in->jal_link_off != 8U && in->rd && next_in->opcode == 0x67 &&
+        if (next_in && in->opcode == 0x17 && in->rd && next_in->opcode == 0x67 &&
             next_in->rs1 == in->rd && next_in->ikind == IKIND_INLINE) {
-            int64_t hi = (int64_t)(int32_t)(in->insn & ~4095u);
-            uint64_t base_pc = (in->jal_link_off == 5U) ? (in->pc & ~0xFFFULL) : in->pc;
+            int64_t hi = jit_ir_pcrel_imm(in);
+            uint64_t base_pc = jit_ir_pcrel_base(in);
             uint64_t target = ((base_pc + hi + (int64_t)jit_jalr_imm_in(next_in)) & ~1ULL);
             if (in->rd != next_in->rd) {
                 addi(b, 0, PC, (int64_t)(base_pc - b->start) + hi);
@@ -1219,41 +1222,73 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
             direct(b, target, (unsigned)i + 2U);
             goto done;
         }
-        if (next_in && in->rd && (in->opcode == 0x37 || (in->opcode == 0x17 && in->jal_link_off != 8U)) &&
+        if (next_in && in->rd && (in->opcode == 0x37 || in->opcode == 0x17) &&
             next_in->jal_link_off == 0U &&
             ((next_in->opcode == 0x13 && !next_in->f3) ||
              (in->opcode == 0x37 && next_in->opcode == 0x1b && !next_in->f3)) &&
             next_in->rs1 == in->rd && next_in->rd == in->rd) {
+            int64_t hi = (in->opcode == 0x37) ? (int64_t)(int32_t)(in->insn & ~4095u) : jit_ir_pcrel_imm(in);
             int64_t val;
             if (next_in->opcode == 0x1b) {
-                /* LUI + ADDIW: truncate to 32 bits, then sign-extend bit 31. */
-                uint32_t v32 = (uint32_t)(in->insn & ~4095u) + (uint32_t)jit_imm_i(next_in->insn);
+                uint32_t v32 = (uint32_t)hi + (uint32_t)jit_imm_i(next_in->insn);
                 val = (int64_t)(int32_t)v32;
             } else {
-                val = (int32_t)(in->insn & ~4095u) + (int64_t)jit_imm_i(next_in->insn);
+                val = hi + (int64_t)jit_imm_i(next_in->insn);
             }
-            uint64_t base_pc = (in->jal_link_off == 5U) ? (in->pc & ~0xFFFULL) : in->pc;
-            if (in->opcode == 0x37) imm(b, 0, val);
-            else addi(b, 0, PC, (int64_t)(base_pc - b->start) + val);
+            if (in->opcode == 0x37) {
+                imm(b, 0, (uint64_t)val);
+                jit_cf_set_abs(&cf, in->rd, (uint64_t)val);
+            } else {
+                uint64_t base_pc = jit_ir_pcrel_base(in);
+                addi(b, 0, PC, (int64_t)(base_pc - b->start) + val);
+                jit_cf_set_pcrel(&cf, in->rd, base_pc + (uint64_t)val);
+            }
             write_gpr(b, in->rd, 0);
             ++i;
             if (i+1 == count) direct(b, next_in->pc + next_in->len, count);
             continue;
         }
         switch (in->opcode) {
-        case 0x37:
-            imm(b, 0, (int32_t)(in->insn & ~4095u));
+        case 0x37: {
+            uint64_t cval = (uint64_t)(int64_t)(int32_t)(in->insn & ~4095u);
+            imm(b, 0, cval);
             write_gpr(b, in->rd, 0);
+            jit_cf_set_abs(&cf, in->rd, cval);
             break;
+        }
         case 0x17: {
-            int64_t imm_pc = (in->jal_link_off == 8U) ? (int64_t)(int32_t)in->insn : (int64_t)(int32_t)(in->insn & ~4095u);
-            uint64_t base_pc = (in->jal_link_off == 5U) ? (in->pc & ~0xFFFULL) : in->pc;
+            int64_t imm_pc = jit_ir_pcrel_imm(in);
+            uint64_t base_pc = jit_ir_pcrel_base(in);
             addi(b, 0, PC, (int64_t)(base_pc - b->start) + imm_pc);
             write_gpr(b, in->rd, 0);
+            jit_cf_set_pcrel(&cf, in->rd, base_pc + (uint64_t)imm_pc);
             break;
         }
         case 0x13: case 0x1b: case 0x33: case 0x3b:
+            if ((in->opcode == 0x13U || in->opcode == 0x1bU) && in->f3 == 0U &&
+                in->jal_link_off == 0U && in->rd != 0U && cf.kind[in->rs1] != JIT_CF_NONE) {
+                int64_t add_imm = jit_imm_i(in->insn);
+                if (cf.kind[in->rs1] == JIT_CF_ABS) {
+                    uint64_t nv = (in->opcode == 0x1bU)
+                        ? (uint64_t)(int64_t)(int32_t)((uint32_t)cf.val[in->rs1] + (uint32_t)add_imm)
+                        : (cf.val[in->rs1] + (uint64_t)add_imm);
+                    int d = b->slot[in->rd] ? b->slot[in->rd] : 0;
+                    imm(b, d, nv);
+                    write_gpr(b, in->rd, d);
+                    jit_cf_set_abs(&cf, in->rd, nv);
+                    break;
+                }
+                if (in->opcode == 0x13U && cf.kind[in->rs1] == JIT_CF_PCREL) {
+                    uint64_t nva = cf.val[in->rs1] + (uint64_t)add_imm;
+                    int d = b->slot[in->rd] ? b->slot[in->rd] : 0;
+                    addi(b, d, PC, (int64_t)(nva - b->start));
+                    write_gpr(b, in->rd, d);
+                    jit_cf_set_pcrel(&cf, in->rd, nva);
+                    break;
+                }
+            }
             alu(b, in);
+            jit_cf_kill(&cf, in->rd);
             break;
         case 0x63: {
             static const unsigned cond[] = {EQ,NE,EQ,NE,LT,GE,LO,HS};
@@ -1330,11 +1365,22 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
             if (in->rd) {
                 addi(b, 0, PC, next - b->start);
                 write_gpr(b, in->rd, 0);
+                jit_cf_set_pcrel(&cf, in->rd, next);
             }
             if (in->is_inlined_jal && i+1 < count) break;
             direct(b, in->pc + jit_jal_imm_in(in), i+1);
             goto done;
         case 0x67:
+            /* Non-adjacent PC-relative JALR/JIRL (e.g. `AUIPC/PCALAU12I ... -> JALR/JIRL`) -> direct chain! */
+            if (cf.kind[in->rs1] == JIT_CF_PCREL) {
+                uint64_t target = (cf.val[in->rs1] + (uint64_t)(int64_t)jit_jalr_imm_in(in)) & ~1ULL;
+                if (in->rd) {
+                    addi(b, 0, PC, next - b->start);
+                    write_gpr(b, in->rd, 0);
+                }
+                direct(b, target, i + 1U);
+                goto done;
+            }
             addi(b, 1, read_gpr(b, in->rs1, 1), jit_jalr_imm_in(in));
             rr(b, 0x927ff800, 1, 1);
             addi(b, 0, PC, next - b->start);
@@ -1365,7 +1411,11 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
                 leave(b);
                 goto done;
             }
-            if (csr_fast(b, in, i)) break;
+            if (csr_fast(b, in, i)) {
+                jit_cf_kill(&cf, in->rd);
+                if (in->f3 == 4U) jit_cf_kill(&cf, in->rs1);
+                break;
+            }
             if (in->jal_link_off != 0U && in->f3 == 5U) {
                 jit_insn_t raw_in = *in;
                 raw_in.insn = 0x04000000U | ((uint32_t)in->rs1 << 5) | (uint32_t)in->rd;
@@ -1422,10 +1472,14 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
                 goto done;
             }
             atomic_mem(b, in, i);
+            jit_cf_kill(&cf, in->rd);
             break;
         case 0x57: case 0x07: case 0x27:
             if (in->opcode == 0x57 || (in->f3 != 2 && in->f3 != 3)) {
-                if (vec_fast(b, in, i, &vtype)) break;
+                if (vec_fast(b, in, i, &vtype)) {
+                    jit_cf_kill(&cf, in->rd);
+                    break;
+                }
                 system_exit(b, in, i);
                 goto done;
             }
@@ -1439,6 +1493,11 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
             if ((in->opcode == 0x03U || in->opcode == 0x23U) &&
                 burst_arr[i].len >= 2U &&
                 a64_emit_mem_burst(b, insns, i, &burst_arr[i], in->opcode == 0x23U, loop)) {
+                if (in->opcode == 0x03U) {
+                    for (uint8_t bm = 0U; bm < burst_arr[i].len; ++bm) {
+                        jit_cf_kill(&cf, insns[i + bm].rd);
+                    }
+                }
                 i += (unsigned)(burst_arr[i].len - 1U);
                 if (i + 1U == count) {
                     const jit_insn_t *last_b = &insns[i];
@@ -1451,10 +1510,12 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
                 cache_slot = next_cache_slot++;
             }
             memory(b, in, i, cache_slot);
+            if (in->opcode == 0x03U) jit_cf_kill(&cf, in->rd);
             break;
         }
         case 0x53: case 0x43: case 0x47: case 0x4b: case 0x4f:
             fp_op(b, in);
+            if (in->opcode == 0x53U) jit_cf_kill(&cf, in->rd);
             break;
         default:
             system_exit(b, in, i);

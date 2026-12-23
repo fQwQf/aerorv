@@ -136,8 +136,84 @@ static inline bool jit_vec_aligned_group(uint32_t reg, uint32_t nreg) {
 #define TB_FLAG_ECALL_U_DELEG (1U << 15)
 #define TB_FLAG_TW            (1U << 16)
 #define TB_FLAG_CLINT_TICK    (1U << 17)
-/* Bit 18 is reserved for TB_FLAG_LA64; bits 0..19 pack into x86-64 (flags << 12) | page_off. */
+/* Bit 18 is reserved for TB_FLAG_LA64 / TB_FLAG_RAW_FP32;
+ * bits 0..19 pack into x86-64 (flags << 12) | page_off. */
+#define TB_FLAG_RAW_FP32      (1U << 18)
 #define TB_FLAG_VS_ON         (1U << 19)
+
+/* Canonical IR instruction extension tags (`aerovm_jit_insn_t::jal_link_off` when `!is_inlined_jal`) */
+enum {
+    JIT_IR_EXT_NONE          = 0U,
+    JIT_IR_EXT_ZIMM12        = 1U,      /* 12-bit zero-extended ALU immediate */
+    JIT_IR_EXT_MEM_INDEXED   = 2U,      /* Indexed load/store `rs1 + rs3` */
+    JIT_IR_EXT_INSERT_HI32   = 3U,      /* Insert 20-bit imm into [51:32], zero [63:52] */
+    JIT_IR_EXT_INSERT_HI52   = 4U,      /* Insert 12-bit imm into [63:52], keep [51:0] */
+    JIT_IR_EXT_PCREL_PAGE4K  = 5U,      /* 4K-page-aligned PC base `(pc & ~0xFFF) + imm` */
+    JIT_IR_EXT_BF_PICK       = 6U,      /* Bitfield extract `[msb:lsb]` */
+    JIT_IR_EXT_DIRECT_SIMM32 = 7U,      /* Signed 32-bit branch/jump offset in `in->insn` */
+    JIT_IR_EXT_PCREL_SIMM32  = 8U,      /* `pc + (int32_t)in->insn` */
+    JIT_IR_EXT_ADD_HI16      = 9U,      /* `rs1 + (int32_t)(insn & 0xFFFF0000U)` */
+    JIT_IR_EXT_BYTESWAP_VEC  = 10U,     /* Sub-word byte/halfword swap */
+    JIT_IR_EXT_CPU_ID_READ   = 11U,     /* Architectural CPU feature word lookup */
+    JIT_IR_EXT_MEM_DISP14_W4 = 0x4000U, /* Word-aligned 16-bit displacement `LDPTR/STPTR` */
+
+    JIT_SYS_INLINE_ESTAT_SYNC = 0x8000U,
+    JIT_SYS_INLINE_SYSCALL    = 0x8001U,
+    JIT_SYS_INLINE_EXCRET     = 0x8002U,
+    JIT_SYS_INLINE_MOVCF2GR   = 0x8003U,
+    JIT_SYS_INLINE_MOVGR2CF   = 0x8004U,
+    JIT_SYS_INLINE_MOVFCSR2GR = 0x8005U,
+    JIT_SYS_INLINE_TICLR_WR   = 0x8006U,
+    JIT_SYS_INLINE_TICLR_XCHG = 0x8007U,
+    JIT_SYS_INLINE_IDLE_HINT  = 0x800DU,
+};
+
+static inline bool jit_tb_fp32_nan_boxed(uint32_t tb_flags) {
+    return (tb_flags & TB_FLAG_RAW_FP32) == 0U;
+}
+
+static inline bool jit_tb_sc_returns_one_on_ok(uint32_t tb_flags) {
+    return (tb_flags & TB_FLAG_RAW_FP32) != 0U;
+}
+
+static inline bool jit_tb_has_scq_reservation(uint32_t tb_flags) {
+    return (tb_flags & TB_FLAG_RAW_FP32) != 0U;
+}
+
+static inline bool jit_tb_rdtime_adds_cntc(uint32_t tb_flags) {
+    return (tb_flags & TB_FLAG_RAW_FP32) != 0U;
+}
+
+static inline int64_t jit_ir_pcrel_imm(const aerovm_jit_insn_t *in) {
+    return __builtin_expect(in->jal_link_off == JIT_IR_EXT_PCREL_SIMM32, 0)
+               ? (int64_t)(int32_t)in->insn
+               : (int64_t)(int32_t)(in->insn & 0xFFFFF000U);
+}
+
+static inline uint64_t jit_ir_pcrel_base(const aerovm_jit_insn_t *in) {
+    return __builtin_expect(in->jal_link_off == JIT_IR_EXT_PCREL_PAGE4K, 0)
+               ? (in->pc & ~0xFFFULL)
+               : in->pc;
+}
+
+static inline int32_t jit_ir_pcrel_page_off(const aerovm_jit_insn_t *in) {
+    int64_t page_adj = __builtin_expect(in->jal_link_off == JIT_IR_EXT_PCREL_PAGE4K, 0)
+                           ? 0LL
+                           : (int64_t)in->page_off;
+    return (int32_t)(jit_ir_pcrel_imm(in) + page_adj);
+}
+
+static inline bool jit_ir_eval_branch_const(uint32_t f3, uint64_t a, uint64_t b) {
+    switch (f3) {
+        case 0U: return a == b;
+        case 1U: return a != b;
+        case 4U: return (int64_t)a <  (int64_t)b;
+        case 5U: return (int64_t)a >= (int64_t)b;
+        case 6U: return a <  b;
+        case 7U: return a >= b;
+        default: return false;
+    }
+}
 
 static inline uint32_t jit_compute_flags(const aerovm_cpu_t *ctx) {
     if (__builtin_expect(ctx->arch == AEROVM_ARCH_LOONGARCH64, 0)) {

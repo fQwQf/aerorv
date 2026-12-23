@@ -178,7 +178,6 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
         *out_is_term = true;
         return;
     }
-#if !RV_JIT_A64
     if (op6 == 0x12U && (flags & TB_FLAG_FP_ON) != 0U) { /* BCEQZ / BCNEZ on $fcc[cj] (±4 MiB) */
         uint32_t sub = (insn >> 8) & 3U;
         if (sub <= 1U) {
@@ -189,7 +188,7 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
             la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_b(0x63U, f3, 0U, 0U, 0));
             in->rs3 = (uint8_t)cj;
             in->insn = (uint32_t)(int32_t)offs;
-            in->jal_link_off = 7U;
+            in->jal_link_off = JIT_IR_EXT_DIRECT_SIMM32;
             *out_is_term = true;
             *out_is_fp_op = true;
             return;
@@ -202,12 +201,11 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
         } else {
             la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x67U, rd, 0U, rj, 0U));
             in->insn = (uint32_t)offs;
-            in->jal_link_off = 7U;
+            in->jal_link_off = JIT_IR_EXT_DIRECT_SIMM32;
         }
         *out_is_term = true;
         return;
     }
-#endif
     if (op6 == 0x14U || op6 == 0x15U) { /* B / BL (±128 MiB) */
         uint32_t raw26 = ((insn >> 10) & 0xFFFFU) | ((insn & 0x3FFU) << 16);
         int64_t offs = (int64_t)jit_sign_extend32(raw26, 26) << 2;
@@ -399,7 +397,7 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
                 }
             }
             la64_jit_fill_canonical(in, cur_pc, page_base_va, fence_ir);
-            if (hint == 0U) in->jal_link_off = 0x800DU;
+            if (hint == 0U) in->jal_link_off = JIT_SYS_INLINE_IDLE_HINT;
             return;
         }
         if (hi17_m == 0x70E5U) { /* IBAR -> canonical FENCE.I */
@@ -460,8 +458,7 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
                 return;
             }
         }
-#if defined(__x86_64__) || defined(_M_X64)
-        /* Inline AMCAS[_DB].{W,D} (hi17 = 0x70B2, 0x70B3, 0x70B6, 0x70B7) -> shared 0x2FU f5=0x05 LOCK CMPXCHG */
+        /* Inline AMCAS[_DB].{W,D} (hi17 = 0x70B2, 0x70B3, 0x70B6, 0x70B7) -> shared 0x2FU f5=0x05 CAS */
         if ((hi17_m == 0x70B2U || hi17_m == 0x70B3U || hi17_m == 0x70B6U || hi17_m == 0x70B7U) &&
             !(rd != 0U && rd == rj)) {
             uint32_t f3 = ((hi17_m & 1U) != 0U) ? 3U : 2U;
@@ -470,7 +467,6 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
             *out_uses_slow = true;
             return;
         }
-#endif
         /* Inline AMSWAP..AMMIN_U[_DB].{W,D} (hi17 = 0x70C0..0x70E3) via shared 0x2FU RV64A backend */
         if (hi17_m >= 0x70C0U && hi17_m <= 0x70E3U && !(rd != 0U && (rd == rj || rd == rk))) {
             static const uint8_t k_amo_f5[9] = {
@@ -502,40 +498,34 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
             la64_jit_fill_canonical(in, cur_pc, page_base_va, 0x00000013U);
             return;
         }
-#if !RV_JIT_A64
-        if (is_plv0 && insn == 0x06483800U) { /* PLV0 ERTN -> inline non-TLBR exception return! */
+        if (is_plv0 && insn == 0x06483800U) { /* PLV0 ERTN -> inline non-TLBR exception return */
             la64_jit_fill_canonical(in, cur_pc, page_base_va, 0x10200073U);
             in->insn = insn;
-            in->jal_link_off = 0x8002U;
+            in->jal_link_off = JIT_SYS_INLINE_EXCRET;
             *out_is_term = true;
             return;
         }
-#endif
         if (is_plv0 && op8 == 0x04U) {
             uint32_t csr = (insn >> 10) & 0x3FFFU;
             if (csr == LA64_CSR_CPUID && rj == 0U) {
                 la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x73U, rd, 2U, 0U, RV_CSR_MHARTID));
                 return;
             }
-#if !RV_JIT_A64
             if (csr == LA64_CSR_ESTAT && rj == 0U && (flags & TB_FLAG_CLINT_TICK) == 0U) {
                 la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x73U, rd, 2U, 0U, 0U));
-                in->jal_link_off = 0x8000U;
+                in->jal_link_off = JIT_SYS_INLINE_ESTAT_SYNC;
                 return;
             }
-#endif
-#if !RV_JIT_A64
             if (csr == LA64_CSR_TICLR && rj >= 1U) {
                 if (rj == 1U) {
                     la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x73U, rd, 1U, rd, 0U));
-                    in->jal_link_off = 0x8006U;
+                    in->jal_link_off = JIT_SYS_INLINE_TICLR_WR;
                 } else {
                     la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x73U, rd, 3U, rj, rd, 0U));
-                    in->jal_link_off = 0x8007U;
+                    in->jal_link_off = JIT_SYS_INLINE_TICLR_XCHG;
                 }
                 return;
             }
-#endif
             if (csr == 0x300U || csr == 0x301U || csr == 0x380U || csr == 0x381U) {
                 la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x13U, rd, 0U, 0U, 0U));
                 return;
@@ -577,7 +567,6 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
         }
     }
 
-#if !RV_JIT_A64
     /* 5c. Single & Double-Precision Floating-Point FMA & FCMP.cond.{S,D} */
     if (op6 == 0x03U && (flags & TB_FLAG_FP_ON) != 0U &&
         ((insn >> 20) == 0x0C1U || (insn >> 20) == 0x0C2U) && ((insn >> 3) & 3U) == 0U) {
@@ -586,13 +575,13 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
         if (ccode <= 8U || ccode == 0xAU || ccode == 0xCU) {
             uint32_t cd = insn & 7U;
             la64_jit_fill_canonical(in, cur_pc, page_base_va,
-                                    la64_enc_r(0x53U, cd, is_s ? 1U : 0U, rj, rk, is_s ? 0x54U : 0x52U));
+                                    la64_enc_r4(0x53U, cd, is_s ? 1U : 0U, rj, rk, 0U, ccode));
+            in->f7 = is_s ? 0x54U : 0x52U;
             in->rs3 = (uint8_t)ccode;
             *out_is_fp_op = true;
             return;
         }
     }
-#endif
     if (op6 == 0x02U && (flags & TB_FLAG_FP_ON) != 0U) {
         uint32_t sub = (insn >> 20) & 0xFU;
         bool is_d = (sub == 2U || sub == 6U || sub == 0xAU || sub == 0xEU);
@@ -665,7 +654,6 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
                 case 0x04512U: /* FSQRT.D */
                     la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x53U, rd, 7U, rj, 0U, 0x2DU));
                     *out_writes_fp = true; *out_is_fp_op = true; return;
-#if !RV_JIT_A64
                 case 0x04515U: /* FRECIP.S */
                 case 0x0451DU: /* FRECIPE.S */
                 case 0x04516U: /* FRECIP.D */
@@ -683,7 +671,6 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
                     in->rs3 = (uint8_t)sub;
                     *out_writes_fp = true; *out_is_fp_op = true; return;
                 }
-#endif
                 case 0x04525U: /* FMOV.S -> FSGNJ.S */
                     la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x53U, rd, 0U, rj, rj, 0x10U));
                     *out_writes_fp = true; *out_is_fp_op = true; return;
@@ -702,30 +689,27 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
                 case 0x0452EU: /* MOVFR2GR.D -> FMV.X.D */
                     la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x53U, rd, 0U, rj, 0U, 0x71U));
                     *out_is_fp_op = true; return;
-#if !RV_JIT_A64
                 case 0x04532U: /* MOVFCSR2GR rd, fcsr[rj&3] */
                     la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x73U, rd, 2U, 0U, 0U));
                     in->rs3 = (uint8_t)(rj & 3U);
-                    in->jal_link_off = 0x8005U;
+                    in->jal_link_off = JIT_SYS_INLINE_MOVFCSR2GR;
                     *out_is_fp_op = true; return;
                 case 0x04536U: /* MOVGR2CF fcc[rd&7], rj */
                     la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x73U, 0U, 1U, rj, 0U));
                     in->rs3 = (uint8_t)(rd & 7U);
-                    in->jal_link_off = 0x8004U;
+                    in->jal_link_off = JIT_SYS_INLINE_MOVGR2CF;
                     *out_is_fp_op = true; return;
                 case 0x04537U: /* MOVCF2GR rd, fcc[rj&7] */
                     la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_i(0x73U, rd, 2U, 0U, 0U));
                     in->rs3 = (uint8_t)(rj & 7U);
-                    in->jal_link_off = 0x8003U;
+                    in->jal_link_off = JIT_SYS_INLINE_MOVCF2GR;
                     *out_is_fp_op = true; return;
-#endif
                 case 0x04646U: /* FCVT.S.D */
                     la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x53U, rd, 7U, rj, 1U, 0x20U));
                     *out_writes_fp = true; *out_is_fp_op = true; return;
                 case 0x04649U: /* FCVT.D.S */
                     la64_jit_fill_canonical(in, cur_pc, page_base_va, la64_enc_r(0x53U, rd, 7U, rj, 0U, 0x21U));
                     *out_writes_fp = true; *out_is_fp_op = true; return;
-#if !RV_JIT_A64
                 case 0x04748U: /* FFINT.D.W */
                 case 0x0474AU: /* FFINT.D.L */
                 case 0x046A2U: /* FTINTRZ.W.D */
@@ -766,7 +750,6 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
                     in->rs3 = (uint8_t)sub;
                     *out_writes_fp = true; *out_is_fp_op = true; return;
                 }
-#endif
                 default: break;
             }
         }
@@ -896,7 +879,7 @@ static void la64_jit_decode_insn(uint32_t insn, uint64_t cur_pc, uint64_t page_b
         if (hi17 == 0x0056U) { /* SYSCALL code -> inline PLV0 exception entry! */
             la64_jit_fill_canonical(in, cur_pc, page_base_va, 0x00000073U);
             in->insn = insn;
-            in->jal_link_off = 0x8001U;
+            in->jal_link_off = JIT_SYS_INLINE_SYSCALL;
             *out_is_term = true;
             return;
         }

@@ -57,7 +57,7 @@ static void atomic_mem(a64_t *b, const jit_insn_t *in, unsigned i) {
         rr(b, size | 0x08dffc00, 8, 0); /* ldar */
         st(b, 6, CPU_OFF(res_addr));
         st(b, 8, CPU_OFF(lr_res_val));
-        if ((b->flags & TB_FLAG_LA64) != 0U) {
+        if (jit_tb_has_scq_reservation(b->flags)) {
             addi(b, 5, CTX, (int64_t)(offsetof(aerovm_cpu_t, la64) + offsetof(aerovm_la64_state_t, scq_valid)));
             memop(b, false, ZR, 5, 0, 0);
             if (wide) {
@@ -75,6 +75,20 @@ static void atomic_mem(a64_t *b, const jit_insn_t *in, unsigned i) {
         memop(b, false, 3, CTX, CPU_OFF(res_valid), 2);
         ld(b, 4, CPU_OFF(softmmu_empty));
         st(b, 4, CPU_OFF(softmmu_w_fast));
+    } else if (op == 5U) {
+        /* Canonical AMCAS.{W,D}: compare `[x0]` against `rd`, store `rs2` on match, write old `[x0]` to `rd` */
+        int src = read_gpr(b, in->rs2, 2);
+        int exp_r = read_gpr(b, in->rd, 3);
+        uint32_t retry = b->pos;
+        rr(b, size | 0x085ffc00u, 8, 0); /* ldaxr w8/x8, [x0] */
+        rrr(b, sf | 0x6b000000u, ZR, 8, exp_r); /* cmp w8/x8, exp_r */
+        uint32_t cas_mismatch = label(b, NE);
+        rrr(b, size | 0x0800fc00u, src, 0, 9); /* stlxr w9, src, [x0] */
+        word(b, 0x35000009u | (((retry - b->pos) >> 2 & 0x7ffffu) << 5)); /* cbnz w9, retry */
+        uint32_t cas_done = label(b, 14);
+        bind(b, cas_mismatch);
+        word(b, 0xd5033f5fu); /* clrex */
+        bind(b, cas_done);
     } else {
         int src = read_gpr(b, in->rs2, 2);
         uint32_t bad = 0, mismatch = 0;
@@ -121,7 +135,7 @@ static void atomic_mem(a64_t *b, const jit_insn_t *in, unsigned i) {
             }
             bind(b, bad);
             bind(b, mismatch);
-            if ((b->flags & TB_FLAG_LA64) != 0U) word(b, 0xd2400108u); /* eor x8, x8, #1 */
+            if (jit_tb_sc_returns_one_on_ok(b->flags)) word(b, 0xd2400108u); /* eor x8, x8, #1 */
         }
     }
     if (!wide && !sc) rr(b, 0x93407c00, 8, 8);

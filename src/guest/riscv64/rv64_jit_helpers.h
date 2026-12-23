@@ -467,9 +467,7 @@ int64_t rv64_jit_helper_ld_slow(aerovm_cpu_t *ctx, uint64_t insn64, uint64_t ins
                 ctx->fregs[rd] = (width == 4) ? fp_box_f32_bits((uint32_t)raw) : raw;
                 csr_mark_fp_dirty(ctx);
             }
-#if RV_JIT_A64
-            ctx->state_dirty |= RV_STATE_DIRTY_FP;
-#endif
+            aerovm_note_state_dirty(ctx, RV_STATE_DIRTY_FP);
         } else if (rd != 0U) {
             uint64_t val;
             if (width == 1)      val = is_signed ? (uint64_t)(int64_t)(int8_t)raw : (raw & 0xFFULL);
@@ -1419,9 +1417,7 @@ static bool complete_mmio_core(aerovm_cpu_t *ctx, uint64_t readValue, bool fault
                 ctx->fregs[ctx->mmio_rd] = (ctx->mmio_width == 4) ? fp_box_f32_bits((uint32_t)raw) : raw;
                 csr_mark_fp_dirty(ctx);
             }
-#if RV_JIT_A64
-            ctx->state_dirty |= RV_STATE_DIRTY_FP;
-#endif
+            aerovm_note_state_dirty(ctx, RV_STATE_DIRTY_FP);
         } else if (ctx->mmio_rd != 0) {
             uint64_t val;
             switch (ctx->mmio_width) {

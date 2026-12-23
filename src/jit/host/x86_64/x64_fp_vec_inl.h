@@ -11,8 +11,8 @@
 /* Unbox RV64F single-precision value from ctx->fregs[f] into `dst_gpr` (low 32 bits).
  * Clobbers RDX and EFLAGS.
  */
-static void jit_unbox_f32_to_gpr_ex(jit_buf_t *b, int dst_gpr, uint32_t f, bool is_la64) {
-    if (JIT_UNLIKELY(is_la64)) {
+static void jit_unbox_f32_to_gpr_ex(jit_buf_t *b, int dst_gpr, uint32_t f, bool nan_boxed) {
+    if (JIT_UNLIKELY(!nan_boxed)) {
         emit_mov_r32_m32(b, dst_gpr, X64_RBX, rv_freg_off(f));
         return;
     }
@@ -27,17 +27,17 @@ static void jit_unbox_f32_to_gpr_ex(jit_buf_t *b, int dst_gpr, uint32_t f, bool 
     }
 }
 
-static void jit_unbox_f32_to_xmm_ex(jit_buf_t *b, int dst_xmm, uint32_t f, bool is_la64) {
-    if (JIT_UNLIKELY(is_la64)) {
+static void jit_unbox_f32_to_xmm_ex(jit_buf_t *b, int dst_xmm, uint32_t f, bool nan_boxed) {
+    if (JIT_UNLIKELY(!nan_boxed)) {
         emit_mov_r32_m32(b, X64_RAX, X64_RBX, rv_freg_off(f));
         emit_movd_xmm_r32(b, dst_xmm, X64_RAX);
         return;
     }
-    jit_unbox_f32_to_gpr_ex(b, X64_RAX, f, false);
+    jit_unbox_f32_to_gpr_ex(b, X64_RAX, f, true);
     emit_movd_xmm_r32(b, dst_xmm, X64_RAX);
 }
-#define jit_unbox_f32_to_gpr(buf_p, dg, fr) jit_unbox_f32_to_gpr_ex((buf_p), (dg), (fr), (jc_ptr->tb_flags & TB_FLAG_LA64) != 0U)
-#define jit_unbox_f32_to_xmm(buf_p, dx, fr) jit_unbox_f32_to_xmm_ex((buf_p), (dx), (fr), (jc_ptr->tb_flags & TB_FLAG_LA64) != 0U)
+#define jit_unbox_f32_to_gpr(buf_p, dg, fr) jit_unbox_f32_to_gpr_ex((buf_p), (dg), (fr), jit_tb_fp32_nan_boxed(jc_ptr->tb_flags))
+#define jit_unbox_f32_to_xmm(buf_p, dx, fr) jit_unbox_f32_to_xmm_ex((buf_p), (dx), (fr), jit_tb_fp32_nan_boxed(jc_ptr->tb_flags))
 
 /* Canonicalize NaN in `xmm` (double) to RV_CANONICAL_NAN_D (0x7FF8000000000000). */
 static void jit_canon_nan_d(jit_buf_t *b, int xmm) {
@@ -51,10 +51,10 @@ static void jit_canon_nan_d(jit_buf_t *b, int xmm) {
 }
 
 /* Canonicalize NaN in `xmm` (float) and NaN-box store to ctx->fregs[rd]. */
-static void jit_canon_box_store_f32_ex(jit_buf_t *b, uint32_t rd, int xmm, bool is_la64) {
+static void jit_canon_box_store_f32_ex(jit_buf_t *b, uint32_t rd, int xmm, bool nan_boxed) {
     emit_ucomiss(b, xmm, xmm);
     uint32_t jnp_ok = emit_jcc_rel32_placeholder(b, X64_CC_NP);
-    if (JIT_UNLIKELY(is_la64)) {
+    if (JIT_UNLIKELY(!nan_boxed)) {
         emit_mov_r32_imm32(b, X64_RAX, RV_CANONICAL_NAN_F);
     } else {
         emit_mov_r64_imm64(b, X64_RAX, RV_NAN_BOX_MASK | (uint64_t)RV_CANONICAL_NAN_F);
@@ -65,7 +65,7 @@ static void jit_canon_box_store_f32_ex(jit_buf_t *b, uint32_t rd, int xmm, bool 
         patch_rel32(b->buf, jnp_ok, b->pos);
     }
     emit_movd_r32_xmm(b, X64_RAX, xmm); /* zero-extends eax -> rax */
-    if (JIT_LIKELY(!is_la64)) {
+    if (JIT_LIKELY(nan_boxed)) {
         emit_mov_r64_imm64(b, X64_RCX, RV_NAN_BOX_MASK);
         emit_alu_r64_r64(b, 0x0BU, X64_RAX, X64_RCX);
     }
@@ -75,7 +75,7 @@ static void jit_canon_box_store_f32_ex(jit_buf_t *b, uint32_t rd, int xmm, bool 
     }
     emit_mov_m64_r64(b, X64_RBX, rv_freg_off(rd), X64_RAX);
 }
-#define jit_canon_box_store_f32(buf_p, rd_v, xm) jit_canon_box_store_f32_ex((buf_p), (rd_v), (xm), (jc_ptr->tb_flags & TB_FLAG_LA64) != 0U)
+#define jit_canon_box_store_f32(buf_p, rd_v, xm) jit_canon_box_store_f32_ex((buf_p), (rd_v), (xm), jit_tb_fp32_nan_boxed(jc_ptr->tb_flags))
 
 static void jit_note_fp_write(jit_ctx_t *jc) {
     jc->fp_dirty_so_far = true;
@@ -1050,7 +1050,7 @@ static inline void x64_emit_op_fp_fma(jit_ctx_t *jc_ptr, const jit_insn_t *in,
                             emit_alu_r32_imm(b, ALU_EXT_AND, X64_RCX, (int32_t)0x80000000U);
                             emit_alu_r32_r32(b, 0x33U, X64_RAX, X64_RCX);
                         }
-                        if (JIT_LIKELY((jc_ptr->tb_flags & TB_FLAG_LA64) == 0U)) {
+                        if (JIT_LIKELY(jit_tb_fp32_nan_boxed(jc_ptr->tb_flags))) {
                             emit_mov_r64_imm64(b, X64_RDX, RV_NAN_BOX_MASK);
                             emit_alu_r64_r64(b, 0x0BU, X64_RAX, X64_RDX);
                         }
@@ -1552,7 +1552,7 @@ static inline void x64_emit_op_fp_fma(jit_ctx_t *jc_ptr, const jit_insn_t *in,
                     }
                     case 0x78U: { /* FMV.W.X / LA64 MOVGR2FR.W */
                         jit_load_gpr32(jc_ptr, X64_RAX, rs1);
-                        if (JIT_LIKELY((jc_ptr->tb_flags & TB_FLAG_LA64) == 0U)) {
+                        if (JIT_LIKELY(jit_tb_fp32_nan_boxed(jc_ptr->tb_flags))) {
                             emit_mov_r64_imm64(b, X64_RCX, RV_NAN_BOX_MASK);
                             emit_alu_r64_r64(b, 0x0BU, X64_RAX, X64_RCX);
                         }

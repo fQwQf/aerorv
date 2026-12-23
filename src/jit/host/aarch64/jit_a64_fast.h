@@ -69,27 +69,97 @@ static bool csr_fast(a64_t *b, const jit_insn_t *in, unsigned i) {
     if (in->ikind != IKIND_INLINE || !in->f3) return false;
     if (in->jal_link_off != 0U) {
         if (in->jal_link_off >= 0x8000U) {
-            if (in->jal_link_off != 0x8000U) return false;
-            ld(b, 0, (unsigned)offsetof(aerovm_cpu_t, la64.estat));
-            imm(b, 2, ~LA64_ESTAT_IS_HWI0);
-            rrr(b, 0x8a000000u, 0, 0, 2);
-            ld(b, 1, CPU_OFF(mip));
-            imm(b, 2, RV_MIP_MEIP | RV_MIP_SEIP);
-            rrr(b, 0xea000000u, ZR, 1, 2);
-            uint32_t no_hwi = label(b, EQ);
-            imm(b, 2, LA64_ESTAT_IS_HWI0);
-            rrr(b, 0xaa000000u, 0, 0, 2);
-            bind(b, no_hwi);
-            memop(b, true, 1, CTX, (unsigned)offsetof(aerovm_cpu_t, la64.ipi_status), 2);
-            memop(b, true, 2, CTX, (unsigned)offsetof(aerovm_cpu_t, la64.ipi_enable), 2);
-            rrr(b, 0x6a000000u, ZR, 1, 2);
-            uint32_t no_ipi = label(b, EQ);
-            imm(b, 2, LA64_ESTAT_IS_IPI);
-            rrr(b, 0xaa000000u, 0, 0, 2);
-            bind(b, no_ipi);
-            st(b, 0, (unsigned)offsetof(aerovm_cpu_t, la64.estat));
-            write_gpr(b, in->rd, 0);
-            return true;
+            if (in->jal_link_off == JIT_SYS_INLINE_ESTAT_SYNC) {
+                ld(b, 0, (unsigned)offsetof(aerovm_cpu_t, la64.estat));
+                imm(b, 2, ~LA64_ESTAT_IS_HWI0);
+                rrr(b, 0x8a000000u, 0, 0, 2);
+                ld(b, 1, CPU_OFF(mip));
+                imm(b, 2, RV_MIP_MEIP | RV_MIP_SEIP);
+                rrr(b, 0xea000000u, ZR, 1, 2);
+                uint32_t no_hwi = label(b, EQ);
+                imm(b, 2, LA64_ESTAT_IS_HWI0);
+                rrr(b, 0xaa000000u, 0, 0, 2);
+                bind(b, no_hwi);
+                memop(b, true, 1, CTX, (unsigned)offsetof(aerovm_cpu_t, la64.ipi_status), 2);
+                memop(b, true, 2, CTX, (unsigned)offsetof(aerovm_cpu_t, la64.ipi_enable), 2);
+                rrr(b, 0x6a000000u, ZR, 1, 2);
+                uint32_t no_ipi = label(b, EQ);
+                imm(b, 2, LA64_ESTAT_IS_IPI);
+                rrr(b, 0xaa000000u, 0, 0, 2);
+                bind(b, no_ipi);
+                st(b, 0, (unsigned)offsetof(aerovm_cpu_t, la64.estat));
+                write_gpr(b, in->rd, 0);
+                return true;
+            }
+            if (in->jal_link_off == JIT_SYS_INLINE_MOVCF2GR) {
+                if (in->rd != 0U) {
+                    memop(b, true, 0, CTX, (unsigned)offsetof(aerovm_cpu_t, la64.fcc), 0);
+                    unsigned sh = in->rs3 & 7U;
+                    if (sh != 0U) a64_emit_shift_imm(b, 0, 0, false, false, true, sh);
+                    imm(b, 1, 1ULL);
+                    rrr(b, 0x0a000000u, 0, 0, 1);
+                    write_gpr(b, in->rd, 0);
+                }
+                return true;
+            }
+            if (in->jal_link_off == JIT_SYS_INLINE_MOVGR2CF) {
+                unsigned sh = in->rs3 & 7U;
+                int v = read_gpr(b, in->rs1, 0);
+                imm(b, 1, 1ULL);
+                rrr(b, 0x0a000000u, 0, v, 1);
+                if (sh != 0U) a64_emit_shift_imm(b, 0, 0, true, false, true, sh);
+                memop(b, true, 1, CTX, (unsigned)offsetof(aerovm_cpu_t, la64.fcc), 0);
+                imm(b, 2, ~(1ULL << sh) & 0xFFULL);
+                rrr(b, 0x0a000000u, 1, 1, 2);
+                rrr(b, 0x2a000000u, 1, 1, 0);
+                memop(b, false, 1, CTX, (unsigned)offsetof(aerovm_cpu_t, la64.fcc), 0);
+                return true;
+            }
+            if (in->jal_link_off == JIT_SYS_INLINE_MOVFCSR2GR) {
+                if (in->rd != 0U) {
+                    memop(b, true, 0, CTX, (unsigned)offsetof(aerovm_cpu_t, la64.fcsr0), 2);
+                    if (in->rs3 == 1U || in->rs3 == 2U || in->rs3 == 3U) {
+                        uint64_t msk = (in->rs3 == 1U) ? 0x1FULL :
+                                       (in->rs3 == 2U) ? 0x1F1F0000ULL : 0x300ULL;
+                        imm(b, 1, msk);
+                        rrr(b, 0x0a000000u, 0, 0, 1);
+                    }
+                    write_gpr(b, in->rd, 0);
+                }
+                return true;
+            }
+            if (in->jal_link_off == JIT_SYS_INLINE_TICLR_WR ||
+                in->jal_link_off == JIT_SYS_INLINE_TICLR_XCHG) {
+                if (in->jal_link_off == JIT_SYS_INLINE_TICLR_WR) {
+                    if (in->rd != 0U) {
+                        int v = read_gpr(b, in->rd, 0);
+                        imm(b, 1, 1ULL);
+                        rrr(b, 0x6a000000u, ZR, v, 1);
+                        uint32_t no_clr = label(b, EQ);
+                        ld(b, 2, (unsigned)offsetof(aerovm_cpu_t, la64.estat));
+                        imm(b, 3, ~LA64_ESTAT_IS_TI);
+                        rrr(b, 0x8a000000u, 2, 2, 3);
+                        st(b, 2, (unsigned)offsetof(aerovm_cpu_t, la64.estat));
+                        bind(b, no_clr);
+                        write_gpr(b, in->rd, ZR);
+                    }
+                } else {
+                    int v = read_gpr(b, in->rs2, 0);
+                    int m = read_gpr(b, in->rs1, 1);
+                    rrr(b, 0x0a000000u, 0, v, m);
+                    imm(b, 2, 1ULL);
+                    rrr(b, 0x6a000000u, ZR, 0, 2);
+                    uint32_t no_clr = label(b, EQ);
+                    ld(b, 2, (unsigned)offsetof(aerovm_cpu_t, la64.estat));
+                    imm(b, 3, ~LA64_ESTAT_IS_TI);
+                    rrr(b, 0x8a000000u, 2, 2, 3);
+                    st(b, 2, (unsigned)offsetof(aerovm_cpu_t, la64.estat));
+                    bind(b, no_clr);
+                    if (in->rd != 0U) write_gpr(b, in->rd, ZR);
+                }
+                return true;
+            }
+            return false;
         }
         if (in->f3 == 5U) return false;
         unsigned coff = (unsigned)offsetof(aerovm_cpu_t, la64) + (unsigned)(in->jal_link_off - 1U);
@@ -133,7 +203,7 @@ static bool csr_fast(a64_t *b, const jit_insn_t *in, unsigned i) {
         call(b, (uintptr_t)rv64_jit_helper_rdtime_at);
         reload_vpins(b);
         sync_doubles(b, true);
-        if ((b->flags & TB_FLAG_LA64) != 0U) {
+        if (jit_tb_rdtime_adds_cntc(b->flags)) {
             ld(b, 1, (unsigned)offsetof(aerovm_cpu_t, la64.cntc));
             rrr(b, 0x8b000000u, 0, 0, 1);
         }
@@ -379,6 +449,23 @@ static void fp_op(a64_t *b, const jit_insn_t *in) {
         return;
     }
     if (in->opcode == 0x53U && in->f7 == 0x56U) {
+        if (in->rs3 <= 1U) { /* FFINT.D.W (0) / FFINT.D.L (1) -> native 1-insn ARM64 SCVTF! */
+            if (b->fp_slot[in->rs1]) {
+                rr(b, 0x9e660000u, 0, b->fp_slot[in->rs1]); /* fmov x0, d_src */
+            } else if (in->rs3 == 0U) {
+                memop(b, true, 0, CTX, rv_freg_off(in->rs1), 2); /* ldr w0, [ctx, #freg] */
+            } else {
+                ld(b, 0, rv_freg_off(in->rs1));
+            }
+            int dst_d = b->fp_slot[in->rd] ? b->fp_slot[in->rd] : 3;
+            rr(b, (in->rs3 == 0U) ? 0x1e620000u : 0x9e620000u, dst_d, 0); /* scvtf d, w0/x0 */
+            if (!b->fp_slot[in->rd]) {
+                rr(b, 0x9e660000u, 3, dst_d);
+                st(b, 3, rv_freg_off(in->rd));
+            }
+            fp_dirty(b);
+            return;
+        }
         sync_doubles(b, false);
         sync_regs(b);
         mov(b, 0, CTX);
@@ -403,7 +490,7 @@ static void fp_op(a64_t *b, const jit_insn_t *in) {
                 continue;
             }
             ld(b, j, rv_freg_off(inputs[j]));
-            if (!dbl && (b->flags & TB_FLAG_LA64) == 0U) {
+            if (!dbl && jit_tb_fp32_nan_boxed(b->flags)) {
                 rr(b, 0xd360fc00, 4, j);
                 rr(b, 0x31000400, ZR, 4);
                 cold[n++] = label(b, NE);
@@ -427,7 +514,7 @@ static void fp_op(a64_t *b, const jit_insn_t *in) {
             cmp(b, 4, ZR);
             cold[n++] = label(b, EQ);
         }
-        if (!dbl && (b->flags & TB_FLAG_LA64) == 0U) rr(b, 0xb2607c00, 3, 3);
+        if (!dbl && jit_tb_fp32_nan_boxed(b->flags)) rr(b, 0xb2607c00, 3, 3);
         if (b->fp_slot[in->rd]) rr(b, 0x1e604000, b->fp_slot[in->rd], 3);
         else st(b, 3, rv_freg_off(in->rd));
         fp_dirty(b);

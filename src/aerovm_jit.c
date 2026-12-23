@@ -79,6 +79,8 @@ uint8_t *aerovm_jit_cpu_translate_ram(void *cpu_ctx, uint64_t guest_va,
 #if RV_JIT_SUPPORTED
 #include "jit/jit_os_mem.h"
 #include "jit/jit_ir.h"
+#include "jit/jit_guest_traits.h"
+#include "jit/jit_regalloc_plan.h"
 #include "guest/loongarch64/la64_jit_frontend.h"
 
 #if RV_JIT_A64
@@ -2442,140 +2444,81 @@ static bool jit_resolve_fetch_page(aerovm_cpu_t *ctx, uint64_t va, uint32_t flag
     }
     aerovm_vm_core_t *m = ctx->machine;
     bool fetch_sv39 = ((flags & 3U) != RV_PRIV_M) && ((flags & TB_FLAG_SV39) != 0U);
+    const aerovm_guest_traits_t *gt = jit_guest_traits(ctx);
+    uint64_t pa = 0ULL;
+    uint8_t *hp = NULL;
+    uint64_t fault_addr = va;
+
     if (fetch_sv39) {
-        uint64_t pa = 0ULL;
-        uint8_t *hp = NULL;
         if (JIT_UNLIKELY(!rv64_mmu_translate_fetch_ex(ctx, va, &pa, &hp, out_trap_cause, out_trap_tval))) {
             return false;
         }
-        uint64_t ram_off = 0ULL;
-        bool in_ram = (m->ram_size >= 2ULL) && (
-            (JIT_LIKELY(m->la64_split_ram == 0U))
-                ? ((pa - m->ram_base) <= m->ram_size - 2ULL && (ram_off = pa - m->ram_base, true))
-                : ((pa >= m->ram_base && pa <= 0x10000000ULL - 2ULL && (ram_off = pa - m->ram_base, true)) ||
-                   (pa >= 0x90000000ULL && (pa - 0x90000000ULL) <= (m->ram_size - (0x10000000ULL - m->ram_base)) - 2ULL &&
-                    (ram_off = (0x10000000ULL - m->ram_base) + (pa - 0x90000000ULL), true))));
-        if (JIT_UNLIKELY(!in_ram)) {
-            uint32_t pf_slot = 0U;
-            uint32_t pf_p4k = 0U;
-            const uint8_t *pf_hp = rv64_pflash_resolve_read_page(ctx, pa & ~0xFFFULL, &pf_slot, &pf_p4k);
-            if (pf_hp != NULL) {
-                *out_pa = pa;
-                *out_host_page = pf_hp;
-                *out_ram_page_4k = RV_JIT_ROM_PAGE_FLAG | (pf_slot << 28) | pf_p4k;
-                *out_limit_4k = 4096U;
-                return true;
-            }
-            const uint8_t *aux_hp = rv64_aux_mem_resolve_exec_page(ctx, pa & ~0xFFFULL, &pf_slot, &pf_p4k);
-            if (aux_hp != NULL) {
-                *out_pa = pa;
-                *out_host_page = aux_hp;
-                *out_ram_page_4k = RV_JIT_ROM_PAGE_FLAG | ((2U + pf_slot) << 26) | (pf_p4k & 0x03FFFFFFU);
-                *out_limit_4k = 4096U;
-                return true;
-            }
-            *out_trap_cause = (ctx->arch == AEROVM_ARCH_LOONGARCH64) ? LA64_CAUSE_ADEF : RV_CAUSE_INSN_ACCESS_FAULT;
-            *out_trap_tval = (ctx->arch == AEROVM_ARCH_LOONGARCH64) ? va : pa;
-            return false;
-        }
-        /* ram_off resolved above */
-        uint32_t p4k = (uint32_t)(ram_off >> 12);
-        if (JIT_UNLIKELY(p4k >= ctx->jit->page_tb_head_len)) {
-            *out_trap_cause = RV_CAUSE_INSN_ACCESS_FAULT;
-            *out_trap_tval = pa;
-            return false;
-        }
-        uint32_t lim = 4096U;
-        uint64_t avail = m->ram_size - (ram_off & ~0xFFFULL);
-        if (avail < 4096ULL) {
-            lim = (uint32_t)avail;
-        }
-        if (JIT_UNLIKELY(hp == NULL)) {
-            const uint8_t *page64 = __atomic_load_n(&m->pages[(uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT)], __ATOMIC_ACQUIRE);
-            if (page64 == NULL) {
-                if (out_is_zero_page != NULL) {
-                    *out_is_zero_page = true;
-                    *out_pa = pa;
-                    *out_host_page = NULL;
-                    *out_ram_page_4k = p4k;
-                    *out_limit_4k = lim;
-                    return true;
-                }
-                /* Primary fetch on unallocated sparse zero page: 0x00000000 -> illegal insn */
-                *out_trap_cause = (ctx->arch == AEROVM_ARCH_LOONGARCH64) ? LA64_EXCCODE_INE : RV_CAUSE_ILLEGAL_INSN;
-                *out_trap_tval = 0ULL;
-                return false;
-            }
-            hp = (uint8_t *)(uintptr_t)(page64 + (ram_off & 0xF000ULL));
-        }
-        *out_pa = pa;
-        *out_host_page = hp;
-        *out_ram_page_4k = p4k;
-        *out_limit_4k = lim;
-        return true;
+        fault_addr = gt->mmu_fault_reports_va ? va : pa;
+    } else {
+        pa = va & gt->direct_phys_mask;
+        fault_addr = va;
     }
 
-    uint64_t dpa = (ctx->arch == AEROVM_ARCH_LOONGARCH64) ? (va & LA64_PHYS_MASK) : va;
     uint64_t ram_off = 0ULL;
     bool in_ram = (m->ram_size >= 2ULL) && (
         (JIT_LIKELY(m->la64_split_ram == 0U))
-            ? ((dpa - m->ram_base) <= m->ram_size - 2ULL && (ram_off = dpa - m->ram_base, true))
-            : ((dpa >= m->ram_base && dpa <= 0x10000000ULL - 2ULL && (ram_off = dpa - m->ram_base, true)) ||
-               (dpa >= 0x90000000ULL && (dpa - 0x90000000ULL) <= (m->ram_size - (0x10000000ULL - m->ram_base)) - 2ULL &&
-                (ram_off = (0x10000000ULL - m->ram_base) + (dpa - 0x90000000ULL), true))));
+            ? ((pa - m->ram_base) <= m->ram_size - 2ULL && (ram_off = pa - m->ram_base, true))
+            : ((pa >= m->ram_base && pa <= 0x10000000ULL - 2ULL && (ram_off = pa - m->ram_base, true)) ||
+               (pa >= 0x90000000ULL && (pa - 0x90000000ULL) <= (m->ram_size - (0x10000000ULL - m->ram_base)) - 2ULL &&
+                (ram_off = (0x10000000ULL - m->ram_base) + (pa - 0x90000000ULL), true))));
     if (JIT_UNLIKELY(!in_ram)) {
-        uint32_t pf_slot = 0U;
-        uint32_t pf_p4k = 0U;
-        const uint8_t *pf_hp = rv64_pflash_resolve_read_page(ctx, dpa & ~0xFFFULL, &pf_slot, &pf_p4k);
+        uint32_t pf_slot = 0U, pf_p4k = 0U;
+        const uint8_t *pf_hp = rv64_pflash_resolve_read_page(ctx, pa & ~0xFFFULL, &pf_slot, &pf_p4k);
         if (pf_hp != NULL) {
-            *out_pa = dpa;
+            *out_pa = pa;
             *out_host_page = pf_hp;
             *out_ram_page_4k = RV_JIT_ROM_PAGE_FLAG | (pf_slot << 28) | pf_p4k;
             *out_limit_4k = 4096U;
             return true;
         }
-        const uint8_t *aux_hp = rv64_aux_mem_resolve_exec_page(ctx, dpa & ~0xFFFULL, &pf_slot, &pf_p4k);
+        const uint8_t *aux_hp = rv64_aux_mem_resolve_exec_page(ctx, pa & ~0xFFFULL, &pf_slot, &pf_p4k);
         if (aux_hp != NULL) {
-            *out_pa = dpa;
+            *out_pa = pa;
             *out_host_page = aux_hp;
             *out_ram_page_4k = RV_JIT_ROM_PAGE_FLAG | ((2U + pf_slot) << 26) | (pf_p4k & 0x03FFFFFFU);
             *out_limit_4k = 4096U;
             return true;
         }
-        *out_trap_cause = (ctx->arch == AEROVM_ARCH_LOONGARCH64) ? LA64_CAUSE_ADEF : RV_CAUSE_INSN_ACCESS_FAULT;
-        *out_trap_tval = va;
+        *out_trap_cause = gt->cause_fetch_access;
+        *out_trap_tval = fault_addr;
         return false;
     }
-    /* ram_off resolved above */
+
     uint32_t p4k = (uint32_t)(ram_off >> 12);
     if (JIT_UNLIKELY(p4k >= ctx->jit->page_tb_head_len)) {
-        *out_trap_cause = RV_CAUSE_INSN_ACCESS_FAULT;
-        *out_trap_tval = va;
+        *out_trap_cause = gt->cause_fetch_access;
+        *out_trap_tval = fault_addr;
         return false;
     }
     uint32_t lim = 4096U;
-    uint64_t page_start_off = ram_off & ~0xFFFULL;
-    uint64_t avail = m->ram_size - page_start_off;
+    uint64_t avail = m->ram_size - (ram_off & ~0xFFFULL);
     if (avail < 4096ULL) {
         lim = (uint32_t)avail;
     }
-    uint32_t page64_idx = (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT);
-    const uint8_t *page64 = __atomic_load_n(&m->pages[page64_idx], __ATOMIC_ACQUIRE);
-    if (JIT_UNLIKELY(page64 == NULL)) {
-        if (out_is_zero_page != NULL) {
-            *out_is_zero_page = true;
-            *out_pa = dpa;
-            *out_host_page = NULL;
-            *out_ram_page_4k = p4k;
-            *out_limit_4k = lim;
-            return true;
+    if (hp == NULL) {
+        const uint8_t *page64 = __atomic_load_n(&m->pages[(uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT)], __ATOMIC_ACQUIRE);
+        if (JIT_UNLIKELY(page64 == NULL)) {
+            if (out_is_zero_page != NULL) {
+                *out_is_zero_page = true;
+                *out_pa = pa;
+                *out_host_page = NULL;
+                *out_ram_page_4k = p4k;
+                *out_limit_4k = lim;
+                return true;
+            }
+            *out_trap_cause = gt->cause_illegal_insn;
+            *out_trap_tval = 0ULL;
+            return false;
         }
-        *out_trap_cause = (ctx->arch == AEROVM_ARCH_LOONGARCH64) ? LA64_EXCCODE_INE : RV_CAUSE_ILLEGAL_INSN;
-        *out_trap_tval = 0ULL;
-        return false;
+        hp = (uint8_t *)(uintptr_t)(page64 + (ram_off & 0xF000ULL));
     }
-    *out_pa = dpa;
-    *out_host_page = page64 + (ram_off & 0xF000ULL);
+    *out_pa = pa;
+    *out_host_page = hp;
     *out_ram_page_4k = p4k;
     *out_limit_4k = lim;
     return true;
@@ -3777,7 +3720,7 @@ int64_t rv64_jit_run(aerovm_cpu_t *ctx, int64_t budget, rv64_clint_live_t *clint
         ctx->jit_l1_tag = ((pc >> 63) != 0ULL) ? ctx->jit_l1_tag_high : ctx->jit_l1_tag_low;
         if (JIT_UNLIKELY((pc & (((ctx->isa.ext_mask & AEROVM_EXT_C) != 0ULL) ? 1ULL : 3ULL)) != 0ULL)) {
             pending_patch_off = 0U;
-            uint64_t align_cause = (ctx->arch == AEROVM_ARCH_LOONGARCH64) ? LA64_CAUSE_ADEF : RV_CAUSE_INSN_MISALIGNED;
+            uint64_t align_cause = jit_guest_traits(ctx)->cause_fetch_misaligned;
             if (!jit_deliver_fetch_trap(ctx, align_cause, pc, &budget)) {
                 break;
             }

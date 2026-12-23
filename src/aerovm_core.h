@@ -936,6 +936,24 @@ static inline uint64_t ram_gpa_offset_fast_m(const aerovm_vm_core_t *m, uint64_t
     return (AEROVM_LA64_LOW_RAM_LIMIT - m->ram_base) + (phys_addr - AEROVM_LA64_HIGH_RAM_BASE);
 }
 
+static inline void aerovm_note_state_dirty(aerovm_cpu_t *ctx, uint32_t mask) {
+#if RV_JIT_A64
+    ctx->state_dirty |= mask;
+#else
+    (void)ctx;
+    (void)mask;
+#endif
+}
+
+static inline void aerovm_reset_state_dirty(aerovm_cpu_t *ctx, uint32_t mask) {
+#if RV_JIT_A64
+    ctx->state_dirty = mask;
+#else
+    (void)ctx;
+    (void)mask;
+#endif
+}
+
 #ifdef __cplusplus
 }
 #endif

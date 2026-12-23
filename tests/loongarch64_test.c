@@ -2490,6 +2490,121 @@ static void test_la64_simd_idioms_and_ldptr_stptr_bursts(void) {
     printf("LA64_SIMD_IDIOMS_AND_LDPTR_STPTR_BURSTS_OK\n");
 }
 
+
+/* 12. Wave 9 Unified Canonical IR, Shared Top-K RegAlloc (High GPR $r24..$r31),
+ *     Non-Adjacent PCALAU12I -> JIRL ConstFlow, Native A64 AMCAS/FCMP/FFINT & AuxMem Write Fastpath */
+static void test_la64_wave9_unified_ir_regalloc_pcalau_auxmem(void) {
+    const uint64_t base = 0x80000000ULL;
+    const uint64_t ram_sz = 1ULL << 20;
+    const uint64_t sram_pa = 0x08000000ULL;
+    aerovm_machine_t *mj = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, base, ram_sz, 1U);
+    aerovm_machine_t *mi = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, base, ram_sz, 1U);
+    ASSERT_TRUE(mj != NULL && mi != NULL);
+    ASSERT_TRUE(aerovm_machine_add_memory_region(mj, sram_pa, 0x10000ULL, false, "la64-sram"));
+    ASSERT_TRUE(aerovm_machine_add_memory_region(mi, sram_pa, 0x10000ULL, false, "la64-sram"));
+    aerovm_set_jit_enabled(mj, true);
+    aerovm_set_jit_enabled(mi, false);
+
+    uint32_t prog[256];
+    size_t n = 0U;
+
+    /* Enable FPU in CSR.EUEN (bit 0) */
+    prog[n++] = LA_ORI(12, 0, 1);
+    prog[n++] = LA_CSRWR(12, 0x002U);
+
+    /* (A) High-GPR ($r25..$r31) hot loop with TB score < 25 (verifies shared jit_select_top_k_regs fix on A64) */
+    n = emit_li64(prog, n, 25, 0ULL);
+    n = emit_li64(prog, n, 26, 200ULL);
+    n = emit_li64(prog, n, 27, 0x11223344ULL);
+    n = emit_li64(prog, n, 28, 0ULL);
+    size_t l_hi = n;
+    prog[n++] = LA_ADDI_D(25, 25, 1);
+    prog[n++] = LA_ADD_D(28, 28, 27);
+    prog[n++] = LA_XOR(28, 28, 25);
+    { int32_t off = -(int32_t)(n - l_hi); prog[n++] = LA_BNE(25, 26, off); }
+
+    /* (B) Non-adjacent PCALAU12I + intervening ALU + ADDI.D + JIRL subroutine call & return */
+    /* Target subroutine placed at base + 0x1200 (1 page ahead: pcalau12i delta = +1, lo12 = 0x200) */
+    size_t sub_idx = 0x1200U / 4U;
+    for (size_t k = n; k < 256U; ++k) prog[k] = 0x00000000U;
+    /* Emit caller using non-adjacent PCALAU12I -> intervening ALU -> ADDI.D -> intervening ALU -> JIRL $ra, $r19, 0 */
+    prog[n++] = (0x0DU << 25) | (1U << 5) | 19U;     /* pcalau12i $r19, 1 -> (pc & ~0xFFF) + 0x1000 */
+    prog[n++] = LA_ADDI_D(29, 28, 7);                /* intervening ALU on $r29 */
+    prog[n++] = LA_ADDI_D(19, 19, 0x200);            /* non-adjacent addi.d $r19, $r19, 0x200 */
+    prog[n++] = LA_ADDI_D(29, 29, 9);                /* intervening ALU before JIRL */
+    prog[n++] = la_2ri16(0x13U, 0, 19, 1);           /* jirl $ra ($r1), $r19, 0 */
+
+    /* (C) Native AMCAS.W & AMCAS.D (match + mismatch) */
+    n = emit_li64(prog, n, 12, base + 0x3000ULL);
+    n = emit_li64(prog, n, 13, 0xCAFEBABE12345678ULL);
+    prog[n++] = LA_ST_D(13, 12, 0);
+    n = emit_li64(prog, n, 14, 0xCAFEBABE12345678ULL); /* expected match */
+    n = emit_li64(prog, n, 15, 0x0123456789ABCDEFULL); /* desired */
+    prog[n++] = la_3r(0x70B7U, 15, 12, 14);            /* amcas_db.d $r14, $r15, $r12 -> match! */
+    n = emit_li64(prog, n, 16, 0xDEADBEEF00000000ULL); /* expected mismatch */
+    n = emit_li64(prog, n, 17, 0x1111111122222222ULL);
+    prog[n++] = la_3r(0x70B3U, 17, 12, 16);            /* amcas.d $r16, $r17, $r12 -> mismatch, $r16 gets 0x0123456789ABCDEF */
+    prog[n++] = LA_LD_D(30, 12, 0);                    /* $r30 = final memory value (must still be 0x0123456789ABCDEF) */
+
+    /* (D) Native FFINT.D.{W,L} + FCMP.CLT.D + BCEQZ/BCNEZ + MOVCF2GR + FRECIP.D */
+    n = emit_li64(prog, n, 12, -42ULL);
+    n = emit_li64(prog, n, 13, 125ULL);
+    prog[n++] = la_2r(0x0452AU, 12, 0);                /* movgr2fr.d $f0, $r12 */
+    prog[n++] = la_2r(0x0452AU, 13, 1);                /* movgr2fr.d $f1, $r13 */
+    prog[n++] = la_2r(0x0474AU, 0, 2);                 /* ffint.d.l $f2, $f0 (-42.0) */
+    prog[n++] = la_2r(0x04748U, 1, 3);                 /* ffint.d.w $f3, $f1 (125.0) */
+    prog[n++] = la_2r(0x04516U, 3, 4);                 /* frecip.d  $f4, $f3 (1/125.0 = 0.008) */
+    /* fcmp.clt.d $fcc3, $f2, $f3 (op=0x0C200000 | (cond<<15) | (fk<<10) | (fj<<5) | cd; CLT = ccode 0x3 -> cond=0x6) */
+    prog[n++] = (0x0C2U << 20) | (0x06U << 15) | (3U << 10) | (2U << 5) | 3U;
+    prog[n++] = (0x12U << 26) | (1U << 10) | (1U << 8) | (3U << 5); /* bcnez $fcc3, +4 (skip next ori) */
+    prog[n++] = LA_ADDI_D(29, 29, 999);                /* skipped! */
+    prog[n++] = la_2r(0x04537U, 3, 24);                /* movcf2gr $r24, $fcc3 -> 1 */
+    prog[n++] = la_2r(0x0452EU, 4, 23);                /* movfr2gr.d $r23, $f4 */
+
+    /* (E) Zero-exit LA64 writable AuxMem SRAM SoftMMU write + read loop (unlocked by vm_softmmu_fill.h) */
+    n = emit_li64(prog, n, 20, sram_pa);
+    n = emit_li64(prog, n, 21, sram_pa + 128ULL);
+    n = emit_li64(prog, n, 22, 0ULL);
+    size_t l_sr = n;
+    prog[n++] = LA_ST_D(20, 20, 0);
+    prog[n++] = LA_LD_D(12, 20, 0);
+    prog[n++] = LA_ADD_D(22, 22, 12);
+    prog[n++] = LA_ADDI_D(20, 20, 8);
+    { int32_t off = -(int32_t)(n - l_sr); prog[n++] = LA_BNE(20, 21, off); }
+
+    prog[n++] = LA_IDLE(0);
+    ASSERT_TRUE(n < 200U);
+
+    uint32_t sub_prog[4];
+    sub_prog[0] = LA_ADDI_D(31, 29, 0x55);
+    sub_prog[1] = la_2ri16(0x13U, 0, 1, 0); /* jirl $zero, $ra, 0 (LA64 ret!) */
+
+    ASSERT_TRUE(aerovm_ram_write(mj, base, prog, n * 4U));
+    ASSERT_TRUE(aerovm_ram_write(mi, base, prog, n * 4U));
+    ASSERT_TRUE(aerovm_ram_write(mj, base + 0x1200ULL, sub_prog, 8U));
+    ASSERT_TRUE(aerovm_ram_write(mi, base + 0x1200ULL, sub_prog, 8U));
+    (void)sub_idx;
+
+    aerovm_reset(mj, 0U, base);
+    aerovm_reset(mi, 0U, base);
+
+    aerovm_slice_result_t rj, ri;
+    ASSERT_EQ64(aerovm_run_slice(mj, 0U, 50000, NULL, &rj), AEROVM_EXIT_WFI);
+    ASSERT_EQ64(aerovm_run_slice(mi, 0U, 50000, NULL, &ri), AEROVM_EXIT_WFI);
+
+    ASSERT_EQ64(rj.steps_executed, ri.steps_executed);
+    for (uint32_t r = 0U; r < 32U; ++r) {
+        ASSERT_EQ64(aerovm_get_reg(mj, 0U, r), aerovm_get_reg(mi, 0U, r));
+    }
+    ASSERT_EQ64(aerovm_get_reg(mj, 0U, 24U), 1ULL);
+    ASSERT_EQ64(aerovm_get_reg(mj, 0U, 16U), 0x0123456789ABCDEFULL);
+    ASSERT_EQ64(aerovm_get_reg(mj, 0U, 30U), 0x0123456789ABCDEFULL);
+
+    aerovm_destroy(mj);
+    aerovm_destroy(mi);
+    printf("LA64_WAVE9_UNIFIED_IR_REGALLOC_PCALAU_AUXMEM_OK\n");
+}
+
 int main(int argc, char **argv) {
     const char *cli_bin = (argc > 1) ? argv[1] : NULL;
     test_la64_jit_differential_parity();
@@ -2503,6 +2618,7 @@ int main(int argc, char **argv) {
     test_la64_wave6_extioi_highram_v110();
     test_la64_alsl_w_const_alias_regression();
     test_la64_simd_idioms_and_ldptr_stptr_bursts();
+    test_la64_wave9_unified_ir_regalloc_pcalau_auxmem();
     printf("LOONGARCH64_FULL_SUITE_OK\n");
     return 0;
 }

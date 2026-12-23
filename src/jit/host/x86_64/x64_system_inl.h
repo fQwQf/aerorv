@@ -12,8 +12,8 @@ static inline void x64_emit_op_system(jit_ctx_t *jc_ptr, rv64_jit_state_t *jit,
     jit_buf_t *b = &jc_ptr->b;
     (void)rs2;
     do {
-                if (JIT_UNLIKELY(in->jal_link_off >= 0x8000U)) {
-                    if (in->jal_link_off == 0x8000U) { /* LA64 PLV0 CSRRD rd, ESTAT (inline HWI0 + IPI sync!) */
+                if (JIT_UNLIKELY(in->jal_link_off >= JIT_SYS_INLINE_ESTAT_SYNC)) {
+                    if (in->jal_link_off == JIT_SYS_INLINE_ESTAT_SYNC) { /* LA64 PLV0 CSRRD rd, ESTAT (inline HWI0 + IPI sync!) */
                         jit_inval_zf(jc_ptr);
                         emit_mov_r64_m64(b, X64_RAX, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, la64.estat));
                         emit_alu_r64_imm(b, ALU_EXT_AND, X64_RAX, ~(int32_t)(LA64_ESTAT_IS_HWI0 | LA64_ESTAT_IS_IPI));
@@ -31,7 +31,7 @@ static inline void x64_emit_op_system(jit_ctx_t *jc_ptr, rv64_jit_state_t *jit,
                         if (rd != 0U) jit_store_gpr64(jc_ptr, rd, X64_RAX);
                         break;
                     }
-                    if (in->jal_link_off == 0x8003U) { /* LA64 MOVCF2GR rd, fcc[rs3] */
+                    if (in->jal_link_off == JIT_SYS_INLINE_MOVCF2GR) { /* LA64 MOVCF2GR rd, fcc[rs3] */
                         if (rd != 0U) {
                             jit_inval_zf(jc_ptr);
                             emit_movzx_r32_m8(b, X64_RAX, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, la64.fcc));
@@ -43,7 +43,7 @@ static inline void x64_emit_op_system(jit_ctx_t *jc_ptr, rv64_jit_state_t *jit,
                         }
                         break;
                     }
-                    if (in->jal_link_off == 0x8004U) { /* LA64 MOVGR2CF fcc[rs3], rs1 (branchless!) */
+                    if (in->jal_link_off == JIT_SYS_INLINE_MOVGR2CF) { /* LA64 MOVGR2CF fcc[rs3], rs1 (branchless!) */
                         jit_inval_zf(jc_ptr);
                         uint8_t cd = in->rs3 & 7U;
                         uint8_t clr_mask = (uint8_t)~(1U << cd);
@@ -58,7 +58,7 @@ static inline void x64_emit_op_system(jit_ctx_t *jc_ptr, rv64_jit_state_t *jit,
                         emit_mov_m8_r8(b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, la64.fcc), X64_RCX);
                         break;
                     }
-                    if (in->jal_link_off == 0x8005U) { /* LA64 MOVFCSR2GR rd, fcsr[rs3] */
+                    if (in->jal_link_off == JIT_SYS_INLINE_MOVFCSR2GR) { /* LA64 MOVFCSR2GR rd, fcsr[rs3] */
                         if (rd != 0U) {
                             jit_inval_zf(jc_ptr);
                             emit_mov_r32_m32(b, X64_RAX, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, la64.fcsr0));
@@ -69,9 +69,9 @@ static inline void x64_emit_op_system(jit_ctx_t *jc_ptr, rv64_jit_state_t *jit,
                         }
                         break;
                     }
-                    if (in->jal_link_off == 0x8006U || in->jal_link_off == 0x8007U) { /* LA64 PLV0 CSRWR/CSRXCHG TICLR */
+                    if (in->jal_link_off == JIT_SYS_INLINE_TICLR_WR || in->jal_link_off == JIT_SYS_INLINE_TICLR_XCHG) { /* LA64 PLV0 CSRWR/CSRXCHG TICLR */
                         jit_inval_zf(jc_ptr);
-                        if (in->jal_link_off == 0x8006U) {
+                        if (in->jal_link_off == JIT_SYS_INLINE_TICLR_WR) {
                             if (rd != 0U) {
                                 jit_load_gpr64(jc_ptr, X64_RAX, rd);
                                 emit_test_r8_imm8(b, X64_RAX, 1U);
@@ -92,7 +92,7 @@ static inline void x64_emit_op_system(jit_ctx_t *jc_ptr, rv64_jit_state_t *jit,
                         }
                         break;
                     }
-                    if (in->jal_link_off == 0x8001U) { /* LA64 SYSCALL -> inline PLV0 exception entry (1-hart & SMP)! */
+                    if (in->jal_link_off == JIT_SYS_INLINE_SYSCALL) { /* LA64 SYSCALL -> inline PLV0 exception entry (1-hart & SMP)! */
                         jit_emit_full_exit_commit(jc_ptr);
                         uint32_t j_sys_slow1 = 0U, j_sys_slow2 = 0U;
                         {
@@ -488,7 +488,7 @@ static inline void x64_emit_op_system(jit_ctx_t *jc_ptr, rv64_jit_state_t *jit,
                             jit_emit_call_c_helper(jc_ptr, fn_rdt);
                         }
                         jit_inval_zf(jc_ptr);
-                        if (JIT_UNLIKELY((jc_ptr->tb_flags & TB_FLAG_LA64) != 0U)) {
+                        if (JIT_UNLIKELY(jit_tb_rdtime_adds_cntc(jc_ptr->tb_flags))) {
                             emit_alu_r64_m64(b, 0x03U, X64_RAX, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, la64.cntc));
                         }
                         jit_store_gpr64(jc_ptr, rd, X64_RAX);

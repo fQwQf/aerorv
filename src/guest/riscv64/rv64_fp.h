@@ -665,9 +665,7 @@ static bool execute_fma(aerovm_cpu_t *ctx, uint32_t opcode, uint32_t insn,
         *trap_tval = (uint64_t)insn;
         return false;
     }
-#if RV_JIT_A64
-    ctx->state_dirty |= RV_STATE_DIRTY_FP;
-#endif
+    aerovm_note_state_dirty(ctx, RV_STATE_DIRTY_FP);
 
     uint32_t rd = (insn >> 7) & 0x1FU;
     uint32_t rm;
@@ -724,9 +722,7 @@ static bool execute_op_fp(aerovm_cpu_t *ctx, uint32_t insn,
         *trap_tval = (uint64_t)insn;
         return false;
     }
-#if RV_JIT_A64
-    ctx->state_dirty |= RV_STATE_DIRTY_FP;
-#endif
+    aerovm_note_state_dirty(ctx, RV_STATE_DIRTY_FP);
 
     uint32_t rd = (insn >> 7) & 0x1FU;
     uint32_t f3 = (insn >> 12) & 0x7U;

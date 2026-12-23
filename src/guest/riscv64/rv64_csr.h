@@ -62,9 +62,7 @@ static void cpu_reset(aerovm_cpu_t *ctx, uint64_t entry_pc) {
     memset(ctx->regs, 0, sizeof(ctx->regs));
     memset(ctx->fregs, 0, sizeof(ctx->fregs));
     memset(ctx->vregs, 0, sizeof(ctx->vregs));
-#if RV_JIT_A64
-    ctx->state_dirty = RV_STATE_DIRTY_FP | RV_STATE_DIRTY_VEC;
-#endif
+    aerovm_reset_state_dirty(ctx, RV_STATE_DIRTY_FP | RV_STATE_DIRTY_VEC);
     csr_reset(ctx);
     ctx->pc = entry_pc;
     ctx->privilege = RV_PRIV_M;

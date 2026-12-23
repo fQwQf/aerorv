@@ -413,33 +413,7 @@ static void softmmu_sp_prefill_r(aerovm_cpu_t *ctx, uint64_t va, uint64_t va_pag
     if (!tlb_entry_current(ctx, ent, vpn, ctx->satp) || ent->level != 1U) {
         return;
     }
-    if (ram_off > m->ram_size || m->ram_size - ram_off < (1ULL << 16)) {
-        return;
-    }
-    uint32_t slot_idx = (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT);
-    if (slot_idx >= m->page_count) {
-        return;
-    }
-    uint8_t *backing = __atomic_load_n(&m->pages[slot_idx], __ATOMIC_ACQUIRE);
-    if (backing == NULL) {
-        return;
-    }
-    uint64_t va_slot = va_page & ~0xFFFFULL;
-    if ((intptr_t)((uintptr_t)backing - (uintptr_t)va_slot) != addend) {
-        return;
-    }
-    uint64_t pa_slot = pa_page - (va_page - va_slot);
-    uint64_t dirty = sc->r_dirty[bank];
-    for (uint32_t i = 0U; i < 16U; i++) {
-        uint64_t vs = va_slot + ((uint64_t)i << 12);
-        uint64_t ps = pa_slot + ((uint64_t)i << 12);
-        uint32_t idx_i = (uint32_t)((vs >> 12) & RV_SOFTMMU_MASK);
-        sc->r_pa[bank][idx_i] = ps;
-        sc->r[bank][idx_i].addend = addend;
-        __atomic_store_n(&sc->r[bank][idx_i].tag, vs, __ATOMIC_RELEASE);
-        dirty |= 1ULL << (idx_i >> 6);
-    }
-    __atomic_store_n(&sc->r_dirty[bank], dirty, __ATOMIC_RELEASE);
+    vm_softmmu_prefill_64k_r(m, sc, bank, va_page, pa_page, addend);
 }
 
 static void softmmu_sp_prefill_w(aerovm_cpu_t *ctx, uint64_t va, uint64_t va_page,
@@ -462,71 +436,7 @@ static void softmmu_sp_prefill_w(aerovm_cpu_t *ctx, uint64_t va, uint64_t va_pag
     if (!tlb_entry_current(ctx, ent, vpn, ctx->satp) || ent->level != 1U) {
         return;
     }
-    if (ram_off > m->ram_size || m->ram_size - ram_off < (1ULL << 16)) {
-        return;
-    }
-    uint32_t slot_idx = (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT);
-    if (slot_idx >= m->page_count) {
-        return;
-    }
-    uint8_t *backing = __atomic_load_n(&m->pages[slot_idx], __ATOMIC_ACQUIRE);
-    if (backing == NULL) {
-        return;
-    }
-    uint64_t va_slot = va_page & ~0xFFFFULL;
-    if ((intptr_t)((uintptr_t)backing - (uintptr_t)va_slot) != addend) {
-        return;
-    }
-    uint64_t pa_slot = pa_page - (va_page - va_slot);
-    uint64_t *smc = m->smc_code_page_4k;
-    uint64_t *res_map = m->smp_res_page_4k;
-    uint32_t smc_len = m->smc_code_page_4k_len;
-    uint64_t dirty = sc->w_dirty[bank];
-    if (m->num_harts == 1U) {
-        for (uint32_t i = 0U; i < 16U; i++) {
-            uint64_t vs = va_slot + ((uint64_t)i << 12);
-            uint64_t ps = pa_slot + ((uint64_t)i << 12);
-            uint32_t idx_i = (uint32_t)((vs >> 12) & RV_SOFTMMU_MASK);
-            uint32_t pa4k = (uint32_t)(ram_gpa_offset_fast_m(m, ps) >> 12);
-            bool code = (smc != NULL && pa4k < smc_len &&
-                         __atomic_load_n(&smc[pa4k], __ATOMIC_ACQUIRE) != 0ULL);
-            sc->w_pa[bank][idx_i] = ps;
-            sc->w[bank][idx_i].addend = code ? 0 : addend;
-            if (!code) sc->w_pa_chunk[bank][RV_PA_CHUNK_HASH(ps)] |= (1ULL << (idx_i >> 6));
-            __atomic_store_n(&sc->w[bank][idx_i].tag,
-                             code ? (vs | RV_SOFTMMU_SLOW_BIT) : vs, __ATOMIC_RELEASE);
-            dirty |= 1ULL << (idx_i >> 6);
-        }
-        __atomic_store_n(&sc->w_dirty[bank], dirty, __ATOMIC_RELEASE);
-    } else {
-        for (uint32_t i = 0U; i < 16U; i++) {
-            uint64_t vs = va_slot + ((uint64_t)i << 12);
-            uint64_t ps = pa_slot + ((uint64_t)i << 12);
-            uint32_t idx_i = (uint32_t)((vs >> 12) & RV_SOFTMMU_MASK);
-            uint32_t pa4k = (uint32_t)(ram_gpa_offset_fast_m(m, ps) >> 12);
-            bool slow_i = (smc != NULL && pa4k < smc_len &&
-                           __atomic_load_n(&smc[pa4k], __ATOMIC_ACQUIRE) != 0ULL) ||
-                          (res_map != NULL && pa4k < smc_len &&
-                           __atomic_load_n(&res_map[pa4k], __ATOMIC_ACQUIRE) != 0ULL);
-            if (!slow_i) {
-                rv64_smp_record_w_slot(m, pa4k, idx_i);
-            }
-            __atomic_store_n(&sc->w_pa[bank][idx_i], ps, __ATOMIC_SEQ_CST);
-            sc->w[bank][idx_i].addend = slow_i ? 0 : addend;
-            dirty |= 1ULL << (idx_i >> 6);
-            if (!slow_i) __atomic_fetch_or(&sc->w_pa_chunk[bank][RV_PA_CHUNK_HASH(ps)], 1ULL << (idx_i >> 6), __ATOMIC_SEQ_CST);
-            __atomic_store_n(&sc->w_dirty[bank], dirty, __ATOMIC_SEQ_CST);
-            __atomic_store_n(&sc->w[bank][idx_i].tag,
-                             slow_i ? (vs | RV_SOFTMMU_SLOW_BIT) : vs, __ATOMIC_SEQ_CST);
-            if (!slow_i && pa4k < smc_len) {
-                if ((smc != NULL && __atomic_load_n(&smc[pa4k], __ATOMIC_SEQ_CST) != 0ULL) ||
-                    (res_map != NULL && __atomic_load_n(&res_map[pa4k], __ATOMIC_SEQ_CST) != 0ULL)) {
-                    sc->w[bank][idx_i].addend = 0;
-                    __atomic_store_n(&sc->w[bank][idx_i].tag, vs | RV_SOFTMMU_SLOW_BIT, __ATOMIC_SEQ_CST);
-                }
-            }
-        }
-    }
+    vm_softmmu_prefill_64k_w(m, sc, bank, va_page, pa_page, addend);
 }
 
 uint8_t *rv64_softmmu_fill_r(aerovm_cpu_t *ctx, uint64_t va, uint64_t expected_tag) {
@@ -560,9 +470,7 @@ uint8_t *rv64_softmmu_fill_r(aerovm_cpu_t *ctx, uint64_t va, uint64_t expected_t
 
     aerovm_vm_core_t *m = ctx->machine;
     if (sv39) {
-        uint64_t pa = 0ULL;
-        uint64_t tc = 0ULL;
-        uint64_t tv = 0ULL;
+        uint64_t pa = 0ULL, tc = 0ULL, tv = 0ULL;
         if (RV_UNLIKELY(!mmu_translate(ctx, va, RV_ACC_LOAD, &pa, &hp, &tc, &tv))) {
             ctx->softmmu_fault_pending = 1U;
             ctx->softmmu_fault_cause = tc;
@@ -570,74 +478,14 @@ uint8_t *rv64_softmmu_fill_r(aerovm_cpu_t *ctx, uint64_t va, uint64_t expected_t
             return NULL;
         }
         pa_page = pa & ~0xFFFULL;
-        if (RV_UNLIKELY(hp == NULL)) {
-            /* Single-hart: map unallocated sparse page to zero page.
-             * Multi-hart SMP: allocate real backing page via lock-free CAS to guarantee release/acquire coherence! */
-            uint64_t ram_off = 0ULL;
-            if (ram_gpa_to_offset_m(m, pa_page, 4096ULL, &ram_off)) {
-                uint32_t page_idx = (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT);
-                uint8_t *backing = (m->num_harts > 1U)
-                    ? ram_get_or_alloc_page_m(m, ctx, page_idx)
-                    : __atomic_load_n(&m->pages[page_idx], __ATOMIC_ACQUIRE);
-                if (backing != NULL) {
-                    hp = backing + (ram_off & 0xF000ULL);
-                } else {
-                    hp = (uint8_t *)(uintptr_t)k_zero_page_4k;
-                    sc->r_has_zero[bank] = 1U;
-                }
-            } else {
-                uint64_t vram_off = 0ULL;
-                if (vram_resolve_offset(ctx, pa_page, 4096ULL, &vram_off)) {
-                    hp = ((uint8_t *)m->vram_pixels) + vram_off;
-                } else {
-                    const uint8_t *pf_hp = pflash_resolve_read_page(ctx, pa_page);
-                    if (pf_hp != NULL) {
-                        hp = (uint8_t *)(uintptr_t)pf_hp;
-                    } else {
-                        hp = aux_mem_resolve_page_m(m, pa_page, false);
-                        if (hp == NULL) {
-                            return NULL;
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        uint64_t ram_off = 0ULL;
-        if (RV_LIKELY(ram_gpa_to_offset_m(m, pa_page, 4096ULL, &ram_off))) {
-            uint32_t page_idx = (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT);
-            uint8_t *backing = (m->num_harts > 1U)
-                ? ram_get_or_alloc_page_m(m, ctx, page_idx)
-                : __atomic_load_n(&m->pages[page_idx], __ATOMIC_ACQUIRE);
-            if (RV_LIKELY(backing != NULL)) {
-                hp = backing + (ram_off & 0xF000ULL);
-            } else {
-                hp = (uint8_t *)(uintptr_t)k_zero_page_4k;
-                sc->r_has_zero[bank] = 1U;
-            }
-        } else {
-            uint64_t vram_off = 0ULL;
-            if (vram_resolve_offset(ctx, pa_page, 4096ULL, &vram_off)) {
-                hp = ((uint8_t *)m->vram_pixels) + vram_off;
-            } else {
-                const uint8_t *pf_hp = pflash_resolve_read_page(ctx, pa_page);
-                if (pf_hp != NULL) {
-                    hp = (uint8_t *)(uintptr_t)pf_hp;
-                } else {
-                    hp = aux_mem_resolve_page_m(m, pa_page, false);
-                    if (hp == NULL) {
-                        return NULL;
-                    }
-                }
-            }
+    }
+    if (hp == NULL) {
+        hp = vm_softmmu_resolve_r_host_page(m, ctx, sc, bank, pa_page);
+        if (hp == NULL) {
+            return NULL;
         }
     }
-
-    intptr_t addend = (intptr_t)((uintptr_t)hp - (uintptr_t)va_page);
-    sc->r_pa[bank][idx] = pa_page;
-    sc->r[bank][idx].addend = addend;
-    __atomic_store_n(&sc->r[bank][idx].tag, va_page, __ATOMIC_RELEASE);
-    __atomic_store_n(&sc->r_dirty[bank], sc->r_dirty[bank] | (1ULL << (idx >> 6)), __ATOMIC_RELEASE);
+    intptr_t addend = vm_softmmu_publish_r_entry(sc, bank, idx, va_page, pa_page, hp);
     if (RV_UNLIKELY(ctx->privilege == RV_PRIV_S)) {
         softmmu_sp_prefill_r(ctx, va, va_page, pa_page, c, bank, addend);
     }
@@ -681,11 +529,8 @@ uint8_t *rv64_softmmu_fill_w(aerovm_cpu_t *ctx, uint64_t va, uint64_t expected_t
     }
     uint64_t pa_page = va_page;
     uint8_t *hp = NULL;
-    bool mapped_vram = false;
     if (sv39) {
-        uint64_t pa = 0ULL;
-        uint64_t tc = 0ULL;
-        uint64_t tv = 0ULL;
+        uint64_t pa = 0ULL, tc = 0ULL, tv = 0ULL;
         if (RV_UNLIKELY(!mmu_translate(ctx, va, RV_ACC_STORE, &pa, &hp, &tc, &tv))) {
             ctx->softmmu_fault_pending = 1U;
             ctx->softmmu_fault_cause = tc;
@@ -693,130 +538,14 @@ uint8_t *rv64_softmmu_fill_w(aerovm_cpu_t *ctx, uint64_t va, uint64_t expected_t
             return NULL;
         }
         pa_page = pa & ~0xFFFULL;
-        if (RV_UNLIKELY(hp == NULL)) {
-            uint64_t vram_off = 0ULL;
-            if (!is_sc && vram_resolve_offset(ctx, pa_page, 4096ULL, &vram_off) && (vram_off & 0xFFFULL) == 0ULL) {
-                uint32_t vpage = (uint32_t)(vram_off >> 12);
-                if (RV_LIKELY(vpage < RV_VRAM_MAX_PAGES)) {
-                    uint32_t pw = vpage >> 6;
-                    uint64_t pbit = 1ULL << (vpage & 63U);
-                    if ((__atomic_load_n(&m->vram_dirty_pages[pw], __ATOMIC_RELAXED) & pbit) == 0ULL) {
-                        uint64_t prev = __atomic_fetch_or(&m->vram_dirty_pages[pw], pbit, __ATOMIC_SEQ_CST);
-                        if ((prev & pbit) == 0ULL) {
-                            __atomic_fetch_add(&m->vram_dirty_page_count, 1U, __ATOMIC_RELAXED);
-                        }
-                    }
-                    vram_mark_page_dirty_tiles_m(m, vpage);
-                    hp = ((uint8_t *)m->vram_pixels) + vram_off;
-                    mapped_vram = true;
-                }
-            }
-            if (hp == NULL && !is_sc) {
-                hp = aux_mem_resolve_page_m(m, pa_page, true);
-            }
-            if (hp == NULL) {
-                return NULL;
-            }
-        } else {
-            uint32_t p4k = (uint32_t)(ram_gpa_offset_fast_m(m, pa_page) >> 12);
-            bool slow_pg = (m->smc_code_page_4k != NULL && p4k < m->smc_code_page_4k_len &&
-                            __atomic_load_n(&m->smc_code_page_4k[p4k], __ATOMIC_ACQUIRE) != 0ULL) ||
-                           (!is_sc && m->num_harts > 1U && m->smp_res_page_4k != NULL &&
-                            p4k < m->smc_code_page_4k_len &&
-                            __atomic_load_n(&m->smp_res_page_4k[p4k], __ATOMIC_ACQUIRE) != 0ULL);
-            if (RV_UNLIKELY(slow_pg)) {
-                __atomic_store_n(&sc->w_pa[bank][idx], pa_page, __ATOMIC_RELEASE);
-                __atomic_store_n(&sc->w_dirty[bank], sc->w_dirty[bank] | (1ULL << (idx >> 6)), __ATOMIC_RELEASE);
-                __atomic_store_n(&sc->w[bank][idx].tag, va_page | RV_SOFTMMU_SLOW_BIT, __ATOMIC_RELEASE);
-                return NULL;
-            }
-        }
-    } else {
-        uint64_t ram_off = 0ULL;
-        if (RV_LIKELY(ram_gpa_to_offset_m(m, pa_page, 4096ULL, &ram_off))) {
-            uint32_t p4k = (uint32_t)(ram_off >> 12);
-            bool slow_pg = (m->smc_code_page_4k != NULL && p4k < m->smc_code_page_4k_len &&
-                            __atomic_load_n(&m->smc_code_page_4k[p4k], __ATOMIC_ACQUIRE) != 0ULL) ||
-                           (!is_sc && m->num_harts > 1U && m->smp_res_page_4k != NULL &&
-                            p4k < m->smc_code_page_4k_len &&
-                            __atomic_load_n(&m->smp_res_page_4k[p4k], __ATOMIC_ACQUIRE) != 0ULL);
-            if (RV_UNLIKELY(slow_pg)) {
-                __atomic_store_n(&sc->w_pa[bank][idx], pa_page, __ATOMIC_RELEASE);
-                __atomic_store_n(&sc->w_dirty[bank], sc->w_dirty[bank] | (1ULL << (idx >> 6)), __ATOMIC_RELEASE);
-                __atomic_store_n(&sc->w[bank][idx].tag, va_page | RV_SOFTMMU_SLOW_BIT, __ATOMIC_RELEASE);
-                return NULL;
-            }
-            uint8_t *backing = ram_get_or_alloc_page_m(m, ctx, (uint32_t)(ram_off >> RV_RAM_PAGE_SHIFT));
-            if (RV_UNLIKELY(backing == NULL)) {
-                return NULL;
-            }
-            hp = backing + (ram_off & 0xF000ULL);
-        } else {
-            uint64_t vram_off = 0ULL;
-            if (!is_sc && vram_resolve_offset(ctx, pa_page, 4096ULL, &vram_off) && (vram_off & 0xFFFULL) == 0ULL) {
-                uint32_t vpage = (uint32_t)(vram_off >> 12);
-                if (RV_LIKELY(vpage < RV_VRAM_MAX_PAGES)) {
-                    uint32_t pw = vpage >> 6;
-                    uint64_t pbit = 1ULL << (vpage & 63U);
-                    if ((__atomic_load_n(&m->vram_dirty_pages[pw], __ATOMIC_RELAXED) & pbit) == 0ULL) {
-                        uint64_t prev = __atomic_fetch_or(&m->vram_dirty_pages[pw], pbit, __ATOMIC_SEQ_CST);
-                        if ((prev & pbit) == 0ULL) {
-                            __atomic_fetch_add(&m->vram_dirty_page_count, 1U, __ATOMIC_RELAXED);
-                        }
-                    }
-                    vram_mark_page_dirty_tiles_m(m, vpage);
-                    hp = ((uint8_t *)m->vram_pixels) + vram_off;
-                    mapped_vram = true;
-                }
-            }
-            if (hp == NULL && !is_sc) {
-                hp = aux_mem_resolve_page_m(m, pa_page, true);
-            }
-            if (hp == NULL) {
-                return NULL;
-            }
-        }
     }
-
-    if (RV_UNLIKELY(!is_sc && m->num_harts == 1U && ctx->res_valid != 0 &&
-                    pa_page == (ctx->res_addr & ~0xFFFULL))) {
+    intptr_t addend = 0;
+    hp = vm_softmmu_install_w_entry(m, ctx, sc, bank, idx, va_page, pa_page, hp, is_sc, &addend);
+    if (hp == NULL) {
         return NULL;
     }
-    if (mapped_vram) {
-        /* Set vram_softmmu_mapped_w BEFORE installing softmmu_w with SEQ_CST so concurrent
-         * nativeDrainVramDirtyTiles cannot miss a freshly-mapped VRAM write entry! */
-        ctx->vram_w_seen_gen = __atomic_load_n(&m->vram_w_flush_gen, __ATOMIC_ACQUIRE);
-        __atomic_store_n(&m->vram_softmmu_mapped_w, 1U, __ATOMIC_SEQ_CST);
-    }
-    uint64_t dek_off = 0ULL;
-    bool in_ram_w = !mapped_vram && (m->num_harts > 1U) && ram_gpa_to_offset_m(m, pa_page, 4096ULL, &dek_off);
-    if (in_ram_w) {
-        rv64_smp_record_w_slot(m, (uint32_t)(dek_off >> 12), idx);
-    }
-    intptr_t addend = (intptr_t)((uintptr_t)hp - (uintptr_t)va_page);
-    __atomic_store_n(&sc->w_pa[bank][idx], pa_page, __ATOMIC_SEQ_CST);
-    sc->w[bank][idx].addend = addend;
-    __atomic_fetch_or(&sc->w_pa_chunk[bank][RV_PA_CHUNK_HASH(pa_page)], 1ULL << (idx >> 6), __ATOMIC_SEQ_CST);
-    __atomic_store_n(&sc->w_dirty[bank], sc->w_dirty[bank] | (1ULL << (idx >> 6)), __ATOMIC_SEQ_CST);
-    __atomic_store_n(&sc->w[bank][idx].tag, va_page, __ATOMIC_SEQ_CST);
-    /* Dekker re-check for SMP cross-hart SMC & page-scoped LR/LL reservations! */
-    if (in_ram_w) {
-        uint32_t p4k_chk = (uint32_t)(dek_off >> 12);
-        if (p4k_chk < m->smc_code_page_4k_len) {
-            bool slow_after = (m->smc_code_page_4k != NULL &&
-                               __atomic_load_n(&m->smc_code_page_4k[p4k_chk], __ATOMIC_SEQ_CST) != 0ULL) ||
-                              (!is_sc && m->smp_res_page_4k != NULL &&
-                               __atomic_load_n(&m->smp_res_page_4k[p4k_chk], __ATOMIC_SEQ_CST) != 0ULL);
-            if (RV_UNLIKELY(slow_after)) {
-                __atomic_store_n(&sc->w[bank][idx].tag, va_page | RV_SOFTMMU_SLOW_BIT, __ATOMIC_SEQ_CST);
-                return NULL;
-            }
-        }
-    }
-    if (RV_UNLIKELY(ctx->privilege == RV_PRIV_S)) {
-        if (!is_sc) {
-            softmmu_sp_prefill_w(ctx, va, va_page, pa_page, c, bank, addend);
-        }
+    if (RV_UNLIKELY(ctx->privilege == RV_PRIV_S) && !is_sc) {
+        softmmu_sp_prefill_w(ctx, va, va_page, pa_page, c, bank, addend);
     }
     return hp + (va & 0xFFFULL);
 }

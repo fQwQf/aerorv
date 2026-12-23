@@ -507,48 +507,21 @@ static uint32_t x64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
                                                 start_pc, jit->host_caps, jit->is_smp,
                                                 &idiom_match);
 
-    /* Bitmask-driven top-K GPR slot selection (visits ONLY active candidates!) */
-    uint32_t g_cand = jit->compile_gpr_mask;
-    for (int s = 0; s < JIT_NUM_GPR_SLOTS && g_cand != 0U; s++) {
-        uint32_t m = g_cand;
-        int best_g = -1;
-        uint16_t best_sc = 0U;
-        while (m != 0U) {
-            int g = __builtin_ctz(m);
-            m &= m - 1U;
-            if (gpr_score[g] > best_sc) {
-                best_sc = gpr_score[g];
-                best_g = g;
-            }
-        }
-        if (best_g < 0) break;
-        g_cand &= ~(1U << best_g);
-        jc.gpr_to_slot[best_g] = (int8_t)s;
-        jc.slot_to_gpr[s] = (uint8_t)best_g;
-        jc.slot_ever_written[s] = gpr_written[best_g];
-        jc.num_gpr_slots++;
+    /* Shared bitmask-driven top-K GPR & top-M FPR slot selection (`jit_regalloc_plan.h`) */
+    jc.num_gpr_slots = (int)jit_select_top_k_regs(gpr_score, jit->compile_gpr_mask, 1U,
+                                                  JIT_NUM_GPR_SLOTS, true, jc.slot_to_gpr);
+    for (int s = 0; s < jc.num_gpr_slots; s++) {
+        uint8_t bg = jc.slot_to_gpr[s];
+        jc.gpr_to_slot[bg] = (int8_t)s;
+        jc.slot_ever_written[s] = gpr_written[bg];
     }
 
-    /* Bitmask-driven top-M Double-FP slot selection (skipped completely on integer TBs!) */
-    uint32_t f_cand = jit->compile_fpr_d_mask;
-    for (int s = 0; s < JIT_NUM_FPR_SLOTS && f_cand != 0U; s++) {
-        uint32_t m = f_cand;
-        int best_f = -1;
-        uint16_t best_sc = 0U;
-        while (m != 0U) {
-            int f = __builtin_ctz(m);
-            m &= m - 1U;
-            if (fpr_d_score[f] > best_sc) {
-                best_sc = fpr_d_score[f];
-                best_f = f;
-            }
-        }
-        if (best_f < 0) break;
-        f_cand &= ~(1U << best_f);
-        jc.fpr_to_slot[best_f] = (int8_t)s;
-        jc.slot_to_fpr[s] = (uint8_t)best_f;
-        jc.fpr_ever_written[s] = fpr_d_written[best_f];
-        jc.num_fpr_slots++;
+    jc.num_fpr_slots = (int)jit_select_top_k_regs(fpr_d_score, jit->compile_fpr_d_mask, 1U,
+                                                  JIT_NUM_FPR_SLOTS, false, jc.slot_to_fpr);
+    for (int s = 0; s < jc.num_fpr_slots; s++) {
+        uint8_t bf = jc.slot_to_fpr[s];
+        jc.fpr_to_slot[bf] = (int8_t)s;
+        jc.fpr_ever_written[s] = fpr_d_written[bf];
     }
 
     /* ========================================================================
@@ -580,37 +553,10 @@ static uint32_t x64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
     const jit_load_burst_t *burst_arr = plan_ptr->has_burst ? plan_ptr->burst : k_jit_zero_burst;
 
     if (jc.is_self_loop && jc.is_overcommit && !is_single_step &&
-        count <= 10U && !tb_writes_fp) {
-        /* Exact compiler theorem for pure memory-polling spin-wait loops (e.g. LA64/RV64
-         * csd_lock_wait, qspinlock, smp_cond_load_relaxed where LA64 cpu_relax() is empty):
-         * if all ops are inline, there are >=1 loads and 0 stores/AMOs/system writes, and
-         * no GPR is both read-before-write and written ((rbw_mask & wr_mask) == 0), then
-         * iteration k+1 cannot terminate unless another thread modifies memory! */
-        uint32_t rbw_mask = 0U, wr_mask = 0U;
-        bool has_ld = false, pure_poll = true;
-        for (uint16_t pi = 0U; pi < count; pi++) {
-            const jit_insn_t *pin = &insns[pi];
-            if (pin->ikind != IKIND_INLINE) { pure_poll = false; break; }
-            uint32_t pop = pin->opcode;
-            if (pop == 0x23U || pop == 0x27U || pop == 0x2FU || pop == 0x73U || pop == 0x07U || pop == 0x57U) {
-                pure_poll = false;
-                break;
-            }
-            if (pop == 0x03U) has_ld = true;
-            if (pin->rs1 != 0U && (wr_mask & (1U << pin->rs1)) == 0U) rbw_mask |= (1U << pin->rs1);
-            if (pin->rs2 != 0U && (wr_mask & (1U << pin->rs2)) == 0U &&
-                (pop == 0x33U || pop == 0x3BU || pop == 0x63U)) {
-                rbw_mask |= (1U << pin->rs2);
-            }
-            if (pin->rd != 0U && pop != 0x63U) {
-                wr_mask |= (1U << pin->rd);
-            }
-        }
-        if (pure_poll && has_ld && (rbw_mask & wr_mask) == 0U) {
-            jc.is_poll_spin_loop = true;
-            uint8_t ple_win = (jit->ple_poll_window != 0U) ? jit->ple_poll_window : 16U;
-            emit_mov_m8_imm8(&jc.b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, ple_spin_cnt), ple_win);
-        }
+        jit_analyze_pure_poll_spin_loop(insns, count, tb_writes_fp)) {
+        jc.is_poll_spin_loop = true;
+        uint8_t ple_win = (jit->ple_poll_window != 0U) ? jit->ple_poll_window : 16U;
+        emit_mov_m8_imm8(&jc.b, X64_RBX, (int32_t)offsetof(aerovm_cpu_t, ple_spin_cnt), ple_win);
     }
 
     if (jc.is_self_loop) {
@@ -888,13 +834,9 @@ static uint32_t x64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
                 break;
             }
 
-            case 0x17U: { /* AUIPC / LA64 PCALAU12I & PCADDI (100% VA-independent PC-relative!) */
+            case 0x17U: { /* AUIPC / PCALAU12I & PCADDI (VA-independent PC-relative!) */
                 if (rd != 0U) {
-                    int64_t imm_pc = JIT_UNLIKELY(in->jal_link_off == 8U)
-                        ? (int64_t)(int32_t)insn
-                        : (int64_t)(int32_t)(insn & 0xFFFFF000U);
-                    int64_t page_adj = JIT_UNLIKELY(in->jal_link_off == 5U) ? 0LL : (int64_t)in->page_off;
-                    jit_set_gpr_pcrel(&jc, rd, (int32_t)(imm_pc + page_adj));
+                    jit_set_gpr_pcrel(&jc, rd, jit_ir_pcrel_page_off(in));
                 }
                 break;
             }
@@ -2556,7 +2498,7 @@ static uint32_t x64_compile(rv64_jit_state_t *jit, aerovm_cpu_t *ctx,
                                 emit_mfence(b);
                             }
                         }
-                        if (jc.is_overcommit && (is_pause_hint || in->jal_link_off == 0x800DU)) {
+                        if (jc.is_overcommit && (is_pause_hint || in->jal_link_off == JIT_SYS_INLINE_IDLE_HINT)) {
                             /* Optimistically spin 64 PAUSE/DBAR hints (~150 ns), then atomically raise
                              * RV_EXIT_FLAG_PLE so the current self-loop or next chained TB header exits
                              * cleanly with 100% intact slot/const state and bit-exact R12! */

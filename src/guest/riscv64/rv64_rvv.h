@@ -386,9 +386,7 @@ static bool vec_try_bulk_write(aerovm_cpu_t *ctx, uint64_t va, uint32_t total_by
 }
 
 static bool execute_vector_load(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *trap_cause, uint64_t *trap_tval) {
-#if RV_JIT_A64
-    ctx->state_dirty |= RV_STATE_DIRTY_VEC;
-#endif
+    aerovm_note_state_dirty(ctx, RV_STATE_DIRTY_VEC);
     if (!csr_is_vector_enabled(ctx)) goto illegal;
     uint32_t width = (insn >> 12) & 0x7U;
     int eew_shift_i = vec_width_to_eew_shift(width);
@@ -546,9 +544,7 @@ illegal:
 }
 
 static bool execute_vector_store(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *trap_cause, uint64_t *trap_tval) {
-#if RV_JIT_A64
-    ctx->state_dirty |= RV_STATE_DIRTY_VEC;
-#endif
+    aerovm_note_state_dirty(ctx, RV_STATE_DIRTY_VEC);
     if (!csr_is_vector_enabled(ctx)) goto illegal;
     uint32_t width = (insn >> 12) & 0x7U;
     int eew_shift_i = vec_width_to_eew_shift(width);
@@ -1816,9 +1812,7 @@ illegal:
 }
 
 static bool execute_op_v(aerovm_cpu_t *ctx, uint32_t insn, uint64_t *trap_cause, uint64_t *trap_tval) {
-#if RV_JIT_A64
-    ctx->state_dirty |= RV_STATE_DIRTY_VEC | RV_STATE_DIRTY_FP;
-#endif
+    aerovm_note_state_dirty(ctx, RV_STATE_DIRTY_VEC | RV_STATE_DIRTY_FP);
     if (!csr_is_vector_enabled(ctx)) goto illegal;
     uint32_t f3 = (insn >> 12) & 0x7U;
     uint32_t vd = (insn >> 7) & 0x1FU;
@@ -2708,9 +2702,7 @@ RV_INLINE int execute_insn32(aerovm_cpu_t *ctx, uint32_t insn, int insn_len,
                 int st = guest_load(ctx, addr, width, false, true, rd, next_pc, &raw, trap_cause, trap_tval);
                 if (RV_UNLIKELY(st != STEP_OK)) return st;
                 ctx->fregs[rd] = (width == 4) ? fp_box_f32_bits((uint32_t)raw) : raw;
-#if RV_JIT_A64
-                ctx->state_dirty |= RV_STATE_DIRTY_FP;
-#endif
+                aerovm_note_state_dirty(ctx, RV_STATE_DIRTY_FP);
                 csr_mark_fp_dirty(ctx);
             } else {
                 if ((ext & AEROVM_EXT_V) == 0ULL || !execute_vector_load(ctx, insn, trap_cause, trap_tval)) { if ((ext & AEROVM_EXT_V) == 0ULL) goto illegal; return STEP_TRAP; }

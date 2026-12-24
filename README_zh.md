@@ -2,7 +2,7 @@
 
 [English](README.md) | [插件 SDK 开发指南](docs/PLUGIN_SDK_GUIDE.md) | [性能调优笔记](PERFORMANCE_NOTES.md)
 
-**AeroVM** 是一个超轻量级（剥离符号后单二进制同时支持双架构仅 **`623.2 KiB – 1.41 MiB`**）、零外部编译依赖的纯 C11 **多指令集（`RISC-V RV64GCV+Svadu` 与 `LoongArch64 LA64 v1.10`）跨架构原生 JIT 虚拟机监控器（VMM）** 与 **RISC-V SBI v3.0 标准执行环境（SEE）**。
+**AeroVM** 是一个超轻量级（剥离符号后单二进制同时支持双架构仅 **`763.3 KiB – 1.48 MiB`**）、零外部编译依赖的纯 C11 **多指令集（`RISC-V RV64GCV+Svadu` 与 `LoongArch64 LA64 v1.10`）跨架构原生 JIT 虚拟机监控器（VMM）** 与 **RISC-V SBI v3.0 标准执行环境（SEE）**。
 
 只需标准 C11 编译器即可在 3 秒内完成全量编译（零第三方编译期依赖）。AeroVM 通过无中间层开销的共享单分支 `SoftMMU` 与统一宿主寄存器分配原生后端（`x86-64` / `AArch64` `MAP_JIT`），在不引入 **0.0%** RISC-V 性能损耗的前提下实现了优雅的 `LoongArch64` 原生 JIT 与完整特权架构支持，并内置了日常替代 QEMU 所需的全套基础设施（`hostfwd`/TAP 网络、免守护进程 `VirtIO-FS`/`9P`、多架构自适应 GDB RSP、内置 VNC 与运行时 `dlopen` SDL2 桌面前端，以及零重编译 `.dtb`/`.board`/`.so` 插件 SDK）。
 
@@ -48,10 +48,10 @@ x86-64 Linux 实测数据（`strip -s` 后，运行时仅链接 `libc`/`libm`/`l
 
 | 构建档位 | 构建命令 | 双架构剥离后体积 | 新增 LA64 增量 | 相比单个 `qemu-system-riscv64` (`14.57 MiB`) | 包含能力范围 |
 | :--- | :--- | ---: | ---: | ---: | :--- |
-| **全功能 QEMU 对齐版 (`-O3`)** | `make` | **1,443.2 KiB** (`1.41 MiB`) | `+140.0 KiB` | **小 10.3 倍**（相比 RV64+LA64 双 QEMU 小 **20 倍以上**） | RV64 + LA64 原生 JIT、全套 VirtIO/PCIe/xHCI/音频/显示外设、VNC、`dlopen` SDL2、GDB RSP、H.264/Opus |
-| **全功能紧凑版 (`-Os`)** | `make full-size` | **799.2 KiB** | `+96.0 KiB` | **小 18.7 倍** | **100% 保留全部双架构与设备/图形/VNC/GDB 能力**，体积优化编译 |
-| **无头服务器 VMM (`-O3`)** | `make minimal` | **1,103.1 KiB** | `+140.0 KiB` | **小 13.5 倍** | `-DAEROVM_MINIMAL`：双架构 JIT、SBI v3.0、VirtIO-Blk/Net/Console/FS/9P、`hostfwd`/TAP、GDB RSP、插件 SDK、快照 |
-| **极简无头服务器 VMM (`-Os`)** | `make minimal-size` | **623.2 KiB** | `+92.0 KiB` | **小 23.9 倍** | 体积优先的双架构无头服务器 VMM（仅 `638,144` 字节） |
+| **全功能 QEMU 对齐版 (`-O3`)** | `make` | **1,515.3 KiB** (`1.48 MiB`) | `+140.0 KiB` | **小 9.8 倍**（相比 RV64+LA64 双 QEMU 小 **18.9 倍**） | RV64 + LA64 原生 JIT、全套 VirtIO/PCIe/xHCI/音频/显示外设、VNC、`dlopen` SDL2、GDB RSP、H.264/Opus |
+| **全功能紧凑版 (`-Os`)** | `make full-size` | **943.3 KiB** | `+96.0 KiB` | **小 15.8 倍**（相比双 QEMU 小 **30.3 倍**） | **100% 保留全部双架构与设备/图形/VNC/GDB 能力**，体积优化编译（`965,936` 字节） |
+| **无头服务器 VMM (`-O3`)** | `make minimal` | **1,255.3 KiB** (`1.23 MiB`) | `+140.0 KiB` | **小 11.9 倍**（相比双 QEMU 小 **22.8 倍**） | `-DAEROVM_MINIMAL`：双架构 JIT、SBI v3.0、VirtIO-Blk/Net/Console/FS/9P、`hostfwd`/TAP、GDB RSP、插件 SDK、快照 |
+| **极简无头服务器 VMM (`-Os`)** | `make minimal-size` | **763.3 KiB** | `+92.0 KiB` | **小 19.5 倍**（相比双 QEMU 小 **37.5 倍**） | 体积优先的双架构无头服务器 VMM（仅 `781,600` 字节） |
 
 ## 项目渊源、致谢与开源许可
 

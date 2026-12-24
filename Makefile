@@ -53,8 +53,13 @@ HDR := src/aerovm_core.h src/aerovm_jit.h include/aerovm.h include/aerovm_plugin
 
 CC_LINUX      ?= gcc
 AR            ?= ar
+LTO           ?= 0
 EXTRA_CFLAGS  ?=
-CFLAGS_COMMON := -O3 -fomit-frame-pointer -fno-math-errno -std=c11 -Wall -Wextra $(INC_DIRS) $(EXTRA_CFLAGS)
+LTO_FLAGS     := $(if $(filter 1 true yes,$(LTO)),-flto=auto,)
+UNWIND_FLAGS  := -fno-unwind-tables -fno-asynchronous-unwind-tables
+GC_CFLAGS     := -ffunction-sections -fdata-sections
+GC_LDFLAGS    := -Wl,--gc-sections
+CFLAGS_COMMON := -O3 -fomit-frame-pointer -fno-math-errno $(UNWIND_FLAGS) -std=c11 -Wall -Wextra $(INC_DIRS) $(LTO_FLAGS) $(EXTRA_CFLAGS)
 
 HOST_ARCH := $(shell uname -m)
 HOST_OS   := $(shell uname -s 2>/dev/null || echo Linux)
@@ -69,7 +74,8 @@ AEROVM_LIB := $(CORE_DIR)/libaerovm.a
 AEROVM_SO  := $(CORE_DIR)/libaerovm.so
 AEROVM_BIN := $(CORE_DIR)/aerovm
 
-CORE_CFLAGS := -O3 -fomit-frame-pointer -fno-math-errno -std=c11 -Wall -Wextra -pthread -fPIC $(INC_DIRS) $(EXTRA_CFLAGS)
+CORE_CFLAGS := -O3 -fomit-frame-pointer -fno-math-errno $(UNWIND_FLAGS) -std=c11 -Wall -Wextra -pthread -fPIC $(INC_DIRS) $(LTO_FLAGS) $(EXTRA_CFLAGS)
+CORE_PLAT_CFLAGS := $(CORE_CFLAGS) $(GC_CFLAGS)
 
 .PHONY: all standalone core cli full-size minimal minimal-size test test-core test-minimal test-jit check-headers check-macos-hal install clean
 
@@ -100,26 +106,25 @@ CORE_OBJS := $(CORE_DIR)/aerovm_core.o $(CORE_DIR)/aerovm_jit.o \
 
 $(CORE_DIR)/%.o: src/%.c include/aerovm.h $(SUBSYS_HDR)
 	@mkdir -p $(dir $@)
-	$(CC_LINUX) $(CORE_CFLAGS) -c $< -o $@
+	$(CC_LINUX) $(CORE_PLAT_CFLAGS) -c $< -o $@
 
 $(AEROVM_LIB): $(CORE_OBJS)
 	$(AR) rcs $@ $^
 
 $(AEROVM_SO): $(CORE_OBJS)
-	$(CC_LINUX) -shared -pthread -o $@ $^ -lm $(LIB_DL)
+	$(CC_LINUX) $(LTO_FLAGS) -shared -pthread -o $@ $^ -lm $(LIB_DL)
 
 $(AEROVM_BIN): $(CLI_SRC) $(CLI_HDR) $(AEROVM_LIB) include/aerovm.h
 	@mkdir -p $(CORE_DIR)
-	$(CC_LINUX) $(CORE_CFLAGS) $(CLI_SRC) $(AEROVM_LIB) -pthread -lm $(LIB_DL) -o $@
+	$(CC_LINUX) $(CORE_PLAT_CFLAGS) $(CLI_SRC) $(AEROVM_LIB) -pthread $(GC_LDFLAGS) -lm $(LIB_DL) -o $@
 
 # Size-optimized Full QEMU-Parity profile (-Os --gc-sections)
 FULL_OS_DIR := $(CORE_DIR)/full_os
 FULL_OS_LIB := $(CORE_DIR)/libaerovm-full-os.a
 FULL_OS_BIN := $(CORE_DIR)/aerovm-full-os
-FULL_OS_CFLAGS := -Os -fomit-frame-pointer -fno-math-errno -ffunction-sections -fdata-sections \
-	-fno-unwind-tables -fno-asynchronous-unwind-tables \
-	-std=c11 -Wall -Wextra -pthread -fPIC $(INC_DIRS) $(EXTRA_CFLAGS)
-FULL_OS_LDFLAGS := -Wl,--gc-sections
+FULL_OS_CFLAGS := -Os -fomit-frame-pointer -fno-math-errno $(GC_CFLAGS) $(UNWIND_FLAGS) \
+	-std=c11 -Wall -Wextra -pthread -fPIE $(INC_DIRS) $(LTO_FLAGS) $(EXTRA_CFLAGS)
+FULL_OS_LDFLAGS := $(LTO_FLAGS) -Wl,--gc-sections
 FULL_OS_OBJS := $(FULL_OS_DIR)/aerovm_core.o $(FULL_OS_DIR)/aerovm_jit.o \
 	$(patsubst src/%.c,$(FULL_OS_DIR)/%.o,$(PLATFORM_SRC) $(MEDIA_SRC))
 
@@ -196,19 +201,18 @@ MIN_DIR        := $(CORE_DIR)/minimal
 MIN_LIB        := $(CORE_DIR)/libaerovm-minimal.a
 MIN_SO         := $(CORE_DIR)/libaerovm-minimal.so
 MIN_AEROVM_BIN := $(CORE_DIR)/aerovm-minimal
-MIN_CORE_CFLAGS := -O3 -fomit-frame-pointer -fno-math-errno \
-	-std=c11 -Wall -Wextra -pthread -DAEROVM_MINIMAL -fPIC $(INC_DIRS) $(EXTRA_CFLAGS)
+MIN_CORE_CFLAGS := -O3 -fomit-frame-pointer -fno-math-errno $(UNWIND_FLAGS) \
+	-std=c11 -Wall -Wextra -pthread -DAEROVM_MINIMAL -fPIC $(INC_DIRS) $(LTO_FLAGS) $(EXTRA_CFLAGS)
 MIN_CFLAGS := $(MIN_CORE_CFLAGS) -ffunction-sections -fdata-sections
-MIN_LDFLAGS := -Wl,--gc-sections
+MIN_LDFLAGS := $(LTO_FLAGS) -Wl,--gc-sections
 
 TINY_DIR        := $(CORE_DIR)/tiny
 TINY_LIB        := $(CORE_DIR)/libaerovm-tiny.a
 TINY_SO         := $(CORE_DIR)/libaerovm-tiny.so
 TINY_AEROVM_BIN := $(CORE_DIR)/aerovm-tiny
-TINY_CFLAGS := -Os -fomit-frame-pointer -fno-math-errno -ffunction-sections -fdata-sections \
-	-fno-unwind-tables -fno-asynchronous-unwind-tables \
-	-std=c11 -Wall -Wextra -pthread -DAEROVM_MINIMAL -fPIC $(INC_DIRS) $(EXTRA_CFLAGS)
-TINY_LDFLAGS := -Wl,--gc-sections
+TINY_CFLAGS := -Os -fomit-frame-pointer -fno-math-errno $(GC_CFLAGS) $(UNWIND_FLAGS) \
+	-std=c11 -Wall -Wextra -pthread -DAEROVM_MINIMAL -fPIC $(INC_DIRS) $(LTO_FLAGS) $(EXTRA_CFLAGS)
+TINY_LDFLAGS := $(LTO_FLAGS) -Wl,--gc-sections
 
 MIN_OBJS := $(MIN_DIR)/aerovm_core.o $(MIN_DIR)/aerovm_jit.o \
 	$(patsubst src/%.c,$(MIN_DIR)/%.o,$(MINIMAL_PLATFORM_SRC))

@@ -2,7 +2,7 @@
 
 [简体中文](README_zh.md) | [Plugin SDK Guide](docs/PLUGIN_SDK_GUIDE.md) | [Performance Notes](PERFORMANCE_NOTES.md)
 
-**AeroVM** is a featherweight (`623 KiB – 1.41 MiB`), zero-dependency pure-C11 **Multi-ISA (`RISC-V RV64GCV+Svadu` & `LoongArch64 LA64 v1.10`)** cross-architecture JIT Virtual Machine Monitor (VMM) and ratified **RISC-V SBI v3.0** Supervisor Execution Environment (SEE).
+**AeroVM** is a featherweight (`763.3 KiB – 1.48 MiB`), zero-dependency pure-C11 **Multi-ISA (`RISC-V RV64GCV+Svadu` & `LoongArch64 LA64 v1.10`)** cross-architecture JIT Virtual Machine Monitor (VMM) and ratified **RISC-V SBI v3.0** Supervisor Execution Environment (SEE).
 
 It compiles in ~3 seconds with nothing beyond a standard C11 compiler and libc (`libc`, `libm`, `libpthread`, `libdl` — **zero** third-party libraries at compile time), boots unmodified RV64 Linux 6.12 to an interactive shell in **~580 ms** (**>4x** faster than `qemu-system-riscv64` TCG on x86-64) with **0.0% multi-ISA overhead**, natively JIT-compiles both **RISC-V 64** and **LoongArch64** guests into host `x86-64` / `AArch64` machine code, and ships with a complete daily-use QEMU replacement suite in a single self-contained binary.
 
@@ -46,10 +46,10 @@ Measured on x86-64 Linux (`strip -s`, zero external shared libraries beyond glib
 
 | Build Target | Command | Stripped Multi-ISA Binary | LA64 Delta vs. Single-ISA | Size vs. Single `qemu-system-riscv64` (`14.57 MiB`) | Profile Scope |
 | :--- | :--- | ---: | ---: | ---: | :--- |
-| **Full QEMU-Parity (`-O3`)** | `make` | **1,443.2 KiB** (`1.41 MiB`) | `+140.0 KiB` | **10.3x smaller** (`>20x` vs RV64+LA64 QEMU pair) | RV64 + LA64 JIT, all VirtIO/PCIe/xHCI/Audio/GPU devices, VNC, `dlopen` SDL2, GDB RSP, H.264/Opus |
-| **Full QEMU-Parity (`-Os`)** | `make full-size` | **799.2 KiB** | `+96.0 KiB` | **18.7x smaller** | Identical 100% full multi-ISA & GUI/VNC/GDB feature set, size-optimized |
-| **Minimal Server VMM (`-O3`)** | `make minimal` | **1,103.1 KiB** | `+140.0 KiB` | **13.5x smaller** | Headless Multi-ISA Server VMM (`-DAEROVM_MINIMAL`): RV64 + LA64 JIT, SBI v3.0, VirtIO-Blk/Net/Console/FS/9P, `hostfwd`/TAP, GDB RSP, Plugins, Snapshots |
-| **Tiny Server VMM (`-Os`)** | `make minimal-size` | **623.2 KiB** | `+92.0 KiB` | **23.9x smaller** | Size-optimized Headless Multi-ISA Server VMM (`638,144` bytes) |
+| **Full QEMU-Parity (`-O3`)** | `make` | **1,515.3 KiB** (`1.48 MiB`) | `+140.0 KiB` | **9.8x smaller** (`18.9x` vs RV64+LA64 QEMU pair) | RV64 + LA64 JIT, all VirtIO/PCIe/xHCI/Audio/GPU devices, VNC, `dlopen` SDL2, GDB RSP, H.264/Opus |
+| **Full QEMU-Parity (`-Os`)** | `make full-size` | **943.3 KiB** | `+96.0 KiB` | **15.8x smaller** (`30.3x` vs RV64+LA64 QEMU pair) | Identical 100% full multi-ISA & GUI/VNC/GDB feature set, size-optimized (`965,936` bytes) |
+| **Minimal Server VMM (`-O3`)** | `make minimal` | **1,255.3 KiB** (`1.23 MiB`) | `+140.0 KiB` | **11.9x smaller** (`22.8x` vs RV64+LA64 QEMU pair) | Headless Multi-ISA Server VMM (`-DAEROVM_MINIMAL`): RV64 + LA64 JIT, SBI v3.0, VirtIO-Blk/Net/Console/FS/9P, `hostfwd`/TAP, GDB RSP, Plugins, Snapshots |
+| **Tiny Server VMM (`-Os`)** | `make minimal-size` | **763.3 KiB** | `+92.0 KiB` | **19.5x smaller** (`37.5x` vs RV64+LA64 QEMU pair) | Size-optimized Headless Multi-ISA Server VMM (`781,600` bytes) |
 
 ## Repository Layout
 

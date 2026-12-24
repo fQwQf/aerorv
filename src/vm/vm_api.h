@@ -1247,6 +1247,12 @@ bool aerovm_get_live_mtime(const aerovm_machine_t *machine, uint64_t *out_mtime)
     return rv_read_machine_live_mtime(machine->m, out_mtime);
 }
 
+void aerovm_set_ebreak_hook(aerovm_machine_t *machine, aerovm_ebreak_hook_fn fn, void *user) {
+    if (machine == NULL || machine->m == NULL) return;
+    machine->m->ebreak_hook_user = user;
+    __atomic_store_n(&machine->m->ebreak_hook, fn, __ATOMIC_RELEASE);
+}
+
 void aerovm_set_host_sbi_enabled(aerovm_machine_t *machine, bool enabled) {
     if (machine == NULL || machine->m == NULL) return;
     for (uint32_t h = 0; h < machine->m->num_harts; ++h) {

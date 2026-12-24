@@ -385,6 +385,21 @@ int rv64_jit_step_guest_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t pc, uint
         return 1;
     }
     if (st == STEP_TRAP) {
+        if (RV_UNLIKELY(trap_cause == RV_CAUSE_BREAKPOINT && ctx->machine != NULL)) {
+            aerovm_ebreak_hook_fn fn = __atomic_load_n(&ctx->machine->ebreak_hook, __ATOMIC_ACQUIRE);
+            if (fn != NULL) {
+                int hr = fn(ctx->machine->public_handle, ctx->hart_id, ctx->pc, ctx->machine->ebreak_hook_user);
+                if (hr != AEROVM_EBREAK_PASSTHROUGH) {
+                    ctx->regs[0] = 0ULL;
+                    ctx->jit_flags_dirty = 1U;
+                    if (hr == AEROVM_EBREAK_HALT) {
+                        __atomic_fetch_or(&ctx->async_exit_flags, RV_EXIT_FLAG_STOP, __ATOMIC_SEQ_CST);
+                        return 0;
+                    }
+                    return -1;
+                }
+            }
+        }
         int tres = handle_trap(ctx, trap_cause, trap_tval);
         if (tres == RV_EXIT_UNHANDLED_TRAP) {
             ctx->jit_exit_code = RV_EXIT_UNHANDLED_TRAP;
@@ -424,6 +439,20 @@ int rv64_jit_step_guest_insn(aerovm_cpu_t *ctx, uint32_t insn, uint64_t pc, uint
 }
 
 int64_t rv64_jit_helper_trap(aerovm_cpu_t *ctx, uint64_t cause, uint64_t tval, uint64_t retired_before) {
+    if (RV_UNLIKELY(cause == RV_CAUSE_BREAKPOINT && ctx->arch == AEROVM_ARCH_RISCV64 && ctx->machine != NULL)) {
+        aerovm_ebreak_hook_fn fn = __atomic_load_n(&ctx->machine->ebreak_hook, __ATOMIC_ACQUIRE);
+        if (fn != NULL) {
+            int hr = fn(ctx->machine->public_handle, ctx->hart_id, ctx->pc, ctx->machine->ebreak_hook_user);
+            if (hr != AEROVM_EBREAK_PASSTHROUGH) {
+                ctx->regs[0] = 0ULL;
+                if (hr == AEROVM_EBREAK_HALT) {
+                    __atomic_fetch_or(&ctx->async_exit_flags, RV_EXIT_FLAG_STOP, __ATOMIC_SEQ_CST);
+                }
+                ctx->jit_flags_dirty = 1U;
+                return (int64_t)(retired_before + 1ULL);
+            }
+        }
+    }
     int tres = handle_trap(ctx, cause, tval);
     if (tres == RV_EXIT_UNHANDLED_TRAP) {
         ctx->jit_exit_code = RV_EXIT_UNHANDLED_TRAP;
@@ -1285,6 +1314,30 @@ static int32_t run_hart_slice_core_raw(
         }
 
         if (st == STEP_TRAP) {
+            if (RV_UNLIKELY(trap_cause == RV_CAUSE_BREAKPOINT && ctx->machine != NULL)) {
+                aerovm_ebreak_hook_fn fn = __atomic_load_n(&ctx->machine->ebreak_hook, __ATOMIC_ACQUIRE);
+                if (fn != NULL) {
+                    int hr = fn(ctx->machine->public_handle, ctx->hart_id, ctx->pc, ctx->machine->ebreak_hook_user);
+                    if (hr != AEROVM_EBREAK_PASSTHROUGH) {
+                        ctx->regs[0] = 0ULL;
+                        ctx->mcycle++;
+                        ctx->minstret++;
+                        steps++;
+                        clint_accum++;
+                        if (RV_UNLIKELY(clint_accum >= 256U)) {
+                            clint_accum -= 256U;
+                            if (has_clint) {
+                                mtime += ticks_per_256;
+                                clint_sync_to_cpu(ctx, mtime, mtimecmp, stimecmp, sbi_timer_armed, msip);
+                            }
+                        }
+                        if (hr == AEROVM_EBREAK_HALT) {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            }
             int tres = handle_trap(ctx, trap_cause, trap_tval);
             if (tres == RV_EXIT_UNHANDLED_TRAP) {
                 exit_code = RV_EXIT_UNHANDLED_TRAP;

@@ -95,6 +95,20 @@ uint64_t aerovm_hart_next_timer_deadline(const aerovm_machine_t *machine, uint32
 void aerovm_boot_supervisor(aerovm_machine_t *machine, uint32_t hart, uint64_t entry_pc,
                              uint64_t dtb_pa);
 
+/* Optional trap-time EBREAK hook (evaluated ONLY on cold breakpoint trap exit;
+ * adds zero steady-state JIT branches and zero fields to aerovm_cpu_t). */
+#ifndef AEROVM_EBREAK_HOOK_DEFINED
+#define AEROVM_EBREAK_HOOK_DEFINED
+enum {
+    AEROVM_EBREAK_PASSTHROUGH = 0, /* Deliver normal architectural breakpoint trap */
+    AEROVM_EBREAK_HANDLED     = 1, /* Handled in-place (hook updated regs/pc; retire & continue) */
+    AEROVM_EBREAK_HALT        = 2  /* Handled & request immediate slice/VM stop */
+};
+typedef int (*aerovm_ebreak_hook_fn)(aerovm_machine_t *machine, uint32_t hart,
+                                      uint64_t pc, void *user);
+#endif /* AEROVM_EBREAK_HOOK_DEFINED */
+void aerovm_set_ebreak_hook(aerovm_machine_t *machine, aerovm_ebreak_hook_fn fn, void *user);
+
 #ifndef AEROVM_ISA_TYPES_DEFINED
 #define AEROVM_ISA_TYPES_DEFINED
 

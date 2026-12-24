@@ -85,6 +85,17 @@ typedef bool (*aerovm_custom_csr_write_fn)(aerovm_machine_t *machine, uint32_t h
 
 #endif /* AEROVM_ISA_TYPES_DEFINED */
 
+#ifndef AEROVM_EBREAK_HOOK_DEFINED
+#define AEROVM_EBREAK_HOOK_DEFINED
+enum {
+    AEROVM_EBREAK_PASSTHROUGH = 0, /* Deliver normal architectural breakpoint trap */
+    AEROVM_EBREAK_HANDLED     = 1, /* Handled in-place (hook updated regs/pc; retire & continue) */
+    AEROVM_EBREAK_HALT        = 2  /* Handled & request immediate slice/VM stop */
+};
+typedef int (*aerovm_ebreak_hook_fn)(aerovm_machine_t *machine, uint32_t hart,
+                                      uint64_t pc, void *user);
+#endif /* AEROVM_EBREAK_HOOK_DEFINED */
+
 
 #ifdef __cplusplus
 extern "C" {
@@ -573,6 +584,10 @@ typedef struct aerovm_vm_core {
     uint8_t  extioi_coremap[256];
     uint8_t  extioi_sw_coremap[256];
     uint8_t  extioi_sw_ipmap[8];
+
+    /* Optional cold trap-time EBREAK callback (NULL by default; zero steady-state JIT cost) */
+    aerovm_ebreak_hook_fn ebreak_hook;
+    void                 *ebreak_hook_user;
 } aerovm_vm_core_t;
 
 #define RV_FAST_UART_RING_SIZE 131072U

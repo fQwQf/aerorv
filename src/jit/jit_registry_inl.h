@@ -41,6 +41,29 @@ static const aerovm_jit_core_abi_t k_aerovm_jit_core_abi = {
     .step_guest_insn             = jit_core_step_guest_insn,
 };
 
+/* Compile-time hot-prefix layout invariants:
+ *   - regs[0..15] MUST sit at [rbx + 0..120] so x86-64 JIT encodes 1-byte signed disp8!
+ *   - Architectural PC/VA-page/privilege & MTTCG async flags MUST remain in the hot prefix.
+ *   - Cold/optional state (TLB arrays, ISA profiles, SBI v3.0, LA64 bank) MUST append after JIT hot fields. */
+_Static_assert(offsetof(aerovm_cpu_t, regs) == 0U,
+               "aerovm_cpu_t::regs must stay at offset 0 for compact [rbx+disp8] JIT encoding");
+_Static_assert(offsetof(aerovm_cpu_t, regs) + 15U * sizeof(uint64_t) <= 127U,
+               "x0..x15 must fit within x86-64 signed 8-bit displacement [-128, +127]");
+_Static_assert(offsetof(aerovm_cpu_t, fregs) == 256U,
+               "aerovm_cpu_t::fregs hot offset drifted");
+_Static_assert(offsetof(aerovm_cpu_t, pc) == 512U,
+               "aerovm_cpu_t::pc hot offset drifted");
+_Static_assert(offsetof(aerovm_cpu_t, cur_va_page) == 520U,
+               "aerovm_cpu_t::cur_va_page hot offset drifted");
+_Static_assert(offsetof(aerovm_cpu_t, async_exit_flags) < 640U,
+               "aerovm_cpu_t::async_exit_flags drifted out of hot prefix cache lines");
+_Static_assert(offsetof(aerovm_cpu_t, tlb) > offsetof(aerovm_cpu_t, jit_exit_code),
+               "cold TLB array must remain after hot JIT dispatch fields");
+_Static_assert(offsetof(aerovm_cpu_t, sbi) > offsetof(aerovm_cpu_t, jit_exit_code),
+               "cold SBI state must remain at tail of aerovm_cpu_t");
+_Static_assert(offsetof(aerovm_cpu_t, la64) > offsetof(aerovm_cpu_t, jit_exit_code),
+               "cold LoongArch64 state must remain at tail of aerovm_cpu_t");
+
 static const aerovm_jit_core_abi_t *jit_get_core_abi_internal(void) {
     return &k_aerovm_jit_core_abi;
 }

@@ -48,6 +48,8 @@ void aerovm_set_privilege(aerovm_machine_t *machine, uint32_t hart, int privileg
 void aerovm_set_jit_enabled(aerovm_machine_t *machine, bool enabled);
 bool aerovm_is_jit_active(const aerovm_machine_t *machine, uint32_t hart);
 int32_t aerovm_jit_compiled_blocks(const aerovm_machine_t *machine, uint32_t hart);
+uint64_t aerovm_jit_total_compiled_blocks(const aerovm_machine_t *machine, uint32_t hart);
+uint64_t aerovm_jit_cache_flushes(const aerovm_machine_t *machine, uint32_t hart);
 uint64_t aerovm_jit_exec_steps(const aerovm_machine_t *machine, uint32_t hart);
 
 /* Execution and MMIO handoff */
@@ -370,7 +372,9 @@ size_t aerovm_plugin_count(void);
 #define AEROVM_JIT_TRAIT_SELF_LOOP  (1ULL << 8)
 #define AEROVM_JIT_TRAIT_LEN_GE_2   (1ULL << 9)
 #define AEROVM_JIT_TRAIT_LEN_GE_3   (1ULL << 10)
-#define AEROVM_JIT_TRAIT_CUSTOM_OP  (1ULL << 11)
+#define AEROVM_JIT_TRAIT_CUSTOM_OP   (1ULL << 11)
+#define AEROVM_JIT_TRAIT_MULTI_STORE (1ULL << 12)
+#define AEROVM_JIT_TRAIT_SCALED_ADDR (1ULL << 13)
 
 /* Target backend lowering capability bitmask (`caps->cap_mask` / `req_target_caps`) */
 #define AEROVM_JIT_CAP_ROR          (1ULL << 0)

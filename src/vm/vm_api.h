@@ -615,6 +615,16 @@ int32_t aerovm_jit_compiled_blocks(const aerovm_machine_t *machine, uint32_t har
     return (ctx != NULL) ? rv64_jit_compiled_blocks(ctx) : 0;
 }
 
+uint64_t aerovm_jit_total_compiled_blocks(const aerovm_machine_t *machine, uint32_t hart) {
+    const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
+    return (ctx != NULL) ? rv64_jit_total_compiled_blocks(ctx) : 0ULL;
+}
+
+uint64_t aerovm_jit_cache_flushes(const aerovm_machine_t *machine, uint32_t hart) {
+    const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
+    return (ctx != NULL) ? rv64_jit_cache_flushes(ctx) : 0ULL;
+}
+
 uint64_t aerovm_jit_exec_steps(const aerovm_machine_t *machine, uint32_t hart) {
     const aerovm_cpu_t *ctx = aerovm_hart_ptr_const(machine, hart);
     return (ctx != NULL) ? ctx->jit_exec_steps : 0ULL;

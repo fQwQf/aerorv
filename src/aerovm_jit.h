@@ -286,6 +286,8 @@ typedef struct rv64_jit_state {
 
     /* Per-hart L1-hot reusable Pass-1.5 Micro-IR plan buffer (zero 6.7 KB stack probing) */
     aerovm_jit_opt_plan_t scratch_plan;
+    uint64_t total_compiled_blocks;
+    uint64_t cache_flush_count;
 } rv64_jit_state_t;
 
 /* Lifecycle & management */
@@ -310,6 +312,8 @@ bool rv64_jit_is_active(aerovm_cpu_t *ctx);
 bool rv64_jit_rel32_alignment_selftest(void);
 #endif
 int32_t rv64_jit_compiled_blocks(const aerovm_cpu_t *ctx);
+uint64_t rv64_jit_total_compiled_blocks(const aerovm_cpu_t *ctx);
+uint64_t rv64_jit_cache_flushes(const aerovm_cpu_t *ctx);
 
 /* Optional hook set by boards/aerovm_ext_loader.c so `--jit-backend path/to/plugin.so`
  * can transparently dlopen/LoadLibrary an external JIT backend plugin without

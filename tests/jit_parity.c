@@ -3160,6 +3160,80 @@ static void check_wave4_selective_inval_super_bloom_shared_kernel(void) {
     aerovm_destroy(vm);
 }
 
+
+static void check_rv64i_ror32_and_zba_scaled_addr(void) {
+    const uint64_t base = 0x80000000ULL;
+    const uint64_t size = 2ULL << 20;
+    aerovm_vm_core_t *rm = create_machine(base, size, 1U);
+    aerovm_vm_core_t *jm = create_machine(base, size, 1U);
+    assert(rm && jm);
+    aerovm_cpu_t *ref = rm->harts[0];
+    aerovm_cpu_t *jit = jm->harts[0];
+
+    size_t rot_idx = 0U, sa_idx = 0U;
+    for (size_t i = 0U; i < aerovm_jit_opt_pass_count(); ++i) {
+        const aerovm_jit_opt_pass_t *p = aerovm_jit_opt_pass_at(i);
+        if (strcmp(p->name, "fuse-rotate") == 0) rot_idx = i;
+        else if (strcmp(p->name, "fuse-scaled-addr") == 0) sa_idx = i;
+    }
+    uint64_t rot_before = 0ULL, sa_before = 0ULL, inv_dummy = 0ULL;
+    aerovm_jit_opt_pass_stats(rot_idx, &inv_dummy, &rot_before);
+    aerovm_jit_opt_pass_stats(sa_idx, &inv_dummy, &sa_before);
+
+    /* Dirty upper-32 bits in x5/x6 to prove RV64I SLLIW+SRLIW+OR/XOR/ADD and ZEXT.W+SH2ADD soundness */
+    const uint32_t prog[] = {
+        /* 1) SLLIW x7, x5, 25 + SRLIW x8, x5, 7 + 64-bit OR x7, x7, x8 -> ROR32(x5, 7) */
+        enc_i(0x1BU, 7, 1, 5, 25),
+        enc_i(0x1BU, 8, 5, 5, 7),
+        enc_r(0x33U, 7, 6, 7, 8, 0x00U),
+        /* 2) SLLIW x10, x5, 13 + SRLIW x11, x5, 19 + 64-bit XOR x11, x10, x11 -> ROR32(x5, 19) */
+        enc_i(0x1BU, 10, 1, 5, 13),
+        enc_i(0x1BU, 11, 5, 5, 19),
+        enc_r(0x33U, 11, 4, 10, 11, 0x00U),
+        /* 3) SLLIW x13, x5, 31 + SRLIW x14, x5, 1 + 64-bit ADD x15, x13, x14 + overwrite x13 -> ROR32(x5, 1) */
+        enc_i(0x1BU, 13, 1, 5, 31),
+        enc_i(0x1BU, 14, 5, 5, 1),
+        enc_r(0x33U, 15, 0, 13, 14, 0x00U),
+        enc_i(0x13U, 13, 0, 0, 0),
+        /* 4) Zba ZEXT.W x16, x6 + SH2ADD x16, x16, x18 -> x18 + (zext32(x6) << 2) */
+        enc_r(0x3BU, 16, 0, 6, 0, 0x04U),
+        enc_r(0x33U, 16, 4, 16, 18, 0x10U),
+        /* 5) Zba ZEXT.W x19, x6 + ADD x19, x18, x19 -> x18 + zext32(x6) */
+        enc_r(0x3BU, 19, 0, 6, 0, 0x04U),
+        enc_r(0x33U, 19, 0, 18, 19, 0x00U),
+        enc_i(0x6FU, 0, 0, 0, 0),
+    };
+    const unsigned n = (unsigned)(sizeof(prog) / sizeof(prog[0]));
+    for (unsigned i = 0U; i < n; ++i) {
+        ram_write_u32_off(ref, i * 4U, prog[i]);
+        ram_write_u32_off(jit, i * 4U, prog[i]);
+    }
+    for (unsigned g = 1U; g < 32U; ++g) ref->regs[g] = jit->regs[g] = 0ULL;
+    ref->regs[5]  = jit->regs[5]  = 0xDEADBEEF89ABCDEFULL;
+    ref->regs[6]  = jit->regs[6]  = 0xCAFEBABEF0000123ULL;
+    ref->regs[18] = jit->regs[18] = 0x0000000180004000ULL;
+
+    for (unsigned i = 0U; i + 1U < n; ++i) {
+        ref->pc = base + (uint64_t)i * 4ULL;
+        uint64_t npc = 0ULL, tc = 0ULL, tv = 0ULL;
+        int rc = execute_insn32(ref, prog[i], 4, &npc, &tc, &tv);
+        assert(rc == STEP_OK);
+    }
+    rv64_clint_live_t clint = {.jit_budget_base = n - 1U};
+    int64_t left = rv64_jit_run(jit, (int64_t)(n - 1U), &clint);
+    assert(left == 0);
+    assert(memcmp(ref->regs, jit->regs, sizeof(ref->regs)) == 0);
+
+    uint64_t rot_after = 0ULL, sa_after = 0ULL;
+    aerovm_jit_opt_pass_stats(rot_idx, &inv_dummy, &rot_after);
+    aerovm_jit_opt_pass_stats(sa_idx, &inv_dummy, &sa_after);
+    assert(rot_after >= rot_before + 3ULL);
+    assert(sa_after >= sa_before + 2ULL);
+
+    destroy_machine(rm);
+    destroy_machine(jm);
+}
+
 int main(void) {
     const uint64_t base = 0x80000000;
     aerovm_vm_core_t *m = create_machine(base, 1u << 20, 2);
@@ -3246,6 +3320,7 @@ int main(void) {
     check_cross_isa_tb_chaining_and_page_va();
     check_wave3_sha256_v2_and_res_store_fastpath();
     check_wave4_selective_inval_super_bloom_shared_kernel();
+    check_rv64i_ror32_and_zba_scaled_addr();
     printf("JIT directed fusion/SXTW/mem-widths + superpage prefill + SHA helpers + Wave-4 OK\n");
     destroy_machine(m);
     return 0;

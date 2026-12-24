@@ -37,7 +37,12 @@ static inline uint32_t jit_pass_run_fuse_rotate(aerovm_jit_opt_ctx_t *ctx, void 
                 const jit_insn_t *cb = &insns[k];
                 bool cw;
                 unsigned cf3;
-                if (!jit_decode_combine(cb, &cw, &cf3) || cw != s1.w) continue;
+                /* In RV64I (without Zbb), SLLIW sign-extends bit 31 and SRLIW (1..31)
+                 * zero-extends into [63:31] with disjoint set bits, so GCC/Clang combine
+                 * 32-bit rotates using 64-bit OR/XOR/ADD (0x33, cw == false) as well as
+                 * 32-bit ADDW (0x3B, cw == true). Only 64-bit shifts combined by a 32-bit
+                 * ADDW (!s1.w && cw) would truncate bits [63:32] and must be rejected. */
+                if (!jit_decode_combine(cb, &cw, &cf3) || (!s1.w && cw)) continue;
                 if (!cb->rd) continue;
                 bool ops_ok = (cb->rs1 == sh1->rd && cb->rs2 == sh2->rd) ||
                               (cb->rs1 == sh2->rd && cb->rs2 == sh1->rd);

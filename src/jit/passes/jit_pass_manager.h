@@ -173,9 +173,9 @@ static inline void jit_ensure_builtin_passes(void) {
         },
         {
             "fuse-scaled-addr",
-            "SLLI 32 + SRLI (32-k) + ADD -> zero-ext 32-bit scaled address (LEA / ADD UXTW)",
+            "SLLI32+SRLI / ZEXT.W / BSTRPICK.D + ADD/SHnADD/ALSL.D -> scaled UXTW address",
             220U,
-            AEROVM_JIT_TRAIT_IMM_SHIFT2 | AEROVM_JIT_TRAIT_LEN_GE_3,
+            AEROVM_JIT_TRAIT_SCALED_ADDR,
             AEROVM_JIT_CAP_ADDR_ZEXT,
             jit_pass_run_fuse_scaled_addr,
             NULL
@@ -245,6 +245,7 @@ static inline uint64_t jit_scan_tb_traits_fallback(const jit_insn_t *insns,
     uint32_t n_loads = 0U;
     uint32_t n_stores = 0U;
     uint32_t n_alu_imm = 0U;
+    bool has_zext_w = false;
 
     if (is_self_loop) traits |= AEROVM_JIT_TRAIT_SELF_LOOP;
     if (count >= 2U)  traits |= AEROVM_JIT_TRAIT_LEN_GE_2;
@@ -279,6 +280,7 @@ static inline uint64_t jit_scan_tb_traits_fallback(const jit_insn_t *insns,
         } else if (op == 0x3BU) {
             traits |= AEROVM_JIT_TRAIT_WORD_PROD;
             if (in->f7 == 0x01U && in->f3 == 0U) traits |= AEROVM_JIT_TRAIT_MUL;
+            else if (in->f7 == 0x04U && in->f3 == 0U && in->rs2 == 0U && in->jal_link_off == 0U) has_zext_w = true;
         } else if (op == 0x33U) {
             if (in->f7 == 0x01U && in->f3 == 0U) traits |= AEROVM_JIT_TRAIT_MUL;
         } else if (op == 0x37U) {
@@ -289,6 +291,7 @@ static inline uint64_t jit_scan_tb_traits_fallback(const jit_insn_t *insns,
     }
     if (n_imm_shifts >= 1U) traits |= AEROVM_JIT_TRAIT_IMM_SHIFT1;
     if (n_imm_shifts >= 2U) traits |= AEROVM_JIT_TRAIT_IMM_SHIFT2;
+    if ((n_imm_shifts >= 2U && count >= 3U) || (has_zext_w && count >= 2U)) traits |= AEROVM_JIT_TRAIT_SCALED_ADDR;
     if (n_loads >= 2U)      traits |= AEROVM_JIT_TRAIT_MULTI_LOAD;
     if (n_stores >= 2U)     traits |= AEROVM_JIT_TRAIT_MULTI_STORE;
     if (n_alu_imm >= 2U)    traits |= AEROVM_JIT_TRAIT_ALU_IMM2;
@@ -373,8 +376,7 @@ static inline void jit_run_opt_pipeline(const jit_insn_t *insns, uint32_t count,
             g_jit_pass_slots[3].hits += (uint64_t)h;
         }
         if (((cap_mask & AEROVM_JIT_CAP_ADDR_ZEXT) != 0ULL) &&
-            ((traits & (AEROVM_JIT_TRAIT_IMM_SHIFT2 | AEROVM_JIT_TRAIT_LEN_GE_3)) ==
-             (AEROVM_JIT_TRAIT_IMM_SHIFT2 | AEROVM_JIT_TRAIT_LEN_GE_3))) {
+            ((traits & AEROVM_JIT_TRAIT_SCALED_ADDR) != 0ULL)) {
             uint32_t h = jit_pass_run_fuse_scaled_addr(&ctx, NULL);
             g_jit_pass_slots[4].invocations++;
             g_jit_pass_slots[4].hits += (uint64_t)h;

@@ -477,6 +477,7 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
     uint32_t trait_loads = 0U;
     uint32_t trait_stores = 0U;
     uint32_t trait_alu_imm = 0U;
+    bool trait_has_zext_w = false;
     if (is_self_loop) tb_traits |= AEROVM_JIT_TRAIT_SELF_LOOP;
     if (count >= 2U)  tb_traits |= AEROVM_JIT_TRAIT_LEN_GE_2;
     if (count >= 3U)  tb_traits |= AEROVM_JIT_TRAIT_LEN_GE_3;
@@ -535,6 +536,7 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
                 if (in->rs2) gpr_score[in->rs2] += 2U;
                 if (in->rd)  { gpr_score[in->rd] += 2U; gpr_written[in->rd] = true; }
                 if (in->f7 == 0x01U && in->f3 == 0U) tb_traits |= AEROVM_JIT_TRAIT_MUL;
+                else if (in->f7 == 0x04U && in->f3 == 0U && in->rs2 == 0U && in->jal_link_off == 0U) trait_has_zext_w = true;
                 break;
             case 0x03U:
                 trait_loads++;
@@ -732,6 +734,7 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
 
     if (trait_imm_shifts >= 1U) tb_traits |= AEROVM_JIT_TRAIT_IMM_SHIFT1;
     if (trait_imm_shifts >= 2U) tb_traits |= AEROVM_JIT_TRAIT_IMM_SHIFT2;
+    if ((trait_imm_shifts >= 2U && count >= 3U) || (trait_has_zext_w && count >= 2U)) tb_traits |= AEROVM_JIT_TRAIT_SCALED_ADDR;
     if (trait_loads >= 2U)      tb_traits |= AEROVM_JIT_TRAIT_MULTI_LOAD;
     if (trait_stores >= 2U)     tb_traits |= AEROVM_JIT_TRAIT_MULTI_STORE;
     if (trait_alu_imm >= 2U)    tb_traits |= AEROVM_JIT_TRAIT_ALU_IMM2;
@@ -891,8 +894,10 @@ static bool jit_compile_tb_core(aerovm_cpu_t *ctx, uint64_t start_pc, uint64_t s
     __atomic_store_n(&jit->phys_ht_head[h], tid, __ATOMIC_RELEASE);
 
     jit->compiled_blocks++;
+    jit->total_compiled_blocks++;
     if (hart_jit != jit) {
         hart_jit->compiled_blocks++;
+        hart_jit->total_compiled_blocks++;
         hart_jit->tb_alloc_used = jit->tb_alloc_used;
         hart_jit->code_used = jit->code_used;
         hart_jit->flush_gen = __atomic_load_n(&jit->flush_gen, __ATOMIC_RELAXED);

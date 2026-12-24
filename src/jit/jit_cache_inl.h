@@ -1100,6 +1100,8 @@ static void rv64_jit_flush_shared_locked(aerovm_cpu_t *ctx) {
     if (m->smc_code_page_4k != NULL && m->smc_code_page_4k_len > 0U) {
         memset(m->smc_code_page_4k, 0, (size_t)m->smc_code_page_4k_len * sizeof(uint64_t));
     }
+    bool had_shared_code = (sh->compiled_blocks > 0 || sh->tb_alloc_used > 0U ||
+                            sh->code_used > sh->trampoline_end || sh->ss_code_used > 0U);
     sh->tb_alloc_used = 0U;
     sh->code_used = sh->trampoline_end;
     sh->ss_code_used = 0U;
@@ -1107,6 +1109,12 @@ static void rv64_jit_flush_shared_locked(aerovm_cpu_t *ctx) {
         memset(sh->ss_table, 0, RV_JIT_SS_SIZE * sizeof(rv64_ss_tb_t));
     }
     sh->compiled_blocks = 0;
+    if (had_shared_code) {
+        sh->cache_flush_count++;
+        if (ctx->jit != NULL && ctx->jit != sh) {
+            ctx->jit->cache_flush_count++;
+        }
+    }
     sh->ic_used = 0U;
     __atomic_add_fetch(&sh->flush_gen, 1ULL, __ATOMIC_RELEASE);
     __atomic_add_fetch(&sh->smc_gen, 1ULL, __ATOMIC_RELEASE);
@@ -1210,6 +1218,7 @@ static void rv64_jit_flush_body(aerovm_cpu_t *ctx) {
         memset(jit->cross_repatch_cnt, 0, jit->cross_repatch_len);
     }
     jit->compiled_blocks = 0;
+    jit->cache_flush_count++;
     jit->ic_used = 0U;
     jit->flush_gen++;
     jit->smc_gen++;
@@ -1285,4 +1294,16 @@ int32_t rv64_jit_compiled_blocks(const aerovm_cpu_t *ctx) {
     return ctx->jit->compiled_blocks;
 }
 
+uint64_t rv64_jit_total_compiled_blocks(const aerovm_cpu_t *ctx) {
+    if (ctx == NULL || ctx->jit == NULL) {
+        return 0ULL;
+    }
+    return ctx->jit->total_compiled_blocks;
+}
 
+uint64_t rv64_jit_cache_flushes(const aerovm_cpu_t *ctx) {
+    if (ctx == NULL || ctx->jit == NULL) {
+        return 0ULL;
+    }
+    return ctx->jit->cache_flush_count;
+}

@@ -174,18 +174,28 @@ static void cli_print_jit_backends(FILE *out) {
 
 void cli_print_jit_stats(FILE *out, const aerovm_machine_t *m) {
     const aerovm_jit_backend_t *act = aerovm_jit_active_backend();
-    int64_t total_tbs = 0;
+    int64_t resident_tbs = 0;
+    uint64_t cumulative_tbs = 0ULL;
+    uint64_t cache_flushes = 0ULL;
     uint64_t total_steps = 0ULL;
     if (m != NULL) {
         uint32_t nh_s = aerovm_num_harts(m);
         for (uint32_t h = 0U; h < nh_s; ++h) {
-            total_tbs += (int64_t)aerovm_jit_compiled_blocks(m, h);
+            resident_tbs += (int64_t)aerovm_jit_compiled_blocks(m, h);
+            cumulative_tbs += aerovm_jit_total_compiled_blocks(m, h);
+            cache_flushes += aerovm_jit_cache_flushes(m, h);
             total_steps += aerovm_jit_exec_steps(m, h);
         }
     }
-    fprintf(out, "=== JIT Pipeline Telemetry (backend=%s, compiled_tbs=%" PRId64 ", jit_steps=%" PRIu64 ") ===\n",
-            (act != NULL && act->name != NULL) ? act->name : "none",
-            total_tbs, total_steps);
+    if (cache_flushes > 0ULL) {
+        fprintf(out, "=== JIT Pipeline Telemetry (backend=%s, compiled_tbs=%" PRIu64 ", resident_tbs=%" PRId64 ", flushes=%" PRIu64 ", jit_steps=%" PRIu64 ") ===\n",
+                (act != NULL && act->name != NULL) ? act->name : "none",
+                cumulative_tbs, resident_tbs, cache_flushes, total_steps);
+    } else {
+        fprintf(out, "=== JIT Pipeline Telemetry (backend=%s, compiled_tbs=%" PRIu64 ", jit_steps=%" PRIu64 ") ===\n",
+                (act != NULL && act->name != NULL) ? act->name : "none",
+                cumulative_tbs > 0ULL ? cumulative_tbs : (uint64_t)resident_tbs, total_steps);
+    }
     size_t np = aerovm_jit_opt_pass_count();
     for (size_t i = 0U; i < np; ++i) {
         const aerovm_jit_opt_pass_t *p = aerovm_jit_opt_pass_at(i);

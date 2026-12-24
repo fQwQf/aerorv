@@ -1,0 +1,12 @@
+# Milk-V Duo (Sophgo CV1800B dual XuanTie C906 SoC)
+# Pair with `--plugin build/plugins/xthead_cv1800b.so` for XThead custom-0 ISA & DW Watchdog.
+name = milkv-duo
+description = Milk-V Duo Sophgo CV1800B dual-core XuanTie C906 SoC (64 MiB DDR + 64 KiB TPU SRAM, UART0 @ 0x04140000)
+harts = 2
+cpu = thead-c906
+ram_base = 0x80000000
+ram_size = 64M
+reset_vector = 0x80000000
+uart_base = 0x04140000
+features = plic,clint,uart,syscon,rtc
+sram = cv1800b-tpu-sram@0x0C000000:64K

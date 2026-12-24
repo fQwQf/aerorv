@@ -77,7 +77,7 @@ AEROVM_BIN := $(CORE_DIR)/aerovm
 CORE_CFLAGS := -O3 -fomit-frame-pointer -fno-math-errno $(UNWIND_FLAGS) -std=c11 -Wall -Wextra -pthread -fPIC $(INC_DIRS) $(LTO_FLAGS) $(EXTRA_CFLAGS)
 CORE_PLAT_CFLAGS := $(CORE_CFLAGS) $(GC_CFLAGS)
 
-.PHONY: all standalone core cli full-size minimal minimal-size test test-core test-minimal test-jit check-headers check-macos-hal install clean
+.PHONY: all standalone core cli full-size minimal minimal-size plugins check-budget test test-core test-minimal test-jit check-headers check-macos-hal install clean
 
 all: standalone
 
@@ -154,7 +154,28 @@ check-headers:
 		$(CC_LINUX) -fsyntax-only -std=c11 -Wall -Wextra $(INC_DIRS) $(EXTRA_CFLAGS) "$$h"; \
 	done; echo "STANDALONE_HEADERS_OK"
 
-test: check-headers test-core test-minimal test-jit check-macos-hal
+PLUGIN_XTHEAD_SO := $(CORE_DIR)/plugins/xthead_cv1800b.so
+
+plugins: $(PLUGIN_XTHEAD_SO)
+
+$(PLUGIN_XTHEAD_SO): plugins/xthead_cv1800b_plugin.c include/aerovm_plugin.h
+	@mkdir -p $(dir $@)
+	$(CC_LINUX) -O3 $(UNWIND_FLAGS) -std=c11 -Wall -Wextra -shared -fPIC -Iinclude $< -o $@
+
+check-budget: standalone full-size minimal minimal-size plugins
+	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	for pair in "$(AEROVM_BIN):1700000" "$(MIN_AEROVM_BIN):1400000" "$(FULL_OS_BIN):1100000" "$(TINY_AEROVM_BIN):850000"; do \
+		bin="$${pair%%:*}"; cap="$${pair#*:}"; \
+		cp "$$bin" "$$tmp/b"; strip "$$tmp/b"; sz=$$(wc -c < "$$tmp/b"); \
+		printf "  [budget] %-24s stripped=%8d B  (cap=%s B)\n" "$$bin" "$$sz" "$$cap"; \
+		test "$$sz" -le "$$cap"; \
+	done; \
+	if nm -u $(CORE_DIR)/aerovm_core.o $(CORE_DIR)/aerovm_jit.o | grep -qE 'aerovm_semihost_|aerovm_boot_|cli_qemu_'; then \
+		echo "ERROR: hot core/JIT object references cold platform/CLI symbols!" >&2; exit 1; \
+	fi; \
+	echo "CORE_MODULAR_BUDGET_OK"
+
+test: check-headers test-core test-minimal test-jit check-macos-hal check-budget
 
 test-core: core cli
 	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
@@ -176,6 +197,9 @@ test-core: core cli
 	"$$tmp/qemu_parity_test"; \
 	$(CC_LINUX) $(CORE_CFLAGS) tests/loongarch64_test.c $(AEROVM_LIB) -lm $(LIB_DL) -o "$$tmp/loongarch64_test"; \
 	"$$tmp/loongarch64_test" "$(AEROVM_BIN)"; \
+	$(CC_LINUX) -O3 $(UNWIND_FLAGS) -std=c11 -Wall -Wextra -shared -fPIC -Iinclude plugins/xthead_cv1800b_plugin.c -o "$$tmp/xthead_cv1800b.so"; \
+	$(CC_LINUX) $(CORE_CFLAGS) tests/modular_features_test.c $(AEROVM_LIB) -lm $(LIB_DL) -o "$$tmp/modular_features_test"; \
+	"$$tmp/modular_features_test" "$(AEROVM_BIN)" "$$tmp/xthead_cv1800b.so"; \
 	sh tests/run_core_cli_test.sh "$(AEROVM_BIN)"; \
 	echo "Core/CLI tests OK"
 
@@ -284,6 +308,9 @@ test-minimal: minimal minimal-size
 		"$$tmp/qemu_parity_test"; \
 		$(CC_LINUX) $(MIN_CFLAGS) tests/loongarch64_test.c "$$lib" $(MIN_LDFLAGS) -lm $(LIB_DL) -o "$$tmp/loongarch64_test"; \
 		"$$tmp/loongarch64_test" "$$cli_bin"; \
+		$(CC_LINUX) -O3 $(UNWIND_FLAGS) -std=c11 -Wall -Wextra -shared -fPIC -Iinclude plugins/xthead_cv1800b_plugin.c -o "$$tmp/xthead_cv1800b.so"; \
+		$(CC_LINUX) $(MIN_CFLAGS) tests/modular_features_test.c "$$lib" $(MIN_LDFLAGS) -lm $(LIB_DL) -o "$$tmp/modular_features_test"; \
+		"$$tmp/modular_features_test" "$$cli_bin" "$$tmp/xthead_cv1800b.so"; \
 		AEROVM_TEST_MINIMAL=1 sh tests/run_core_cli_test.sh "$$cli_bin"; \
 	done; \
 	echo "Minimal/Tiny Server VMM tests OK"

@@ -493,8 +493,10 @@ bool aerovm_load_board_manifest(const char *manifest_text, const char **out_boar
     if (manifest_text == NULL) return false;
 
     char name_buf[64] = {0};
-    char desc_buf[256] = "External declarative RISC-V board";
-    char cpu_buf[128] = "rv64gcv";
+    char desc_buf[256] = {0};
+    char cpu_buf[128] = {0};
+    bool has_desc = false;
+    bool has_cpu = false;
     char hart_cpus[AEROVM_BOARD_MAX_HART_PROFILES][128];
     memset(hart_cpus, 0, sizeof(hart_cpus));
     char aux_names[AEROVM_BOARD_MAX_MEM_REGIONS][64];
@@ -552,8 +554,10 @@ bool aerovm_load_board_manifest(const char *manifest_text, const char **out_boar
             if (!aerovm_parse_arch(val, &bd.arch)) return false;
         } else if (ext_streq_ci(key, "description") || ext_streq_ci(key, "desc")) {
             snprintf(desc_buf, sizeof(desc_buf), "%s", val);
+            has_desc = true;
         } else if (ext_streq_ci(key, "cpu") || ext_streq_ci(key, "default_cpu")) {
             snprintf(cpu_buf, sizeof(cpu_buf), "%s", val);
+            has_cpu = true;
         } else if (ext_streq_ci(key, "harts") || ext_streq_ci(key, "num_harts")) {
             uint64_t hv = 0ULL;
             if (!ext_parse_u64_size(val, &hv) || hv < 1ULL || hv > 8ULL) return false;
@@ -596,6 +600,15 @@ bool aerovm_load_board_manifest(const char *manifest_text, const char **out_boar
 
     if (name_buf[0] == '\0') return false;
     if (bd.reset_vector == UINT64_MAX) bd.reset_vector = bd.ram_base;
+    const bool is_la64_manifest = (bd.arch == AEROVM_ARCH_LOONGARCH64);
+    if (!has_desc) {
+        snprintf(desc_buf, sizeof(desc_buf), "%s",
+                 is_la64_manifest ? "External declarative LoongArch64 board"
+                                  : "External declarative RISC-V board");
+    }
+    if (!has_cpu) {
+        snprintf(cpu_buf, sizeof(cpu_buf), "%s", is_la64_manifest ? "la464" : "rv64gcv");
+    }
     bd.name = name_buf;
     bd.description = desc_buf;
     bd.default_cpu_profile = cpu_buf;

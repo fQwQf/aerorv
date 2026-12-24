@@ -2605,6 +2605,84 @@ static void test_la64_wave9_unified_ir_regalloc_pcalau_auxmem(void) {
     printf("LA64_WAVE9_UNIFIED_IR_REGALLOC_PCALAU_AUXMEM_OK\n");
 }
 
+
+static void test_la64_board_manifest_and_bstrpick_alsl_fusion(void) {
+    /* 1. Verify LoongArch64 declarative .board manifest defaults to "la464" instead of "rv64gcv" */
+    const char *bname = NULL;
+    const char *manifest =
+        "name = test-la64-manifest\n"
+        "arch = loongarch64\n"
+        "harts = 2\n"
+        "ram_base = 0x0\n"
+        "ram_size = 64M\n";
+    ASSERT_TRUE(aerovm_load_board_manifest(manifest, &bname));
+    ASSERT_TRUE(bname != NULL);
+    const aerovm_board_desc_t *bd = aerovm_board_find("test-la64-manifest");
+    ASSERT_TRUE(bd != NULL);
+    ASSERT_EQ64(bd->arch, AEROVM_ARCH_LOONGARCH64);
+    ASSERT_TRUE(bd->default_cpu_profile != NULL && strcmp(bd->default_cpu_profile, "la464") == 0);
+    ASSERT_TRUE(bd->description != NULL && strstr(bd->description, "LoongArch64") != NULL);
+
+    const aerovm_board_desc_t *ls = aerovm_board_find("loongson-3a5000");
+    if (ls != NULL) {
+        ASSERT_EQ64(ls->arch, AEROVM_ARCH_LOONGARCH64);
+        ASSERT_TRUE(ls->default_cpu_profile != NULL && strcmp(ls->default_cpu_profile, "la464") == 0);
+    }
+
+    /* 2. Verify BSTRPICK.D rd, rj, 31, 0 + ALSL.D / ADD.D fuses via Pass-1.5 fuse-scaled-addr */
+    size_t sa_idx = 0U;
+    for (size_t i = 0U; i < aerovm_jit_opt_pass_count(); ++i) {
+        const aerovm_jit_opt_pass_t *p = aerovm_jit_opt_pass_at(i);
+        if (strcmp(p->name, "fuse-scaled-addr") == 0) { sa_idx = i; break; }
+    }
+    uint64_t sa_before = 0ULL, inv_dummy = 0ULL;
+    aerovm_jit_opt_pass_stats(sa_idx, &inv_dummy, &sa_before);
+
+    const uint64_t base = 0x00200000ULL;
+    aerovm_machine_t *mj = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, 0ULL, 16ULL << 20, 1U);
+    aerovm_machine_t *mi = aerovm_create_arch(AEROVM_ARCH_LOONGARCH64, 0ULL, 16ULL << 20, 1U);
+    ASSERT_TRUE(mj != NULL && mi != NULL);
+    aerovm_set_jit_enabled(mj, true);
+    aerovm_set_jit_enabled(mi, false);
+
+    uint32_t prog[32];
+    size_t n = 0U;
+    n = emit_li64(prog, n, 4, 0x00400000ULL);           /* base */
+    n = emit_li64(prog, n, 5, 0xFEEDFACE80000010ULL);   /* dirty upper32 + negative bit31 u32 index */
+    /* bstrpick.d $r6, $r5, 31, 0 + alsl.d $r6, $r6, $r4, 2 -> base + (zext32($r5) << 3) */
+    prog[n++] = (0x003U << 22) | (31U << 16) | (5U << 5) | 6U;
+    prog[n++] = la_3r(0x005AU, 4U, 6U, 6U);
+    /* live-out guard: bstrpick.d $r5,$r5,31,0 + add.d $r8,$r4,$r5 (must keep $r5 upper32 zeroed at TB exit) */
+    prog[n++] = (0x003U << 22) | (31U << 16) | (5U << 5) | 5U;
+    prog[n++] = LA_ADD_D(8U, 4U, 5U);
+    /* in-place overwrite: bstrpick.d $r9,$r9,31,0 + add.d $r9,$r4,$r9 (fuses cleanly!) */
+    n = emit_li64(prog, n, 9, 0xCAFEBABE80000020ULL);
+    prog[n++] = (0x003U << 22) | (31U << 16) | (9U << 5) | 9U;
+    prog[n++] = LA_ADD_D(9U, 4U, 9U);
+    prog[n++] = LA_IDLE(0);
+
+    ASSERT_TRUE(aerovm_ram_write(mj, base, prog, n * 4U));
+    ASSERT_TRUE(aerovm_ram_write(mi, base, prog, n * 4U));
+    aerovm_reset(mj, 0U, base);
+    aerovm_reset(mi, 0U, base);
+
+    aerovm_slice_result_t rj, ri;
+    ASSERT_EQ64(aerovm_run_slice(mj, 0U, 1000, NULL, &rj), AEROVM_EXIT_WFI);
+    ASSERT_EQ64(aerovm_run_slice(mi, 0U, 1000, NULL, &ri), AEROVM_EXIT_WFI);
+    for (uint32_t r = 0U; r < 32U; ++r) {
+        ASSERT_EQ64(aerovm_get_reg(mj, 0U, r), aerovm_get_reg(mi, 0U, r));
+    }
+
+    uint64_t sa_after = 0ULL;
+    aerovm_jit_opt_pass_stats(sa_idx, &inv_dummy, &sa_after);
+    ASSERT_TRUE(sa_after >= sa_before + 2ULL);
+    ASSERT_TRUE(aerovm_jit_total_compiled_blocks(mj, 0U) >= 1ULL);
+
+    aerovm_destroy(mj);
+    aerovm_destroy(mi);
+    printf("LA64_BOARD_MANIFEST_AND_BSTRPICK_ALSL_FUSION_OK\n");
+}
+
 int main(int argc, char **argv) {
     const char *cli_bin = (argc > 1) ? argv[1] : NULL;
     test_la64_jit_differential_parity();
@@ -2619,6 +2697,7 @@ int main(int argc, char **argv) {
     test_la64_alsl_w_const_alias_regression();
     test_la64_simd_idioms_and_ldptr_stptr_bursts();
     test_la64_wave9_unified_ir_regalloc_pcalau_auxmem();
+    test_la64_board_manifest_and_bstrpick_alsl_fusion();
     printf("LOONGARCH64_FULL_SUITE_OK\n");
     return 0;
 }

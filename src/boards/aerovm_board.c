@@ -189,8 +189,11 @@ bool aerovm_register_board(const aerovm_board_desc_t *board) {
     }
     s->desc = *board;
     s->owned_name = board_strdup(board->name);
-    s->owned_desc = board_strdup(board->description ? board->description : "Custom RISC-V board");
-    s->owned_default_cpu = board_strdup(board->default_cpu_profile ? board->default_cpu_profile : "rv64gcv");
+    const bool is_la64 = (board->arch == AEROVM_ARCH_LOONGARCH64);
+    s->owned_desc = board_strdup(board->description ? board->description
+                                 : (is_la64 ? "Custom LoongArch64 board" : "Custom RISC-V board"));
+    s->owned_default_cpu = board_strdup(board->default_cpu_profile ? board->default_cpu_profile
+                                        : (is_la64 ? "la464" : "rv64gcv"));
     s->desc.name = s->owned_name;
     s->desc.description = s->owned_desc;
     s->desc.default_cpu_profile = s->owned_default_cpu;

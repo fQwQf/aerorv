@@ -332,3 +332,69 @@ uint32_t cli_edk2_fdt_flags(const cli_opts_t *o) {
     return f;
 }
 
+
+bool cli_apply_extra_loads(aerovm_machine_t *m, const cli_opts_t *opts) {
+    if (m == NULL || opts == NULL) return false;
+    for (int i = 0; i < opts->extra_load_count; ++i) {
+        const char *spec = opts->extra_load_specs[i];
+        if (spec == NULL || *spec == '\0') return false;
+        const char *at = strrchr(spec, '@');
+        bool has_addr = false;
+        uint64_t load_addr = 0ULL;
+        char path_buf[512];
+        const char *fpath = spec;
+        if (at != NULL && at != spec) {
+            errno = 0;
+            char *end = NULL;
+            unsigned long long av = strtoull(at + 1, &end, 0);
+            if (errno == 0 && end != (at + 1) && *end == '\0') {
+                size_t plen = (size_t)(at - spec);
+                if (plen >= sizeof(path_buf)) return false;
+                memcpy(path_buf, spec, plen);
+                path_buf[plen] = '\0';
+                fpath = path_buf;
+                load_addr = (uint64_t)av;
+                has_addr = true;
+            }
+        }
+        uint8_t *data = NULL;
+        size_t len = 0U;
+        if (!cli_read_image_maybe_gzip(fpath, &data, &len, NULL) || data == NULL) {
+            return false;
+        }
+        if (has_addr) {
+            if (len > 0U && !aerovm_ram_write(m, load_addr, data, len) &&
+                !aerovm_debug_mem_write(m, 0U, load_addr, data, len)) {
+                fprintf(stderr, "aerovm: --load %s failed to write %zu bytes at 0x%" PRIx64 "\n",
+                        fpath, len, load_addr);
+                free(data);
+                return false;
+            }
+        } else {
+            cli_elf_seg_t segs[CLI_MAX_ELF_PHDRS];
+            uint32_t sc = 0U;
+            uint64_t e = 0ULL, lo = 0ULL, hi = 0ULL;
+            if (!cli_parse_elf64(data, len, &e, segs, &sc, &lo, &hi, NULL)) {
+                fprintf(stderr, "aerovm: --load '%s' without @ADDR requires an ELF64 file\n", fpath);
+                free(data);
+                return false;
+            }
+            for (uint32_t s = 0U; s < sc; ++s) {
+                uint64_t dst = segs[s].paddr != 0ULL ? segs[s].paddr : segs[s].vaddr;
+                if (segs[s].filesz > 0ULL &&
+                    !aerovm_ram_write(m, dst, data + segs[s].offset, (size_t)segs[s].filesz)) {
+                    fprintf(stderr, "aerovm: --load ELF segment %u out of RAM bounds\n", s);
+                    free(data);
+                    return false;
+                }
+                if (segs[s].memsz > segs[s].filesz &&
+                    !aerovm_ram_zero(m, dst + segs[s].filesz, (size_t)(segs[s].memsz - segs[s].filesz))) {
+                    free(data);
+                    return false;
+                }
+            }
+        }
+        free(data);
+    }
+    return true;
+}

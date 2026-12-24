@@ -44,9 +44,15 @@ void cli_usage(FILE *out, const char *prog) {
         "  --bootargs S      bootargs string for --dtb / Linux boot\n"
         "  --virtio-blk N    number of VirtIO block slots (default: drive count)\n"
         "  --fdt-flags HEX   AEROVM_FDT_* feature bitmask for --dtb\n"
-        "Linux boot:\n"
+        "Firmware & Linux boot:\n"
+        "  --bios PATH       boot M-mode firmware (RustSBI/OpenSBI fw_jump/fw_dynamic, 'default', or 'none')\n"
+        "  --kernel-offset N offset from RAM base for flat --kernel with --bios (default 0x200000)\n"
+        "  --load FILE[@ADR] load auxiliary ELF64 or raw/gzip blob at physical ADDR\n"
+        "  --semihosting     enable zero-overhead trap-time RISC-V Semihosting on EBREAK\n"
+        "  --no-reboot       exit cleanly when guest requests system reboot\n"
+        "  --qemu-compat     accept QEMU single-dash CLI flags (-bios, -m, -smp, -nographic, ...)\n"
         "  --iso PATH        boot kernel image extracted from ISO9660 (/boot/Image)\n"
-        "  --kernel PATH     boot a raw RISC-V Linux Image/vmlinux ELF64\n"
+        "  --kernel PATH     boot a raw Linux Image/vmlinux ELF64 (or S-mode payload with --bios)\n"
         "  --linux           enable Linux boot mode (auto with --iso/--kernel)\n"
         "  --initrd PATH     optional initrd/initramfs image\n"
         "  --drive PATH      attach a VirtIO block drive; append ',ro' for read-only\n"
@@ -380,6 +386,9 @@ bool cli_parse_args(int argc, char **argv, cli_opts_t *o) {
         else if (strcmp(a, "--jit-list-backends") == 0) { cli_print_jit_backends(stdout); exit(0); }
         else if (strcmp(a, "--jit-stats") == 0) { o->jit_stats = true; }
         else if (strcmp(a, "--supervisor") == 0) { o->supervisor_mode = true; }
+        else if (strcmp(a, "--no-reboot") == 0) { o->no_reboot = true; }
+        else if (strcmp(a, "--semihosting") == 0) { o->semihosting = true; }
+        else if (strcmp(a, "--qemu-compat") == 0) { /* handled by cli_qemu_translate_argv */ }
         else if (strcmp(a, "-s") == 0) { o->gdb_enabled = true; snprintf(o->gdb_host, sizeof(o->gdb_host), "127.0.0.1"); o->gdb_port = 1234U; }
         else if (strcmp(a, "-S") == 0 || strcmp(a, "--freeze") == 0) { o->gdb_freeze = true; }
         else if (strcmp(a, "-v") == 0 || strcmp(a, "-V") == 0 || strcmp(a, "--version") == 0) {
@@ -392,6 +401,8 @@ bool cli_parse_args(int argc, char **argv, cli_opts_t *o) {
                  strcmp(a, "--uart") == 0 || strcmp(a, "--dtb") == 0 ||
                  strcmp(a, "--bootargs") == 0 || strcmp(a, "--harts") == 0 ||
                  strcmp(a, "--virtio-blk") == 0 || strcmp(a, "--fdt-flags") == 0 ||
+                 strcmp(a, "--bios") == 0 || strcmp(a, "--kernel-offset") == 0 ||
+                 strcmp(a, "--load") == 0 || strcmp(a, "--semihosting-cmdline") == 0 ||
                  strcmp(a, "--iso") == 0 || strcmp(a, "--kernel") == 0 ||
                  strcmp(a, "--initrd") == 0 || strcmp(a, "--drive") == 0 ||
                  strcmp(a, "--clint-ticks") == 0 || strcmp(a, "--fb") == 0 ||
@@ -432,6 +443,31 @@ bool cli_parse_args(int argc, char **argv, cli_opts_t *o) {
             } else if (strcmp(a, "--fdt-flags") == 0) {
                 uint64_t fv = 0; if (!parse_u64(v, &fv) || fv > 0xFFFFFFFFULL) return false;
                 o->fdt_flags = (uint32_t)fv;
+            } else if (strcmp(a, "--bios") == 0) {
+                if (strcmp(v, "default") == 0 || strcmp(v, "builtin") == 0) {
+                    o->bios_path = NULL;
+                    o->bios_mode = false;
+                    o->bios_none = false;
+                } else if (strcmp(v, "none") == 0) {
+                    o->bios_path = NULL;
+                    o->bios_mode = false;
+                    o->bios_none = true;
+                } else {
+                    o->bios_path = v;
+                    o->bios_mode = true;
+                    o->bios_none = false;
+                }
+            } else if (strcmp(a, "--kernel-offset") == 0) {
+                if (!parse_u64(v, &o->kernel_offset)) return false;
+            } else if (strcmp(a, "--load") == 0) {
+                if (o->extra_load_count >= CLI_MAX_EXTRA_LOADS) {
+                    fprintf(stderr, "aerovm: too many --load options\n");
+                    return false;
+                }
+                o->extra_load_specs[o->extra_load_count++] = v;
+            } else if (strcmp(a, "--semihosting-cmdline") == 0) {
+                o->semihosting = true;
+                o->semihosting_cmdline = v;
             } else if (strcmp(a, "--iso") == 0) { o->iso_path = v; o->linux_mode = true; }
             else if (strcmp(a, "--kernel") == 0) { o->kernel_path = v; o->linux_mode = true; }
             else if (strcmp(a, "--initrd") == 0) o->initrd_path = v;
@@ -647,6 +683,9 @@ bool cli_parse_args(int argc, char **argv, cli_opts_t *o) {
         if ((o->dtb_board.features & AEROVM_BOARD_FEAT_DMA) != 0U) o->dma_enabled = true;
         if ((o->dtb_board.features & AEROVM_BOARD_FEAT_PCI) != 0U) o->pci_enabled = true;
     } else if (o->machine_name != NULL) {
+        if (o->arch_explicit && o->arch == AEROVM_ARCH_LOONGARCH64 && strcmp(o->machine_name, "virt") == 0) {
+            o->machine_name = "loongarch-virt";
+        }
         const aerovm_board_desc_t *bd = aerovm_board_find(o->machine_name);
         if (bd == NULL) {
             fprintf(stderr, "aerovm: unknown board '%s' (use --list-machines)\n", o->machine_name);
@@ -695,6 +734,18 @@ bool cli_parse_args(int argc, char **argv, cli_opts_t *o) {
             o->drive_count++;
             o->iso_path = NULL;
         }
+    } else if (o->bios_none && o->kernel_path != NULL && o->path == NULL) {
+        /* QEMU `-bios none -kernel fw.elf`: boot `-kernel` directly in M-mode with Host SBI disabled */
+        o->path = o->kernel_path;
+        o->kernel_path = NULL;
+        o->linux_mode = false;
+        if (!o->wfi_wait_set) o->wfi_wait = false;
+    } else if (o->bios_mode) {
+        o->linux_mode = false;
+        if (!o->ram_explicit) o->ram_size = CLI_LINUX_RAM;
+        if (!o->max_steps_explicit) o->max_steps = 2000000000LL;
+        if (!o->wfi_wait_set) o->wfi_wait = true;
+        if (o->clint_ticks == 256 && !o->clint_ticks_explicit) o->clint_ticks = 128;
     } else if (o->linux_mode) {
         if (!o->ram_explicit) o->ram_size = CLI_LINUX_RAM;
         if (!o->max_steps_explicit) o->max_steps = 2000000000LL;
@@ -706,7 +757,7 @@ bool cli_parse_args(int argc, char **argv, cli_opts_t *o) {
     if (!o->interactive_set) {
 #if !defined(_WIN32)
         o->interactive = isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) &&
-                         (o->linux_mode || o->edk2_mode);
+                         (o->linux_mode || o->bios_mode || o->edk2_mode);
 #else
         o->interactive = false;
 #endif
@@ -717,7 +768,7 @@ bool cli_parse_args(int argc, char **argv, cli_opts_t *o) {
     }
     if (o->clint_ticks_explicit) o->wallclock = false;
     else if (!o->wallclock_set) o->wallclock = o->edk2_mode || o->interactive || (o->num_harts > 1U);
-    if (o->path == NULL && o->dtb_path == NULL && !o->linux_mode && !o->edk2_mode &&
+    if (o->path == NULL && o->dtb_path == NULL && !o->linux_mode && !o->bios_mode && !o->edk2_mode &&
         o->disk_info_path == NULL && o->iso_list_path == NULL && o->snapshot_load_path == NULL) {
         fprintf(stderr, "aerovm: missing input file\n");
         return false;

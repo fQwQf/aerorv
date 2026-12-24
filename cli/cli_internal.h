@@ -39,6 +39,7 @@
 #define CLI_MAX_AUX_MEM 4
 #define CLI_MAX_FS_SHARES 4
 #define CLI_MAX_HOSTFWD 16
+#define CLI_MAX_EXTRA_LOADS 8
 
 typedef struct {
     uint64_t base;
@@ -71,10 +72,19 @@ typedef struct {
     uint32_t num_harts;
     uint32_t fdt_flags;
     int32_t virtio_blk_count;
+    const char *bios_path;
     const char *iso_path;
     const char *kernel_path;
     const char *initrd_path;
+    uint64_t kernel_offset;
+    bool bios_mode;
+    bool bios_none;
     bool linux_mode;
+    bool no_reboot;
+    bool semihosting;
+    const char *semihosting_cmdline;
+    int extra_load_count;
+    const char *extra_load_specs[CLI_MAX_EXTRA_LOADS];
     const char *drive_paths[CLI_MAX_DRIVES];
     bool drive_ro[CLI_MAX_DRIVES];
     int drive_count;
@@ -182,6 +192,10 @@ typedef struct cli_host_poll_ctx {
 #endif
 } cli_host_poll_ctx_t;
 
+/* cli_qemu_shim.c */
+bool cli_qemu_translate_argv(int argc, char **argv, int *out_argc, char ***out_argv);
+void cli_qemu_free_argv(void);
+
 /* cli_args.c */
 void cli_usage(FILE *out, const char *prog);
 bool cli_parse_args(int argc, char **argv, cli_opts_t *o);
@@ -201,6 +215,7 @@ uint32_t cli_edk2_fdt_flags(const cli_opts_t *o);
 bool cli_write_dtb_file(const cli_opts_t *opts);
 bool cli_pflash_load_file(aerovm_pflash_t *pf, const char *path, uint32_t ff_region_end);
 bool cli_pflash_save_file(const aerovm_pflash_t *pf, const char *path);
+bool cli_apply_extra_loads(aerovm_machine_t *m, const cli_opts_t *opts);
 #if !defined(AEROVM_MINIMAL)
 bool cli_write_fb_ppm(const char *path, aerovm_framebuffer_t *fb);
 #endif

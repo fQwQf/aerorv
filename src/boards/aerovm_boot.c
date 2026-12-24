@@ -371,6 +371,267 @@ bool aerovm_boot_linux_image(aerovm_machine_t *machine, uint32_t hart,
     return ok;
 }
 
+static const uint8_t *boot_maybe_gunzip_zimg(const void *raw_in, size_t raw_len,
+                                              size_t *out_len, uint8_t **out_owned) {
+    *out_owned = NULL;
+    const uint8_t *buf = (const uint8_t *)raw_in;
+    *out_len = raw_len;
+    if (buf != NULL && raw_len >= 0x28U && buf[0] == 'M' && buf[1] == 'Z' &&
+        memcmp(buf + 4, "zimg", 4) == 0 && memcmp(buf + 0x18, "gzip", 4) == 0) {
+        uint32_t pay_off = rd32(buf + 0x08);
+        uint32_t pay_len = rd32(buf + 0x0C);
+        if (pay_off < raw_len && pay_len > 0U && pay_len <= raw_len - pay_off) {
+            size_t dec_len = 0U;
+            uint8_t *dec = aerovm_gzip_decompress(buf + pay_off, pay_len, &dec_len);
+            if (dec != NULL && dec_len >= 64U) {
+                *out_owned = dec;
+                *out_len = dec_len;
+                return dec;
+            }
+            free(dec);
+        }
+    }
+    return buf;
+}
+
+static bool boot_load_elf64_segments(aerovm_machine_t *machine, const uint8_t *img, size_t img_len,
+                                      uint64_t ram_base, uint64_t ram_end,
+                                      uint64_t forbid_lo, uint64_t forbid_hi,
+                                      uint64_t *out_entry, uint64_t *out_max_end) {
+    if (img_len < 64U || img[0] != 0x7f || img[1] != 'E' || img[2] != 'L' || img[3] != 'F') return false;
+    uint16_t em = rd16(img + 18);
+    if (img[4] != 2U || img[5] != 1U || (em != ELF_EM_RISCV && em != ELF_EM_LOONGARCH)) return false;
+    uint64_t e_entry = rd64(img + 24);
+    uint64_t phoff = rd64(img + 32);
+    uint16_t phentsize = rd16(img + 54);
+    uint16_t phnum = rd16(img + 56);
+    if (phentsize < 56U || phnum == 0U) return false;
+    uint64_t entry_pc = e_entry;
+    uint64_t max_end = ram_base;
+    bool loaded_any = false;
+    for (uint16_t i = 0U; i < phnum; ++i) {
+        uint64_t pos = phoff + (uint64_t)i * phentsize;
+        if (pos > img_len || img_len - pos < 56U) return false;
+        const uint8_t *ph = img + pos;
+        if (rd32(ph) != 1U) continue;
+        uint64_t off = rd64(ph + 8);
+        uint64_t vaddr = rd64(ph + 16);
+        uint64_t paddr = rd64(ph + 24);
+        uint64_t filesz = rd64(ph + 32);
+        uint64_t memsz = rd64(ph + 40);
+        if (memsz < filesz || off > img_len || filesz > img_len - off) return false;
+        if (memsz == 0ULL) continue;
+        uint64_t target = paddr != 0ULL ? paddr : vaddr;
+        /* Normalize high-half kernel virtual addresses (e.g. 0xffffffc080200000) when paddr==vaddr */
+        if ((target < ram_base || target >= ram_end) && (target >> 32) >= 0xFFFFFFFFULL) {
+            uint64_t cand = (target & 0xFFFFFFFFULL);
+            if (cand >= ram_base && cand < ram_end) target = cand;
+        }
+        if (forbid_hi > forbid_lo && target < forbid_hi && target + memsz > forbid_lo) return false;
+        if (filesz > 0ULL && !aerovm_ram_write(machine, target, img + off, (size_t)filesz)) return false;
+        if (memsz > filesz && !aerovm_ram_zero(machine, target + filesz, (size_t)(memsz - filesz))) return false;
+        if (target >= ram_base && target < ram_end && target + memsz > max_end) {
+            max_end = target + memsz;
+        }
+        if (e_entry >= vaddr && e_entry - vaddr < memsz) {
+            entry_pc = target + (e_entry - vaddr);
+        } else if (paddr != 0ULL && e_entry >= paddr && e_entry - paddr < memsz) {
+            entry_pc = target + (e_entry - paddr);
+        }
+        loaded_any = true;
+    }
+    if (!loaded_any) return false;
+    *out_entry = entry_pc;
+    *out_max_end = max_end;
+    return true;
+}
+
+bool aerovm_boot_firmware_chain(aerovm_machine_t *machine, uint32_t boot_hart,
+                                 const aerovm_firmware_boot_config_t *cfg,
+                                 aerovm_firmware_boot_result_t *out) {
+    if (out != NULL) memset(out, 0, sizeof(*out));
+    if (machine == NULL || cfg == NULL || cfg->bios == NULL || cfg->bios_len == 0U) return false;
+    uint32_t total_harts = aerovm_num_harts(machine);
+    if (total_harts == 0U || boot_hart >= total_harts) return false;
+
+    uint64_t ram_base = aerovm_ram_base(machine);
+    uint64_t ram_size = aerovm_ram_size(machine);
+    uint64_t ram_end = ram_base + ram_size;
+    if (ram_size < 4ULL * PAGE_SIZE) return false;
+    if (cfg->clear_ram) aerovm_ram_clear(machine);
+
+    uint8_t *bios_owned = NULL;
+    size_t bios_len = 0U;
+    const uint8_t *bios = boot_maybe_gunzip_zimg(cfg->bios, cfg->bios_len, &bios_len, &bios_owned);
+
+    uint64_t bios_entry = ram_base;
+    uint64_t bios_end = ram_base;
+    bool bios_is_elf = (bios_len >= 64U && bios[0] == 0x7f && bios[1] == 'E' &&
+                        bios[2] == 'L' && bios[3] == 'F');
+    if (bios_is_elf) {
+        if (!boot_load_elf64_segments(machine, bios, bios_len, ram_base, ram_end,
+                                      0ULL, 0ULL, &bios_entry, &bios_end)) {
+            free(bios_owned);
+            return false;
+        }
+    } else {
+        if ((uint64_t)bios_len > ram_size || !aerovm_ram_write(machine, ram_base, bios, bios_len)) {
+            free(bios_owned);
+            return false;
+        }
+        bios_entry = ram_base;
+        bios_end = ram_base + (uint64_t)bios_len;
+    }
+    free(bios_owned);
+
+    uint64_t def_k_off = cfg->kernel_load_offset != 0ULL ? cfg->kernel_load_offset : 0x200000ULL;
+    uint64_t kernel_entry = ram_base + def_k_off;
+    uint64_t payload_end = bios_end;
+
+    if (cfg->kernel != NULL && cfg->kernel_len > 0U) {
+        uint8_t *kern_owned = NULL;
+        size_t klen = 0U;
+        const uint8_t *kern = boot_maybe_gunzip_zimg(cfg->kernel, cfg->kernel_len, &klen, &kern_owned);
+        bool k_is_elf = (klen >= 64U && kern[0] == 0x7f && kern[1] == 'E' &&
+                         kern[2] == 'L' && kern[3] == 'F');
+        uint64_t forbid_lo = (bios_end > ram_base) ? ram_base : 0ULL;
+        uint64_t forbid_hi = (bios_end > ram_base) ? bios_end : 0ULL;
+        if (k_is_elf) {
+            uint64_t k_max = payload_end;
+            if (!boot_load_elf64_segments(machine, kern, klen, ram_base, ram_end,
+                                          forbid_lo, forbid_hi, &kernel_entry, &k_max)) {
+                free(kern_owned);
+                return false;
+            }
+            if (k_max > payload_end) payload_end = k_max;
+        } else {
+            bool rv_img = (klen >= 64U && memcmp(kern + 0x30, "RISCV\0\0\0", 8) == 0) ||
+                          (klen >= 0x3CU && memcmp(kern + 0x38, "RSC\x05", 4) == 0);
+            uint64_t load_off = def_k_off;
+            uint64_t footprint = (uint64_t)klen;
+            if (rv_img) {
+                if (cfg->kernel_load_offset == 0ULL) {
+                    uint64_t hdr_off = rd64(kern + 0x08);
+                    load_off = (hdr_off != 0ULL) ? hdr_off : 0x200000ULL;
+                }
+                uint64_t img_sz = rd64(kern + 0x10);
+                if (img_sz > footprint) footprint = img_sz;
+            }
+            if (load_off >= ram_size) { free(kern_owned); return false; }
+            uint64_t load_addr = ram_base + load_off;
+            if ((forbid_hi > forbid_lo && load_addr < forbid_hi) || footprint > ram_end - load_addr) {
+                free(kern_owned);
+                return false;
+            }
+            if (!aerovm_ram_write(machine, load_addr, kern, klen)) {
+                free(kern_owned);
+                return false;
+            }
+            if (footprint > (uint64_t)klen &&
+                !aerovm_ram_zero(machine, load_addr + (uint64_t)klen, (size_t)(footprint - (uint64_t)klen))) {
+                free(kern_owned);
+                return false;
+            }
+            kernel_entry = load_addr;
+            if (load_addr + footprint > payload_end) payload_end = load_addr + footprint;
+        }
+        free(kern_owned);
+    }
+
+    uint32_t num_harts = cfg->num_harts ? cfg->num_harts : total_harts;
+    if (num_harts < 1U) num_harts = 1U;
+    if (num_harts > 64U) num_harts = 64U;
+    bool has_initrd = (cfg->initrd != NULL && cfg->initrd_len > 0U);
+
+    aerovm_fdt_config_t fdt;
+    memset(&fdt, 0, sizeof(fdt));
+    fdt.ram_base = ram_base;
+    fdt.ram_size = ram_size;
+    fdt.initrd_start = has_initrd ? ram_base : 0ULL;
+    fdt.initrd_end = has_initrd ? ram_base + 1ULL : 0ULL;
+    fdt.bootargs = cfg->bootargs;
+    fdt.virtio_blk_count = cfg->virtio_blk_count;
+    fdt.flags = cfg->fdt_flags;
+    fdt.framebuffer_base = cfg->framebuffer_base;
+    fdt.framebuffer_width = cfg->framebuffer_width;
+    fdt.framebuffer_height = cfg->framebuffer_height;
+    fdt.num_harts = num_harts;
+    fdt.rng_seed = cfg->rng_seed;
+
+    size_t probe_len = 0U;
+    uint8_t *probe = aerovm_fdt_build_for_machine(machine, &fdt, &probe_len);
+    if (probe == NULL) return false;
+    free(probe);
+
+    uint64_t dtb_reserve = align_up((uint64_t)probe_len, PAGE_SIZE);
+    if (dtb_reserve + PAGE_SIZE >= ram_size) return false;
+    uint64_t dtb_addr = align_down(ram_end - dtb_reserve, PAGE_SIZE);
+    uint64_t fw_dyn_addr = dtb_addr - PAGE_SIZE;
+
+    uint64_t initrd_start = 0ULL, initrd_end = 0ULL;
+    if (has_initrd) {
+        uint64_t ilen = (uint64_t)cfg->initrd_len;
+        uint64_t ipadded = align_up(ilen, PAGE_SIZE);
+        if (ipadded > fw_dyn_addr - ram_base) return false;
+        initrd_start = align_down(fw_dyn_addr - ipadded, PAGE_SIZE);
+        initrd_end = initrd_start + ilen;
+        if (initrd_start < payload_end) return false;
+        fdt.initrd_start = initrd_start;
+        fdt.initrd_end = initrd_end;
+    } else if (fw_dyn_addr < payload_end) {
+        return false;
+    }
+
+    size_t dtb_len = 0U;
+    uint8_t *dtb = aerovm_fdt_build_for_machine(machine, &fdt, &dtb_len);
+    if (dtb == NULL) return false;
+    if ((uint64_t)dtb_len > ram_end - dtb_addr) { free(dtb); return false; }
+    if (has_initrd && !aerovm_ram_write(machine, initrd_start, cfg->initrd, cfg->initrd_len)) {
+        free(dtb);
+        return false;
+    }
+    if (!aerovm_ram_write(machine, dtb_addr, dtb, dtb_len)) {
+        free(dtb);
+        return false;
+    }
+    free(dtb);
+
+    /* Populate OpenSBI / RustSBI standard `struct fw_dynamic_info` (48 bytes) at `fw_dyn_addr` */
+    uint8_t dyn[48];
+    memset(dyn, 0, sizeof(dyn));
+    wr64(dyn + 0x00, AEROVM_FW_DYNAMIC_INFO_MAGIC);
+    wr64(dyn + 0x08, AEROVM_FW_DYNAMIC_INFO_VERSION);
+    wr64(dyn + 0x10, kernel_entry);
+    wr64(dyn + 0x18, AEROVM_FW_DYNAMIC_NEXT_MODE_S);
+    wr64(dyn + 0x20, 0ULL);
+    wr64(dyn + 0x28, (uint64_t)boot_hart);
+    if (!aerovm_ram_write(machine, fw_dyn_addr, dyn, sizeof(dyn))) return false;
+
+    /* Reset all harts into M-mode (`host_sbi_enabled = 0`) with a0=hartid, a1=dtb, a2=fw_dynamic */
+    for (uint32_t h = 0U; h < total_harts; ++h) {
+        aerovm_reset(machine, h, bios_entry);
+        aerovm_set_privilege(machine, h, 3); /* M-mode */
+        aerovm_set_reg(machine, h, 10U, (uint64_t)h);
+        aerovm_set_reg(machine, h, 11U, dtb_addr);
+        aerovm_set_reg(machine, h, 12U, fw_dyn_addr);
+        aerovm_set_hart_state(machine, h, (h < num_harts) ? 2 : 1);
+    }
+    aerovm_set_host_sbi_enabled(machine, false);
+
+    if (out != NULL) {
+        out->bios_entry_pc = bios_entry;
+        out->bios_end = bios_end;
+        out->kernel_entry_pc = kernel_entry;
+        out->kernel_end = payload_end;
+        out->dtb_addr = dtb_addr;
+        out->fw_dynamic_addr = fw_dyn_addr;
+        out->initrd_start = initrd_start;
+        out->initrd_end = initrd_end;
+    }
+    return true;
+}
+
+
 /* Minimal ISO9660 file reader (used by the standalone client to locate /boot/Image). */
 typedef struct iso_ctx {
     FILE *f;

@@ -1088,6 +1088,47 @@ typedef struct aerovm_linux_boot_result {
 bool aerovm_boot_linux_image(aerovm_machine_t *machine, uint32_t hart,
                               const aerovm_linux_boot_config_t *config,
                               aerovm_linux_boot_result_t *out_result);
+
+/* --- Cold-Path M-Mode Firmware Chain Loader (--bios: RustSBI / OpenSBI fw_jump & fw_dynamic) --- */
+#define AEROVM_FW_DYNAMIC_INFO_MAGIC   0x4942534FULL /* 'OSBI' */
+#define AEROVM_FW_DYNAMIC_INFO_VERSION 2ULL
+#define AEROVM_FW_DYNAMIC_NEXT_MODE_U  0ULL
+#define AEROVM_FW_DYNAMIC_NEXT_MODE_S  1ULL
+#define AEROVM_FW_DYNAMIC_NEXT_MODE_M  3ULL
+
+typedef struct aerovm_firmware_boot_config {
+    const void *bios;            /* Required: M-mode firmware (ELF64, raw .bin, or zimg) */
+    size_t bios_len;
+    const void *kernel;          /* Optional: S-mode payload (ELF64, Linux Image/zboot, or raw .bin) */
+    size_t kernel_len;
+    uint64_t kernel_load_offset; /* Offset from ram_base for raw/default kernel (0 => 0x200000) */
+    const void *initrd;          /* Optional initrd/initramfs */
+    size_t initrd_len;
+    const char *bootargs;
+    int32_t virtio_blk_count;
+    uint32_t fdt_flags;          /* AEROVM_FDT_* */
+    uint64_t framebuffer_base;
+    uint32_t framebuffer_width;
+    uint32_t framebuffer_height;
+    uint32_t num_harts;          /* 0 => machine hart count */
+    bool clear_ram;
+    const uint8_t *rng_seed;
+} aerovm_firmware_boot_config_t;
+
+typedef struct aerovm_firmware_boot_result {
+    uint64_t bios_entry_pc;
+    uint64_t bios_end;
+    uint64_t kernel_entry_pc;
+    uint64_t kernel_end;
+    uint64_t dtb_addr;
+    uint64_t fw_dynamic_addr;
+    uint64_t initrd_start;
+    uint64_t initrd_end;
+} aerovm_firmware_boot_result_t;
+
+bool aerovm_boot_firmware_chain(aerovm_machine_t *machine, uint32_t boot_hart,
+                                 const aerovm_firmware_boot_config_t *config,
+                                 aerovm_firmware_boot_result_t *out_result);
 /* Extract a file (case-insensitive, ';1' suffix tolerated) from an ISO9660 image.
  * Returns a malloc'd buffer (caller frees) or NULL. */
 uint8_t *aerovm_iso9660_read_file(const char *iso_path, const char *iso_file, size_t *out_len);

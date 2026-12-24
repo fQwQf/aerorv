@@ -2,8 +2,11 @@
 #include "cli_internal.h"
 
 int main(int argc, char **argv) {
+    int eff_argc = argc;
+    char **eff_argv = argv;
+    if (!cli_qemu_translate_argv(argc, argv, &eff_argc, &eff_argv)) return 2;
     cli_opts_t opts;
-    if (!cli_parse_args(argc, argv, &opts)) { cli_usage(stderr, argv[0]); return 2; }
+    if (!cli_parse_args(eff_argc, eff_argv, &opts)) { cli_usage(stderr, argv[0]); return 2; }
     if (opts.disk_info_path != NULL) {
         aerovm_disk_image_info_t info;
         if (!aerovm_disk_image_probe(opts.disk_info_path, &info)) {
@@ -25,8 +28,10 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (opts.dtb_path != NULL && !cli_write_dtb_file(&opts)) return 2;
-    if (opts.path == NULL && !opts.linux_mode && !opts.edk2_mode && opts.snapshot_load_path == NULL) return 0;
+    if (opts.path == NULL && !opts.linux_mode && !opts.bios_mode && !opts.edk2_mode && opts.snapshot_load_path == NULL) return 0;
 
+    uint8_t *bios_img = NULL;
+    size_t bios_len = 0;
     uint8_t *kernel = NULL, *initrd = NULL;
     size_t kernel_len = 0, initrd_len = 0;
     uint8_t *file = NULL;
@@ -37,7 +42,32 @@ int main(int argc, char **argv) {
     bool use_elf = false;
 
     if (opts.snapshot_load_path == NULL && !opts.edk2_mode) {
-    if (opts.linux_mode) {
+    if (opts.bios_mode) {
+        if (!cli_read_image_maybe_gzip(opts.bios_path, &bios_img, &bios_len, NULL) || bios_img == NULL) {
+            return 2;
+        }
+        if (opts.kernel_path != NULL) {
+            if (!cli_read_image_maybe_gzip(opts.kernel_path, &kernel, &kernel_len, NULL) || kernel == NULL) {
+                free(bios_img);
+                return 2;
+            }
+        } else if (opts.iso_path != NULL) {
+            kernel = aerovm_iso9660_read_file(opts.iso_path, "/boot/Image", &kernel_len);
+            if (kernel == NULL) kernel = aerovm_iso9660_read_file(opts.iso_path, "/boot/Image.gz", &kernel_len);
+            if (kernel == NULL) {
+                fprintf(stderr, "aerovm: could not extract /boot/Image from %s\n", opts.iso_path);
+                free(bios_img);
+                return 2;
+            }
+        }
+        if (opts.initrd_path != NULL) {
+            if (!cli_read_image_maybe_gzip(opts.initrd_path, &initrd, &initrd_len, NULL) || initrd == NULL) {
+                free(bios_img);
+                free(kernel);
+                return 2;
+            }
+        }
+    } else if (opts.linux_mode) {
         if (opts.kernel_path != NULL) {
             if (!cli_read_image_maybe_gzip(opts.kernel_path, &kernel, &kernel_len, NULL)) kernel = NULL;
         } else {
@@ -141,7 +171,7 @@ int main(int argc, char **argv) {
     if (m == NULL) {
         fprintf(stderr, "aerovm: failed to allocate guest RAM (base=%016" PRIx64 " size=%" PRIu64 ")\n",
                 opts.base, opts.ram_size);
-        free(file); free(kernel); free(initrd);
+        free(bios_img); free(file); free(kernel); free(initrd);
         return 2;
     }
     if (opts.sbi_id_set) { aerovm_set_sbi_identity(m, opts.sbi_impl_id, 0ULL); }
@@ -177,7 +207,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!opts.linux_mode && !opts.edk2_mode && opts.snapshot_load_path == NULL) {
+    if (!opts.linux_mode && !opts.bios_mode && !opts.edk2_mode && opts.snapshot_load_path == NULL) {
         bool load_ok = true;
         if (use_elf) {
             for (uint32_t i = 0U; i < seg_count && load_ok; ++i) {
@@ -657,7 +687,7 @@ int main(int argc, char **argv) {
             }
         } else {
             aerovm_control_reset(ctl, opts.entry);
-            if (boot_cycle > 0U && !opts.linux_mode && !opts.edk2_mode) {
+            if (boot_cycle > 0U && !opts.linux_mode && !opts.bios_mode && !opts.edk2_mode) {
                 aerovm_ram_clear(m);
                 bool load_ok = true;
                 if (use_elf) {
@@ -687,13 +717,13 @@ int main(int argc, char **argv) {
                     break;
                 }
             }
-            if (opts.supervisor_mode && !opts.linux_mode && !opts.edk2_mode) {
+            if (opts.supervisor_mode && !opts.linux_mode && !opts.bios_mode && !opts.edk2_mode) {
                 aerovm_boot_supervisor(m, 0U, opts.entry, 0ULL);
                 aerovm_set_hart_state(m, 0U, 2);
                 for (uint32_t hh = 1U; hh < opts.num_harts; ++hh) {
                     aerovm_set_hart_state(m, hh, 1);
                 }
-            } else if (!opts.linux_mode && !opts.edk2_mode && opts.num_harts > 1U) {
+            } else if (!opts.linux_mode && !opts.bios_mode && !opts.edk2_mode && opts.num_harts > 1U) {
                 for (uint32_t hh = 0; hh < opts.num_harts; ++hh) {
                     aerovm_set_reg(m, hh, 10U, (uint64_t)hh);
                     aerovm_set_pc(m, hh, opts.entry);
@@ -705,6 +735,44 @@ int main(int argc, char **argv) {
         for (uint32_t hh = 0; hh < opts.num_harts; ++hh) {
             aerovm_clint_t *cp = aerovm_clint_dev_hart_params(clint, hh);
             if (cp != NULL) cp->ticks_per_256_insns = clint_ticks_val;
+        }
+        if (opts.bios_mode && !(boot_cycle == 0U && boot_from_snapshot)) {
+            aerovm_firmware_boot_config_t fbc;
+            memset(&fbc, 0, sizeof(fbc));
+            fbc.bios = bios_img;
+            fbc.bios_len = bios_len;
+            fbc.kernel = kernel;
+            fbc.kernel_len = kernel_len;
+            fbc.kernel_load_offset = opts.kernel_offset;
+            fbc.initrd = initrd;
+            fbc.initrd_len = initrd_len;
+            fbc.bootargs = opts.bootargs != NULL ? opts.bootargs : "console=ttyS0,115200";
+            fbc.virtio_blk_count = opts.virtio_blk_count >= 0 ? opts.virtio_blk_count : opts.drive_count;
+            fbc.fdt_flags = cli_effective_fdt_flags(&opts);
+            fbc.framebuffer_base = opts.fb_enabled ? opts.fb_base : 0ULL;
+            fbc.framebuffer_width = opts.fb_enabled ? (uint32_t)opts.fb_width : 0U;
+            fbc.framebuffer_height = opts.fb_enabled ? (uint32_t)opts.fb_height : 0U;
+            fbc.num_harts = opts.num_harts;
+            fbc.clear_ram = true;
+            aerovm_firmware_boot_result_t fbr;
+            if (!aerovm_boot_firmware_chain(m, 0U, &fbc, &fbr)) {
+                fprintf(stderr, "aerovm: failed to load --bios firmware chain\n");
+                exit_status = 2;
+                break;
+            }
+            if (opts.entry_explicit) {
+                for (uint32_t hh = 0U; hh < opts.num_harts; ++hh) aerovm_set_pc(m, hh, opts.entry);
+            }
+            if (clint_params != NULL) clint_params->ticks_per_256_insns = clint_ticks_val;
+            for (uint32_t hh = 0; hh < opts.num_harts; ++hh) {
+                aerovm_clint_t *cp = aerovm_clint_dev_hart_params(clint, hh);
+                if (cp != NULL) cp->ticks_per_256_insns = clint_ticks_val;
+            }
+            if (opts.trace) {
+                fprintf(stderr, "aerovm: bios entry=%016" PRIx64 " next=%016" PRIx64
+                        " dtb=%016" PRIx64 " fw_dyn=%016" PRIx64 "\n",
+                        fbr.bios_entry_pc, fbr.kernel_entry_pc, fbr.dtb_addr, fbr.fw_dynamic_addr);
+            }
         }
         if (opts.linux_mode && !(boot_cycle == 0U && boot_from_snapshot)) {
             aerovm_linux_boot_config_t bcfg;
@@ -789,6 +857,13 @@ int main(int argc, char **argv) {
             }
         }
 
+        if (opts.extra_load_count > 0 && !(boot_cycle == 0U && boot_from_snapshot)) {
+            if (!cli_apply_extra_loads(m, &opts)) {
+                exit_status = 2;
+                break;
+            }
+        }
+
         memset(&result, 0, sizeof(result));
         exit_status = aerovm_control_run(ctl, &result);
         fflush(stdout);
@@ -806,10 +881,10 @@ int main(int argc, char **argv) {
             host_quit = true;
         }
 #endif
-        if (!do_reboot || host_quit) {
+        if (!do_reboot || host_quit || opts.no_reboot) {
             break;
         }
-        if (boot_from_snapshot && !opts.linux_mode && !opts.edk2_mode && file == NULL) {
+        if (boot_from_snapshot && !opts.linux_mode && !opts.bios_mode && !opts.edk2_mode && file == NULL) {
             if (opts.trace || opts.interactive) {
                 fprintf(stderr, "\r\naerovm: snapshot-only boot has no kernel/image to reload on reboot; exiting\r\n");
             }
@@ -837,6 +912,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    free(bios_img);
     free(file);
     free(kernel);
     free(initrd);

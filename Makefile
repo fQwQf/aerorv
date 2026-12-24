@@ -47,7 +47,7 @@ PUBLIC_SUB_HDR := $(wildcard include/aerovm/*.h)
 CORE_MOD_HDR := $(wildcard src/host/*.h src/vm/*.h src/guest/*/*.h)
 JIT_MOD_HDR := $(wildcard src/jit/*.h src/jit/passes/*.h src/jit/batch/*.h src/jit/host/*/*.h src/guest/*/*.h)
 SUBSYS_HDR := $(wildcard src/sbi/*.h src/bus/*.h src/boards/*.h src/devices/*/*.h src/backends/*.h src/backends/*/*.h)
-CLI_SRC := cli/aerovm-cli.c cli/cli_args.c cli/cli_loader.c cli/cli_console.c
+CLI_SRC := cli/aerovm-cli.c cli/cli_args.c cli/cli_loader.c cli/cli_console.c cli/cli_qemu_shim.c
 CLI_HDR := cli/cli_internal.h
 HDR := src/aerovm_core.h src/aerovm_jit.h include/aerovm.h include/aerovm_plugin.h $(PUBLIC_SUB_HDR) $(CORE_MOD_HDR) $(JIT_MOD_HDR) $(SUBSYS_HDR)
 

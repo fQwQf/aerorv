@@ -31,9 +31,11 @@
 #include <unistd.h>
 #endif
 
-#define GDB_MAX_BPS   64U
-#define GDB_PKT_CAP   16384U
-#define GDB_CSR_BASE  66U
+#define GDB_MAX_BPS        64U
+#define GDB_PKT_CAP        16384U
+#define GDB_CSR_BASE       66U
+#define GDB_LA64_CSR_BASE  68U
+#define GDB_LA64_CSR_LIMIT 0x200U
 
 static const char k_riscv64_target_xml[] =
     "<?xml version=\"1.0\"?>\n"
@@ -112,7 +114,49 @@ static const char k_riscv64_target_xml[] =
     "  <feature name=\"org.gnu.gdb.riscv.virtual\">\n"
     "    <reg name=\"priv\" bitsize=\"64\" type=\"int\" regnum=\"65\"/>\n"
     "  </feature>\n"
+    "  <xi:include href=\"riscv-csr.xml\"/>\n"
     "</target>\n";
+
+static const char k_riscv64_csr_xml[] =
+    "<?xml version=\"1.0\"?>\n"
+    "<!DOCTYPE feature SYSTEM \"gdb-target.dtd\">\n"
+    "<feature name=\"org.gnu.gdb.riscv.csr\">\n"
+    "  <reg name=\"fflags\" bitsize=\"64\" type=\"int\" regnum=\"67\"/>\n"
+    "  <reg name=\"frm\" bitsize=\"64\" type=\"int\" regnum=\"68\"/>\n"
+    "  <reg name=\"fcsr\" bitsize=\"64\" type=\"int\" regnum=\"69\"/>\n"
+    "  <reg name=\"sstatus\" bitsize=\"64\" type=\"int\" regnum=\"322\"/>\n"
+    "  <reg name=\"sie\" bitsize=\"64\" type=\"int\" regnum=\"326\"/>\n"
+    "  <reg name=\"stvec\" bitsize=\"64\" type=\"code_ptr\" regnum=\"327\"/>\n"
+    "  <reg name=\"scounteren\" bitsize=\"64\" type=\"int\" regnum=\"328\"/>\n"
+    "  <reg name=\"sscratch\" bitsize=\"64\" type=\"int\" regnum=\"386\"/>\n"
+    "  <reg name=\"sepc\" bitsize=\"64\" type=\"code_ptr\" regnum=\"387\"/>\n"
+    "  <reg name=\"scause\" bitsize=\"64\" type=\"int\" regnum=\"388\"/>\n"
+    "  <reg name=\"stval\" bitsize=\"64\" type=\"int\" regnum=\"389\"/>\n"
+    "  <reg name=\"sip\" bitsize=\"64\" type=\"int\" regnum=\"390\"/>\n"
+    "  <reg name=\"stimecmp\" bitsize=\"64\" type=\"int\" regnum=\"399\"/>\n"
+    "  <reg name=\"satp\" bitsize=\"64\" type=\"int\" regnum=\"450\"/>\n"
+    "  <reg name=\"mstatus\" bitsize=\"64\" type=\"int\" regnum=\"834\"/>\n"
+    "  <reg name=\"misa\" bitsize=\"64\" type=\"int\" regnum=\"835\"/>\n"
+    "  <reg name=\"medeleg\" bitsize=\"64\" type=\"int\" regnum=\"836\"/>\n"
+    "  <reg name=\"mideleg\" bitsize=\"64\" type=\"int\" regnum=\"837\"/>\n"
+    "  <reg name=\"mie\" bitsize=\"64\" type=\"int\" regnum=\"838\"/>\n"
+    "  <reg name=\"mtvec\" bitsize=\"64\" type=\"code_ptr\" regnum=\"839\"/>\n"
+    "  <reg name=\"mcounteren\" bitsize=\"64\" type=\"int\" regnum=\"840\"/>\n"
+    "  <reg name=\"mscratch\" bitsize=\"64\" type=\"int\" regnum=\"898\"/>\n"
+    "  <reg name=\"mepc\" bitsize=\"64\" type=\"code_ptr\" regnum=\"899\"/>\n"
+    "  <reg name=\"mcause\" bitsize=\"64\" type=\"int\" regnum=\"900\"/>\n"
+    "  <reg name=\"mtval\" bitsize=\"64\" type=\"int\" regnum=\"901\"/>\n"
+    "  <reg name=\"mip\" bitsize=\"64\" type=\"int\" regnum=\"902\"/>\n"
+    "  <reg name=\"mcycle\" bitsize=\"64\" type=\"int\" regnum=\"2882\"/>\n"
+    "  <reg name=\"minstret\" bitsize=\"64\" type=\"int\" regnum=\"2884\"/>\n"
+    "  <reg name=\"cycle\" bitsize=\"64\" type=\"int\" regnum=\"3138\"/>\n"
+    "  <reg name=\"time\" bitsize=\"64\" type=\"int\" regnum=\"3139\"/>\n"
+    "  <reg name=\"instret\" bitsize=\"64\" type=\"int\" regnum=\"3140\"/>\n"
+    "  <reg name=\"mvendorid\" bitsize=\"64\" type=\"int\" regnum=\"3923\"/>\n"
+    "  <reg name=\"marchid\" bitsize=\"64\" type=\"int\" regnum=\"3924\"/>\n"
+    "  <reg name=\"mimpid\" bitsize=\"64\" type=\"int\" regnum=\"3925\"/>\n"
+    "  <reg name=\"mhartid\" bitsize=\"64\" type=\"int\" regnum=\"3926\"/>\n"
+    "</feature>\n";
 
 static const char k_loongarch64_target_xml[] =
     "<?xml version=\"1.0\"?>\n"
@@ -190,7 +234,48 @@ static const char k_loongarch64_target_xml[] =
     "    <reg name=\"f30\" bitsize=\"64\" type=\"ieee_double\"/>\n"
     "    <reg name=\"f31\" bitsize=\"64\" type=\"ieee_double\"/>\n"
     "  </feature>\n"
+    "  <xi:include href=\"loongarch-csr.xml\"/>\n"
     "</target>\n";
+
+static const char k_loongarch64_csr_xml[] =
+    "<?xml version=\"1.0\"?>\n"
+    "<!DOCTYPE feature SYSTEM \"gdb-target.dtd\">\n"
+    "<feature name=\"org.gnu.gdb.loongarch.csr\">\n"
+    "  <reg name=\"crmd\" bitsize=\"64\" type=\"uint64\" regnum=\"68\"/>\n"
+    "  <reg name=\"prmd\" bitsize=\"64\" type=\"uint64\" regnum=\"69\"/>\n"
+    "  <reg name=\"euen\" bitsize=\"64\" type=\"uint64\" regnum=\"70\"/>\n"
+    "  <reg name=\"ecfg\" bitsize=\"64\" type=\"uint64\" regnum=\"72\"/>\n"
+    "  <reg name=\"estat\" bitsize=\"64\" type=\"uint64\" regnum=\"73\"/>\n"
+    "  <reg name=\"era\" bitsize=\"64\" type=\"code_ptr\" regnum=\"74\"/>\n"
+    "  <reg name=\"csr_badv\" bitsize=\"64\" type=\"code_ptr\" regnum=\"75\"/>\n"
+    "  <reg name=\"badi\" bitsize=\"64\" type=\"uint64\" regnum=\"76\"/>\n"
+    "  <reg name=\"eentry\" bitsize=\"64\" type=\"code_ptr\" regnum=\"80\"/>\n"
+    "  <reg name=\"tlbidx\" bitsize=\"64\" type=\"uint64\" regnum=\"84\"/>\n"
+    "  <reg name=\"tlbehi\" bitsize=\"64\" type=\"uint64\" regnum=\"85\"/>\n"
+    "  <reg name=\"tlbelo0\" bitsize=\"64\" type=\"uint64\" regnum=\"86\"/>\n"
+    "  <reg name=\"tlbelo1\" bitsize=\"64\" type=\"uint64\" regnum=\"87\"/>\n"
+    "  <reg name=\"asid\" bitsize=\"64\" type=\"uint64\" regnum=\"92\"/>\n"
+    "  <reg name=\"pgdl\" bitsize=\"64\" type=\"uint64\" regnum=\"93\"/>\n"
+    "  <reg name=\"pgdh\" bitsize=\"64\" type=\"uint64\" regnum=\"94\"/>\n"
+    "  <reg name=\"pgd\" bitsize=\"64\" type=\"uint64\" regnum=\"95\"/>\n"
+    "  <reg name=\"pwcl\" bitsize=\"64\" type=\"uint64\" regnum=\"96\"/>\n"
+    "  <reg name=\"pwch\" bitsize=\"64\" type=\"uint64\" regnum=\"97\"/>\n"
+    "  <reg name=\"stlbps\" bitsize=\"64\" type=\"uint64\" regnum=\"98\"/>\n"
+    "  <reg name=\"cpuid\" bitsize=\"64\" type=\"uint64\" regnum=\"100\"/>\n"
+    "  <reg name=\"save0\" bitsize=\"64\" type=\"uint64\" regnum=\"116\"/>\n"
+    "  <reg name=\"save1\" bitsize=\"64\" type=\"uint64\" regnum=\"117\"/>\n"
+    "  <reg name=\"tid\" bitsize=\"64\" type=\"uint64\" regnum=\"132\"/>\n"
+    "  <reg name=\"tcfg\" bitsize=\"64\" type=\"uint64\" regnum=\"133\"/>\n"
+    "  <reg name=\"tval\" bitsize=\"64\" type=\"uint64\" regnum=\"134\"/>\n"
+    "  <reg name=\"tlbrentry\" bitsize=\"64\" type=\"code_ptr\" regnum=\"204\"/>\n"
+    "  <reg name=\"dmw0\" bitsize=\"64\" type=\"uint64\" regnum=\"452\"/>\n"
+    "  <reg name=\"dmw1\" bitsize=\"64\" type=\"uint64\" regnum=\"453\"/>\n"
+    "</feature>\n";
+
+_Static_assert(sizeof(k_riscv64_target_xml) <= 4000U && sizeof(k_riscv64_csr_xml) <= 4000U,
+               "RV64 GDB XML blobs must each fit in a single 0xfff RSP qXfer packet");
+_Static_assert(sizeof(k_loongarch64_target_xml) <= 4000U && sizeof(k_loongarch64_csr_xml) <= 4000U,
+               "LA64 GDB XML blobs must each fit in a single 0xfff RSP qXfer packet");
 
 struct aerovm_gdb {
     aerovm_machine_t *machine;
@@ -308,6 +393,10 @@ static bool gdb_read_one_reg(const aerovm_gdb_t *g, uint32_t h, uint32_t regno, 
         if (regno == 33U) { *out = aerovm_get_pc(g->machine, h); return true; }
         if (regno == 34U) { *out = aerovm_la64_get_csr(g->machine, h, 0x07U); return true; }
         if (regno >= 35U && regno < 67U) { *out = aerovm_get_freg(g->machine, h, regno - 35U); return true; }
+        if (regno >= GDB_LA64_CSR_BASE && regno < GDB_LA64_CSR_BASE + GDB_LA64_CSR_LIMIT) {
+            *out = aerovm_la64_get_csr(g->machine, h, regno - GDB_LA64_CSR_BASE);
+            return true;
+        }
         return false;
     }
     if (regno < 32U) { *out = aerovm_get_reg(g->machine, h, regno); return true; }
@@ -328,6 +417,10 @@ static bool gdb_write_one_reg(aerovm_gdb_t *g, uint32_t h, uint32_t regno, uint6
         if (regno == 33U) { aerovm_set_pc(g->machine, h, val); return true; }
         if (regno == 34U) { aerovm_la64_set_csr(g->machine, h, 0x07U, val); return true; }
         if (regno >= 35U && regno < 67U) { aerovm_set_freg(g->machine, h, regno - 35U, val); return true; }
+        if (regno >= GDB_LA64_CSR_BASE && regno < GDB_LA64_CSR_BASE + GDB_LA64_CSR_LIMIT) {
+            aerovm_la64_set_csr(g->machine, h, regno - GDB_LA64_CSR_BASE, val);
+            return true;
+        }
         return false;
     }
     if (regno < 32U) { aerovm_set_reg(g->machine, h, regno, val); return true; }
@@ -393,15 +486,32 @@ static bool gdb_handle_command(aerovm_gdb_t *g, const char *pkt, size_t plen) {
             (void)gdb_send_str(g, "PacketSize=3fff;QStartNoAckMode+;qXfer:features:read+;swbreak+;hwbreak+;vContSupported+");
             return false;
         }
-        if (strncmp(pkt, "qXfer:features:read:target.xml:", 31) == 0) {
+        if (strncmp(pkt, "qXfer:features:read:", 20) == 0) {
+            const char *annex = pkt + 20;
+            const char *colon = strchr(annex, ':');
+            if (colon == NULL) { (void)gdb_send_str(g, "E22"); return false; }
+            size_t alen = (size_t)(colon - annex);
             unsigned long off = 0UL, rlen = 0UL;
-            if (sscanf(pkt + 31, "%lx,%lx", &off, &rlen) != 2) {
+            if (sscanf(colon + 1, "%lx,%lx", &off, &rlen) != 2) {
                 (void)gdb_send_str(g, "E22");
                 return false;
             }
             bool is_la64 = (aerovm_get_arch(g->machine) == AEROVM_ARCH_LOONGARCH64);
-            const char *xml = is_la64 ? k_loongarch64_target_xml : k_riscv64_target_xml;
-            size_t xml_len = is_la64 ? (sizeof(k_loongarch64_target_xml) - 1U) : (sizeof(k_riscv64_target_xml) - 1U);
+            const char *xml = NULL;
+            size_t xml_len = 0U;
+            if (alen == 10U && strncmp(annex, "target.xml", 10) == 0) {
+                xml = is_la64 ? k_loongarch64_target_xml : k_riscv64_target_xml;
+                xml_len = is_la64 ? (sizeof(k_loongarch64_target_xml) - 1U) : (sizeof(k_riscv64_target_xml) - 1U);
+            } else if (!is_la64 && alen == 13U && strncmp(annex, "riscv-csr.xml", 13) == 0) {
+                xml = k_riscv64_csr_xml;
+                xml_len = sizeof(k_riscv64_csr_xml) - 1U;
+            } else if (is_la64 && alen == 17U && strncmp(annex, "loongarch-csr.xml", 17) == 0) {
+                xml = k_loongarch64_csr_xml;
+                xml_len = sizeof(k_loongarch64_csr_xml) - 1U;
+            } else {
+                (void)gdb_send_str(g, "E00");
+                return false;
+            }
             if (off >= xml_len) {
                 (void)gdb_send_str(g, "l");
                 return false;

@@ -148,6 +148,22 @@ void aerovm_sdl_frontend_poll(aerovm_sdl_frontend_t *ui);
 bool aerovm_sdl_frontend_write_audio(aerovm_sdl_frontend_t *ui, const void *pcm_s16le, size_t bytes);
 void aerovm_sdl_frontend_set_audio_active(aerovm_sdl_frontend_t *ui, bool active);
 
+/* Modular Zero-Overhead Trap-Time RISC-V Semihosting (pruned by --gc-sections when unused) */
+typedef struct aerovm_semihost aerovm_semihost_t;
+typedef void (*aerovm_semihost_write_fn)(void *user, const uint8_t *data, size_t len, bool is_stderr);
+
+aerovm_semihost_t *aerovm_semihost_create(aerovm_machine_t *machine,
+                                           aerovm_control_t *control,
+                                           const char *cmdline,
+                                           bool allow_host_fs);
+void aerovm_semihost_destroy(aerovm_semihost_t *sh);
+void aerovm_semihost_set_write_cb(aerovm_semihost_t *sh,
+                                   aerovm_semihost_write_fn fn,
+                                   void *user);
+void aerovm_semihost_reset_exit(aerovm_semihost_t *sh);
+bool aerovm_semihost_has_exited(const aerovm_semihost_t *sh);
+int aerovm_semihost_exit_code(const aerovm_semihost_t *sh);
+
 
 #ifdef __cplusplus
 }

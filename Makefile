@@ -21,7 +21,7 @@ SBI_SRC := src/sbi/aerovm_sbi.c
 BUS_SRC := src/bus/aerovm_platform.c src/bus/aerovm_plic.c src/bus/aerovm_pci.c
 BOARDS_SRC := src/boards/aerovm_fdt.c src/boards/aerovm_boot.c src/boards/aerovm_uefi.c \
 	src/boards/aerovm_control.c src/boards/aerovm_control_mt.c src/boards/aerovm_control_st.c src/boards/aerovm_snapshot_devices.c src/boards/aerovm_board.c \
-	src/boards/aerovm_ext_loader.c src/boards/aerovm_gdb.c
+	src/boards/aerovm_ext_loader.c src/boards/aerovm_gdb.c src/boards/aerovm_semihost.c
 VIRTIO_SRC := src/devices/virtio/aerovm_virtio_block.c src/devices/virtio/aerovm_virtio_console.c \
 	src/devices/virtio/aerovm_virtio_net.c src/devices/virtio/aerovm_virtio_input.c \
 	src/devices/virtio/aerovm_virtio_gpu.c src/devices/virtio/aerovm_virtio_sound.c \

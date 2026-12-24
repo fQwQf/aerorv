@@ -660,6 +660,16 @@ int main(int argc, char **argv) {
     if (need_host_poll) {
         aerovm_control_set_host_poll(ctl, cli_host_poll_cb, &host_poll_ctx);
     }
+    aerovm_semihost_t *semihost = NULL;
+    if (opts.semihosting) {
+        const char *sh_cmd = opts.semihosting_cmdline != NULL ? opts.semihosting_cmdline
+                           : (opts.bootargs != NULL ? opts.bootargs : opts.path);
+        semihost = aerovm_semihost_create(m, ctl, sh_cmd, true);
+        if (semihost == NULL) {
+            fprintf(stderr, "aerovm: failed to initialize RISC-V Semihosting\n");
+            return 2;
+        }
+    }
     if (opts.gdb_enabled) {
         gdb_srv = aerovm_gdb_create(m, ctl, opts.gdb_host, opts.gdb_port, opts.gdb_freeze);
         if (gdb_srv == NULL) {
@@ -679,6 +689,7 @@ int main(int argc, char **argv) {
 
     for (;; ++boot_cycle) {
         aerovm_syscon_clear_action(syscon);
+        if (semihost != NULL) aerovm_semihost_reset_exit(semihost);
         if (boot_cycle == 0U && boot_from_snapshot) {
             if (!aerovm_snapshot_load_file(m, opts.snapshot_load_path)) {
                 fprintf(stderr, "aerovm: failed to load snapshot %s\n", opts.snapshot_load_path);
@@ -869,6 +880,10 @@ int main(int argc, char **argv) {
         fflush(stdout);
 
         bool do_reboot = result.reboot;
+        if (semihost != NULL && aerovm_semihost_has_exited(semihost)) {
+            exit_status = aerovm_semihost_exit_code(semihost);
+            do_reboot = false;
+        }
 #if !defined(_WIN32)
         if (console_io_started &&
             __atomic_exchange_n(&console_io.reboot_requested, 0, __ATOMIC_ACQ_REL) != 0) {
@@ -960,6 +975,7 @@ int main(int argc, char **argv) {
     if (opts.jit_stats) {
         cli_print_jit_stats(stderr, m);
     }
+    if (semihost) aerovm_semihost_destroy(semihost);
     if (gdb_srv) aerovm_gdb_destroy(gdb_srv);
 #if !defined(AEROVM_MINIMAL)
     astate.sdl = NULL;

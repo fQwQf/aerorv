@@ -256,9 +256,10 @@ static void test_bios_chain_and_qemu_shim(const char *cli_bin) {
     f = fopen(kern_p, "wb"); assert(f); fwrite(kern_w, 4U, kw, f); fclose(f);
     f = fopen(ovl_p, "wb"); assert(f); fwrite("!", 1U, 1U, f); fclose(f);
 
-    char abs_cli[512];
-    assert(realpath(cli_bin, abs_cli) != NULL);
+    char *abs_cli = realpath(cli_bin, NULL);
+    assert(abs_cli != NULL);
     assert(symlink(abs_cli, qlink_p) == 0);
+    free(abs_cli);
 
     char cmd[2048];
     snprintf(cmd, sizeof(cmd),

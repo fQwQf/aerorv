@@ -21,19 +21,20 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
-      - name: Build all VMM profiles (Full -O3, Full -Os, Minimal -O3, Tiny -Os)
+      - name: Build all VMM profiles & standalone SoC plugins
         run: |
-          make -j"$(nproc)" all full-size minimal minimal-size
-          ls -lh build/aerovm build/aerovm-full-os build/aerovm-minimal build/aerovm-tiny
+          make -j"$(nproc)" check-headers all full-size minimal minimal-size plugins
+          ls -lh build/aerovm build/aerovm-full-os build/aerovm-minimal build/aerovm-tiny build/plugins/xthead_cv1800b.so
 
-      - name: Run RISC-V, LoongArch64, SBI v3.0, Plugin SDK, QEMU-Parity & JIT Test Suites
+      - name: Run RISC-V, LoongArch64, SBI v3.0, Modular, JIT & Budget Test Suites
         run: |
           make test-core
           make test-minimal
           make test-jit
           make check-macos-hal
+          make check-budget
 
       - name: Build standalone SoC Plugin SDK example
         run: |

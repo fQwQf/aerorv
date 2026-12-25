@@ -56,8 +56,8 @@ x86-64 Linux 实测数据（`strip -s` 后由 `make check-budget` 自动校验�
 | **无头服务器 VMM (`-O3`)** | `make minimal` | **1,275.3 KiB** (`1.25 MiB`) | **小 11.7 倍**（相比双 QEMU 小 **22.4 倍**） | `-DAEROVM_MINIMAL`：双架构 JIT、SBI v3.0 + `--bios`、QEMU CLI 兼容、Semihosting、VirtIO-Blk/Net/Console/FS/9P、GDB RSP、插件 SDK、快照 |
 | **极简无头服务器 VMM (`-Os`)** | `make minimal-size` | **783.3 KiB** | **小 19.0 倍**（相比双 QEMU 小 **36.5 倍**） | 体积优先的双架构无头服务器 VMM（仅 `802,104` 字节） |
 
-## 项目渊源、致谢与开源许可
+## 致谢与开源许可
 
-**AeroVM** 脱胎于由 [**Lone-Air**](https://github.com/Lone-Air) 创立的 [**`opencomputers-riscv`**](https://github.com/Lone-Air/opencomputers-riscv) 仓库中的纯 C11 原生执行引擎（*Aero* 既代表百 KB 级的轻量化高速虚拟化，也致敬原作者 `Lone-Air` 中的 *Air*），完整保留了双作者 Git 提交历史，并演进为无历史包袱、支持 `RISC-V` 与 `LoongArch64` 的通用跨架构轻量级 VMM。
+**AeroVM** 源自 [**`opencomputers-riscv`**](https://github.com/Lone-Air/opencomputers-riscv) 项目。
 
-本项目基于 [MIT License](LICENSE) 开源发布（`Copyright (c) 2026 Lone-Air and AeroVM contributors`）。
+本项目基于 [MIT License](LICENSE) 开源发布（`Copyright (c) 2026 Lone-Air, fQwQf, and AeroVM contributors`）。

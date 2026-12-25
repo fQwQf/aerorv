@@ -81,11 +81,11 @@ aerovm/
 └── tests/                    # Automated conformance, JIT parity, QEMU parity, modular & budget gates
 ```
 
-## Origin, Credits & License
+## Credits & License
 
-**AeroVM** originated from the pure-C11 native execution engine initially developed inside [**`opencomputers-riscv`**](https://github.com/Lone-Air/opencomputers-riscv), created by [**Lone-Air**](https://github.com/Lone-Air), and evolved into a standalone, zero-dependency multi-architecture (`RISC-V` & `LoongArch64`) JIT VMM preserving the full dual-author Git commit lineage.
+**AeroVM** originated from [**`opencomputers-riscv`**](https://github.com/Lone-Air/opencomputers-riscv).
 
-Released under the [MIT License](LICENSE) (`Copyright (c) 2026 Lone-Air and AeroVM contributors`).
+Released under the [MIT License](LICENSE) (`Copyright (c) 2026 Lone-Air, fQwQf, and AeroVM contributors`).
 
 ### Graphical Desktop Quickstart & Clean Exit Shortcuts
 

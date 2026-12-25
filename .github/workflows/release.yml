@@ -1,0 +1,87 @@
+name: AeroVM Multi-Arch Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build & attach assets to (optional dry-run if empty)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Build & Verify Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Build, test & enforce binary budget
+        run: |
+          make -j"$(nproc)" all full-size minimal minimal-size plugins
+          make test
+
+      - name: Package stripped single-file binaries & bundle
+        run: |
+          VER="${GITHUB_REF_NAME}"
+          PKG="aerovm-${VER}-linux-${{ matrix.arch }}"
+          mkdir -p "dist/${PKG}/plugins"
+          cp build/aerovm "dist/${PKG}/aerovm"
+          cp build/aerovm-minimal "dist/${PKG}/aerovm-minimal"
+          cp build/aerovm-tiny "dist/${PKG}/aerovm-tiny"
+          cp build/plugins/xthead_cv1800b.so "dist/${PKG}/plugins/xthead_cv1800b.so"
+          strip -s "dist/${PKG}/aerovm" "dist/${PKG}/aerovm-minimal" "dist/${PKG}/aerovm-tiny" "dist/${PKG}/plugins/xthead_cv1800b.so"
+          cp -r boards LICENSE README.md README_zh.md "dist/${PKG}/"
+          cp "dist/${PKG}/aerovm" "dist/aerovm-linux-${{ matrix.arch }}"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          rm -rf "dist/${PKG}"
+          (cd dist && sha256sum "aerovm-linux-${{ matrix.arch }}" "${PKG}.tar.gz" > "SHA256SUMS-linux-${{ matrix.arch }}.txt")
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: dist/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-linux
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.tag != ''
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Download built artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Combine checksums & publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          cat artifacts/SHA256SUMS-linux-*.txt > artifacts/SHA256SUMS.txt
+          rm -f artifacts/SHA256SUMS-linux-*.txt
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" artifacts/* --clobber
+          else
+            gh release create "${TAG}" artifacts/* --title "AeroVM ${TAG}" --generate-notes
+          fi

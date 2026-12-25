@@ -6,8 +6,13 @@
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#if defined(__clang__)
+#define AEROVM_A64_SHA2_TARGET __attribute__((target("sha2")))
+#else
+#define AEROVM_A64_SHA2_TARGET __attribute__((target("+crypto")))
+#endif
 
-__attribute__((target("+crypto")))
+AEROVM_A64_SHA2_TARGET
 static void rv64_sha256_crypto_paged(uint32_t *st, const uint8_t *wp,
                                      const uint8_t *kp, uint32_t vec_rounds) {
     uint32x4_t abcd = vld1q_u32(st);
@@ -29,7 +34,7 @@ static void rv64_sha256_crypto_paged(uint32_t *st, const uint8_t *wp,
     vst1q_u32(st + 4, efgh);
 }
 
-__attribute__((target("+crypto")))
+AEROVM_A64_SHA2_TARGET
 static void rv64_sha256_crypto_buf(uint32_t *st, const uint32_t *w, const uint32_t *k,
                                    uint32_t vec_rounds) {
     uint32x4_t abcd = vld1q_u32(st);
@@ -45,7 +50,7 @@ static void rv64_sha256_crypto_buf(uint32_t *st, const uint32_t *w, const uint32
     vst1q_u32(st + 4, efgh);
 }
 
-__attribute__((target("+crypto")))
+AEROVM_A64_SHA2_TARGET
 static void rv64_sha256_schedule_vector4(uint32_t *W, uint32_t chunks) {
     uint32x4_t w0 = vld1q_u32(W + 0);
     uint32x4_t w1 = vld1q_u32(W + 4);

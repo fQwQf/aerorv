@@ -32,13 +32,13 @@ if [ -z "$OBJDUMP" ] && [ -x "$cc_dir/llvm-objdump" ]; then OBJDUMP="$cc_dir/llv
 "$OBJDUMP" -f "$tmp/native.o" 2>/dev/null | grep -q 'file format mach-o arm64' || { echo "native.o is not Mach-O arm64" >&2; exit 1; }
 "$NM" -u "$tmp/jit.o" > "$tmp/jit.undef"
 "$NM" -u "$tmp/native.o" > "$tmp/native.undef"
-grep -q '^_mmap$' "$tmp/jit.undef"
-grep -q '^_pthread_jit_write_protect_np$' "$tmp/jit.undef"
-grep -q '^_sys_icache_invalidate$' "$tmp/jit.undef"
-if grep -q '^_memfd_create$' "$tmp/jit.undef"; then
+grep -qE '(^|[[:space:]])_mmap$' "$tmp/jit.undef"
+grep -qE '(^|[[:space:]])_pthread_jit_write_protect_np$' "$tmp/jit.undef"
+grep -qE '(^|[[:space:]])_sys_icache_invalidate$' "$tmp/jit.undef"
+if grep -qE '(^|[[:space:]])_memfd_create$' "$tmp/jit.undef"; then
     echo "ERROR: Linux memfd_create path emitted for macOS target" >&2
     exit 1
 fi
-grep -q '^_sysctlbyname$' "$tmp/native.undef"
-"$NM" --defined-only "$tmp/native.o" | grep -q ' _rv64_host_has_sha2$'
+grep -qE '(^|[[:space:]])_sysctlbyname$' "$tmp/native.undef"
+"$NM" --defined-only "$tmp/native.o" | grep -qE '(^|[[:space:]])_rv64_host_has_sha2$'
 echo "MACOS_HAL_CROSS_COMPILE_OK (Mach-O arm64: MAP_JIT + W^X + icache + SHA2 detect)"

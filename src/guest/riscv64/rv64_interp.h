@@ -382,7 +382,10 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
                            uint64_t *trap_cause, uint64_t *trap_tval) {
     uint32_t f5 = (insn >> 27) & 0x1FU;
 
-    /* Validate RV64A encoding before alignment or translation (RISC-V Priv Spec trap priority). */
+    aerovm_vm_core_t *m = ctx->machine;
+    const bool is_la64 = RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64);
+
+    /* Validate RV64A / canonical LA64 AMCAS (f5=0x05) encoding before alignment or translation. */
     if (f3 != 2U && f3 != 3U) {
         goto illegal;
     }
@@ -393,14 +396,12 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
             goto illegal;
         }
     } else if (!is_sc &&
+               !(is_la64 && f5 == 0x05U) &&
                f5 != 0x01U && f5 != 0x00U && f5 != 0x04U &&
                f5 != 0x0CU && f5 != 0x08U && f5 != 0x10U &&
                f5 != 0x14U && f5 != 0x18U && f5 != 0x1CU) {
         goto illegal;
     }
-
-    aerovm_vm_core_t *m = ctx->machine;
-    const bool is_la64 = RV_UNLIKELY(ctx->arch == AEROVM_ARCH_LOONGARCH64);
     const uint64_t sc_ok_val   = is_la64 ? 1ULL : 0ULL;
     const uint64_t sc_fail_val = is_la64 ? 0ULL : 1ULL;
     bool smp = (ctx->num_harts > 1U);
@@ -505,6 +506,12 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
                 case 0x01: old_u = __atomic_exchange_n(ptr, src_u, __ATOMIC_SEQ_CST); break;
                 case 0x00: old_u = __atomic_fetch_add(ptr, src_u, __ATOMIC_SEQ_CST); break;
                 case 0x04: old_u = __atomic_fetch_xor(ptr, src_u, __ATOMIC_SEQ_CST); break;
+                case 0x05: {
+                    uint32_t exp_u = (uint32_t)ctx->regs[rd];
+                    __atomic_compare_exchange_n(ptr, &exp_u, src_u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                    old_u = exp_u;
+                    break;
+                }
                 case 0x0C: old_u = __atomic_fetch_and(ptr, src_u, __ATOMIC_SEQ_CST); break;
                 case 0x08: old_u = __atomic_fetch_or(ptr, src_u, __ATOMIC_SEQ_CST); break;
                 case 0x10:
@@ -538,6 +545,7 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
                 case 0x01: new_u = src_u; break;
                 case 0x00: new_u = old_u + src_u; break;
                 case 0x04: new_u = old_u ^ src_u; break;
+                case 0x05: new_u = (old_u == (uint32_t)ctx->regs[rd]) ? src_u : old_u; break;
                 case 0x0C: new_u = old_u & src_u; break;
                 case 0x08: new_u = old_u | src_u; break;
                 case 0x10: new_u = (old_s < src_s) ? old_u : src_u; break;
@@ -649,6 +657,12 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
                 case 0x01: old_u = __atomic_exchange_n(ptr, src_u, __ATOMIC_SEQ_CST); break;
                 case 0x00: old_u = __atomic_fetch_add(ptr, src_u, __ATOMIC_SEQ_CST); break;
                 case 0x04: old_u = __atomic_fetch_xor(ptr, src_u, __ATOMIC_SEQ_CST); break;
+                case 0x05: {
+                    uint64_t exp_u = ctx->regs[rd];
+                    __atomic_compare_exchange_n(ptr, &exp_u, src_u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+                    old_u = exp_u;
+                    break;
+                }
                 case 0x0C: old_u = __atomic_fetch_and(ptr, src_u, __ATOMIC_SEQ_CST); break;
                 case 0x08: old_u = __atomic_fetch_or(ptr, src_u, __ATOMIC_SEQ_CST); break;
                 case 0x10:
@@ -682,6 +696,7 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
                 case 0x01: new_u = src_u; break;
                 case 0x00: new_u = old_u + src_u; break;
                 case 0x04: new_u = old_u ^ src_u; break;
+                case 0x05: new_u = (old_u == ctx->regs[rd]) ? src_u : old_u; break;
                 case 0x0C: new_u = old_u & src_u; break;
                 case 0x08: new_u = old_u | src_u; break;
                 case 0x10: new_u = (old_s < src_s) ? old_u : src_u; break;
@@ -698,7 +713,7 @@ static bool execute_atomic(aerovm_cpu_t *ctx, uint32_t insn, uint32_t rd, uint32
     }
 
 illegal:
-    *trap_cause = RV_CAUSE_ILLEGAL_INSN;
+    *trap_cause = is_la64 ? LA64_EXCCODE_INE : RV_CAUSE_ILLEGAL_INSN;
     *trap_tval = (uint64_t)insn;
     return false;
 }

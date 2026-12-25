@@ -864,6 +864,7 @@ static void test_outbound_nat_sliding_window_download(void) {
 
     size_t rcvd = 0U;
     bool fin_ok = false;
+    bool zero_win_advertised = false;
     for (int iter = 0; iter < 20000 && !fin_ok; ++iter) {
         be->poll(be->user);
         bool ack_needed = false;
@@ -891,8 +892,14 @@ static void test_outbound_nat_sliding_window_download(void) {
             }
         }
         if (ack_needed) {
-            /* Periodically advertise a 0 window once mid-stream to verify zero-window probe too! */
-            uint16_t adv_win = (rcvd >= 65536U && rcvd < 66936U && (iter & 3) == 0) ? 0U : 8192U;
+            /* Advertise a 0 window exactly once mid-stream to verify the RFC zero-window probe.
+             * A recurring (iter & 3) condition can keep re-arming the 0 window on slow hosts
+             * because consecutive 250 ms probes may land on iterations congruent mod 4. */
+            uint16_t adv_win = 8192U;
+            if (!zero_win_advertised && rcvd >= 65536U && !fin_ok) {
+                adv_win = 0U;
+                zero_win_advertised = true;
+            }
             send_guest_tcp_pkt(ns, gport, srv_port, g_seq, h_next,
                                fin_ok ? 0x11U /* FIN+ACK */ : 0x10U /* ACK */, adv_win);
         } else {
@@ -900,6 +907,7 @@ static void test_outbound_nat_sliding_window_download(void) {
             nanosleep(&ts, NULL);
         }
     }
+    assert(zero_win_advertised);
     assert(fin_ok && rcvd == total_len);
     assert(memcmp(src_buf, dst_buf, total_len) == 0);
 

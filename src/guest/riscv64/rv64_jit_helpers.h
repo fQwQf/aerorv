@@ -295,7 +295,7 @@ bool rv64_host_has_sha2(void) {
 
 #include "../jit/batch/jit_batch_exec.h"
 
-static uint8_t s_jit_plugin_zero_page[4096];
+static _Alignas(4096) uint8_t s_jit_plugin_zero_page[4096];
 
 uint8_t *rv64_jit_translate_ram(aerovm_cpu_t *ctx, uint64_t guest_va, bool is_write, uint32_t *out_page_rem) {
     if (out_page_rem != NULL) *out_page_rem = 0U;

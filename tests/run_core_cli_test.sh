@@ -158,7 +158,7 @@ done
 # Zero-recompile CLI test: external .board auto-discovery + standalone .so plugin + --board-dtb
 "$cli" --list-machines | grep -q 'starfive-jh7110' || { echo "CLI external .board auto-discovery missing" >&2; exit 1; }
 "$cli" -M starfive-jh7110 --dtb "$tmp/jh7110.dtb"
-cc -O2 -std=c11 -shared -fPIC -Iinclude tests/sample_acme_plugin.c -o "$tmp/cli_acme.so"
+${CC:-cc} -O2 -std=c11 -shared -fPIC -Iinclude tests/sample_acme_plugin.c -o "$tmp/cli_acme.so"
 "$cli" --plugin "$tmp/cli_acme.so:seed=0x77889900" --list-cpus | grep -q 'acme-x1' || { echo "CLI plugin --list-cpus missing acme-x1" >&2; exit 1; }
 # Boot a tiny RV64 flat binary using `--board-dtb "$tmp/jh7110.dtb"` + `--plugin` that prints 'P' over UART and exits 0 via ECALL
 python3 - "$tmp/plug_guest.bin" << 'PYBIN'

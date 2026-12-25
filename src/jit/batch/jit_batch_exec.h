@@ -413,7 +413,7 @@ int64_t rv64_jit_sha256_loadswap(aerovm_cpu_t *ctx, uint64_t budget, uint64_t tb
     return (int64_t)steps;
 }
 
-static const uint8_t rv64_memloop_zero_page[4096] = { 0 };
+static _Alignas(4096) const uint8_t rv64_memloop_zero_page[4096] = { 0 };
 #define RV_MEMLOOP_MAX_ITERS 4096ULL
 #define RV_MEMLOOP_MAX_PAGES 16U
 

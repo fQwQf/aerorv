@@ -5,7 +5,7 @@
  * SoftMMU (3-Bank 16B Direct-Mapped TLB) & Epoch-Tagged Sv39 TLB Management
  * ========================================================================== */
 
-static const uint8_t k_zero_page_4k[4096] = { 0 };
+static _Alignas(4096) const uint8_t k_zero_page_4k[4096] = { 0 };
 
 /* Immutable static 4 KiB uniform pages shared across all sparse PFlash read-array slots */
 #define RV_PFLASH_FF_16  0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, \
@@ -13,10 +13,10 @@ static const uint8_t k_zero_page_4k[4096] = { 0 };
 #define RV_PFLASH_FF_64  RV_PFLASH_FF_16, RV_PFLASH_FF_16, RV_PFLASH_FF_16, RV_PFLASH_FF_16
 #define RV_PFLASH_FF_256 RV_PFLASH_FF_64, RV_PFLASH_FF_64, RV_PFLASH_FF_64, RV_PFLASH_FF_64
 #define RV_PFLASH_FF_1K  RV_PFLASH_FF_256, RV_PFLASH_FF_256, RV_PFLASH_FF_256, RV_PFLASH_FF_256
-static const uint8_t k_pflash_ff_page[4096] = {
+static _Alignas(4096) const uint8_t k_pflash_ff_page[4096] = {
     RV_PFLASH_FF_1K, RV_PFLASH_FF_1K, RV_PFLASH_FF_1K, RV_PFLASH_FF_1K
 };
-static const uint8_t k_pflash_zero_page[4096] = { 0 };
+static _Alignas(4096) const uint8_t k_pflash_zero_page[4096] = { 0 };
 
 static rv64_softmmu_entry_t k_softmmu_empty[RV_SOFTMMU_SIZE];
 static volatile int k_softmmu_empty_state = 0;

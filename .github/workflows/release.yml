@@ -38,7 +38,7 @@ jobs:
 
       - name: Package stripped single-file binaries & bundle
         run: |
-          VER="${GITHUB_REF_NAME}"
+          VER="${{ github.event.inputs.tag || github.ref_name }}"
           PKG="aerovm-${VER}-linux-${{ matrix.arch }}"
           mkdir -p "dist/${PKG}/plugins"
           cp build/aerovm "dist/${PKG}/aerovm"
